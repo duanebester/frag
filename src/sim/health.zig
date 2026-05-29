@@ -104,6 +104,23 @@ pub const DAMAGE_PER_HIT: u16 = 25;
 /// bound (>= 1) so an accidental zero would light up here.
 pub const RESPAWN_DELAY_TICKS: u32 = limits.SIM_HZ * 8;
 
+/// Respawn delay for AI bots, distinct from the human-tuned
+/// `RESPAWN_DELAY_TICKS`. `SIM_HZ * 2 = 256` → 2 seconds at
+/// 128 Hz. The 8-second human delay above exists for *death
+/// UX* (confirm the death, reorient) — none of that applies to
+/// a bot, which has no camera to disorient and no scoreboard to
+/// read. At 8 s a bot in the open box arena is dead ~80% of the
+/// match, so it appears to fire only once every several seconds
+/// even though its trigger logic holds fire continuously while
+/// it has line-of-sight. 2 s keeps the deathmatch populated
+/// without making a freshly-killed bot teleport back instantly.
+///
+/// Only sim's offline `--bots` path uses this: the engine sets
+/// `SimState.peer_respawn_delay_ticks` to it at bot-attach time.
+/// Networked peers and the host keep `RESPAWN_DELAY_TICKS`, so
+/// server / client / replay behaviour is byte-for-byte unchanged.
+pub const BOT_RESPAWN_DELAY_TICKS: u32 = limits.SIM_HZ * 2;
+
 /// Total entries in the HP table: one per peer slot plus one for
 /// the server's local player (the "host" slot).
 pub const HEALTH_TABLE_SIZE: u32 = limits.MAX_NET_PLAYERS + 1;
@@ -126,6 +143,11 @@ comptime {
     // would let a dead player re-spawn on the same tick they
     // died, racing the snapshot writer.
     assert(RESPAWN_DELAY_TICKS >= 1);
+    // Same lower bound for the bot delay, for the same reason.
+    assert(BOT_RESPAWN_DELAY_TICKS >= 1);
+    // Bots come back at least as fast as humans — the whole point
+    // of the separate constant. CLAUDE rule 11: positive form.
+    assert(BOT_RESPAWN_DELAY_TICKS <= RESPAWN_DELAY_TICKS);
     // Damage must be positive — `applyDamage(0)` would be a no-op
     // that still bumps the counter. v1 has one weapon at 25 HP
     // per shot.
@@ -337,15 +359,31 @@ pub fn applyDamage(
 ///
 /// CLAUDE rule 5: 12 lines.
 pub fn isRespawnReady(self: *const HealthState, slot_index: u32, tick: u32) bool {
+    return isRespawnReadyWithDelay(self, slot_index, tick, RESPAWN_DELAY_TICKS);
+}
+
+/// As `isRespawnReady`, but with an explicit `delay_ticks` so the
+/// caller can apply a per-slot respawn cadence. Sim's
+/// `applyRespawns` passes `BOT_RESPAWN_DELAY_TICKS` for bot peer
+/// slots in offline mode and `RESPAWN_DELAY_TICKS` for the host
+/// and networked peers. CLAUDE rule 19 — the delay is explicit at
+/// the call site rather than hidden behind a mode flag here.
+pub fn isRespawnReadyWithDelay(
+    self: *const HealthState,
+    slot_index: u32,
+    tick: u32,
+    delay_ticks: u32,
+) bool {
     assert(slot_index < HEALTH_TABLE_SIZE);
-    // Two preconditions per CLAUDE rule 3.
+    // Three preconditions per CLAUDE rule 3.
     assert(self.hp[slot_index] <= MAX_HP);
+    assert(delay_ticks >= 1);
     if (self.hp[slot_index] != 0) return false;
     // hp == 0 → death_tick must have been stamped (and is non-
     // zero because sim's first publishable tick is 1, so death
     // can't happen before tick 1). CLAUDE rule 11 (positive form).
     assert(self.death_tick[slot_index] >= 1);
-    return tick >= self.death_tick[slot_index] + RESPAWN_DELAY_TICKS;
+    return tick >= self.death_tick[slot_index] + delay_ticks;
 }
 
 /// Returns `true` iff the slot is currently alive (`hp > 0`).

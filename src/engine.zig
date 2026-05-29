@@ -872,6 +872,12 @@ pub noinline fn initInPlace(
             @ptrCast(&self.bot_context),
             ai_bot.botContextLookup,
         );
+        // Bots respawn on a short cadence (2 s) rather than the
+        // human-tuned 8 s, so they stay in the fight instead of
+        // sitting dead most of the match. The host keeps the long
+        // delay (it's owned separately in `applyRespawns`). See
+        // `health.BOT_RESPAWN_DELAY_TICKS` for the rationale.
+        self.sim.peer_respawn_delay_ticks = health_mod.BOT_RESPAWN_DELAY_TICKS;
     }
 
     // 10. Show the window. Done last so the first user-visible frame is

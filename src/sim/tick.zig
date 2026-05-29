@@ -203,6 +203,16 @@ pub const SimState = struct {
     peer_input_ctx: ?*anyopaque,
     peer_input_lookup: ?PeerInputLookupFn,
 
+    /// Respawn delay applied to active *peer* slots in
+    /// `applyRespawns`. Defaults to `health.RESPAWN_DELAY_TICKS`
+    /// so server / client / test paths keep the human-tuned 8 s.
+    /// The engine overrides it to `health.BOT_RESPAWN_DELAY_TICKS`
+    /// in offline `--bots` mode so AI opponents come back quickly
+    /// and stay in the fight rather than sitting dead ~80% of the
+    /// match. The host always uses `RESPAWN_DELAY_TICKS`
+    /// regardless — a human player still wants the longer beat.
+    peer_respawn_delay_ticks: u32,
+
     /// Client-side input + predicted-state history (Pass 8.7.3).
     /// `null` in server, offline, and test modes — only the client
     /// builds prediction history because only the client predicts
@@ -340,6 +350,10 @@ pub fn simInitInPlace(
     self.peer_players = null;
     self.peer_input_ctx = null;
     self.peer_input_lookup = null;
+    // Default to the human respawn cadence; the engine overrides
+    // this for offline bot peers via direct field assignment
+    // after attaching the bot lookup. CLAUDE rule 19.
+    self.peer_respawn_delay_ticks = health_mod.RESPAWN_DELAY_TICKS;
     // Pass 8.7.3 — client wires this via `simAttachInputHistory`
     // after `simInitInPlace`. Server / offline / test paths leave
     // it null and skip the per-tick record.
@@ -1336,7 +1350,13 @@ fn applyRespawns(self: *SimState) void {
     // bumps `respawns_total` once.
     var i: u32 = 0;
     while (i < limits.MAX_NET_PLAYERS) : (i += 1) {
-        if (!health_mod.isRespawnReady(&self.health, i, tick_u32)) continue;
+        const ready = health_mod.isRespawnReadyWithDelay(
+            &self.health,
+            i,
+            tick_u32,
+            self.peer_respawn_delay_ticks,
+        );
+        if (!ready) continue;
         respawnPeerSlot(self, i);
         health_mod.completeRespawn(&self.health, i);
     }
