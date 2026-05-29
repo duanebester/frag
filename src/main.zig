@@ -21,16 +21,40 @@ const arena_mod = @import("core/arena.zig");
 const engine = @import("engine.zig");
 const net_cli = @import("net/cli.zig");
 
+/// Default AI bot population for a plain offline launch (no `--bots`
+/// flag). Matches PLAN §7's Phase 7 done-when — "a player + 4 bots
+/// run around the box map" — so the arena is populated the moment
+/// you run `zig build run` with no arguments.
+///
+/// Scope is offline-only: the override below never touches server /
+/// client mode, so the CLI's `--bots` + networked-mode conflict gate
+/// is unaffected. Set this to `0` (or comment out the override block
+/// in `main`) to restore pure single-player on a flagless launch; an
+/// explicit `--bots N` always wins regardless of this value.
+const ARENA_BOTS_DEFAULT: u32 = 4;
+
 pub fn main(init: std.process.Init) !void {
     // Parse argv first so a bad flag fails fast without firing up
     // the engine. `init.minimal.args.toSlice(arena)` uses the
     // init-time arena, not the gpa — perfect for transient strings
     // we don't need post-init.
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const net_config = net_cli.parseArgs(args) catch |err| {
+    var net_config = net_cli.parseArgs(args) catch |err| {
         printNetCliUsage(args, err);
         return err;
     };
+
+    // Populate the offline arena with bots by default. Without this,
+    // a flagless launch is single-player (CLI default `bot_count = 0`)
+    // and you'd have to type `--bots N` every time. We only fill in a
+    // default when the user passed no `--bots` flag (`bot_count == 0`)
+    // *and* we're offline, so networked modes and explicit `--bots 0`
+    // single-player runs are left exactly as parsed.
+    //
+    // Comment out this block to keep flagless launches single-player.
+    if (net_config.mode == .offline and net_config.bot_count == 0) {
+        net_config.bot_count = ARENA_BOTS_DEFAULT;
+    }
 
     // Wrap `init.gpa` in a sentinel that traps post-init allocations.
     // We don't store the sentinel inside `Engine` because the engine
