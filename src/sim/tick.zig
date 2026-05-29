@@ -205,12 +205,12 @@ pub const SimState = struct {
 
     /// Respawn delay applied to active *peer* slots in
     /// `applyRespawns`. Defaults to `health.RESPAWN_DELAY_TICKS`
-    /// so server / client / test paths keep the human-tuned 8 s.
-    /// The engine overrides it to `health.BOT_RESPAWN_DELAY_TICKS`
-    /// in offline `--bots` mode so AI opponents come back quickly
-    /// and stay in the fight rather than sitting dead ~80% of the
-    /// match. The host always uses `RESPAWN_DELAY_TICKS`
-    /// regardless — a human player still wants the longer beat.
+    /// (the human 4 s) so server / client / test paths are
+    /// unchanged. The engine overrides it to
+    /// `health.BOT_RESPAWN_DELAY_TICKS` (3 s) in offline `--bots`
+    /// mode so AI opponents come back quickly and stay in the
+    /// fight. The host always uses `RESPAWN_DELAY_TICKS`
+    /// regardless — it is resolved separately in `applyRespawns`.
     peer_respawn_delay_ticks: u32,
 
     /// Client-side input + predicted-state history (Pass 8.7.3).

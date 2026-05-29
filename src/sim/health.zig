@@ -6,8 +6,9 @@
 //!      (`weapon_out.last_shot_kind == .capsule`).
 //!   2. When HP hits 0 the target enters "dead" state — record
 //!      the death tick.
-//!   3. After `RESPAWN_DELAY_TICKS` (8 s at 128 Hz) the dead slot
-//!      is ready to respawn. Caller (sim's `tickOnce`) resets
+//!   3. After the per-player respawn delay (`RESPAWN_DELAY_TICKS`
+//!      for humans, `BOT_RESPAWN_DELAY_TICKS` for bots) the dead
+//!      slot is ready to respawn. Caller (sim's `tickOnce`) resets
 //!      the matching `Player` pose at a fresh spawn and calls
 //!      `completeRespawn` to flip HP back to `MAX_HP`.
 //!
@@ -88,38 +89,39 @@ pub const MAX_HP: u16 = 100;
 /// struct.
 pub const DAMAGE_PER_HIT: u16 = 25;
 
-/// Ticks between death and respawn-ready. `SIM_HZ * 8 = 1024` →
-/// exactly 8 seconds at 128 Hz. Originally tuned to the CS-class
-/// 1-second beat; bumped to 8 s in Pass 7.7 follow-up because v1
-/// has no kill-cam, no scoreboard, and no death animation — a
-/// 1-second respawn left the player disoriented ("wait, was that
-/// me dying or did the bot just teleport?"). 8 s gives a clear
-/// beat to confirm the death, glance at the surrounding map, and
-/// orient before finding themselves at a fresh spawn. Bumping
-/// this surfaces in the diagnostic line (`respawns_total` grows
-/// more slowly than `deaths_total`) but no other code path
-/// depends on the exact value — tests use the symbol, sim's
-/// `applyRespawns` gates on `isRespawnReady(tick)`, both scale
-/// automatically. The `comptime` block below pins the lower
-/// bound (>= 1) so an accidental zero would light up here.
-pub const RESPAWN_DELAY_TICKS: u32 = limits.SIM_HZ * 8;
+/// Ticks between a *human* player's death and respawn-ready.
+/// `SIM_HZ * 4 = 512` → 4 seconds at 128 Hz. v1 has no kill-cam,
+/// no scoreboard, and no death animation, so this delay is the
+/// only beat the player gets to register the death and reorient
+/// before a fresh spawn. An earlier pass ran it at 8 s, which
+/// felt sluggish once bots populated the arena — you spent more
+/// time waiting than playing; 4 s keeps the reorientation beat
+/// without stalling the match. Applies to the host and to
+/// networked peers (both are humans); AI bots use the shorter
+/// `BOT_RESPAWN_DELAY_TICKS` below. No code path depends on the
+/// exact value — tests use the symbol, sim's `applyRespawns`
+/// gates on it, both scale automatically. The `comptime` block
+/// below pins the lower bound (>= 1) so an accidental zero would
+/// light up here.
+pub const RESPAWN_DELAY_TICKS: u32 = limits.SIM_HZ * 4;
 
-/// Respawn delay for AI bots, distinct from the human-tuned
-/// `RESPAWN_DELAY_TICKS`. `SIM_HZ * 2 = 256` → 2 seconds at
-/// 128 Hz. The 8-second human delay above exists for *death
-/// UX* (confirm the death, reorient) — none of that applies to
-/// a bot, which has no camera to disorient and no scoreboard to
-/// read. At 8 s a bot in the open box arena is dead ~80% of the
-/// match, so it appears to fire only once every several seconds
-/// even though its trigger logic holds fire continuously while
-/// it has line-of-sight. 2 s keeps the deathmatch populated
-/// without making a freshly-killed bot teleport back instantly.
+/// Respawn delay for AI bots, distinct from the human
+/// `RESPAWN_DELAY_TICKS`. `SIM_HZ * 3 = 384` → 3 seconds at
+/// 128 Hz. Bots have no camera to disorient and no scoreboard to
+/// read, so they don't need the human reorientation beat — a
+/// shorter delay keeps the open box arena populated. It was
+/// briefly 2 s, which made a freshly-killed bot pop back almost
+/// before its corpse registered; 3 s reads as a deliberate
+/// respawn while still keeping pressure on the host. Held at or
+/// below the human delay (asserted below) so a bot never lingers
+/// dead longer than the player it's fighting.
 ///
-/// Only sim's offline `--bots` path uses this: the engine sets
-/// `SimState.peer_respawn_delay_ticks` to it at bot-attach time.
-/// Networked peers and the host keep `RESPAWN_DELAY_TICKS`, so
-/// server / client / replay behaviour is byte-for-byte unchanged.
-pub const BOT_RESPAWN_DELAY_TICKS: u32 = limits.SIM_HZ * 2;
+/// Only sim's offline `--bots` path overrides to this value via
+/// `SimState.peer_respawn_delay_ticks`; networked peers and the
+/// host use `RESPAWN_DELAY_TICKS`. The determinism replay drives
+/// sim with no-fire input, so no player ever dies and neither
+/// delay affects its byte-for-byte golden output.
+pub const BOT_RESPAWN_DELAY_TICKS: u32 = limits.SIM_HZ * 3;
 
 /// Total entries in the HP table: one per peer slot plus one for
 /// the server's local player (the "host" slot).
