@@ -1112,13 +1112,19 @@ fn logStartupBanner(self: *const Engine) void {
     // zero-bot run to keep the banner block compact for the
     // single-player case.
     if (self.bot_count > 0) {
+        // Bot fire cadence in seconds, derived from the tap
+        // interval so the banner can't drift from the constant.
+        const bot_fire_period_s: f32 =
+            @as(f32, @floatFromInt(ai_bot.BOT_FIRE_INTERVAL_TICKS)) /
+            @as(f32, @floatFromInt(limits.SIM_HZ));
         std.debug.print(
-            "gooey3 phase 7.6: bots={d} sight={d:.0}m aim_cap={d:.0}pts/tick fire_thresh={d:.3}rad seed=0x{x}\n",
+            "gooey3 phase 7.6: bots={d} sight={d:.0}m aim_cap={d:.0}pts/tick fire_thresh={d:.3}rad fire_every={d:.1}s seed=0x{x}\n",
             .{
                 self.bot_count,
                 ai_bot.SIGHT_RANGE_M,
                 ai_bot.MAX_AIM_DELTA_POINTS_PER_TICK,
                 ai_bot.FIRE_ANGLE_THRESHOLD_RAD,
+                bot_fire_period_s,
                 BOT_SEED_V1,
             },
         );

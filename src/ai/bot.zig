@@ -303,6 +303,20 @@ pub const MAX_AIM_DELTA_POINTS_PER_TICK: f32 = 60.0;
 /// 30% as fast as chase".
 pub const PATROL_AIM_RATE_FRACTION: f32 = 0.30;
 
+/// Minimum ticks between two bot shots. `SIM_HZ * 10 = 1280` →
+/// one bullet every 10 seconds. The host's weapon is full-auto
+/// (~10 rounds/s, `weapons.FIRE_COOLDOWN_TICKS = 13`); a bot
+/// deliberately taps at this far slower cadence so a 4-bot arena
+/// doesn't delete the player the instant they spawn. The AI still
+/// *holds* the trigger whenever it's on target (see
+/// `chaseAndShoot`); this interval is what collapses those held
+/// ticks down to a single shot. Per-bot phase is offset by slot
+/// (`botFirstFireOffset`) so the bots don't all fire on the same
+/// tick and alpha-strike the player for 4×25 = 100 damage at
+/// once. Tunable: raise for gentler bots, lower toward
+/// `FIRE_COOLDOWN_TICKS` for something closer to full-auto.
+pub const BOT_FIRE_INTERVAL_TICKS: u32 = limits.SIM_HZ * 10;
+
 comptime {
     assert(SIGHT_RANGE_M > 0.0);
     assert(PATROL_ARRIVE_RADIUS_M > 0.0);
@@ -313,6 +327,10 @@ comptime {
     assert(MAX_AIM_DELTA_POINTS_PER_TICK > 0.0);
     assert(PATROL_AIM_RATE_FRACTION > 0.0);
     assert(PATROL_AIM_RATE_FRACTION <= 1.0);
+    // The tap cadence must be at least a second — the whole point
+    // is a slow, deliberate shot, not a faster-than-the-gun cap
+    // that would never bind. CLAUDE rule 11: positive form.
+    assert(BOT_FIRE_INTERVAL_TICKS >= limits.SIM_HZ);
 }
 
 // =============================================================================
@@ -349,6 +367,15 @@ pub const Bot = struct {
     /// never legitimately fire on tick 0 (they spawn that
     /// tick and need at least one update to set up their aim).
     last_seen_player_tick: u32,
+
+    /// Earliest tick at which this bot may fire again. Enforces
+    /// the `BOT_FIRE_INTERVAL_TICKS` tap cadence: `botUpdate`
+    /// suppresses the on-target fire bit until `tick` reaches
+    /// this, then pushes it a full interval into the future on
+    /// the shot. Seeded per-slot by `botFirstFireOffset` so the
+    /// bots' opening shots are spread across the interval rather
+    /// than landing on the same tick.
+    next_fire_tick: u32,
 };
 
 /// Initialise a bot in place. CLAUDE rule 13 — out-pointer.
@@ -364,10 +391,28 @@ pub fn botInitInPlace(self: *Bot, global_seed: u64, slot: u32) void {
     self.patrol_target = math.Vec3.zero;
     self.has_target = false;
     self.last_seen_player_tick = 0;
+    self.next_fire_tick = botFirstFireOffset(slot);
 
     // Post: subsequent botUpdate sees the "no target yet" branch
     // on its first invocation. CLAUDE rule 11: positive form.
     assert(!self.has_target);
+    // Post: the staggered first-fire offset lands within one
+    // interval, so no bot waits more than 10 s for its first shot.
+    assert(self.next_fire_tick < BOT_FIRE_INTERVAL_TICKS);
+}
+
+/// Deterministic per-slot offset in `[0, BOT_FIRE_INTERVAL_TICKS)`
+/// for a bot's first shot. Multiplying the slot by the 32-bit
+/// golden-ratio constant (Knuth multiplicative hash; odd, so a
+/// bijection mod 2^32 that throws adjacent slots far apart) and
+/// reducing mod the interval spreads the slots across the whole
+/// window. Without it a freshly-spawned 4-bot arena would fire
+/// all four opening shots on the same tick. Pure function of
+/// `slot` (CLAUDE rule 20); deterministic, so a replay re-derives
+/// the same opening cadence from the bot count alone.
+fn botFirstFireOffset(slot: u32) u32 {
+    const scattered = slot *% 0x9E3779B1;
+    return scattered % BOT_FIRE_INTERVAL_TICKS;
 }
 
 /// Produce one `FrameCommand` for this bot at `tick`. Three
@@ -400,9 +445,42 @@ pub fn botUpdate(
 
     if (checkLineOfSight(me, observer, bvh)) {
         self.last_seen_player_tick = tick_index;
-        return chaseAndShoot(me, observer);
+        const cmd = chaseAndShoot(me, observer);
+        return throttleFire(&self.next_fire_tick, cmd, tick_index);
     }
     return patrol(self, me);
+}
+
+/// Gate `cmd.fire` through the per-bot tap cadence. `chaseAndShoot`
+/// sets `fire` on every on-target tick (the AI holds the trigger);
+/// this lets that through only once per `BOT_FIRE_INTERVAL_TICKS`,
+/// then pushes the next allowed shot a full interval out. A
+/// suppressed tick leaves `next_fire_tick` untouched, so the bot
+/// fires on the first on-target tick *after* the interval elapses
+/// rather than needing to be aimed on one exact tick. Takes a
+/// `*u32` rather than `*Bot` so the leaf stays primitive (CLAUDE
+/// rule 20) and `botUpdate` keeps all bot-state mutation visible.
+fn throttleFire(
+    next_fire_tick: *u32,
+    cmd: input_state.FrameCommand,
+    tick: u32,
+) input_state.FrameCommand {
+    // Two preconditions per CLAUDE rule 3.
+    assert(cmd.fire == 0.0 or cmd.fire == 1.0);
+    assert(std.math.isFinite(cmd.mouse_delta_x));
+
+    var out = cmd;
+    if (out.fire > 0.5) {
+        if (tick >= next_fire_tick.*) {
+            next_fire_tick.* = tick +% BOT_FIRE_INTERVAL_TICKS;
+        } else {
+            out.fire = 0;
+        }
+    }
+
+    // Post: still a clean 0/1 fire bit for the weapon gate.
+    assert(out.fire == 0.0 or out.fire == 1.0);
+    return out;
 }
 
 // =============================================================================
@@ -1045,6 +1123,61 @@ test "botUpdate: when LOS blocked, falls into patrol mode" {
     try testing.expect(bot.has_target);
     // Last-seen tick was NOT bumped (LOS check failed).
     try testing.expectEqual(@as(u32, 0), bot.last_seen_player_tick);
+}
+
+test "botUpdate: throttles fire to one shot per BOT_FIRE_INTERVAL_TICKS" {
+    // Goal: a bot with clear LOS and on-target aim would hold
+    // full-auto without the cadence gate; verify it instead fires
+    // exactly once, stays silent for the whole interval, then
+    // fires again on the first tick past it. Methodology: empty
+    // BVH (always-clear LOS), target dead ahead at the same eye
+    // height (yaw error ~0 → chaseAndShoot wants to fire).
+    const bvh = try emptyBvhForTest();
+    defer testing.allocator.destroy(bvh);
+
+    var me: player_mod.Player = undefined;
+    var them: player_mod.Player = undefined;
+    player_mod.initInPlace(&me, math.Vec3.zero, 0); // yaw = 0 = +X
+    player_mod.initInPlace(&them, math.Vec3.init(5, 0, 0), std.math.pi);
+
+    var bot: Bot = undefined;
+    botInitInPlace(&bot, 1, 0); // slot 0 → first-fire offset 0
+    const start = bot.next_fire_tick; // 0 for slot 0
+
+    // First on-target tick at/after the offset fires.
+    try testing.expectEqual(@as(f32, 1.0), botUpdate(&bot, &me, &them, bvh, start).fire);
+
+    // Every tick within the interval is suppressed.
+    try testing.expectEqual(@as(f32, 0.0), botUpdate(&bot, &me, &them, bvh, start + 1).fire);
+    try testing.expectEqual(
+        @as(f32, 0.0),
+        botUpdate(&bot, &me, &them, bvh, start + BOT_FIRE_INTERVAL_TICKS - 1).fire,
+    );
+
+    // The first tick past the interval fires again.
+    try testing.expectEqual(
+        @as(f32, 1.0),
+        botUpdate(&bot, &me, &them, bvh, start + BOT_FIRE_INTERVAL_TICKS).fire,
+    );
+}
+
+test "botFirstFireOffset: stays within one interval and staggers slots" {
+    // Goal: the per-slot opening offset is always a legal phase
+    // (< interval) and distinct slots don't all collapse to the
+    // same tick (the alpha-strike the stagger exists to prevent).
+    var slot: u32 = 0;
+    while (slot < MAX_BOTS) : (slot += 1) {
+        try testing.expect(botFirstFireOffset(slot) < BOT_FIRE_INTERVAL_TICKS);
+    }
+    // The first four arena bots (default `--bots 4`) land on four
+    // different opening ticks.
+    const a = botFirstFireOffset(0);
+    const b = botFirstFireOffset(1);
+    const c = botFirstFireOffset(2);
+    const d = botFirstFireOffset(3);
+    try testing.expect(a != b);
+    try testing.expect(b != c);
+    try testing.expect(c != d);
 }
 
 test "botUpdate: patrol target stays inside the arena" {
