@@ -1,0 +1,346 @@
+//! Entry point for gooey3.
+//!
+//! Phase 1 wired `std.process.Init` ("juicy main", see
+//! `docs/ZIG_0_16_NOTES.md` §3) into the engine. Phase 2 adds the
+//! sentinel allocator (`core/arena.zig`): every alloc/free after
+//! `Engine.initInPlace` returns trips a panic with context. Phase 1's
+//! "zero allocations after init" gate now has a runtime witness.
+//!
+//! Phase 8 Pass 8.6 wires argv into a `cli.Config` that selects the
+//! offline / server / client network role. Parsing happens before
+//! `Engine.initInPlace` so a bad flag prints a usage hint and exits
+//! without touching Metal / AppKit.
+//!
+//! Threading: this function runs on thread 0, which is exactly where
+//! AppKit needs to live (PLAN.md architecture diagram §3). The engine's
+//! `run()` method is the Cocoa pump.
+
+const std = @import("std");
+
+const arena_mod = @import("core/arena.zig");
+const engine = @import("engine.zig");
+const net_cli = @import("net/cli.zig");
+
+pub fn main(init: std.process.Init) !void {
+    // Parse argv first so a bad flag fails fast without firing up
+    // the engine. `init.minimal.args.toSlice(arena)` uses the
+    // init-time arena, not the gpa — perfect for transient strings
+    // we don't need post-init.
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const net_config = net_cli.parseArgs(args) catch |err| {
+        printNetCliUsage(args, err);
+        return err;
+    };
+
+    // Wrap `init.gpa` in a sentinel that traps post-init allocations.
+    // We don't store the sentinel inside `Engine` because the engine
+    // is itself heap-allocated *through* the sentinel's allocator —
+    // the wrapper has to outlive every allocation made through it,
+    // and `main`'s stack is the most natural owner.
+    var sentinel: arena_mod.Sentinel = undefined;
+    sentinel.initInPlace(init.gpa);
+    const gpa = sentinel.allocator();
+
+    const eng = try gpa.create(engine.Engine);
+    defer gpa.destroy(eng);
+
+    try engine.initInPlace(eng, gpa, net_config);
+    // Note: `engine.deinit` is called *after* the disarm below; we
+    // can't `defer` it ahead of `sentinel.armed = false` because
+    // teardown frees memory and a still-armed sentinel would abort.
+
+    // From here on, any alloc/free through `gpa` aborts the process.
+    // The engine's frame loop touches no allocator — `runOneFrame`
+    // only walks pre-allocated pools, the AppKit autorelease pool,
+    // and Metal's command-buffer pool (which is owned by Metal, not
+    // by us). Phase 4 Pass 2's sim runs on the calling thread and
+    // also never reaches `gpa`.
+    sentinel.arm();
+
+    engine.run(eng);
+
+    // Disarm before any teardown frees runs. Tearing the engine
+    // down is the inverse of init: we *want* to free what we allocated.
+    sentinel.armed = false;
+    engine.deinit(eng);
+}
+
+/// One-shot usage hint printed when argv parsing fails. Kept tiny
+/// — the binary's `--help` surface lives in this comment block
+/// rather than a dedicated flag, because we'd otherwise have to
+/// route every flag through it (and v1 has three).
+fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
+    const program = if (args.len > 0) args[0] else "gooey3";
+    std.debug.print(
+        "error: {s}\nusage: {s} [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N]\n" ++
+            "  --offline                 single-player (default)\n" ++
+            "  --server [{d}]            listen on UDP/IPv4 (default port {d})\n" ++
+            "  --client HOST:PORT        connect to a server (IPv4 dotted-decimal)\n" ++
+            "  --loss FRACTION           synthetic send-side packet loss in [0.0, 1.0]\n" ++
+            "                            (e.g. 0.05 = 5% drop — PLAN Phase 8 target)\n" ++
+            "  --bots N                  spawn N AI bots in offline mode\n" ++
+            "                            (N in [0, 32]; conflicts with --server / --client)\n",
+        .{ @errorName(err), program, net_cli.DEFAULT_PORT, net_cli.DEFAULT_PORT },
+    );
+}
+
+// Pull leaf-module tests into the root test binary. `zig test` only
+// walks tests reachable from the root source file, so without these
+// `_ = @import(...)` statements the leaf modules' tests sit unrun.
+// `comptime` so the imports survive in `ReleaseFast` test builds where
+// dead-code elimination is more aggressive.
+comptime {
+    _ = @import("limits.zig");
+    _ = @import("frame_stats.zig");
+    _ = @import("platform/clock.zig");
+    _ = @import("platform/metal_api.zig");
+    _ = @import("platform/objc.zig");
+    // `cocoa.zig`, `metal.zig`, `input.zig`, `app_delegate.zig` have
+    // no unit tests today — every test in them would need a live
+    // NSApplication / Metal device, which is integration territory.
+    // Listed here so the next person sees the omission is deliberate.
+
+    // Phase 2 — core/*.
+    _ = @import("core/rng.zig");
+    _ = @import("core/pool.zig");
+    _ = @import("core/math.zig");
+    _ = @import("core/frustum.zig");
+    _ = @import("core/arena.zig");
+    _ = @import("core/log.zig");
+
+    // Phase 3 — jobs/*. Lock-free primitives, the fiber substrate,
+    // and the pthread worker pool plus the locked public surface.
+    _ = @import("jobs/counter.zig");
+    _ = @import("jobs/deque.zig");
+    _ = @import("jobs/fiber.zig");
+    _ = @import("jobs/workers.zig");
+    _ = @import("jobs/mod.zig");
+
+    // Phase 4 — ECS + simulation. The archetype/world tests cover
+    // create/destroy/swap-remove/iteration; the components tests
+    // cover the v1 component layout + registration order; the
+    // snapshot tests cover the triple-buffered sim/render handshake
+    // and the audio-events ring's SPSC drain.
+    _ = @import("ecs/archetype.zig");
+    _ = @import("sim/components.zig");
+    _ = @import("sim/snapshot.zig");
+
+    // Phase 4 Pass 2 — the hot-loop physics (integrate_motion,
+    // integrate_aabbs, aabb_overlap_count) and the fixed-timestep
+    // sim driver (tickOnce / tickAdvance) that wires the ECS into
+    // the snapshot ring.
+    _ = @import("sim/physics.zig");
+    _ = @import("sim/tick.zig");
+
+    // Phase 4 Pass 4.4 — sweep-and-prune broadphase. Replaces the
+    // N² broadphase from `physics.zig` for the Phase 4 sim budget
+    // gate (4096 entities in < 1 ms). The N² code stays in
+    // `physics.zig` as the oracle the SAP tests below compare
+    // against. Bench drives SAP; `physics.zig`'s N² is reachable
+    // only through unit tests now.
+    _ = @import("sim/broadphase.zig");
+
+    // Phase 4 Pass 3 — the replay determinism harness. Two runs
+    // from a fixed seed must produce byte-identical snapshots and
+    // byte-identical world component data, every tick. Catches any
+    // future drift before it reaches Phase 8's net-reconciliation
+    // path (where a single-bit drift would cost a full snapshot
+    // resync per tick across every connected client).
+    _ = @import("sim/replay.zig");
+
+    // Phase 5 — comptime geometry, BVH, AO, baked map. The bake
+    // happens in `maps/box_map.zig` and produces `.rodata` slices;
+    // the BVH and AO modules build their fixed-cap pools at init
+    // from those slices. Tests cover generators, the SAH-BVH
+    // builder + traversal, the AO baker, and the box-map blob
+    // sanity (vertex/index counts, spawns inside the arena).
+    _ = @import("core/mesh.zig");
+    _ = @import("geom/comptime.zig");
+    _ = @import("core/bvh.zig");
+    _ = @import("geom/ao.zig");
+    _ = @import("maps/box_map.zig");
+
+    // Phase 6.1 — lit static-mesh rendering. `shaders.zig` and
+    // `camera.zig` carry pure tests (FrameUniforms ABI; view/proj
+    // sanity); `buffers.zig` has one arithmetic test. `pipelines.zig`
+    // and `frame.zig` have no unit tests — they need a Metal device,
+    // which is integration territory (consistent with `platform/metal.zig`).
+    _ = @import("gfx/shaders.zig");
+    _ = @import("gfx/camera.zig");
+    _ = @import("gfx/buffers.zig");
+
+    // Phase 6.2 — render graph + HUD. `rg.zig` carries pure CPU tests
+    // (graph bookkeeping, compile() validation -- the execute path
+    // needs a live command buffer and is integration territory).
+    // `hud.zig` carries pure CPU tests (instance generation from
+    // recorded FrameStats, no Metal device needed).
+    _ = @import("gfx/rg.zig");
+    _ = @import("gfx/hud.zig");
+
+    // Phase 7 Pass 7.1 — first-person FPS foundation. Held-state
+    // input + per-frame command (`game/input_state.zig`), kinematic
+    // player capsule controller (`game/player.zig`), and the camera's
+    // snapshot-interp factory (already covered by `gfx/camera.zig`'s
+    // tests added alongside it).
+    _ = @import("game/input_state.zig");
+    _ = @import("game/player.zig");
+
+    // Phase 7 Pass 7.2 — capsule-vs-mesh sweep + mouse capture. The
+    // capsule module carries closest-point primitives and the
+    // iterative move-and-slide; the mouse module owns the CGEvent
+    // calls to hide the cursor and decouple it from physical motion.
+    _ = @import("sim/capsule.zig");
+    _ = @import("platform/mouse.zig");
+
+    // Phase 7 Pass 7.3 — hitscan + crosshair. The weapons module
+    // owns the fire-rate gate and runs `bvh.traceRay` from the
+    // player's eye in the look direction; the decal ring is the
+    // SimState-owned accumulator (24 KiB heap allocation) that the
+    // snapshot writer copies into `WorldSnapshot.decals[]` every
+    // tick. The crosshair lives in `gfx/hud.zig` (already imported
+    // above), driven by the `PLAYER_FLAG_FIRING` flag.
+    _ = @import("sim/weapons.zig");
+    _ = @import("sim/decal_ring.zig");
+
+    // Phase 7 Pass 7.4 — FX render pass (decals + tracers + muzzle
+    // flash). The tracer ring is the SimState-owned accumulator
+    // (~6 KiB heap allocation) that mirrors the decal ring; the FX
+    // producer + render pass live in `gfx/fx.zig`.
+    _ = @import("sim/tracer_ring.zig");
+    _ = @import("gfx/fx.zig");
+
+    // Phase 7 Pass 7.5 — audio. The synth (`audio/synth.zig`) bakes
+    // PCM blobs into `.rodata` at comptime; the sound table
+    // (`audio/sounds.zig`) indexes them by `sim/weapons.zig`'s
+    // `SOUND_ID_*` constants. Sim emits per-shot events into the
+    // lock-free SPSC ring (`audio/event_ring.zig`); the mixer
+    // (`audio/mixer.zig`) drains the ring on every CoreAudio
+    // render callback and produces stereo f32 output
+    // (`platform/coreaudio.zig`). The ring decouples sim from
+    // audio so events are never lost when sim publishes two
+    // snapshots between audio polls (the bug that motivated the
+    // 7.5.1 refactor; see `audio/event_ring.zig`'s doc-comment).
+    // The mixer's tests cover the voice pool in isolation; the
+    // ring's tests cover the SPSC handoff in isolation; CoreAudio
+    // init is integration territory.
+    _ = @import("audio/synth.zig");
+    _ = @import("audio/sounds.zig");
+    _ = @import("audio/event_ring.zig");
+    _ = @import("audio/mixer.zig");
+    _ = @import("platform/coreaudio.zig");
+
+    // Phase 8 Pass 8.1 — UDP socket primitives + packet header +
+    // ack tracker. `platform/socket.zig` carries the BSD socket
+    // wrappers (open/bind/sendto/recvfrom/non-blocking via fcntl)
+    // with localhost round-trip tests. `net/packet.zig` carries
+    // the 24-byte wire header, the four-error deserialiser, the
+    // wrap-aware sequence comparison, and Glenn-Fiedler's 32-bit
+    // ack-bitmask tracker.
+    _ = @import("platform/socket.zig");
+    _ = @import("net/packet.zig");
+
+    // Phase 8 Pass 8.2 — connection table + UDP transport layer.
+    // `net/connection.zig` carries the per-peer record (endpoint,
+    // ack tracker, sequence counter, freshness ticks, lifecycle
+    // state) and pure helpers — no I/O. `net/transport.zig` owns
+    // the socket, the fixed-cap connection table, the bounded
+    // recv-drain loop, and the send path that wraps payloads with
+    // a header carrying the current sequence + per-peer ack pair.
+    // Mechanism only — handshake **policy** lives in Pass 8.3.
+    _ = @import("net/connection.zig");
+    _ = @import("net/transport.zig");
+
+    // Phase 8 Pass 8.3 — handshake state machine + heartbeat
+    // scheduler. `net/handshake.zig` carries the four-message
+    // protocol that drives a `pending → connected` transition:
+    // server-side `serverHandlePacket` accepts a new peer on a
+    // `handshake_request` and replies with `handshake_response`;
+    // client-side `clientHandlePacket` parses the response and
+    // promotes the slot. `serverTick` / `clientTick` drive
+    // periodic work (retransmits, heartbeats, promotions). Tests
+    // cover the encode/decode payload, full localhost
+    // round-trip, retransmit, abort-after-max-attempts,
+    // heartbeat scheduling, table-full rejection, and the
+    // foreign-source / wrong-type filters on both sides.
+    _ = @import("net/handshake.zig");
+
+    // Phase 8 Pass 8.4 — snapshot delta encoder. `net/quantise.zig`
+    // owns the wire-format primitives (position i32 @ 1/4096 m,
+    // velocity i16 @ 1/256 m/s, angles i16 @ π/32768 rad, quat
+    // smallest-three packed in u64). `net/snapshot_delta.zig`
+    // builds on those: a 16-byte delta header + per-player blocks
+    // with field-level change masks, encoded against an optional
+    // baseline snapshot. Tests cover quantise round-trips,
+    // full-snapshot and delta encode/decode, and a localhost
+    // transport round-trip that exercises `transportSendTo` /
+    // `transportPollOnce` with a real UDP socket carrying the
+    // encoded delta as the packet payload.
+    _ = @import("net/quantise.zig");
+    _ = @import("net/snapshot_delta.zig");
+
+    // Phase 8 Pass 8.5 — per-connection (sequence, tick) baseline
+    // ring + engine-level snapshot history ring. The two rings
+    // join at `pickBaseline` in `net/snapshot_delta.zig`: when a
+    // peer's ack arrives carrying their latest received sequence,
+    // we look it up in the per-connection ring to recover the
+    // tick we sent it for, then look that tick up in the engine
+    // history to recover the snapshot. The encoder uses that
+    // snapshot as its baseline; on lookup miss (eviction or never
+    // recorded), we fall back to a full-snapshot encode. Tests
+    // cover init/record/lookup/wrap on both rings plus the
+    // composition path (ring + history + connection ack pair).
+    _ = @import("net/baseline_ring.zig");
+    _ = @import("net/snapshot_history.zig");
+
+    // Phase 8 Pass 8.6 — engine net plumbing. `net/cli.zig` parses
+    // argv into a `Config` (offline / server / client); `net/net.zig`
+    // owns `NetState` (transport + handshake + baseline rings +
+    // snapshot history + per-tick poll/send pipeline). The engine
+    // creates `NetState` only when `config.mode != .offline` and
+    // calls `netTick` from inside the sim driver loop.
+    _ = @import("net/cli.zig");
+    _ = @import("net/net.zig");
+
+    // Phase 8 Pass 8.7.1 — client input packet flow. `net/input_packet.zig`
+    // owns the 32-byte wire format for `FrameCommand`; `net/input_ring.zig`
+    // owns the per-peer tick-keyed ring the server records into. The
+    // client send path + the server record path live in `net/net.zig`.
+    _ = @import("net/input_packet.zig");
+    _ = @import("net/input_ring.zig");
+
+    // Phase 8 Pass 8.7.2 — server-side input application. `sim/peer_players.zig`
+    // owns one `Player` per net connection slot plus a lifecycle state and a
+    // cached `last_input_cmd` so a single dropped UDP datagram doesn't freeze
+    // a peer. The apply path + snapshot-writeback live in `sim/tick.zig`; the
+    // engine wires the per-frame lifecycle reconciliation against the
+    // transport's connection table.
+    _ = @import("sim/peer_players.zig");
+
+    // Phase 7 Pass 7.7 — peer-capsule render proxies.
+    // `geom/capsule_proxy.zig` bakes a static capsule mesh into
+    // `.rodata` at comptime; `gfx/peers.zig` walks the snapshot's
+    // peer slots each frame to produce one `PeerInstance` per
+    // visible remote player or bot, uploads to a triple-buffered
+    // ring, and draws via `drawIndexedPrimitives:instanceCount:`.
+    // The PSO + render-graph pass live in `gfx/pipelines.zig` and
+    // `gfx/frame.zig` (already imported above).
+    _ = @import("geom/capsule_proxy.zig");
+    _ = @import("gfx/peers.zig");
+
+    // Phase 7 Pass 7.6 — AI bots for offline play. `ai/bot.zig` owns the
+    // canonical `BotDriver` (lifted from bench/), plus the `Bot` /
+    // `BotContext` / `botUpdate` AI surface that the engine wires into
+    // sim's per-peer apply path in `--offline --bots N` mode. The bench
+    // soak harness's `bench/bot_driver.zig` is now a re-export shim and
+    // is imported below for symmetry.
+    _ = @import("ai/bot.zig");
+
+    // Phase 8 Pass 8.9 — ECS-driven 8-bot LAN deathmatch soak test.
+    // The shared bench timing reducer lifted from `parallel_for_bench.zig`,
+    // the deterministic synthetic-input generator, and the per-peer state
+    // bundle the soak harness drives. The `bot_soak.zig` binary itself is
+    // its own executable and not reachable from the test runner.
+    _ = @import("bench/util.zig");
+    _ = @import("bench/bot_driver.zig");
+    _ = @import("bench/soak_peer.zig");
+}

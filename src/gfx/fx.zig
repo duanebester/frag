@@ -1,0 +1,636 @@
+//! FX pass producer + buffer management — Phase 7 Pass 7.4.
+//!
+//! What's in here
+//! --------------
+//!   * `FxFrame`     — per-frame instance list (CPU-side staging).
+//!   * `FxBuffers`   — triple-buffered ring of `MTLBuffer`s used to
+//!                     hand the instance list to the GPU.
+//!   * `produce`     — read the published `WorldSnapshot` + camera
+//!                     state, build the instance list (decals +
+//!                     tracers), age-fade alphas.
+//!   * `uploadFrame` — copy the staged instances into the active
+//!                     GPU buffer slot.
+//!
+//! Why three GPU slots
+//! -------------------
+//! Apple's CAMetalLayer triple-buffers drawables (`MAX_DRAWABLES =
+//! 3`). The CPU may write to slot N+1 while the GPU is still
+//! reading slot N. With three slots and `frame_index % 3` indexing,
+//! the slot the CPU is writing into is always one the GPU is
+//! provably no longer using \u2014 N is on screen, N-1 is in flight,
+//! and N+1 (CPU) is N-2 from the GPU's perspective, three frames
+//! prior. CLAUDE rule 22: allocation/deallocation pairs are
+//! visually grouped at the call site (`engine.zig`).
+//!
+//! Why CPU staging instead of writing straight into the GPU buffer
+//! ---------------------------------------------------------------
+//! The producer needs to know `instance_count` *after* it walks
+//! decals/tracers to issue the draw call. With staged
+//! storage we can also short-circuit (don't `setVertexBuffer:` if
+//! count is zero \u2014 Metal validation rejects a draw with
+//! `instanceCount = 0`). And the CPU staging buffer is in regular
+//! Zig memory; no GPU sync needed for testing.
+//!
+//! Lifetime fade
+//! -------------
+//! Decals fade slowly (`FX_DECAL_FADE_TICKS = 3840` ≈ 30 s at 128
+//! Hz). Tracers fade fast (`FX_TRACER_LIFETIME_TICKS = 3` ticks
+//! ≈ 23 ms). The muzzle flash is **not** an FX pass concern — it
+//! ships as a fullscreen HUD overlay (see `gfx/hud.zig`).
+//! Rationale: a billboard quad at the eye reads as a literal
+//! orange square (it's a flat-shaded rect with the player's
+//! camera-aligned basis), which is the opposite of the
+//! "bang then fade" feel a screen-wide tint produces. The fade
+//! tracking also wants a render-side clock (independent of
+//! `PLAYER_FLAG_FIRING`'s 1-tick sim semantic), which is cheap to
+//! own on the HUD producer.
+//!
+//! Allocation discipline (CLAUDE rule 2)
+//! -------------------------------------
+//! Every per-frame allocation is in a fixed-cap pool sized at init
+//! time. The `FxFrame.instances` array is inline (`[MAX_FX_INSTANCES]`),
+//! the GPU buffers are allocated once at engine init and reused.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const limits = @import("../limits.zig");
+const math = @import("../core/math.zig");
+const metal_api = @import("../platform/metal_api.zig");
+const objc = @import("../platform/objc.zig");
+const shaders = @import("shaders.zig");
+const snapshot = @import("../sim/snapshot.zig");
+
+// =============================================================================
+// Public caps + tunables
+// =============================================================================
+
+/// Total FX instance cap per frame. Sized as the sum of the
+/// worst-case draw counts for decals + tracers. CLAUDE rule 4 —
+/// cap everything.
+///
+/// Layout:
+///   * up to `MAX_DECALS` decal quads
+///   * up to `MAX_TRACERS` tracer quads
+pub const MAX_FX_INSTANCES: u32 = limits.MAX_DECALS + limits.MAX_TRACERS;
+
+/// Number of triple-buffered GPU slots. Matches `MAX_DRAWABLES` so
+/// the CPU can write slot N+1 while the GPU drains slots N and
+/// N-1.
+pub const FX_INFLIGHT_SLOTS: u32 = limits.MAX_DRAWABLES;
+
+/// Decal fade duration in ticks. At 128 Hz, 3840 ticks = 30 seconds
+/// \u2014 longer than a typical CS round, so the FX producer rarely
+/// has to skip "expired" decals; the ring's FIFO eviction handles
+/// the rest.
+pub const FX_DECAL_FADE_TICKS: u32 = 30 * limits.SIM_HZ;
+
+/// Tracer lifetime in ticks. 20 ticks at 128 Hz ≈ 156 ms —
+/// comfortably long enough to track with the eye between the
+/// muzzle and the contact point. The original 3-tick (~23 ms)
+/// dwell was below the eye's persistence threshold at 120 Hz
+/// render and read as "barely there"; 12 ticks (~94 ms) was the
+/// previous value, still easy to miss when the fullscreen muzzle
+/// flash washed the same frame. Actual CS:GO tracers persist
+/// ~80–150 ms, so 156 ms sits just past the top of spec for a
+/// clearly-visible streak. After this many ticks the FX producer
+/// skips the entry; the ring still holds it (FIFO eviction
+/// handles cleanup) but render no longer draws it.
+pub const FX_TRACER_LIFETIME_TICKS: u32 = 20;
+
+/// Decal depth bias: how far along the surface normal we push the
+/// decal away from the wall toward the camera, in metres. Avoids
+/// Z-fighting with the wall behind it. 5 mm reads as "right on the
+/// surface" at typical FPS distances; smaller values (< 1 mm)
+/// flicker, larger values (> 1 cm) look like floating stickers.
+pub const FX_DECAL_DEPTH_BIAS_M: f32 = 0.005;
+
+// =============================================================================
+// FxFrame
+// =============================================================================
+
+/// Per-frame FX instance staging. Owned inline by the engine. The
+/// renderer reads `instances[0..instance_count]` and the rest of
+/// the array is undefined.
+///
+/// Sized at `MAX_FX_INSTANCES * 64 B`. With `MAX_DECALS = 512`,
+/// `MAX_TRACERS = 128`, +1 muzzle = 641 instances * 64 B \u2248 41 KiB.
+/// Inline-OK per CLAUDE rule 14 (the engine struct is already
+/// heap-allocated; we're sub-50 KB).
+pub const FxFrame = struct {
+    instances: [MAX_FX_INSTANCES]shaders.FxInstance,
+    instance_count: u32,
+};
+
+/// Initialise an empty FX frame. Out-pointer per CLAUDE rule 13.
+pub fn fxFrameInitInPlace(self: *FxFrame) void {
+    self.instance_count = 0;
+    // `instances` left undefined \u2014 `produce` overwrites every slot
+    // it uses before bumping the count.
+}
+
+// =============================================================================
+// FxBuffers (triple-buffered MTLBuffer ring)
+// =============================================================================
+
+/// Three `MTLBuffer` handles + per-buffer capacity. Each buffer is
+/// sized at `MAX_FX_INSTANCES * sizeof(FxInstance)` bytes; we
+/// pick one slot per frame via `frame_index % FX_INFLIGHT_SLOTS`.
+pub const FxBuffers = struct {
+    /// Shared-storage `MTLBuffer`s, one per inflight frame.
+    buffers: [FX_INFLIGHT_SLOTS]objc.Id,
+    /// Bytes per buffer. Pinned at init; the writer asserts it.
+    capacity_bytes: u32,
+};
+
+/// Allocate the triple-buffered MTLBuffer ring. Each buffer is
+/// allocated empty; per-frame the CPU writes the staged instances
+/// in via the buffer's `contents` pointer.
+///
+/// `noinline` per CLAUDE rule 14 \u2014 the function pulls in three
+/// `objc_msgSend` calls; inlining would bloat the engine's init.
+pub noinline fn fxBuffersInitInPlace(self: *FxBuffers, device: objc.Id) void {
+    assert(device != null);
+
+    const cap: u32 = MAX_FX_INSTANCES * @sizeOf(shaders.FxInstance);
+    self.capacity_bytes = cap;
+
+    const new_buffer_with_length = objc.sel("newBufferWithLength:options:");
+    const shared: c_ulong = @intFromEnum(metal_api.MTLResourceOptions.storage_mode_shared);
+
+    var i: u32 = 0;
+    while (i < FX_INFLIGHT_SLOTS) : (i += 1) {
+        self.buffers[i] = objc.msg(objc.Id, device, new_buffer_with_length, .{
+            @as(c_ulong, cap),
+            shared,
+        });
+        assert(self.buffers[i] != null);
+    }
+}
+
+/// Pick the GPU buffer slot for this frame and copy the staged
+/// instances into it. Returns the buffer that the caller should
+/// bind via `setVertexBuffer:`. Returns `null` when the frame has
+/// no instances \u2014 the caller skips the draw entirely.
+///
+/// CLAUDE rule 11: positive invariant. Returns the buffer when
+/// "we have something to draw"; null when "we don't" \u2014 caller
+/// chooses how to handle the empty case.
+pub fn fxBuffersUpload(
+    self: *const FxBuffers,
+    frame_index: u64,
+    frame: *const FxFrame,
+) ?objc.Id {
+    if (frame.instance_count == 0) return null;
+    assert(frame.instance_count <= MAX_FX_INSTANCES);
+
+    const slot: u32 = @intCast(frame_index % @as(u64, FX_INFLIGHT_SLOTS));
+    const buffer = self.buffers[slot];
+    assert(buffer != null);
+
+    const bytes_to_copy: usize = @as(usize, frame.instance_count) *
+        @sizeOf(shaders.FxInstance);
+    assert(bytes_to_copy <= self.capacity_bytes);
+
+    // `contents` returns the CPU-visible pointer for shared-mode
+    // buffers. On Apple Silicon's unified memory this is the same
+    // physical page the GPU reads from, so the copy is one
+    // 64 B-aligned memcpy with no pipeline barrier needed.
+    const contents: ?*anyopaque = objc.msg0(?*anyopaque, buffer, objc.sel("contents"));
+    assert(contents != null);
+
+    const dst_bytes: [*]u8 = @ptrCast(contents.?);
+    const src_bytes: [*]const u8 = @ptrCast(&frame.instances);
+    @memcpy(dst_bytes[0..bytes_to_copy], src_bytes[0..bytes_to_copy]);
+
+    return buffer;
+}
+
+// =============================================================================
+// Produce
+// =============================================================================
+
+/// Inputs to `produce`. Bundled per CLAUDE rule 9 because the
+/// positional list would have 6+ args by Pass 7.4 \u2014 trivially
+/// scrambled. Half are world-space basis vectors; mixing camera-up
+/// and world-up is exactly the kind of bug this struct prevents.
+pub const ProduceInputs = struct {
+    /// Latest published snapshot. Read-only; the producer never
+    /// mutates the snapshot.
+    snap: *const snapshot.WorldSnapshot,
+    /// Render-side eye position (lerped between snapshots). Tracers
+    /// derive their billboard up-axis from `(midpoint - eye)`, so
+    /// the streak stays edge-on to the camera regardless of view
+    /// angle. The muzzle flash, which previously needed the full
+    /// camera basis here, lives in the HUD pass now.
+    eye: math.Vec3,
+};
+
+/// Build the per-frame instance list. Reads decals + tracers from
+/// the snapshot. Writes them into
+/// `frame.instances[0..frame.instance_count]`.
+///
+/// Order of slot allocation:
+///   1. Decals first (largest count, oldest-first iteration order).
+///   2. Tracers second (drawn on top of decals so a fresh tracer
+///      streak isn't punched out by an older overlapping decal).
+///
+/// CLAUDE rule 5 (70-line limit): the body delegates to two
+/// helpers, one per FX kind. Each helper takes primitive args
+/// (CLAUDE rule 20) so the compiler can keep the eye position in
+/// registers across the loop.
+pub fn produce(frame: *FxFrame, inputs: ProduceInputs) void {
+    frame.instance_count = 0;
+
+    appendDecals(frame, inputs.snap);
+    appendTracers(frame, inputs.snap, inputs.eye);
+
+    assert(frame.instance_count <= MAX_FX_INSTANCES);
+}
+
+// =============================================================================
+// Internals -- decals
+// =============================================================================
+
+/// Walk the snapshot's `decals[0..decal_count]` and emit one
+/// oriented quad per decal. Each quad sits on the surface (plus a
+/// tiny depth bias) and faces along the surface normal.
+fn appendDecals(frame: *FxFrame, snap: *const snapshot.WorldSnapshot) void {
+    assert(snap.decal_count <= limits.MAX_DECALS);
+
+    const tick_now: u32 = @intCast(snap.tick & 0xFFFF_FFFF);
+    var i: u32 = 0;
+    while (i < snap.decal_count) : (i += 1) {
+        const d = &snap.decals[i];
+        assert(d.radius_metres > 0);
+
+        // Age-fade. The ring's FIFO eviction means we *can* see
+        // entries with `tick_spawned > tick_now` after the u32 wraps
+        // (~388 days at 128 Hz) \u2014 unrealistic for v1, but the math
+        // handles it via saturating subtraction.
+        const age = if (tick_now >= d.tick_spawned) tick_now - d.tick_spawned else 0;
+        if (age >= FX_DECAL_FADE_TICKS) continue;
+
+        const fade: f32 = 1.0 - @as(f32, @floatFromInt(age)) /
+            @as(f32, @floatFromInt(FX_DECAL_FADE_TICKS));
+
+        // Build the surface basis. `normal` is the outward face
+        // normal; pick any non-parallel axis to derive a tangent.
+        const tangent = orthogonalAxis(d.normal);
+        const bitangent = math.Vec3.cross(d.normal, tangent);
+
+        // Centre is on the surface, biased toward the camera along
+        // the normal so the quad doesn't Z-fight the wall.
+        const centre = d.position.add(d.normal.scale(FX_DECAL_DEPTH_BIAS_M));
+        const side_length = d.radius_metres * 2.0;
+
+        const color = unpackRgbaWithFade(d.color, fade);
+
+        appendInstance(frame, .{
+            .center = math.Vec4.fromVec3(centre, 0.0),
+            .axis_u = math.Vec4.fromVec3(tangent, side_length),
+            .axis_v = math.Vec4.fromVec3(bitangent, side_length),
+            .color = color,
+        });
+    }
+}
+
+// =============================================================================
+// Internals -- tracers
+// =============================================================================
+
+/// Walk the snapshot's `tracers[0..tracer_count]` and emit one
+/// billboarded quad per live tracer. The streak is drawn as an
+/// elongated quad whose long axis is the (origin -> end) ray and
+/// whose short axis is perpendicular to both the streak and the
+/// view direction (so the streak is always "edge-on" toward the
+/// camera).
+fn appendTracers(
+    frame: *FxFrame,
+    snap: *const snapshot.WorldSnapshot,
+    eye: math.Vec3,
+) void {
+    assert(snap.tracer_count <= limits.MAX_TRACERS);
+
+    const tick_now: u32 = @intCast(snap.tick & 0xFFFF_FFFF);
+    var i: u32 = 0;
+    while (i < snap.tracer_count) : (i += 1) {
+        const t = &snap.tracers[i];
+        assert(t.radius_metres > 0);
+
+        const age = if (tick_now >= t.tick_spawned) tick_now - t.tick_spawned else 0;
+        if (age >= FX_TRACER_LIFETIME_TICKS) continue;
+
+        const fade: f32 = 1.0 - @as(f32, @floatFromInt(age)) /
+            @as(f32, @floatFromInt(FX_TRACER_LIFETIME_TICKS));
+
+        // Streak axis = origin -> end. Skip degenerate (origin == end).
+        const streak = t.end.sub(t.origin);
+        const streak_len_sq = math.Vec3.lengthSquared(streak);
+        if (streak_len_sq < 1.0e-8) continue;
+        const streak_len = std.math.sqrt(streak_len_sq);
+        const streak_dir = streak.scale(1.0 / streak_len);
+
+        // Billboard up-axis: perpendicular to both the streak and
+        // the view direction (eye -> midpoint). For a tracer
+        // viewed end-on the cross is near-zero; we fall back to
+        // an orthogonal axis in that case.
+        const midpoint = t.origin.add(streak.scale(0.5));
+        const view_dir_raw = midpoint.sub(eye);
+        const view_dir_len_sq = math.Vec3.lengthSquared(view_dir_raw);
+        const billboard_v_raw = if (view_dir_len_sq > 1.0e-8)
+            math.Vec3.cross(streak_dir, view_dir_raw)
+        else
+            orthogonalAxis(streak_dir);
+        const bb_len_sq = math.Vec3.lengthSquared(billboard_v_raw);
+        const billboard_v = if (bb_len_sq > 1.0e-8)
+            billboard_v_raw.scale(1.0 / std.math.sqrt(bb_len_sq))
+        else
+            orthogonalAxis(streak_dir);
+
+        const thickness = t.radius_metres * 2.0;
+        const color = unpackRgbaWithFade(t.color, fade);
+
+        appendInstance(frame, .{
+            .center = math.Vec4.fromVec3(midpoint, 0.0),
+            .axis_u = math.Vec4.fromVec3(streak_dir, streak_len),
+            .axis_v = math.Vec4.fromVec3(billboard_v, thickness),
+            .color = color,
+        });
+    }
+}
+
+// =============================================================================
+// Internals -- helpers
+// =============================================================================
+
+inline fn appendInstance(frame: *FxFrame, inst: shaders.FxInstance) void {
+    assert(frame.instance_count < MAX_FX_INSTANCES);
+    frame.instances[frame.instance_count] = inst;
+    frame.instance_count += 1;
+}
+
+/// Pick any unit vector orthogonal to `n`. Used to derive a tangent
+/// basis for decals (where the bitangent comes from
+/// `cross(n, tangent)`) and as a fallback for end-on tracers.
+///
+/// The trick: pick the world axis least aligned with `n`, then
+/// `cross(n, axis)` produces a non-zero perpendicular. CLAUDE rule
+/// 11 \u2014 positive invariant: assert the result has non-zero length.
+fn orthogonalAxis(n: math.Vec3) math.Vec3 {
+    const ax = @abs(n.x());
+    const ay = @abs(n.y());
+    const az = @abs(n.z());
+    const helper: math.Vec3 = if (ax <= ay and ax <= az)
+        math.Vec3.x_axis
+    else if (ay <= az)
+        math.Vec3.y_axis
+    else
+        math.Vec3.z_axis;
+    const c = math.Vec3.cross(n, helper);
+    const len_sq = math.Vec3.lengthSquared(c);
+    assert(len_sq > 1.0e-8);
+    return c.scale(1.0 / std.math.sqrt(len_sq));
+}
+
+/// Unpack a 0xRRGGBBAA sRGB color into a linear-space `Vec4` and
+/// scale the alpha by `fade \u2208 [0, 1]`. Linear-space is a slight
+/// abuse \u2014 we treat the sRGB values as approximately linear,
+/// which is fine for the FX layer's blend-on-top semantics (the
+/// drawable's `bgra8unorm_srgb` format does the gamma encoding on
+/// store). A future colorspace pass can change this without
+/// touching the producer.
+fn unpackRgbaWithFade(rgba: u32, fade: f32) math.Vec4 {
+    assert(fade >= 0);
+    assert(fade <= 1);
+    const r: f32 = @as(f32, @floatFromInt((rgba >> 24) & 0xFF)) / 255.0;
+    const g: f32 = @as(f32, @floatFromInt((rgba >> 16) & 0xFF)) / 255.0;
+    const b: f32 = @as(f32, @floatFromInt((rgba >> 8) & 0xFF)) / 255.0;
+    const a: f32 = @as(f32, @floatFromInt(rgba & 0xFF)) / 255.0;
+    return math.Vec4.init(r, g, b, a * fade);
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+const testing = std.testing;
+
+fn emptySnapshot() snapshot.WorldSnapshot {
+    return std.mem.zeroes(snapshot.WorldSnapshot);
+}
+
+fn neutralInputs(snap: *const snapshot.WorldSnapshot) ProduceInputs {
+    return .{
+        .snap = snap,
+        .eye = math.Vec3.init(0, 0, 1.6),
+    };
+}
+
+test "fxFrameInitInPlace produces an empty frame" {
+    var frame: FxFrame = undefined;
+    fxFrameInitInPlace(&frame);
+    try testing.expectEqual(@as(u32, 0), frame.instance_count);
+}
+
+test "produce on an empty snapshot emits zero instances" {
+    const snap = emptySnapshot();
+    var frame: FxFrame = undefined;
+    fxFrameInitInPlace(&frame);
+    produce(&frame, neutralInputs(&snap));
+    try testing.expectEqual(@as(u32, 0), frame.instance_count);
+}
+
+test "produce: one decal becomes one instance with non-zero alpha" {
+    var snap = emptySnapshot();
+    snap.tick = 100;
+    snap.decal_count = 1;
+    snap.decals[0] = .{
+        .position = math.Vec3.init(5, 0, 1),
+        .normal = math.Vec3.x_axis.neg(), // facing -X (the +X wall's inner face)
+        .color = 0x101010_FF,
+        .radius_metres = 0.05,
+        .tick_spawned = 100,
+    };
+    var frame: FxFrame = undefined;
+    fxFrameInitInPlace(&frame);
+    produce(&frame, neutralInputs(&snap));
+    try testing.expectEqual(@as(u32, 1), frame.instance_count);
+
+    const inst = frame.instances[0];
+    // Centre is the decal position pushed by the depth bias along
+    // the surface normal (-X), so x < decal.position.x().
+    try testing.expect(inst.center.x() < 5.0);
+    // Alpha unfaded for a fresh decal (age = 0).
+    try testing.expectApproxEqAbs(@as(f32, 1.0), inst.color.w(), 1e-5);
+    // Side length = 2 * radius.
+    try testing.expectApproxEqAbs(@as(f32, 0.1), inst.axis_u.w(), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.1), inst.axis_v.w(), 1e-5);
+}
+
+test "produce: decal alpha fades to zero over FX_DECAL_FADE_TICKS" {
+    var snap = emptySnapshot();
+    snap.tick = FX_DECAL_FADE_TICKS / 2;
+    snap.decal_count = 1;
+    snap.decals[0] = .{
+        .position = math.Vec3.init(5, 0, 1),
+        .normal = math.Vec3.x_axis.neg(),
+        .color = 0xFFFFFF_FF,
+        .radius_metres = 0.05,
+        .tick_spawned = 0,
+    };
+    var frame: FxFrame = undefined;
+    fxFrameInitInPlace(&frame);
+    produce(&frame, neutralInputs(&snap));
+    try testing.expectEqual(@as(u32, 1), frame.instance_count);
+    // Halfway through the fade window: alpha \u2248 0.5 * 1.0 = 0.5.
+    try testing.expectApproxEqAbs(@as(f32, 0.5), frame.instances[0].color.w(), 0.01);
+}
+
+test "produce: decal older than FX_DECAL_FADE_TICKS is skipped" {
+    var snap = emptySnapshot();
+    snap.tick = FX_DECAL_FADE_TICKS + 100;
+    snap.decal_count = 1;
+    snap.decals[0] = .{
+        .position = math.Vec3.init(5, 0, 1),
+        .normal = math.Vec3.x_axis.neg(),
+        .color = 0xFFFFFF_FF,
+        .radius_metres = 0.05,
+        .tick_spawned = 0,
+    };
+    var frame: FxFrame = undefined;
+    fxFrameInitInPlace(&frame);
+    produce(&frame, neutralInputs(&snap));
+    try testing.expectEqual(@as(u32, 0), frame.instance_count);
+}
+
+test "produce: tracer becomes one billboarded instance" {
+    var snap = emptySnapshot();
+    snap.tick = 50;
+    snap.tracer_count = 1;
+    snap.tracers[0] = .{
+        .origin = math.Vec3.init(0, 0, 1.6),
+        .end = math.Vec3.init(10, 0, 1.6),
+        .color = 0xCCEEFF_FF,
+        .radius_metres = 0.01,
+        .tick_spawned = 50,
+    };
+    var frame: FxFrame = undefined;
+    fxFrameInitInPlace(&frame);
+    produce(&frame, neutralInputs(&snap));
+    try testing.expectEqual(@as(u32, 1), frame.instance_count);
+
+    const inst = frame.instances[0];
+    // Streak length \u2248 10.
+    try testing.expectApproxEqAbs(@as(f32, 10.0), inst.axis_u.w(), 1e-3);
+    // Thickness = 2 * radius.
+    try testing.expectApproxEqAbs(@as(f32, 0.02), inst.axis_v.w(), 1e-5);
+    // Alpha unfaded for a fresh tracer.
+    try testing.expectApproxEqAbs(@as(f32, 1.0), inst.color.w(), 1e-5);
+}
+
+test "produce: tracer older than FX_TRACER_LIFETIME_TICKS is skipped" {
+    var snap = emptySnapshot();
+    snap.tick = FX_TRACER_LIFETIME_TICKS + 1;
+    snap.tracer_count = 1;
+    snap.tracers[0] = .{
+        .origin = math.Vec3.init(0, 0, 1),
+        .end = math.Vec3.init(5, 0, 1),
+        .color = 0xCCEEFF_FF,
+        .radius_metres = 0.01,
+        .tick_spawned = 0,
+    };
+    var frame: FxFrame = undefined;
+    fxFrameInitInPlace(&frame);
+    produce(&frame, neutralInputs(&snap));
+    try testing.expectEqual(@as(u32, 0), frame.instance_count);
+}
+
+test "produce: degenerate zero-length tracer is skipped" {
+    var snap = emptySnapshot();
+    snap.tracer_count = 1;
+    snap.tracers[0] = .{
+        .origin = math.Vec3.init(0, 0, 1),
+        .end = math.Vec3.init(0, 0, 1),
+        .color = 0xCCEEFF_FF,
+        .radius_metres = 0.01,
+        .tick_spawned = 0,
+    };
+    var frame: FxFrame = undefined;
+    fxFrameInitInPlace(&frame);
+    produce(&frame, neutralInputs(&snap));
+    try testing.expectEqual(@as(u32, 0), frame.instance_count);
+}
+
+test "produce: full ring of decals + tracers stays under MAX_FX_INSTANCES" {
+    var snap = emptySnapshot();
+    snap.tick = 0;
+    snap.decal_count = limits.MAX_DECALS;
+    snap.tracer_count = limits.MAX_TRACERS;
+    var i: u32 = 0;
+    while (i < limits.MAX_DECALS) : (i += 1) {
+        snap.decals[i] = .{
+            .position = math.Vec3.init(@floatFromInt(i), 0, 1),
+            .normal = math.Vec3.z_axis,
+            .color = 0xFFFFFFFF,
+            .radius_metres = 0.05,
+            .tick_spawned = 0,
+        };
+    }
+    i = 0;
+    while (i < limits.MAX_TRACERS) : (i += 1) {
+        snap.tracers[i] = .{
+            .origin = math.Vec3.init(0, 0, 1),
+            .end = math.Vec3.init(@floatFromInt(i + 1), 0, 1),
+            .color = 0xCCEEFFFF,
+            .radius_metres = 0.01,
+            .tick_spawned = 0,
+        };
+    }
+
+    var frame: FxFrame = undefined;
+    fxFrameInitInPlace(&frame);
+    produce(&frame, neutralInputs(&snap));
+
+    // = decals + tracers.
+    try testing.expectEqual(
+        limits.MAX_DECALS + limits.MAX_TRACERS,
+        frame.instance_count,
+    );
+    try testing.expect(frame.instance_count <= MAX_FX_INSTANCES);
+}
+
+test "orthogonalAxis returns a unit vector perpendicular to the input" {
+    const cases = [_]math.Vec3{
+        math.Vec3.x_axis,
+        math.Vec3.y_axis,
+        math.Vec3.z_axis,
+        math.Vec3.normalize(math.Vec3.init(1, 1, 1)),
+    };
+    for (cases) |n| {
+        const a = orthogonalAxis(n);
+        try testing.expectApproxEqAbs(@as(f32, 1.0), math.Vec3.length(a), 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, 0.0), math.Vec3.dot(n, a), 1e-5);
+    }
+}
+
+test "unpackRgbaWithFade: 0xFFFFFFFF at fade=1 yields (1,1,1,1)" {
+    const c = unpackRgbaWithFade(0xFFFFFFFF, 1.0);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), c.x(), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), c.y(), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), c.z(), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), c.w(), 1e-5);
+}
+
+test "unpackRgbaWithFade: fade=0 zeroes alpha but not rgb" {
+    const c = unpackRgbaWithFade(0x80808080, 0.0);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), c.w(), 1e-5);
+    try testing.expect(c.x() > 0); // still has chroma
+}
+
+test "MAX_FX_INSTANCES sums decals + tracers correctly" {
+    try testing.expectEqual(
+        limits.MAX_DECALS + limits.MAX_TRACERS,
+        MAX_FX_INSTANCES,
+    );
+}

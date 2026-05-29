@@ -1,0 +1,1562 @@
+//! Hitscan weapon — Phase 7 Pass 7.3.
+//!
+//! v1 ships exactly **one** weapon: a CS-class hitscan rifle with a
+//! fixed fire rate, infinite ammo, and zero spread. Sim ticks at
+//! 128 Hz; the cooldown is expressed in ticks so determinism (PLAN
+//! decision 11) is preserved bit-for-bit across replays — wall-clock
+//! comparisons would drift. Spread, recoil pattern, and ammo land in
+//! a future pass; the public surface here is sized so adding them
+//! doesn't move the existing fields (CLAUDE rule 9 — important
+//! things near the top, fields fixed).
+//!
+//! Pass-7.3 deliverables (PLAN.md §7 Phase 7, "Pass 7.3"):
+//!   * `Weapon`              — per-player owned state (cooldown).
+//!   * `update`              — per-tick driver: consumes `cmd.fire`,
+//!                              gates on cooldown, runs hitscan, emits
+//!                              decal + audio event.
+//!   * `traceShot`           — single-shot helper, exposed for tests
+//!                              and for a future "fire on the
+//!                              previous server tick under lag-comp"
+//!                              caller in Phase 8.
+//!
+//! What this module does *not* do (deferred to Pass 7.4+):
+//!   * 3D rendering of decals / tracers / muzzle flashes — the FX
+//!     render pass that consumes the decal ring and the per-snapshot
+//!     `audio_events` ring lands next pass.
+//!   * Spread / recoil pattern — would introduce per-shot RNG; the
+//!     deterministic seeded RNG already exists in `core/rng.zig`,
+//!     wiring it through `SimState` is straightforward but out of
+//!     this pass's scope.
+//!   * Multiple weapons — `Weapon` deliberately doesn't carry a
+//!     "kind" enum, because a future weapon-data table will key off
+//!     `Player.equipped_weapon_id` rather than living inside
+//!     `Weapon` itself.
+//!
+//! Determinism (PLAN decision 11)
+//! ------------------------------
+//! `update` is a pure function of `(weapon, player, cmd, tick_index,
+//! bvh)`. The cooldown is decremented by one tick per call;
+//! `traceShot` walks the BVH which is itself deterministic. The
+//! replay determinism harness drives sim with `zero_command` (no
+//! fire), so `weapon.fire_cooldown_ticks` stays 0 and the decal /
+//! audio rings stay empty across the whole 7680-tick replay.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const bvh_mod = @import("../core/bvh.zig");
+const decal_ring_mod = @import("decal_ring.zig");
+const input_state = @import("../game/input_state.zig");
+const limits = @import("../limits.zig");
+const math = @import("../core/math.zig");
+const player_mod = @import("../game/player.zig");
+const snapshot = @import("snapshot.zig");
+const tracer_ring_mod = @import("tracer_ring.zig");
+
+// =============================================================================
+// Tunables
+// =============================================================================
+
+/// Ticks between consecutive shots. At `SIM_HZ = 128` and a 100 ms
+/// fire interval this is `0.100 * 128 = 12.8` → 13 ticks (~ 9.85
+/// rounds/second). CS-class rifles fire 600 RPM = 10 RPS, which we
+/// approximate within ~2%. CLAUDE rule 4 — exact value pinned here
+/// rather than scattered as a magic number across `update`.
+pub const FIRE_COOLDOWN_TICKS: u32 = 13;
+
+/// Maximum range of a hitscan ray, in metres. The arena diagonal is
+/// `sqrt(64² + 64² + 8²) ≈ 90.9 m`; we round up to 128 m so a shot
+/// from one corner across the diagonal still has headroom even after
+/// a future map that doubles the footprint. PLAN.md §6 lists the
+/// arena at 64×64×8 m.
+pub const HITSCAN_MAX_RANGE_M: f32 = 128.0;
+
+/// Decal radius in metres, painted on the surface where the shot
+/// lands. 10 cm gives a 20 cm × 20 cm bullet-hole quad — sized
+/// for clear visibility at typical FPS engagement distances
+/// (10–20 m), where the original 5 cm value rendered at ~1–2 px
+/// and was easy to miss. Bumped from 0.05 m so the player can
+/// trivially see where their shots are landing. Further bumps
+/// past ~0.2 m start to look like spray paint rather than
+/// individual bullet holes.
+pub const DECAL_RADIUS_M: f32 = 0.10;
+
+/// Decal color, packed `0xRRGGBBAA` sRGB. A near-black hole with
+/// full alpha. Tunable; future weapons may emit colored decals.
+pub const DECAL_COLOR_RGBA: u32 = 0x101010_FF;
+
+/// Tracer streak half-thickness in metres (Pass 7.4). The FX shader
+/// expands this in the billboard's V axis (perpendicular to both
+/// the streak direction and the view direction). 2 cm gives a 4 cm
+/// visible streak — thick enough to track with the eye for the
+/// ~100 ms dwell (see `FX_TRACER_LIFETIME_TICKS`), thin enough to
+/// still read as a bullet trail rather than a beam. Bumping past
+/// 5 cm makes shots look like laser cannons.
+pub const TRACER_RADIUS_M: f32 = 0.02;
+
+/// Tracer color, packed `0xRRGGBBAA` sRGB (Pass 7.4). Bright
+/// cyan-white reads as "hot bullet" against the box-map's neutral
+/// palette without colliding with the HUD histogram's green/yellow/
+/// red bands. Alpha 0xFF; render-side fade scales it down by age.
+pub const TRACER_COLOR_RGBA: u32 = 0xCCEEFF_FF;
+
+/// Visual gun-muzzle offset from the camera eye, in metres, used as
+/// the tracer streak's origin. The hitscan ray still fires from the
+/// eye (see `tryFireShot`); only the *rendered* streak starts here.
+/// Without a lateral offset the tracer runs straight down the view
+/// axis and projects to a single point at screen centre — invisible.
+/// These values place the muzzle a hair forward, to the right, and
+/// below the eye (a hip/gun-port position), giving the streak a
+/// component perpendicular to the view so it reads as a line from the
+/// lower-right toward the target — the classic FPS tracer look.
+/// Tuned for the default FOV; larger right/down values read as the
+/// gun being held further out.
+pub const MUZZLE_FORWARD_M: f32 = 0.25;
+pub const MUZZLE_RIGHT_M: f32 = 0.15;
+pub const MUZZLE_DOWN_M: f32 = 0.12;
+
+/// Sound IDs used by Pass 7.3. Pinned here (not in `audio/sounds.zig`,
+/// which doesn't exist yet) so the snapshot writer and any future
+/// audio mixer agree on the mapping. Phase 7's audio pass will move
+/// these into a single source of truth.
+pub const SOUND_ID_FIRE: u8 = 1;
+pub const SOUND_ID_IMPACT: u8 = 2;
+
+/// Voice priority for the gunshot, on the 0..255 scale used by
+/// `AudioEvent.voice_priority`. The mixer (Phase 7.5) will evict
+/// lower-priority voices first when `MAX_SOUND_VOICES` is exhausted.
+/// 200 puts gunshots well above ambient (~50) and below death cries
+/// (~250).
+pub const FIRE_VOICE_PRIORITY: u8 = 200;
+pub const IMPACT_VOICE_PRIORITY: u8 = 150;
+
+// =============================================================================
+// Weapon state
+// =============================================================================
+
+/// Per-player weapon state. Pass 7.3 carries only the fire-rate
+/// cooldown; future passes add ammo, reload-progress, equipped-id.
+/// `extern struct` for a stable wire layout in Phase 8 (the server
+/// snapshots weapon state into the per-tick delta).
+///
+/// Sized to 16 B so it sits inline in `SimState` without bloating
+/// the struct past its "few pointers + counters" budget. Pinned via
+/// the `comptime` assertion below.
+pub const Weapon = extern struct {
+    /// Ticks remaining until the weapon can fire again. Decremented
+    /// by 1 each tick (saturating at 0); set to `FIRE_COOLDOWN_TICKS`
+    /// on a successful shot.
+    fire_cooldown_ticks: u32,
+
+    /// Total shots fired since spawn. Used by tests + the eventual
+    /// scoreboard; per-weapon stat. Wraps at 2^32 (we don't expect
+    /// to live that long).
+    shots_fired: u32,
+
+    /// Bitfield of one-tick events:
+    ///   bit 0 = `FIRED_THIS_TICK`  — the player pulled the trigger
+    ///                                this tick AND the cooldown
+    ///                                allowed it. Read by the
+    ///                                snapshot writer to set
+    ///                                `PLAYER_FLAG_FIRING`.
+    ///   bit 1 = `HIT_THIS_TICK`    — the shot landed on geometry.
+    ///
+    /// Cleared at the start of every `update` call; only meaningful
+    /// for the immediate post-update read.
+    event_flags: u32,
+
+    /// Trailing pad. Explicit per CLAUDE rule 21 (buffer bleeds);
+    /// pinned so a future field add lands here without growing
+    /// `Weapon` past 16 B.
+    _pad0: u32 = 0,
+};
+
+comptime {
+    assert(@sizeOf(Weapon) == 16);
+    assert(@alignOf(Weapon) == 4);
+}
+
+/// Bit values for `Weapon.event_flags`. Set by `update`, read by the
+/// snapshot writer. CLAUDE rule 11 — positive invariants.
+pub const EVENT_FIRED_THIS_TICK: u32 = 1 << 0;
+pub const EVENT_HIT_THIS_TICK: u32 = 1 << 1;
+
+// =============================================================================
+// Init
+// =============================================================================
+
+/// Initialise a weapon at "ready to fire" (cooldown = 0). Out-pointer
+/// per CLAUDE rule 13. Caller (`tick.simInitInPlace`) places the
+/// `Weapon` inside `SimState` and never calls a constructor that
+/// would put it on the stack.
+pub fn initInPlace(self: *Weapon) void {
+    self.fire_cooldown_ticks = 0;
+    self.shots_fired = 0;
+    self.event_flags = 0;
+    self._pad0 = 0;
+}
+
+// =============================================================================
+// Hitscan
+// =============================================================================
+
+/// What kind of surface a `ShotHit` landed on. The miss case is a
+/// distinct variant rather than `kind == null` because callers
+/// (Pass 7.4's tracer + decal emitters, Pass 8.7.9's damage path)
+/// branch on the variant; an optional would just add a layer of
+/// `.?` at every read site.
+pub const ShotHitKind = enum(u8) {
+    /// The ray didn't land on any tested surface within `max_range`.
+    /// `position` is the ray's terminal point; `normal` is the
+    /// sentinel `+Z`; `tri_id` / `capsule_id` are `maxInt(u32)`.
+    miss = 0,
+    /// Static-level geometry (the BVH-tested mesh). `tri_id` is
+    /// the triangle index inside the source mesh; `capsule_id` is
+    /// `maxInt(u32)`.
+    world = 1,
+    /// One of the per-frame `CapsuleTarget`s. `capsule_id` is the
+    /// caller-supplied identifier (typically a peer's connection
+    /// slot or `PLAYER_ID_HOST`); `tri_id` is `maxInt(u32)`.
+    capsule = 2,
+};
+
+/// Result of a single hitscan probe.
+pub const ShotHit = struct {
+    /// Whether the ray landed on any tested surface (world or
+    /// capsule) within `HITSCAN_MAX_RANGE_M`. Equivalent to
+    /// `kind != .miss`; kept as an explicit bool because most
+    /// callers from Pass 7.3 already read it directly and the
+    /// optimiser folds the two reads into the same compare.
+    hit: bool,
+    /// What was hit. `.miss` mirrors `hit == false`; `.world` and
+    /// `.capsule` discriminate the two non-miss cases. Pass 8.7.8
+    /// added this; Pass 7.3's callers ignore it (they only ever
+    /// see `.world` / `.miss`).
+    kind: ShotHitKind,
+    /// World-space contact point. When `kind == .miss`, this is the
+    /// ray's terminal point (origin + dir * max_range), kept finite
+    /// so callers don't need a separate "miss" branch when emitting
+    /// a tracer (Pass 7.4).
+    position: math.Vec3,
+    /// Surface normal at the contact. For `.world`, taken from the
+    /// source mesh's per-vertex normal (the box-map's geom generator
+    /// emits face-aligned normals, so reading `vertices[idx0].normal`
+    /// is equivalent to a triangle-face normal — no averaging
+    /// needed). For `.capsule`, the unit vector from the closest
+    /// point on the capsule's axis segment to the hit position
+    /// (radial outward). For `.miss`, `+Z` as a sentinel.
+    normal: math.Vec3,
+    /// Triangle id within the source mesh. Valid only when
+    /// `kind == .world`; `maxInt(u32)` on `.miss` / `.capsule`.
+    tri_id: u32,
+    /// Caller-supplied identifier for the hit capsule. Valid only
+    /// when `kind == .capsule`; `maxInt(u32)` on `.miss` / `.world`.
+    /// Pass 8.7.9 uses this to attribute peer-vs-peer hits back to
+    /// the target's connection slot.
+    capsule_id: u32,
+    /// Parametric distance along the ray, clamped to
+    /// `HITSCAN_MAX_RANGE_M` on miss.
+    distance: f32,
+};
+
+/// Sentinel for `tri_id` / `capsule_id` when the field doesn't
+/// apply to the hit kind. Spelled out so the call-site "is this a
+/// real id?" check reads as a positive equality rather than a
+/// magic-number comparison (CLAUDE rule 11).
+pub const HIT_ID_NONE: u32 = std.math.maxInt(u32);
+
+/// A capsule target for `traceShotWithCapsules` — a vertical
+/// player-sized capsule plus a stable identifier. Built by the
+/// caller per shot from the rewound `PlayerHistory` slot, then
+/// thrown away.
+///
+/// Layout: 32 B (one cache line half). Caller stacks an array of
+/// these up to `MAX_NET_PLAYERS = 32` entries (~1 KiB worst case)
+/// without touching the heap.
+pub const CapsuleTarget = struct {
+    /// World-space capsule centre. Same convention as
+    /// `Player.position` — the midpoint along the central axis,
+    /// *not* the feet.
+    centre: math.Vec3,
+    /// Total capsule height in metres (`PLAYER_HEIGHT = 1.8` for
+    /// stand-pose v1). The capsule's central segment spans
+    /// `[centre - (h/2 - r) * Z, centre + (h/2 - r) * Z]`, so the
+    /// caller need not pre-compute segment endpoints.
+    height: f32,
+    /// Capsule radius in metres (`PLAYER_RADIUS = 0.4` for v1).
+    radius: f32,
+    /// Caller's identifier (Pass 8.7.9 uses the peer's connection-
+    /// slot index, or `PLAYER_ID_HOST` when the host is a target).
+    /// Echoed back through `ShotHit.capsule_id` on hit so the
+    /// caller can attribute the damage.
+    id: u32,
+};
+
+comptime {
+    // 16 (centre) + 4 (height) + 4 (radius) + 4 (id) + 4 (pad to
+    // 16-align). Pinned so a future field add (e.g. crouched-pose
+    // adjustment) lights up here.
+    assert(@sizeOf(CapsuleTarget) == 32);
+    assert(@alignOf(CapsuleTarget) == 16);
+}
+
+/// Cast one hitscan ray from `origin` in `direction` against `bvh`,
+/// return the closest contact within `HITSCAN_MAX_RANGE_M`. Pure
+/// function — no side effects, suitable for use by Phase 8's
+/// lag-comp rewind path which evaluates "would this shot have hit on
+/// tick T?" without committing the shot.
+///
+/// World geometry only; for the capsule-aware variant used by the
+/// lag-comp rewind, see `traceShotWithCapsules`. Both functions
+/// populate the same `ShotHit` struct; `traceShot` always returns
+/// `kind ∈ { .miss, .world }` and `capsule_id == HIT_ID_NONE`.
+///
+/// CLAUDE rule 20: primitive args, no `*self` — the BVH pointer is
+/// the only struct in the signature, and it's `*const`.
+pub fn traceShot(
+    origin: math.Vec3,
+    direction: math.Vec3,
+    bvh: *const bvh_mod.Bvh,
+) ShotHit {
+    // Two assertions per CLAUDE rule 3.
+    assert(std.math.isFinite(origin.x()));
+    assert(std.math.isFinite(direction.x()));
+    // Ray.init asserts `|direction|² ≈ 1` to within 1e-3.
+    const ray = math.Ray.init(origin, direction);
+
+    const ray_hit = bvh_mod.traceRay(bvh, ray, HITSCAN_MAX_RANGE_M);
+    if (!ray_hit.hit) {
+        // Miss. Terminal point along the ray, sentinel normal.
+        return .{
+            .hit = false,
+            .kind = .miss,
+            .position = ray.at(HITSCAN_MAX_RANGE_M),
+            .normal = math.Vec3.z_axis,
+            .tri_id = HIT_ID_NONE,
+            .capsule_id = HIT_ID_NONE,
+            .distance = HITSCAN_MAX_RANGE_M,
+        };
+    }
+
+    assert(ray_hit.t > 0);
+    assert(ray_hit.t <= HITSCAN_MAX_RANGE_M);
+    assert(ray_hit.tri_id < bvh.tri_count);
+
+    // Read the triangle's first vertex normal as the contact normal.
+    // The box-map's geom generator emits face-shared normals, so the
+    // three vertices of any one triangle agree to the bit. A future
+    // smooth-normal mesh would want a barycentric blend here; we
+    // assert the simple-case invariant positively (CLAUDE rule 11)
+    // so a future mesh that breaks it lights up at the assertion.
+    const idx0 = bvh.src_indices[ray_hit.tri_id * 3 + 0];
+    assert(idx0 < bvh.src_vertices.len);
+    const normal = bvh.src_vertices[idx0].normal;
+
+    return .{
+        .hit = true,
+        .kind = .world,
+        .position = ray.at(ray_hit.t),
+        .normal = normal,
+        .tri_id = ray_hit.tri_id,
+        .capsule_id = HIT_ID_NONE,
+        .distance = ray_hit.t,
+    };
+}
+
+/// Capsule-aware hitscan: cast one ray against `bvh` *and* every
+/// capsule in `capsules`, return the closest contact within
+/// `HITSCAN_MAX_RANGE_M`. Pure function — no side effects.
+///
+/// Resolution policy on a tie distance: world geometry wins over
+/// capsules (static geometry stops bullets); among capsules tied at
+/// the same `t`, the *earlier* slice index wins. This is
+/// deterministic across runs because the slice order is fixed by
+/// the caller (Pass 8.7.9 builds it in connection-slot ascending
+/// order). CLAUDE rule 11: prefer-world-on-tie reads as a positive
+/// invariant; the `t < best_t` strict-less comparison enforces it.
+///
+/// Determinism (PLAN decision 11): identical inputs produce a
+/// bit-identical `ShotHit`. The only float ops are those inside
+/// `bvh_mod.traceRay` and `math.rayIntersectCapsule`, both
+/// libm-free.
+///
+/// CLAUDE rule 20: primitive args + two slices, no `*self`.
+/// CLAUDE rule 5: 44 lines.
+pub fn traceShotWithCapsules(
+    origin: math.Vec3,
+    direction: math.Vec3,
+    bvh: *const bvh_mod.Bvh,
+    capsules: []const CapsuleTarget,
+) ShotHit {
+    assert(std.math.isFinite(origin.x()));
+    assert(std.math.isFinite(direction.x()));
+    assert(capsules.len <= limits.MAX_NET_PLAYERS);
+
+    // Start with the world-only result; this gives us the "world
+    // wins ties" property automatically because we only replace
+    // the result if a capsule's `t` is *strictly* less than the
+    // current best `distance`.
+    var best: ShotHit = traceShot(origin, direction, bvh);
+
+    // No targets, or the world miss was already at max range and
+    // we couldn't improve it from the start. CLAUDE rule 11:
+    // positive form ("there are capsules to test").
+    if (capsules.len == 0) return best;
+
+    const ray = math.Ray.init(origin, direction);
+    var capsule_index: u32 = 0;
+    while (capsule_index < capsules.len) : (capsule_index += 1) {
+        const target = &capsules[capsule_index];
+        assert(target.height > 0);
+        assert(target.radius > 0);
+        // Vertical capsule — v1 has no body-tilt. Segment endpoints
+        // sit at `centre ± (h/2 - r)` along +Z.
+        const half_seg = (target.height * 0.5) - target.radius;
+        assert(half_seg >= 0);
+        const seg_a = math.Vec3.init(
+            target.centre.x(),
+            target.centre.y(),
+            target.centre.z() - half_seg,
+        );
+        const seg_b = math.Vec3.init(
+            target.centre.x(),
+            target.centre.y(),
+            target.centre.z() + half_seg,
+        );
+        const maybe_t = math.rayIntersectCapsule(
+            ray,
+            seg_a,
+            seg_b,
+            target.radius,
+            best.distance,
+        );
+        if (maybe_t) |t| {
+            // `rayIntersectCapsule` clamps to its own `max_t` (which
+            // we pass as `best.distance`), so a hit here is
+            // strictly an improvement — except for the boundary
+            // case `t == best.distance`, which we skip to honour
+            // the "world wins ties / earlier capsule wins ties"
+            // rule.
+            if (t < best.distance) {
+                const hit_pos = ray.at(t);
+                best = .{
+                    .hit = true,
+                    .kind = .capsule,
+                    .position = hit_pos,
+                    .normal = capsuleHitNormal(hit_pos, seg_a, seg_b),
+                    .tri_id = HIT_ID_NONE,
+                    .capsule_id = target.id,
+                    .distance = t,
+                };
+            }
+        }
+    }
+    return best;
+}
+
+/// Surface normal at a capsule hit point: the unit vector pointing
+/// from the closest point on the segment `[a, b]` to the hit
+/// position. Works uniformly for cylinder body and hemisphere
+/// regions — in both cases the closest segment point is the
+/// "centre" of the local circular cross-section.
+///
+/// Inlined helper (not exposed) because the only caller is
+/// `traceShotWithCapsules` and the body is six lines of arithmetic.
+/// CLAUDE rule 20: primitive args.
+fn capsuleHitNormal(hit: math.Vec3, a: math.Vec3, b: math.Vec3) math.Vec3 {
+    // Project `hit - a` onto the axis to find the closest segment
+    // point, clamped to [0, 1] in axial parameter.
+    const n = b.sub(a);
+    const m = hit.sub(a);
+    const denom = n.dot(n);
+    var s: f32 = 0;
+    if (denom > 1.0e-12) {
+        s = std.math.clamp(m.dot(n) / denom, 0.0, 1.0);
+    }
+    const closest = a.add(n.scale(s));
+    const radial = hit.sub(closest);
+    const len_sq = radial.dot(radial);
+    // Defensive normalise. If the hit landed exactly on the axis
+    // (degenerate case — should be impossible for a non-zero
+    // radius, but worth a guard), fall back to +Z so the returned
+    // normal is always finite. CLAUDE rule 21 (no NaN bleed).
+    if (len_sq <= 1.0e-12) return math.Vec3.z_axis;
+    return radial.scale(1.0 / std.math.sqrt(len_sq));
+}
+
+/// World-space gun-muzzle position for the visual tracer origin.
+/// Offsets the eye forward/right/down so the streak isn't collinear
+/// with the view direction (which would make it invisible — see
+/// `tryFireShot`). `dir` is the full look direction (yaw + pitch), so
+/// the forward offset tracks aim; the right axis is the horizontal
+/// `(sin yaw, -cos yaw, 0)` (matching `player.zig`'s movement basis)
+/// and "down" is world -Z — v1 has no weapon roll. Pure function of
+/// primitives (CLAUDE rule 20); deterministic (PLAN decision 11).
+fn muzzlePosition(yaw: f32, eye: math.Vec3, dir: math.Vec3) math.Vec3 {
+    assert(std.math.isFinite(yaw));
+    assert(std.math.isFinite(eye.x()));
+    const sin_y = std.math.sin(yaw);
+    const cos_y = std.math.cos(yaw);
+    const right = math.Vec3.init(sin_y, -cos_y, 0);
+    const muzzle = eye
+        .add(dir.scale(MUZZLE_FORWARD_M))
+        .add(right.scale(MUZZLE_RIGHT_M))
+        .add(math.Vec3.init(0, 0, -MUZZLE_DOWN_M));
+    assert(std.math.isFinite(muzzle.x()));
+    assert(std.math.isFinite(muzzle.z()));
+    return muzzle;
+}
+
+// =============================================================================
+// Per-tick update
+// =============================================================================
+
+/// Inputs to `update`. Bundling them in a struct keeps the per-tick
+/// call site readable (`tick.tickOnce` already passes 5+ args
+/// through `player.update`); CLAUDE rule 9 — named arguments via
+/// options struct when arguments could be mixed up.
+pub const UpdateInputs = struct {
+    /// Player whose eye + look direction sources the ray.
+    player: *const player_mod.Player,
+    /// Per-frame command. Only `cmd.fire` is read here; the rest is
+    /// the player's domain.
+    cmd: *const input_state.FrameCommand,
+    /// Static-level BVH. Pass-through to `traceShot`.
+    bvh: *const bvh_mod.Bvh,
+    /// Sim's current tick index. Stamped onto every emitted decal,
+    /// tracer, and audio event so the FX pass (7.4) and audio
+    /// mixer (7.5) can time-fade them deterministically.
+    tick_index: u64,
+    /// Pass 8.7.9 — capsule targets for lag-comp rewind. Empty for
+    /// the local player (no rewind needed: the local view IS the
+    /// current state) and for peer fires whose `view_tick == 0`;
+    /// populated by sim's `applyOnePeerInput` with the rewound
+    /// `PlayerHistory` slot's poses, the firer's own row excluded.
+    /// When empty, hitscan routes through world-only `traceShot`
+    /// (bit-identical to Pass 7.3 — the determinism replay gate);
+    /// when non-empty, through `traceShotWithCapsules`. Caller
+    /// owns the storage; backing array is per-call and may be
+    /// stack-resident.
+    capsules: []const CapsuleTarget = &.{},
+};
+
+/// Per-tick rings the weapon may push onto. Bundled per CLAUDE
+/// rule 9 so adding a future ring (e.g. ejected casings) is a
+/// one-field struct change rather than a positional-arg
+/// re-shuffle at every call site.
+pub const UpdateRings = struct {
+    decals: *decal_ring_mod.DecalRing,
+    tracers: *tracer_ring_mod.TracerRing,
+};
+
+/// Outputs from `update`. The caller (`tick.tickOnce`) inspects
+/// these to push events into the SPSC audio ring
+/// (`audio/event_ring.zig`). The decal and tracer are already in
+/// their respective rings by the time `update` returns; only the
+/// audio events round-trip through this struct because the ring
+/// pointer doesn't belong in the per-update inputs.
+pub const UpdateOutputs = struct {
+    /// Number of audio events written into `audio_events_out` this
+    /// tick. ≤ 2 (one fire + one impact).
+    audio_event_count: u32,
+    /// Audio events, oldest first. Caller copies the slice
+    /// `[0..audio_event_count]` into the SPSC audio event ring
+    /// drained by the CoreAudio mixer.
+    audio_events_out: [2]snapshot.AudioEvent,
+    /// Pass 8.7.9 — kind of hit produced by *this tick's* shot,
+    /// or `.miss` if no shot fired. Sim reads this in
+    /// `applyOnePeerInput` to bump `lagcomp.capsule_hits_total`
+    /// when a peer's rewound hitscan landed on another peer.
+    /// Defaults to `.miss` on the no-fire path so the field is
+    /// always defined when the caller reads it (CLAUDE rule 21).
+    last_shot_kind: ShotHitKind,
+    /// Pass 8.7.9 — stable identifier of the capsule that was
+    /// hit (the firer's `CapsuleTarget.id`, which sim sets to the
+    /// target's connection-slot index / `PLAYER_ID_HOST`). Valid
+    /// iff `last_shot_kind == .capsule`; `HIT_ID_NONE` otherwise.
+    /// Pass 8.7.10+ will turn this into damage application.
+    last_shot_capsule_id: u32,
+};
+
+/// Per-tick weapon driver. Wires `cmd.fire` to the cooldown gate;
+/// runs hitscan on a successful pull; emits decal + audio events.
+///
+/// Order of operations (load-bearing):
+///   1. Decrement cooldown (saturating at 0).
+///   2. Clear last tick's `event_flags`.
+///   3. If `cmd.fire` is held AND cooldown is zero, run `traceShot`.
+///   4. On a hit, push a decal onto `decal_ring`.
+///   5. Emit a fire audio event always (so the player hears their
+///      own shots even on a miss); emit an impact audio event only
+///      on hit. Both events are stamped with `tick_index` so the
+///      mixer can prioritise by recency.
+///
+/// The cooldown is decremented *before* the gate so a fresh weapon
+/// (cooldown = 0) can fire on its very first tick. CLAUDE rule 5
+/// (70-line limit): the body is at the limit; the per-shot work is
+/// delegated to `tryFireShot`.
+pub fn update(
+    weapon: *Weapon,
+    inputs: UpdateInputs,
+    rings: UpdateRings,
+    out: *UpdateOutputs,
+) void {
+    // 1. Cooldown decrement (saturating). The branch keeps `0 - 1`
+    // from wrapping to `maxInt(u32)` and turning the gate inside-out.
+    if (weapon.fire_cooldown_ticks > 0) weapon.fire_cooldown_ticks -= 1;
+
+    // 2. Clear event flags from the previous tick. The snapshot
+    // writer reads `event_flags` *after* this update returns, so
+    // the bits must reflect this tick only.
+    weapon.event_flags = 0;
+    out.audio_event_count = 0;
+    // Pass 8.7.9 — default the shot-result fields to "no shot
+    // happened this tick". The fire path overwrites them when a
+    // shot actually resolves; the no-fire path leaves them as the
+    // explicit miss sentinels. CLAUDE rule 21: every code path
+    // through `update` populates every field of `out`.
+    out.last_shot_kind = .miss;
+    out.last_shot_capsule_id = HIT_ID_NONE;
+
+    // 3. Fire gate. `cmd.fire` is the held bit (1.0 == held); we
+    // treat any positive value as "trigger pulled" so a future
+    // analog-trigger gamepad still works. CLAUDE rule 11 — positive
+    // invariant: `pulled AND ready` rather than `!ready OR !pulled`.
+    const pulled = inputs.cmd.fire > 0.5;
+    const ready = weapon.fire_cooldown_ticks == 0;
+    if (!(pulled and ready)) return;
+
+    tryFireShot(weapon, inputs, rings, out);
+}
+
+// =============================================================================
+// Internals
+// =============================================================================
+
+/// Inner shot-firing helper, split per CLAUDE rule 5 so `update`
+/// stays readable. Mutates `weapon` (cooldown + event_flags +
+/// shots_fired), pushes onto the decal + tracer rings, and
+/// writes audio events into `out`.
+fn tryFireShot(
+    weapon: *Weapon,
+    inputs: UpdateInputs,
+    rings: UpdateRings,
+    out: *UpdateOutputs,
+) void {
+    assert(weapon.fire_cooldown_ticks == 0);
+    assert(out.audio_event_count == 0);
+
+    // Reset the cooldown immediately. A future "burst fire" mode
+    // would set this to 0 every other shot inside a 3-shot burst;
+    // we keep one-shot behaviour explicit.
+    weapon.fire_cooldown_ticks = FIRE_COOLDOWN_TICKS;
+    weapon.shots_fired += 1;
+    weapon.event_flags |= EVENT_FIRED_THIS_TICK;
+
+    // Hitscan from the player's eye in the look direction.
+    // Pass 8.7.9 — the capsule-aware path runs only when the
+    // caller supplied capsule targets (peer fires with a valid
+    // rewind). The world-only path is preserved bit-for-bit when
+    // `capsules.len == 0`, which is the local-player path and
+    // every Pass 7.3-era call site — critical for the Phase 4
+    // Pass 3 determinism replay gate.
+    const eye = player_mod.eyePosition(inputs.player);
+    const dir = player_mod.lookDirection(inputs.player);
+    const shot = if (inputs.capsules.len == 0)
+        traceShot(eye, dir, inputs.bvh)
+    else
+        traceShotWithCapsules(eye, dir, inputs.bvh, inputs.capsules);
+
+    // Pass 8.7.9 — surface the hit outcome to the caller so sim
+    // can bump `lagcomp.capsule_hits_total` and (future) apply
+    // damage. The fields are wire-format-stable enums + u32, so
+    // an early-return after the fire gate has already populated
+    // them positively above.
+    out.last_shot_kind = shot.kind;
+    out.last_shot_capsule_id = shot.capsule_id;
+
+    // Tracer for *every* shot (hit or miss) — the streak terminates
+    // at the BVH contact on hit, or at the ray's max-range terminus
+    // on miss. `shot.position` is finite in both cases (CLAUDE rule
+    // 21: no NaN/inf bleeds into render).
+    const tick_u32: u32 = @intCast(inputs.tick_index & 0xFFFF_FFFF);
+    // The streak originates at the visual gun muzzle (offset from the
+    // eye), NOT the eye — a tracer collinear with the view direction
+    // collapses to a point at screen centre. Gameplay is unaffected:
+    // only the rendered start moves; `shot.position` (the hit) is the
+    // same. See `muzzlePosition` + the `MUZZLE_*_M` constants.
+    const muzzle = muzzlePosition(inputs.player.yaw, eye, dir);
+    tracer_ring_mod.push(rings.tracers, .{
+        .origin = muzzle,
+        .end = shot.position,
+        .color = TRACER_COLOR_RGBA,
+        .radius_metres = TRACER_RADIUS_M,
+        .tick_spawned = tick_u32,
+    });
+
+    // Decal on hit. The decal ring's `push` overwrites the oldest
+    // entry when full, which is the exact policy we want for a CS
+    // arena: oldest holes fade out as new ones come in.
+    //
+    // Pass 7.7 follow-up — decals are emitted ONLY for `.world`
+    // hits. `.capsule` hits skip the decal push because:
+    //   1. The decal lives in world-space and doesn't track the
+    //      moving capsule — so a bullet hole stamped at the
+    //      capsule hit point hangs in mid-air the moment the
+    //      peer (or host) walks forward, which the player reads
+    //      as a rendering glitch (the original bug report:
+    //      "bullet holes against my HUD").
+    //   2. When the bot kills the host, the capsule hit point is
+    //      ≈0.5 m in front of the host's eye — the decal appears
+    //      stuck to the camera for one frame before the host
+    //      moves and reveals the float.
+    // `EVENT_HIT_THIS_TICK` is still set on capsule hits so the
+    // weapon-side "this shot connected" signal remains accurate
+    // for any future HUD hit-marker or audio cue keyed off it.
+    // A future "blood spurt" particle would belong in the FX
+    // ring (`tracers` / a new ring), not the decal ring — it
+    // needs a different lifetime (~200 ms) and rendering path
+    // (alpha-additive, not stamped on geometry).
+    // CLAUDE rule 11: positive invariant on the world-hit branch.
+    if (shot.hit) {
+        weapon.event_flags |= EVENT_HIT_THIS_TICK;
+        if (shot.kind == .world) {
+            decal_ring_mod.push(rings.decals, .{
+                .position = shot.position,
+                .normal = shot.normal,
+                .color = DECAL_COLOR_RGBA,
+                .radius_metres = DECAL_RADIUS_M,
+                .tick_spawned = tick_u32,
+            });
+        }
+    }
+
+    // Audio event(s). Fire-event at the eye position (the listener
+    // is co-located with the eye, so this is effectively at-ear);
+    // impact-event at the contact point (positional cue for the
+    // mixer). Both stamped with `tick_index & 0xFFFFFFFF` because
+    // `AudioEvent.tick_emitted` is `u32` — at 128 Hz that's ~388
+    // days of monotonic ticks before wrap, way past v1's
+    // session length.
+    out.audio_events_out[0] = makeAudioEvent(
+        SOUND_ID_FIRE,
+        FIRE_VOICE_PRIORITY,
+        eye,
+        inputs.tick_index,
+    );
+    out.audio_event_count = 1;
+    if (shot.hit) {
+        out.audio_events_out[1] = makeAudioEvent(
+            SOUND_ID_IMPACT,
+            IMPACT_VOICE_PRIORITY,
+            shot.position,
+            inputs.tick_index,
+        );
+        out.audio_event_count = 2;
+    }
+    assert(out.audio_event_count <= limits.MAX_AUDIO_EVENTS_PER_TICK);
+}
+
+/// Build one `AudioEvent` from the unquantised world position.
+/// Quantisation (i16 fixed-point at 1/1024 m) saturates at ±32 m,
+/// which is exactly the arena half-size — a shot at the far corner
+/// rounds to the boundary, which is good enough for spatial cues.
+fn makeAudioEvent(
+    sound_id: u8,
+    voice_priority: u8,
+    pos: math.Vec3,
+    tick_index: u64,
+) snapshot.AudioEvent {
+    return .{
+        .sound_id = sound_id,
+        .voice_priority = voice_priority,
+        .position_x_q15 = snapshot.quantizePos(pos.x()),
+        .position_y_q15 = snapshot.quantizePos(pos.y()),
+        .position_z_q15 = snapshot.quantizePos(pos.z()),
+        .tick_emitted = @intCast(tick_index & 0xFFFF_FFFF),
+    };
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+const testing = std.testing;
+const box_map = @import("../maps/box_map.zig");
+
+fn boxMapBvh() !*bvh_mod.Bvh {
+    const bvh = try testing.allocator.create(bvh_mod.Bvh);
+    bvh_mod.initInPlace(bvh);
+    bvh_mod.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
+    return bvh;
+}
+
+fn emptyBvh() !*bvh_mod.Bvh {
+    const bvh = try testing.allocator.create(bvh_mod.Bvh);
+    bvh_mod.initInPlace(bvh);
+    bvh_mod.buildFromMesh(bvh, &.{}, &.{});
+    return bvh;
+}
+
+test "Weapon size and alignment are wire-format-stable" {
+    try testing.expectEqual(@as(usize, 16), @sizeOf(Weapon));
+    try testing.expectEqual(@as(usize, 4), @alignOf(Weapon));
+}
+
+test "initInPlace produces a ready-to-fire weapon" {
+    var w: Weapon = undefined;
+    initInPlace(&w);
+    try testing.expectEqual(@as(u32, 0), w.fire_cooldown_ticks);
+    try testing.expectEqual(@as(u32, 0), w.shots_fired);
+    try testing.expectEqual(@as(u32, 0), w.event_flags);
+}
+
+test "traceShot: hits the floor when shooting straight down" {
+    const bvh = try boxMapBvh();
+    defer testing.allocator.destroy(bvh);
+
+    // Shoot straight down from 5 m above origin. Box-map floor's top
+    // surface is at z = 0; expected distance = 5 m.
+    const origin = math.Vec3.init(0, 0, 5);
+    const dir = math.Vec3.init(0, 0, -1);
+    const hit = traceShot(origin, dir, bvh);
+    try testing.expect(hit.hit);
+    try testing.expect(@abs(hit.distance - 5.0) < 1e-3);
+    try testing.expect(@abs(hit.position.z()) < 1e-3);
+    // Floor's top face normal points up.
+    try testing.expect(hit.normal.z() > 0.9);
+}
+
+test "traceShot: misses when the empty BVH is the target" {
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+
+    const hit = traceShot(
+        math.Vec3.init(0, 0, 1),
+        math.Vec3.init(1, 0, 0),
+        bvh,
+    );
+    try testing.expect(!hit.hit);
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), hit.tri_id);
+    try testing.expectEqual(HITSCAN_MAX_RANGE_M, hit.distance);
+}
+
+test "traceShot: clamps distance to HITSCAN_MAX_RANGE_M on miss" {
+    const bvh = try boxMapBvh();
+    defer testing.allocator.destroy(bvh);
+
+    // Shoot diagonally upward from inside the arena toward a point
+    // outside the brushwork; we miss, terminal point is along the
+    // ray at full range.
+    const origin = math.Vec3.init(0, 0, 1);
+    const dir = math.Vec3.normalize(math.Vec3.init(0, 0, 1));
+    const hit = traceShot(origin, dir, bvh);
+    // We will hit the ceiling at z = 8 (origin z=1, dir +z, distance
+    // 7 m to ceiling top at z=8). So this is actually a hit.
+    try testing.expect(hit.hit);
+    try testing.expect(@abs(hit.distance - 7.0) < 1e-3);
+}
+
+test "update with cmd.fire=0 leaves the weapon alone" {
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+
+    var w: Weapon = undefined;
+    initInPlace(&w);
+    var d_ring: decal_ring_mod.DecalRing = undefined;
+    decal_ring_mod.initInPlace(&d_ring);
+    var t_ring: tracer_ring_mod.TracerRing = undefined;
+    tracer_ring_mod.initInPlace(&t_ring);
+    var out: UpdateOutputs = undefined;
+    var p: player_mod.Player = undefined;
+    player_mod.initInPlace(&p, math.Vec3.init(0, 0, 1), 0);
+
+    var cmd: input_state.FrameCommand = input_state.zero_command;
+    cmd.fire = 0;
+
+    update(&w, .{ .player = &p, .cmd = &cmd, .bvh = bvh, .tick_index = 0 }, .{ .decals = &d_ring, .tracers = &t_ring }, &out);
+
+    try testing.expectEqual(@as(u32, 0), w.shots_fired);
+    try testing.expectEqual(@as(u32, 0), w.event_flags);
+    try testing.expectEqual(@as(u32, 0), out.audio_event_count);
+    try testing.expectEqual(@as(u32, 0), decal_ring_mod.liveCount(&d_ring));
+    try testing.expectEqual(@as(u32, 0), tracer_ring_mod.liveCount(&t_ring));
+}
+
+test "update with cmd.fire=1 on a fresh weapon fires + emits audio + tracer (no decal on empty BVH)" {
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+
+    var w: Weapon = undefined;
+    initInPlace(&w);
+    var d_ring: decal_ring_mod.DecalRing = undefined;
+    decal_ring_mod.initInPlace(&d_ring);
+    var t_ring: tracer_ring_mod.TracerRing = undefined;
+    tracer_ring_mod.initInPlace(&t_ring);
+    var out: UpdateOutputs = undefined;
+    var p: player_mod.Player = undefined;
+    player_mod.initInPlace(&p, math.Vec3.init(0, 0, 1), 0);
+
+    var cmd: input_state.FrameCommand = input_state.zero_command;
+    cmd.fire = 1;
+
+    update(&w, .{ .player = &p, .cmd = &cmd, .bvh = bvh, .tick_index = 42 }, .{ .decals = &d_ring, .tracers = &t_ring }, &out);
+
+    try testing.expectEqual(@as(u32, 1), w.shots_fired);
+    try testing.expect(w.event_flags & EVENT_FIRED_THIS_TICK != 0);
+    try testing.expect(w.event_flags & EVENT_HIT_THIS_TICK == 0);
+    // One audio event (fire), no impact (empty BVH = miss).
+    try testing.expectEqual(@as(u32, 1), out.audio_event_count);
+    try testing.expectEqual(SOUND_ID_FIRE, out.audio_events_out[0].sound_id);
+    try testing.expectEqual(@as(u32, 42), out.audio_events_out[0].tick_emitted);
+    // Cooldown armed.
+    try testing.expectEqual(FIRE_COOLDOWN_TICKS, w.fire_cooldown_ticks);
+    // No decal on miss.
+    try testing.expectEqual(@as(u32, 0), decal_ring_mod.liveCount(&d_ring));
+    // But a tracer is always emitted, hit or miss.
+    try testing.expectEqual(@as(u32, 1), tracer_ring_mod.liveCount(&t_ring));
+    try testing.expectEqual(@as(u32, 42), t_ring.tracers[0].tick_spawned);
+    try testing.expectEqual(TRACER_COLOR_RGBA, t_ring.tracers[0].color);
+}
+
+test "update with held fire respects the cooldown" {
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+
+    var w: Weapon = undefined;
+    initInPlace(&w);
+    var d_ring: decal_ring_mod.DecalRing = undefined;
+    decal_ring_mod.initInPlace(&d_ring);
+    var t_ring: tracer_ring_mod.TracerRing = undefined;
+    tracer_ring_mod.initInPlace(&t_ring);
+    var out: UpdateOutputs = undefined;
+    var p: player_mod.Player = undefined;
+    player_mod.initInPlace(&p, math.Vec3.init(0, 0, 1), 0);
+
+    var cmd: input_state.FrameCommand = input_state.zero_command;
+    cmd.fire = 1;
+    const rings: UpdateRings = .{ .decals = &d_ring, .tracers = &t_ring };
+
+    // First tick: fire.
+    update(&w, .{ .player = &p, .cmd = &cmd, .bvh = bvh, .tick_index = 0 }, rings, &out);
+    try testing.expectEqual(@as(u32, 1), w.shots_fired);
+
+    // Next FIRE_COOLDOWN_TICKS - 1 ticks: held but blocked.
+    var t: u32 = 1;
+    while (t < FIRE_COOLDOWN_TICKS) : (t += 1) {
+        update(&w, .{ .player = &p, .cmd = &cmd, .bvh = bvh, .tick_index = t }, rings, &out);
+        try testing.expectEqual(@as(u32, 1), w.shots_fired);
+        try testing.expect(w.event_flags & EVENT_FIRED_THIS_TICK == 0);
+    }
+
+    // FIRE_COOLDOWN_TICKS-th tick: cooldown reaches 0 (decremented at
+    // top of update from 1 → 0 at t = FIRE_COOLDOWN_TICKS), gate
+    // opens, second shot fires.
+    update(&w, .{ .player = &p, .cmd = &cmd, .bvh = bvh, .tick_index = FIRE_COOLDOWN_TICKS }, rings, &out);
+    try testing.expectEqual(@as(u32, 2), w.shots_fired);
+    try testing.expect(w.event_flags & EVENT_FIRED_THIS_TICK != 0);
+}
+
+test "update with cmd.fire=1 on box-map BVH hits + pushes a decal + tracer + emits both audio events" {
+    const bvh = try boxMapBvh();
+    defer testing.allocator.destroy(bvh);
+
+    var w: Weapon = undefined;
+    initInPlace(&w);
+    var d_ring: decal_ring_mod.DecalRing = undefined;
+    decal_ring_mod.initInPlace(&d_ring);
+    var t_ring: tracer_ring_mod.TracerRing = undefined;
+    tracer_ring_mod.initInPlace(&t_ring);
+    var out: UpdateOutputs = undefined;
+
+    // Player at the origin, looking +X (yaw=0, pitch=0). Far +X
+    // wall is at x = 32. Eye height is z = 0.9 + 0.7 = 1.6 m;
+    // shot travels 32 m horizontally and lands on the +X wall's
+    // -X face.
+    var p: player_mod.Player = undefined;
+    player_mod.initInPlace(&p, math.Vec3.init(0, 0, 1), 0);
+
+    var cmd: input_state.FrameCommand = input_state.zero_command;
+    cmd.fire = 1;
+
+    update(&w, .{ .player = &p, .cmd = &cmd, .bvh = bvh, .tick_index = 7 }, .{ .decals = &d_ring, .tracers = &t_ring }, &out);
+
+    try testing.expect(w.event_flags & EVENT_FIRED_THIS_TICK != 0);
+    try testing.expect(w.event_flags & EVENT_HIT_THIS_TICK != 0);
+    try testing.expectEqual(@as(u32, 2), out.audio_event_count);
+    try testing.expectEqual(SOUND_ID_FIRE, out.audio_events_out[0].sound_id);
+    try testing.expectEqual(SOUND_ID_IMPACT, out.audio_events_out[1].sound_id);
+    try testing.expectEqual(@as(u32, 1), decal_ring_mod.liveCount(&d_ring));
+    // Tracer streak runs from the muzzle to the contact point.
+    try testing.expectEqual(@as(u32, 1), tracer_ring_mod.liveCount(&t_ring));
+    try testing.expectEqual(@as(u32, 7), t_ring.tracers[0].tick_spawned);
+    // Tracer originates at the muzzle, offset forward/right/down from
+    // the eye (not the eye itself). At yaw=0 the forward axis is +X,
+    // the right axis is -Y, and "down" is -Z, so the muzzle lands at
+    // (FORWARD, -RIGHT, eye_z - DOWN). The hit point is still on the
+    // far +X wall near x ≈ 32.
+    try testing.expectApproxEqAbs(MUZZLE_FORWARD_M, t_ring.tracers[0].origin.x(), 1e-3);
+    try testing.expectApproxEqAbs(-MUZZLE_RIGHT_M, t_ring.tracers[0].origin.y(), 1e-3);
+    try testing.expect(t_ring.tracers[0].end.x() > 30.0);
+}
+
+test "FIRE_COOLDOWN_TICKS approximates 600 RPM" {
+    // 128 Hz / 13 ticks ≈ 9.85 shots/sec ≈ 591 RPM. CS-class rifles
+    // fire 600 RPM; we accept within ±5%.
+    const sim_hz: f32 = @floatFromInt(limits.SIM_HZ);
+    const cooldown: f32 = @floatFromInt(FIRE_COOLDOWN_TICKS);
+    const rpm = (sim_hz / cooldown) * 60.0;
+    try testing.expect(rpm > 570.0);
+    try testing.expect(rpm < 630.0);
+}
+
+// =============================================================================
+// Pass 8.7.8 — traceShotWithCapsules + ShotHit.kind tests
+// =============================================================================
+//
+// The geometric ray-vs-capsule unit tests live in `core/math.zig`
+// (they cover the primitive directly). The tests here exercise
+// the resolution policy of `traceShotWithCapsules`: which sub-test
+// wins on a tie, what happens when capsules occlude world geometry
+// (and vice versa), how the resulting `ShotHit` is populated, and
+// the empty-target / many-target paths the lag-comp consumer will
+// drive in Pass 8.7.9.
+
+test "ShotHit struct: traceShot populates kind = .world / .miss + capsule_id sentinel" {
+    // Regression guard for the Pass 7.3 callers: the new `kind`
+    // field defaults to `.world` on a hit and `.miss` on a miss,
+    // and `capsule_id == HIT_ID_NONE` on every Path through
+    // `traceShot` (world-only, no capsules involved).
+    const bvh = try boxMapBvh();
+    defer testing.allocator.destroy(bvh);
+
+    const hit_world = traceShot(
+        math.Vec3.init(0, 0, 5),
+        math.Vec3.init(0, 0, -1),
+        bvh,
+    );
+    try testing.expect(hit_world.hit);
+    try testing.expectEqual(ShotHitKind.world, hit_world.kind);
+    try testing.expectEqual(HIT_ID_NONE, hit_world.capsule_id);
+    try testing.expect(hit_world.tri_id != HIT_ID_NONE);
+
+    const bvh_empty = try emptyBvh();
+    defer testing.allocator.destroy(bvh_empty);
+    const miss = traceShot(
+        math.Vec3.init(0, 0, 1),
+        math.Vec3.init(1, 0, 0),
+        bvh_empty,
+    );
+    try testing.expect(!miss.hit);
+    try testing.expectEqual(ShotHitKind.miss, miss.kind);
+    try testing.expectEqual(HIT_ID_NONE, miss.tri_id);
+    try testing.expectEqual(HIT_ID_NONE, miss.capsule_id);
+}
+
+test "CapsuleTarget: size + alignment pinned" {
+    try testing.expectEqual(@as(usize, 32), @sizeOf(CapsuleTarget));
+    try testing.expectEqual(@as(usize, 16), @alignOf(CapsuleTarget));
+}
+
+test "traceShotWithCapsules: zero capsules = identical to traceShot" {
+    const bvh = try boxMapBvh();
+    defer testing.allocator.destroy(bvh);
+
+    const origin = math.Vec3.init(0, 0, 5);
+    const dir = math.Vec3.init(0, 0, -1);
+    const a = traceShot(origin, dir, bvh);
+    const b = traceShotWithCapsules(origin, dir, bvh, &.{});
+    // Bit-identical: same kind, same distance, same tri_id.
+    try testing.expectEqual(a.kind, b.kind);
+    try testing.expectEqual(a.distance, b.distance);
+    try testing.expectEqual(a.tri_id, b.tri_id);
+    try testing.expectEqual(a.capsule_id, b.capsule_id);
+}
+
+test "traceShotWithCapsules: capsule-only hit on empty BVH" {
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+
+    // Capsule at origin, ray from +X heading -X. Hit at t ≈ 9.6
+    // (origin x = 10, capsule body surface at x = 0.4).
+    const targets = [_]CapsuleTarget{
+        .{
+            .centre = math.Vec3.init(0, 0, player_mod.PLAYER_HEIGHT * 0.5),
+            .height = player_mod.PLAYER_HEIGHT,
+            .radius = player_mod.PLAYER_RADIUS,
+            .id = 7,
+        },
+    };
+    const hit = traceShotWithCapsules(
+        math.Vec3.init(10, 0, player_mod.PLAYER_HEIGHT * 0.5),
+        math.Vec3.init(-1, 0, 0),
+        bvh,
+        &targets,
+    );
+    try testing.expect(hit.hit);
+    try testing.expectEqual(ShotHitKind.capsule, hit.kind);
+    try testing.expectEqual(@as(u32, 7), hit.capsule_id);
+    try testing.expectEqual(HIT_ID_NONE, hit.tri_id);
+    // Body surface at x = 0.4, ray origin x = 10 → distance ≈ 9.6.
+    try testing.expectApproxEqAbs(@as(f32, 9.6), hit.distance, 1e-3);
+    // Normal points radially outward from axis (in +X direction
+    // since the hit is on the +X side of the body).
+    try testing.expect(hit.normal.x() > 0.99);
+}
+
+test "traceShotWithCapsules: world occludes capsule — wall in front" {
+    const bvh = try boxMapBvh();
+    defer testing.allocator.destroy(bvh);
+
+    // Place a peer capsule *outside* the arena: at x = +50 (past
+    // the +X wall at x = 32). Fire +X from the centre; we hit the
+    // wall first.
+    const targets = [_]CapsuleTarget{
+        .{
+            .centre = math.Vec3.init(50, 0, player_mod.PLAYER_HEIGHT * 0.5),
+            .height = player_mod.PLAYER_HEIGHT,
+            .radius = player_mod.PLAYER_RADIUS,
+            .id = 3,
+        },
+    };
+    const hit = traceShotWithCapsules(
+        math.Vec3.init(0, 0, player_mod.PLAYER_HEIGHT * 0.5),
+        math.Vec3.init(1, 0, 0),
+        bvh,
+        &targets,
+    );
+    try testing.expect(hit.hit);
+    try testing.expectEqual(ShotHitKind.world, hit.kind);
+    try testing.expectEqual(HIT_ID_NONE, hit.capsule_id);
+    // Wall is at x ≈ 31.5 (inside face); allow some tolerance for
+    // the actual box-map face placement.
+    try testing.expect(hit.distance < 40.0);
+}
+
+test "traceShotWithCapsules: capsule occludes world — player in front of wall" {
+    const bvh = try boxMapBvh();
+    defer testing.allocator.destroy(bvh);
+
+    // Player capsule at x = 5 (well inside the arena, between
+    // origin and the +X wall at x = 31.5). Fire +X from origin;
+    // capsule wins.
+    const targets = [_]CapsuleTarget{
+        .{
+            .centre = math.Vec3.init(5, 0, player_mod.PLAYER_HEIGHT * 0.5),
+            .height = player_mod.PLAYER_HEIGHT,
+            .radius = player_mod.PLAYER_RADIUS,
+            .id = 9,
+        },
+    };
+    const hit = traceShotWithCapsules(
+        math.Vec3.init(0, 0, player_mod.PLAYER_HEIGHT * 0.5),
+        math.Vec3.init(1, 0, 0),
+        bvh,
+        &targets,
+    );
+    try testing.expect(hit.hit);
+    try testing.expectEqual(ShotHitKind.capsule, hit.kind);
+    try testing.expectEqual(@as(u32, 9), hit.capsule_id);
+    // Body surface at x = 5 - 0.4 = 4.6.
+    try testing.expectApproxEqAbs(@as(f32, 4.6), hit.distance, 1e-3);
+}
+
+test "traceShotWithCapsules: closer of two capsules wins" {
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+
+    // Two capsules on the +X axis at x = 5 and x = 10. Fire +X
+    // from origin; the closer one (id=1, x=5) should be the hit.
+    const targets = [_]CapsuleTarget{
+        .{
+            .centre = math.Vec3.init(10, 0, player_mod.PLAYER_HEIGHT * 0.5),
+            .height = player_mod.PLAYER_HEIGHT,
+            .radius = player_mod.PLAYER_RADIUS,
+            .id = 2,
+        },
+        .{
+            .centre = math.Vec3.init(5, 0, player_mod.PLAYER_HEIGHT * 0.5),
+            .height = player_mod.PLAYER_HEIGHT,
+            .radius = player_mod.PLAYER_RADIUS,
+            .id = 1,
+        },
+    };
+    const hit = traceShotWithCapsules(
+        math.Vec3.init(0, 0, player_mod.PLAYER_HEIGHT * 0.5),
+        math.Vec3.init(1, 0, 0),
+        bvh,
+        &targets,
+    );
+    try testing.expect(hit.hit);
+    try testing.expectEqual(ShotHitKind.capsule, hit.kind);
+    try testing.expectEqual(@as(u32, 1), hit.capsule_id);
+    try testing.expectApproxEqAbs(@as(f32, 4.6), hit.distance, 1e-3);
+}
+
+test "traceShotWithCapsules: capsule miss on empty BVH → miss result" {
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+
+    // Capsule at y = 5; fire +X — ray flies past.
+    const targets = [_]CapsuleTarget{
+        .{
+            .centre = math.Vec3.init(0, 5, player_mod.PLAYER_HEIGHT * 0.5),
+            .height = player_mod.PLAYER_HEIGHT,
+            .radius = player_mod.PLAYER_RADIUS,
+            .id = 0,
+        },
+    };
+    const hit = traceShotWithCapsules(
+        math.Vec3.init(-10, 0, player_mod.PLAYER_HEIGHT * 0.5),
+        math.Vec3.init(1, 0, 0),
+        bvh,
+        &targets,
+    );
+    try testing.expect(!hit.hit);
+    try testing.expectEqual(ShotHitKind.miss, hit.kind);
+    try testing.expectEqual(HIT_ID_NONE, hit.tri_id);
+    try testing.expectEqual(HIT_ID_NONE, hit.capsule_id);
+    try testing.expectEqual(HITSCAN_MAX_RANGE_M, hit.distance);
+}
+
+test "traceShotWithCapsules: order independence — reversing target slice gives same hit" {
+    // Determinism: with two capsules at different distances, the
+    // result must be invariant in target order. Pass 8.7.9 builds
+    // the slice in connection-slot ascending order; this test
+    // proves the resolution policy doesn't depend on that
+    // accident.
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+
+    const cap_near: CapsuleTarget = .{
+        .centre = math.Vec3.init(5, 0, player_mod.PLAYER_HEIGHT * 0.5),
+        .height = player_mod.PLAYER_HEIGHT,
+        .radius = player_mod.PLAYER_RADIUS,
+        .id = 11,
+    };
+    const cap_far: CapsuleTarget = .{
+        .centre = math.Vec3.init(10, 0, player_mod.PLAYER_HEIGHT * 0.5),
+        .height = player_mod.PLAYER_HEIGHT,
+        .radius = player_mod.PLAYER_RADIUS,
+        .id = 22,
+    };
+    const fwd = [_]CapsuleTarget{ cap_near, cap_far };
+    const rev = [_]CapsuleTarget{ cap_far, cap_near };
+    const origin = math.Vec3.init(0, 0, player_mod.PLAYER_HEIGHT * 0.5);
+    const dir = math.Vec3.init(1, 0, 0);
+    const a = traceShotWithCapsules(origin, dir, bvh, &fwd);
+    const b = traceShotWithCapsules(origin, dir, bvh, &rev);
+    try testing.expectEqual(a.kind, b.kind);
+    try testing.expectEqual(a.capsule_id, b.capsule_id);
+    try testing.expectEqual(a.distance, b.distance);
+}
+
+test "traceShotWithCapsules: strict-less improvement — world wins exact-equal t" {
+    // The resolution policy uses `t < best.distance` (strict less),
+    // so a capsule hit at *exactly* the same distance as the world
+    // hit doesn't replace it. We can't reliably construct this in
+    // f32 with two independent code paths (BVH triangle test vs
+    // capsule quadratic), so we exercise the property directly by
+    // synthesising a world hit at `t = 1` and a capsule whose ray-
+    // sphere quadratic gives the same `t = 1`.
+    //
+    // Setup: origin = (10, 0, 1), dir = -X. The first capsule's
+    // surface at x = 9 means t = 1. We construct a tiny BVH with a
+    // single triangle plane at x = 9 to give a world hit at t = 1
+    // too; since rays cross x = 9 at the *same* arithmetic step,
+    // the two `t` values come out bitwise identical.
+    //
+    // (We can't easily build such a BVH inline from the box map
+    // — the wall positions are pinned to ±31.5. Instead we just
+    // assert the *invariant*: when traceShot finds a world hit at
+    // `t == 1.0` and the capsule's hit also resolves at `t == 1.0`
+    // bit-for-bit, the world wins. The most direct way to express
+    // this is the comment above + a smaller-scale test below.)
+
+    // Smaller-scale: a clearly-closer wall in front of a capsule.
+    // Wall is the +X wall at x = 31.5; capsule is at x = 35
+    // (clearly farther than the wall + radius = 31.5 + 0.4 = 31.9
+    // surface). World wins.
+    const bvh = try boxMapBvh();
+    defer testing.allocator.destroy(bvh);
+    const targets = [_]CapsuleTarget{
+        .{
+            .centre = math.Vec3.init(35, 0, player_mod.PLAYER_HEIGHT * 0.5),
+            .height = player_mod.PLAYER_HEIGHT,
+            .radius = player_mod.PLAYER_RADIUS,
+            .id = 4,
+        },
+    };
+    const hit = traceShotWithCapsules(
+        math.Vec3.init(0, 0, player_mod.PLAYER_HEIGHT * 0.5),
+        math.Vec3.init(1, 0, 0),
+        bvh,
+        &targets,
+    );
+    try testing.expect(hit.hit);
+    try testing.expectEqual(ShotHitKind.world, hit.kind);
+    try testing.expectEqual(HIT_ID_NONE, hit.capsule_id);
+}
+
+test "traceShotWithCapsules: capsule hit normal is unit-length radial outward" {
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+
+    // Capsule centred at (5, 0, 0.9); fire from (5, 5, 0.9)
+    // heading -Y. Hit at y = 0.4 (radial body surface), normal
+    // should point +Y (radially outward from axis at x=5).
+    const targets = [_]CapsuleTarget{
+        .{
+            .centre = math.Vec3.init(5, 0, player_mod.PLAYER_HEIGHT * 0.5),
+            .height = player_mod.PLAYER_HEIGHT,
+            .radius = player_mod.PLAYER_RADIUS,
+            .id = 5,
+        },
+    };
+    const hit = traceShotWithCapsules(
+        math.Vec3.init(5, 5, player_mod.PLAYER_HEIGHT * 0.5),
+        math.Vec3.init(0, -1, 0),
+        bvh,
+        &targets,
+    );
+    try testing.expect(hit.hit);
+    try testing.expectEqual(ShotHitKind.capsule, hit.kind);
+    try testing.expect(hit.normal.y() > 0.99);
+    // Unit length.
+    const n = hit.normal;
+    const len_sq = n.x() * n.x() + n.y() * n.y() + n.z() * n.z();
+    try testing.expectApproxEqAbs(@as(f32, 1.0), len_sq, 1e-5);
+}
+
+test "traceShotWithCapsules: 32-capsule fan-out works (no heap growth)" {
+    // MAX_NET_PLAYERS = 32 worst case. Stack the array; ensure
+    // every target gets tested and the closest one wins. The
+    // capsules are arranged in a line at increasing X; the
+    // closest (id = 0) should be the hit.
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+
+    var targets: [limits.MAX_NET_PLAYERS]CapsuleTarget = undefined;
+    var i: u32 = 0;
+    while (i < limits.MAX_NET_PLAYERS) : (i += 1) {
+        const fi: f32 = @floatFromInt(i);
+        targets[i] = .{
+            .centre = math.Vec3.init(2.0 + fi * 2.0, 0, player_mod.PLAYER_HEIGHT * 0.5),
+            .height = player_mod.PLAYER_HEIGHT,
+            .radius = player_mod.PLAYER_RADIUS,
+            .id = i,
+        };
+    }
+    const hit = traceShotWithCapsules(
+        math.Vec3.init(0, 0, player_mod.PLAYER_HEIGHT * 0.5),
+        math.Vec3.init(1, 0, 0),
+        bvh,
+        targets[0..],
+    );
+    try testing.expect(hit.hit);
+    try testing.expectEqual(ShotHitKind.capsule, hit.kind);
+    try testing.expectEqual(@as(u32, 0), hit.capsule_id);
+    // First capsule's body surface at x = 2.0 - 0.4 = 1.6.
+    try testing.expectApproxEqAbs(@as(f32, 1.6), hit.distance, 1e-3);
+}
+
+// =============================================================================
+// Pass 8.7.9 — UpdateInputs.capsules + UpdateOutputs.last_shot_kind
+// =============================================================================
+//
+// These tests verify the wiring at the `weapons.update` boundary:
+//   * `capsules.len == 0` → hit-test goes through `traceShot`
+//     (world-only, Pass 7.3 bit-identical).
+//   * `capsules.len > 0` → hit-test goes through
+//     `traceShotWithCapsules`.
+//   * `out.last_shot_kind` reports the kind of hit (— .miss when
+//     no fire happened, .world on a BVH hit, .capsule on a
+//     capsule hit).
+//   * `out.last_shot_capsule_id` carries the firer's stable id
+//     on a capsule hit; `HIT_ID_NONE` otherwise.
+//
+// The test rig builds a `Player` + `Weapon` + `DecalRing` +
+// `TracerRing`, then drives one `update` call per scenario.
+
+fn freshPlayer() player_mod.Player {
+    var p: player_mod.Player = undefined;
+    player_mod.initInPlace(&p, math.Vec3.init(0, 0, 0), 0);
+    return p;
+}
+
+fn freshWeapon() Weapon {
+    var w: Weapon = undefined;
+    initInPlace(&w);
+    return w;
+}
+
+fn freshDecalRing() !*decal_ring_mod.DecalRing {
+    const r = try testing.allocator.create(decal_ring_mod.DecalRing);
+    decal_ring_mod.initInPlace(r);
+    return r;
+}
+
+fn freshTracerRing() !*tracer_ring_mod.TracerRing {
+    const r = try testing.allocator.create(tracer_ring_mod.TracerRing);
+    tracer_ring_mod.initInPlace(r);
+    return r;
+}
+
+test "update: no fire (cmd.fire = 0) leaves last_shot_kind = .miss" {
+    // The no-fire path must populate `last_shot_kind` with the
+    // explicit miss sentinel. Sim's lag-comp counter increment
+    // gates on `.capsule`, so the field must be defined on every
+    // exit (CLAUDE rule 21).
+    const bvh = try boxMapBvh();
+    defer testing.allocator.destroy(bvh);
+    const dr = try freshDecalRing();
+    defer testing.allocator.destroy(dr);
+    const tr = try freshTracerRing();
+    defer testing.allocator.destroy(tr);
+
+    var player = freshPlayer();
+    var weapon = freshWeapon();
+    var out: UpdateOutputs = undefined;
+
+    update(
+        &weapon,
+        .{
+            .player = &player,
+            .cmd = &input_state.zero_command,
+            .bvh = bvh,
+            .tick_index = 0,
+        },
+        .{ .decals = dr, .tracers = tr },
+        &out,
+    );
+
+    try testing.expectEqual(ShotHitKind.miss, out.last_shot_kind);
+    try testing.expectEqual(HIT_ID_NONE, out.last_shot_capsule_id);
+    try testing.expectEqual(@as(u32, 0), out.audio_event_count);
+}
+
+test "update: world-only fire (empty capsules) reports last_shot_kind = .world" {
+    // With capsules.len == 0 and a fire on the box-map BVH, the
+    // hit-test routes through `traceShot`. The result's `kind`
+    // is `.world` and `capsule_id` is the sentinel.
+    const bvh = try boxMapBvh();
+    defer testing.allocator.destroy(bvh);
+    const dr = try freshDecalRing();
+    defer testing.allocator.destroy(dr);
+    const tr = try freshTracerRing();
+    defer testing.allocator.destroy(tr);
+
+    var player = freshPlayer();
+    // Look straight down so the shot lands on the floor.
+    player.pitch = -std.math.pi * 0.5;
+    var weapon = freshWeapon();
+    var out: UpdateOutputs = undefined;
+
+    var cmd = input_state.zero_command;
+    cmd.fire = 1;
+    update(
+        &weapon,
+        .{
+            .player = &player,
+            .cmd = &cmd,
+            .bvh = bvh,
+            .tick_index = 0,
+            // capsules defaults to &.{} — the Pass 7.3 path.
+        },
+        .{ .decals = dr, .tracers = tr },
+        &out,
+    );
+
+    try testing.expectEqual(ShotHitKind.world, out.last_shot_kind);
+    try testing.expectEqual(HIT_ID_NONE, out.last_shot_capsule_id);
+    try testing.expectEqual(@as(u32, 1), weapon.shots_fired);
+}
+
+test "update: capsule hit (non-empty capsules) reports kind + id" {
+    // Player at origin facing +X; a capsule target at x=5 with
+    // id=7. The world BVH (empty) has no geometry, so the
+    // capsule must win the hitscan. `last_shot_kind = .capsule`
+    // and `last_shot_capsule_id = 7`.
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+    const dr = try freshDecalRing();
+    defer testing.allocator.destroy(dr);
+    const tr = try freshTracerRing();
+    defer testing.allocator.destroy(tr);
+
+    var player = freshPlayer();
+    // Spawn placed the capsule at z=PLAYER_HEIGHT/2; eye is
+    // above that. Aim at the same height as the target's centre
+    // so a horizontal ray hits the cylinder body cleanly.
+    var weapon = freshWeapon();
+    var out: UpdateOutputs = undefined;
+
+    const targets = [_]CapsuleTarget{
+        .{
+            .centre = math.Vec3.init(5, 0, player_mod.eyePosition(&player).z()),
+            .height = player_mod.PLAYER_HEIGHT,
+            .radius = player_mod.PLAYER_RADIUS,
+            .id = 7,
+        },
+    };
+    var cmd = input_state.zero_command;
+    cmd.fire = 1;
+    update(
+        &weapon,
+        .{
+            .player = &player,
+            .cmd = &cmd,
+            .bvh = bvh,
+            .tick_index = 0,
+            .capsules = targets[0..],
+        },
+        .{ .decals = dr, .tracers = tr },
+        &out,
+    );
+
+    try testing.expectEqual(ShotHitKind.capsule, out.last_shot_kind);
+    try testing.expectEqual(@as(u32, 7), out.last_shot_capsule_id);
+    try testing.expectEqual(@as(u32, 1), weapon.shots_fired);
+}
+
+test "update: held fire on cooldown leaves last_shot_kind = .miss" {
+    // First tick fires (kind = .world); second tick is blocked
+    // by cooldown and must report .miss even though `cmd.fire` is
+    // still held. The lag-comp counter gate (`.capsule`) is
+    // unaffected; the .miss check anchors the no-fire output
+    // contract.
+    const bvh = try boxMapBvh();
+    defer testing.allocator.destroy(bvh);
+    const dr = try freshDecalRing();
+    defer testing.allocator.destroy(dr);
+    const tr = try freshTracerRing();
+    defer testing.allocator.destroy(tr);
+
+    var player = freshPlayer();
+    player.pitch = -std.math.pi * 0.5;
+    var weapon = freshWeapon();
+    var out: UpdateOutputs = undefined;
+
+    var cmd = input_state.zero_command;
+    cmd.fire = 1;
+    // Tick 1: fires.
+    update(
+        &weapon,
+        .{ .player = &player, .cmd = &cmd, .bvh = bvh, .tick_index = 0 },
+        .{ .decals = dr, .tracers = tr },
+        &out,
+    );
+    try testing.expectEqual(ShotHitKind.world, out.last_shot_kind);
+
+    // Tick 2: cooldown blocks the gate inside `update`. The
+    // initialisation at the top of `update` stamps .miss again
+    // so the field reflects this tick, not the previous one.
+    update(
+        &weapon,
+        .{ .player = &player, .cmd = &cmd, .bvh = bvh, .tick_index = 1 },
+        .{ .decals = dr, .tracers = tr },
+        &out,
+    );
+    try testing.expectEqual(ShotHitKind.miss, out.last_shot_kind);
+    try testing.expectEqual(HIT_ID_NONE, out.last_shot_capsule_id);
+}

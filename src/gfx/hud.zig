@@ -1,0 +1,886 @@
+//! HUD pass producer -- Phase 6.2.
+//!
+//! Reads the `FrameStats` ring of recent frame durations and produces
+//! a list of `HudInstance` quads that visualise it as a histogram in
+//! the top-left corner of the drawable.
+//!
+//! Layout
+//! ------
+//! Pixel space, top-left origin (matches the HUD vertex shader's
+//! coordinate system in `gfx/shaders.zig`):
+//!
+//!     +---+- HUD_PADDING_X
+//!     |
+//!  HUD_PADDING_Y
+//!     |   +- panel_x = HUD_PADDING_X
+//!     +---+--------------------------+
+//!     |   | translucent black panel  |
+//!     |   |  +-+ +-+   +-+           |
+//!     |   |  | | | |...| | <- bars   |
+//!     |   |  +-+-+-+---+-+ <- floor  |
+//!     |   |  +- HUD_BUDGET_LINE_Y    |
+//!     +---+--------------------------+
+//!
+//! Bars grow upward from the panel floor. A bar's height is proportional
+//! to `dt_ns / HUD_FRAME_TIME_FULL_SCALE_NS`, capped at the panel
+//! height. Color thresholds:
+//!
+//!   * green if dt < 0.8 * budget
+//!   * yellow if 0.8 * budget <= dt < budget
+//!   * red if dt >= budget
+//!
+//! `budget = 1 / display_refresh_hz`. We pass it in from the engine
+//! at frame time so a 60 Hz monitor uses 16.67 ms and a 120 Hz one
+//! uses 8.33 ms without code changes.
+//!
+//! Instance count
+//! --------------
+//! `HUD_INSTANCE_CAPACITY = 128`: total instances <= 128 keeps
+//! `setVertexBytes:` at 128 * 32 B = 4096 B exactly. Apple's Metal
+//! validation layer enforces a hard 4 KiB ceiling on `setVertexBytes:`
+//! payloads (the limit is documented as 4 KiB on iOS / tvOS, but the
+//! macOS validation layer enforces the same value via the newer
+//! `setVertexBytes:length:attributeStride:atIndex:` selector that
+//! gets invoked under the hood for buffer-binding-style instanced
+//! draws). 4128 B trips a validation assertion that drops the HUD
+//! draw entirely.
+//!
+//! Layout: 1 panel background + 127 bars = 128 instances. We don't
+//! pre-pad to 128 anywhere -- the array's static cap *is* 128, and
+//! the producer asserts at append.
+//!
+//! Why no MTLBuffer
+//! ----------------
+//! 4 KiB of instance data per frame is exactly Apple's documented
+//! `setVertexBytes:` ceiling. Apple inlines the payload into the
+//! command-buffer arena on submit, which avoids the triple-buffering
+//! bookkeeping a transient `MTLBuffer` would need (CPU writes frame
+//! N+1 while GPU reads frame N). Phase 7 will revisit when the HUD
+//! grows past 4 KiB -- e.g. when a bitmap-font text overlay or
+//! gameplay readouts (crosshair, ammo, health) push past 128
+//! instances.
+//!
+//! Allocation discipline
+//! ---------------------
+//! `HudFrame` is a value type. The instance array lives inline. No
+//! allocator touched per frame.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const frame_stats = @import("../frame_stats.zig");
+const limits = @import("../limits.zig");
+const math = @import("../core/math.zig");
+const shaders = @import("shaders.zig");
+
+// =============================================================================
+// Public caps + tunables
+// =============================================================================
+
+/// Total HUD instance cap. 128 instances * 32 B = 4096 B, which is
+/// exactly the Metal `setVertexBytes:` ceiling. CLAUDE rule 4 (cap
+/// everything).
+///
+/// Slot layout (Pass 7.4):
+///   * `HUD_FLASH_INSTANCES` fullscreen muzzle-flash overlay
+///     (drawn first so the panel + crosshair sit on top of it)
+///   * 1 panel background
+///   * up to `HUD_BAR_CAPACITY` frame-time histogram bars
+///   * `HUD_CROSSHAIR_INSTANCES` crosshair tick rectangles
+pub const HUD_INSTANCE_CAPACITY: u32 = 128;
+
+/// Muzzle-flash instance budget (Pass 7.4). Exactly one fullscreen
+/// rect blended on top of the world + FX output. We keep the slot
+/// reserved even on idle frames so `HUD_BAR_CAPACITY` is a single
+/// stable constant the comptime budget check can pin down — the
+/// alternative (variable bar capacity depending on whether the
+/// flash is active this frame) would require runtime arithmetic
+/// at every comptime assert site, for one slot's worth of bar
+/// history that the eye doesn't notice.
+pub const HUD_FLASH_INSTANCES: u32 = 1;
+
+/// Crosshair instance budget (Pass 7.3). 4 small rectangles arranged
+/// in a CS-style hollow plus: top, bottom, left, right tick. A
+/// centre dot would be a 5th instance; we leave it out so the
+/// crossing of the two implied diagonals stays visually clean
+/// against any background.
+pub const HUD_CROSSHAIR_INSTANCES: u32 = 4;
+
+/// One bar per recent frame. = `HUD_INSTANCE_CAPACITY - 1 (panel) -
+/// HUD_FLASH_INSTANCES - HUD_CROSSHAIR_INSTANCES`. Sized so the
+/// total instance buffer hits the 4096 B ceiling on the nose;
+/// producing one extra instance would trip Metal's validation
+/// assertion.
+pub const HUD_BAR_CAPACITY: u32 =
+    HUD_INSTANCE_CAPACITY - 1 - HUD_FLASH_INSTANCES - HUD_CROSSHAIR_INSTANCES;
+
+comptime {
+    assert(HUD_BAR_CAPACITY > 0);
+    assert(HUD_INSTANCE_CAPACITY >=
+        HUD_FLASH_INSTANCES + 1 + HUD_BAR_CAPACITY + HUD_CROSSHAIR_INSTANCES);
+    assert(HUD_INSTANCE_CAPACITY <= limits.MAX_INSTANCES_PER_DRAW);
+    // Stays at or under Apple's documented `setVertexBytes:` ceiling.
+    // Going over by even 32 B (one extra instance) trips the
+    // validation layer's assertion and silently drops the HUD draw.
+    assert(HUD_INSTANCE_CAPACITY * @sizeOf(shaders.HudInstance) <= 4096);
+}
+
+// Layout (pixel-space) constants. All values are in *drawable pixels*
+// (i.e. logical points × backingScaleFactor): the HUD vertex shader
+// divides by `viewport_size_px` to get NDC. The HUD anchors top-left
+// with `HUD_PADDING_*` insets, so it scales naturally to any drawable
+// size — only the *relative* footprint shrinks at higher resolutions.
+//
+// At our 2560×1440 default on a 2× Retina panel (5120×2880 drawable
+// pixels), a 2 px bar is ~0.04% of width: physically small but still
+// crisp. If we ever need DPI-aware sizing we'll multiply these by
+// `scale_factor` at update time — deferred until it actually hurts.
+
+/// Padding from the drawable edges to the HUD panel, pixels.
+pub const HUD_PADDING_X: f32 = 16.0;
+pub const HUD_PADDING_Y: f32 = 16.0;
+
+/// Width of one bar, pixels. With 128 bars at 2 px each we get a
+/// 256 px-wide histogram; the +1 px gap between bars adds another
+/// 127 px of inter-bar spacing for a total of 383 px wide. The panel
+/// hugs the top-left so this fits comfortably at any drawable width
+/// ≥ 1024 px (and the default is now 2560×1440 logical / 5120×2880
+/// drawable on a 2× Retina panel).
+pub const HUD_BAR_WIDTH: f32 = 2.0;
+pub const HUD_BAR_GAP: f32 = 1.0;
+
+/// Panel height, pixels. The bars grow upward inside this box; a
+/// frame at exactly the budget reaches the top.
+pub const HUD_PANEL_HEIGHT: f32 = 64.0;
+
+/// CPU work time at which a bar reaches the panel top. The bars
+/// now graph **CPU work per frame** (vsync wait subtracted), not
+/// wall-clock cadence — see `frame_stats.zig` doc-comment. Full
+/// scale = 16.67 ms (60 Hz worth of work) so:
+///   - on a 120 Hz panel a frame at exactly the budget reaches half
+///     the panel; an overshoot up to 60 Hz worth of work is still
+///     visible above the budget line.
+///   - on a 60 Hz panel a frame at exactly the budget pegs the
+///     ceiling.
+/// In practice this engine sits well under 1 ms of CPU work per
+/// frame, so most bars are tiny green slivers — the height grows
+/// only when something starts to pressure the budget, which is the
+/// behaviour we want.
+pub const HUD_FRAME_TIME_FULL_SCALE_NS: u64 = 16_666_667;
+
+/// Color of the translucent panel background. Linear-space premul
+/// alpha: rgb is the *opaque* color scaled by `a`.
+pub const HUD_PANEL_COLOR: math.Vec4 = math.Vec4.init(0.0, 0.0, 0.0, 0.55);
+
+/// Color of a bar in the green band (frame time well under budget).
+pub const HUD_BAR_COLOR_GOOD: math.Vec4 = math.Vec4.init(0.30, 0.85, 0.30, 0.95);
+
+/// Color in the yellow band: 80%..100% of budget.
+pub const HUD_BAR_COLOR_WARN: math.Vec4 = math.Vec4.init(0.95, 0.85, 0.20, 0.95);
+
+/// Color in the red band: >= budget.
+pub const HUD_BAR_COLOR_BAD: math.Vec4 = math.Vec4.init(0.90, 0.25, 0.25, 0.98);
+
+/// Threshold from green to yellow as a fraction of budget.
+pub const HUD_THRESHOLD_WARN: f32 = 0.80;
+
+// Crosshair tunables (Pass 7.3). All values in *pixels*; the HUD
+// vertex shader does the pixel-to-NDC conversion.
+
+/// Distance from the screen centre to the inner edge of each tick,
+/// in pixels. CS uses ~6 px at 1024x768; we go slightly larger
+/// (8 px) so it reads at modern 1920x1080. A future settings menu
+/// will expose this as `cl_crosshair_gap`.
+pub const HUD_CROSSHAIR_GAP_PX: f32 = 8.0;
+
+/// Length of each crosshair tick, in pixels (the long axis).
+/// Tick = 8 px gap + 6 px length; total reach from centre = 14 px.
+pub const HUD_CROSSHAIR_LENGTH_PX: f32 = 6.0;
+
+/// Thickness of each crosshair tick, in pixels (the short axis).
+/// 2 px reads cleanly at 1x scale and is divisible at 2x retina.
+pub const HUD_CROSSHAIR_THICKNESS_PX: f32 = 2.0;
+
+/// Crosshair colour when the player is *not* firing. Linear-space
+/// premultiplied RGBA with `a = 0.85` so it's visible against any
+/// background but doesn't fully obscure the pixel underneath.
+pub const HUD_CROSSHAIR_COLOR_IDLE: math.Vec4 = math.Vec4.init(0.95, 0.95, 0.95, 0.85);
+
+/// Crosshair colour on the firing tick. Bright red — the same
+/// signal as the bar `BAD` colour so it visually rhymes with a
+/// budget breach. The single-tick flash decays to `IDLE` by the
+/// next render frame because `PLAYER_FLAG_FIRING` is set for one
+/// sim tick only (Pass 7.3 `weapons.update` clears it next tick).
+pub const HUD_CROSSHAIR_COLOR_FIRING: math.Vec4 = math.Vec4.init(1.0, 0.30, 0.25, 1.0);
+
+// Muzzle flash tunables (Pass 7.4). The flash is a single fullscreen
+// rect drawn first in the HUD pass, so it sits between the FX output
+// (decals + tracers) and the HUD's panel/crosshair. Source-over
+// premultiplied blend means a peak-alpha=0.55 tint washes the scene
+// toward the chosen colour without fully obscuring it; the crosshair
+// stays on top so the player can keep aiming.
+
+/// Linear RGB tint of the muzzle flash at peak intensity. Warm
+/// white (slightly orange) to read as "hot light" rather than
+/// "camera bloom". The fragment shader receives this premultiplied
+/// by the current alpha so source-over reproduces the correct
+/// tint-vs-scene mix. The choice is empirical — cooler hues read
+/// as a UI overlay, hotter hues read as fire; this sits at the
+/// hot-white / fire boundary.
+pub const HUD_FLASH_RGB: math.Vec4 = math.Vec4.init(1.0, 0.95, 0.85, 0.0);
+
+/// Peak alpha of the flash on the firing frame, before any decay.
+/// At 0.18 the source-over blend adds a brief, subtle warm-white
+/// pulse without washing the whole frame. The earlier 0.55 tinted
+/// ~55% of the *entire* screen on every shot — it buried the tracer
+/// streak and read as a strobe rather than a muzzle flash. A
+/// fullscreen overlay is a blunt instrument for a muzzle flash; a
+/// future pass may localise it (vignette or a muzzle quad near the
+/// crosshair), but a low-alpha pulse is the cheap fix that stops it
+/// dominating. Tune up toward ~0.30 if you want more punch.
+pub const HUD_FLASH_PEAK_ALPHA: f32 = 0.18;
+
+/// Total linear decay duration in nanoseconds. 80 ms = ~10 render
+/// frames at 120 Hz, comfortably short of the rifle's 100 ms
+/// fire interval so sustained fire feels like a strobing pulse
+/// rather than a continuous wash. Linear (not exponential) decay
+/// because the user asked for "bang/fast fade" — linear has the
+/// punchiest perceptual fall-off and the simplest arithmetic.
+pub const HUD_FLASH_DURATION_NS: u64 = 80_000_000;
+
+// =============================================================================
+// HudFrame
+// =============================================================================
+
+/// One frame's worth of HUD instance data, ready to upload via
+/// `setVertexBytes:`. Owned inline by `Engine`. The renderer reads
+/// `instances[0..instance_count]`; the rest of the array is
+/// undefined.
+pub const HudFrame = struct {
+    instances: [HUD_INSTANCE_CAPACITY]shaders.HudInstance,
+    instance_count: u32,
+    /// The drawable size at the time `update()` was called, used by
+    /// the HUD vertex shader's pixel-to-NDC conversion. Stored on
+    /// the producer side so the encoder doesn't have to re-derive it.
+    viewport_size_px: math.Vec4,
+};
+
+/// Initialise an empty HUD frame. Out-pointer per CLAUDE rule 13.
+pub fn initInPlace(self: *HudFrame) void {
+    self.instance_count = 0;
+    self.viewport_size_px = math.Vec4.init(1.0, 1.0, 0.0, 0.0);
+    // `instances` left undefined -- `update` overwrites every slot
+    // it uses before bumping the count.
+}
+
+/// Rebuild the instance list for the current frame. Reads recent
+/// frame durations from `stats.samples_ns` (ring) and converts them
+/// to histogram bars colored by the current display budget.
+///
+/// `display_refresh_hz` comes from the renderer; on ProMotion this
+/// is 120, on a vanilla panel 60. The budget is `1 / refresh_hz`,
+/// converted to nanoseconds.
+///
+/// `drawable_pixels` is the drawable's pixel-space dimensions. We
+/// need it for the panel placement (the panel hugs the top-left
+/// corner with `HUD_PADDING_*` insets) and for the
+/// `viewport_size_px` field handed to the HUD vertex shader.
+///
+/// `firing` (Pass 7.3) flips the crosshair colour from the idle
+/// near-white to firing-red for this frame. Engine reads the
+/// latest snapshot's `PLAYER_FLAG_FIRING` bit and passes it here;
+/// the bit is set for exactly one sim tick on each shot, so the
+/// crosshair flashes red for the render frame(s) that fall within
+/// that tick's lifetime (typically one frame at 120 Hz vs 128 Hz).
+///
+/// `flash_intensity` (Pass 7.4) is the per-frame muzzle-flash
+/// alpha in `[0, 1]`. `0` skips the fullscreen rect entirely (the
+/// idle case); a positive value emits one rect at `(0, 0) +
+/// drawable` with premultiplied colour `HUD_FLASH_RGB *
+/// HUD_FLASH_PEAK_ALPHA * flash_intensity`. The engine drives the
+/// decay through `computeFlashIntensity`; HUD just plumbs the
+/// shape.
+pub fn update(
+    self: *HudFrame,
+    stats: *const frame_stats.FrameStats,
+    display_refresh_hz: f64,
+    drawable_width_px: f32,
+    drawable_height_px: f32,
+    firing: bool,
+    flash_intensity: f32,
+) void {
+    assert(drawable_width_px > 0);
+    assert(drawable_height_px > 0);
+    assert(display_refresh_hz > 0);
+    assert(flash_intensity >= 0.0);
+    assert(flash_intensity <= 1.0);
+
+    self.viewport_size_px = math.Vec4.init(
+        drawable_width_px,
+        drawable_height_px,
+        0.0,
+        0.0,
+    );
+    self.instance_count = 0;
+    // Late-bound assertion: the slot accounting only holds if both
+    // budgets agree. Splitting from the comptime block above per
+    // CLAUDE rule 3 — each catches a different drift (the comptime
+    // catches header-size changes, this one catches an erroneous
+    // mid-update count of `instance_count`).
+    assert(self.instance_count == 0);
+
+    // Fullscreen muzzle-flash rect first so it lives below the
+    // panel + bars + crosshair in submission order (HUD blends
+    // source-over; later instances draw on top). Skip the slot
+    // entirely when intensity is zero — the idle case is the
+    // common one and a zero-alpha instance still costs a vertex
+    // shader invocation and a fragment per pixel.
+    if (flash_intensity > 0.0) {
+        appendFlash(self, flash_intensity, drawable_width_px, drawable_height_px);
+    }
+
+    // Budget in nanoseconds. 1 / refresh_hz seconds → ns.
+    const budget_ns: u64 = budgetNanoseconds(display_refresh_hz);
+
+    // Panel rectangle. We compute it once and reuse for the bar
+    // baseline.
+    const panel_x: f32 = HUD_PADDING_X;
+    const panel_y: f32 = HUD_PADDING_Y;
+    const panel_w: f32 = HUD_BAR_CAPACITY * (HUD_BAR_WIDTH + HUD_BAR_GAP) - HUD_BAR_GAP +
+        2.0 * 4.0; // 4 px inner padding on each side
+    const panel_h: f32 = HUD_PANEL_HEIGHT;
+    const bar_floor_y: f32 = panel_y + panel_h - 4.0;
+
+    // Background panel as instance 0.
+    appendInstance(self, .{
+        .rect = math.Vec4.init(panel_x, panel_y, panel_w, panel_h),
+        .color = HUD_PANEL_COLOR,
+    });
+
+    // Bars: read the ring oldest-to-newest. The ring is
+    // `samples_ns[(write_index + i) % CAPACITY]` for `i = 0 ..
+    // samples_len`. We render at most HUD_BAR_CAPACITY bars; if the
+    // ring has fewer samples than that, we render only as many as
+    // exist (no padding). Pass 7.3: an empty ring no longer early-
+    // returns — the crosshair must render even on the very first
+    // frame, before any frame-stat samples have been recorded.
+    const bar_count: u32 = @min(stats.samples_len, HUD_BAR_CAPACITY);
+
+    // Hot loop: extract into a primitive-args helper per CLAUDE
+    // rule 20. The helper takes only what it needs (no `*self` for
+    // the stats ring) so the compiler can keep `work_samples_ns`
+    // in a register across iterations.
+    //
+    // We pass the **work** ring (CPU time per frame, vsync wait
+    // subtracted) rather than the wall-clock `samples_ns` ring.
+    // With display-sync on, the cadence ring is pinned to
+    // 1/refresh — every bar would be red. The work ring shows
+    // actual headroom against the budget.
+    if (bar_count > 0) {
+        appendBars(
+            self,
+            &stats.work_samples_ns,
+            stats.write_index,
+            stats.samples_len,
+            bar_count,
+            budget_ns,
+            panel_x + 4.0, // bars start 4 px inside the panel
+            bar_floor_y,
+            panel_h - 8.0, // bar max height = panel - top/bottom 4 px padding
+        );
+    }
+
+    // Crosshair last so it sits on top of the panel + bars in
+    // submission order. Metal honours submission order for
+    // overlapping primitives within the same draw call —
+    // `instances[i+1]` blends over `instances[i]` because both
+    // emit at depth 0 and the HUD pass disables depth testing.
+    appendCrosshair(self, drawable_width_px, drawable_height_px, firing);
+}
+
+// =============================================================================
+// Crosshair
+// =============================================================================
+
+/// Append the 4-tick crosshair to the current HUD frame. Called
+/// from `update` after the bars are emitted so the crosshair lands
+/// in slots `[1 + bar_count .. 1 + bar_count + HUD_CROSSHAIR_INSTANCES)`.
+///
+/// Layout (4 ticks, hollow plus, no centre dot):
+///
+///   .  ^  .       (top tick: thin, gap+length tall, centred horizontally)
+///   <  +  >       (left/right ticks: gap+length wide, thin)
+///   .  v  .       (bottom tick: mirror of top)
+///
+/// The ticks are placed exactly `HUD_CROSSHAIR_GAP_PX` from the
+/// screen centre on the inner edge, growing outward by
+/// `HUD_CROSSHAIR_LENGTH_PX`.
+fn appendCrosshair(self: *HudFrame, viewport_w: f32, viewport_h: f32, firing: bool) void {
+    assert(self.instance_count + HUD_CROSSHAIR_INSTANCES <= HUD_INSTANCE_CAPACITY);
+    const cx = viewport_w * 0.5;
+    const cy = viewport_h * 0.5;
+    const gap = HUD_CROSSHAIR_GAP_PX;
+    const len = HUD_CROSSHAIR_LENGTH_PX;
+    const th = HUD_CROSSHAIR_THICKNESS_PX;
+    const half_th = th * 0.5;
+    const color = if (firing) HUD_CROSSHAIR_COLOR_FIRING else HUD_CROSSHAIR_COLOR_IDLE;
+
+    // Top tick. `rect.x` is the left edge; centre minus half
+    // thickness. `rect.y` is the top edge; the tick's bottom edge
+    // sits at `cy - gap`, so its top is `cy - gap - len`.
+    appendInstance(self, .{
+        .rect = math.Vec4.init(cx - half_th, cy - gap - len, th, len),
+        .color = color,
+    });
+    // Bottom tick.
+    appendInstance(self, .{
+        .rect = math.Vec4.init(cx - half_th, cy + gap, th, len),
+        .color = color,
+    });
+    // Left tick.
+    appendInstance(self, .{
+        .rect = math.Vec4.init(cx - gap - len, cy - half_th, len, th),
+        .color = color,
+    });
+    // Right tick.
+    appendInstance(self, .{
+        .rect = math.Vec4.init(cx + gap, cy - half_th, len, th),
+        .color = color,
+    });
+}
+
+// =============================================================================
+// Flash
+// =============================================================================
+
+/// Compute the per-frame fullscreen flash intensity for the
+/// muzzle-flash overlay. Linear decay from 1.0 at `last_fire_ns`
+/// to 0.0 at `last_fire_ns + HUD_FLASH_DURATION_NS`, clamped to
+/// `[0, 1]`. Returns 0 when `last_fire_ns == 0` (the
+/// never-fired sentinel) so the engine doesn't need a separate
+/// "has the player ever fired?" flag.
+///
+/// Pure of `Engine` state — takes only the two timestamps the
+/// engine already tracks. CLAUDE rule 20: primitive-args helpers
+/// keep the call site obvious and let the compiler avoid struct-
+/// pointer chasing through `self` inside the formula.
+pub fn computeFlashIntensity(last_fire_ns: u64, now_ns: u64) f32 {
+    if (last_fire_ns == 0) return 0.0;
+    // Strict `<` (not `<=`): `now == last_fire` is the peak instant
+    // of the fire — it produces `elapsed = 0` and intensity = 1.0.
+    // Only a render frame whose clock genuinely precedes the fire
+    // should yield zero (defensive: a non-monotonic clock or an
+    // arithmetic re-order).
+    if (now_ns < last_fire_ns) return 0.0;
+    const elapsed_ns: u64 = now_ns - last_fire_ns;
+    if (elapsed_ns >= HUD_FLASH_DURATION_NS) return 0.0;
+    // Linear ramp: t=0 at fire, t=1 at end. Intensity = 1 - t.
+    const elapsed_f: f32 = @floatFromInt(elapsed_ns);
+    const total_f: f32 = @floatFromInt(HUD_FLASH_DURATION_NS);
+    const t: f32 = elapsed_f / total_f;
+    return 1.0 - t;
+}
+
+/// Append the fullscreen muzzle-flash overlay as a single HUD
+/// instance covering the entire drawable. Called from `update`
+/// only when `flash_intensity > 0`. The colour is premultiplied
+/// here (rather than in the shader) so it matches the HUD
+/// fragment shader's existing "emit color directly" convention
+/// — the HUD PSO already configures source-over blend with the
+/// premul source factor.
+fn appendFlash(
+    self: *HudFrame,
+    flash_intensity: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) void {
+    assert(flash_intensity > 0.0);
+    assert(flash_intensity <= 1.0);
+    assert(viewport_w > 0);
+    assert(viewport_h > 0);
+    const a: f32 = HUD_FLASH_PEAK_ALPHA * flash_intensity;
+    // Premultiplied straight RGB * alpha. The HUD PSO's blend is
+    // src=ONE, dst=ONE_MINUS_SRC_ALPHA over premul, so:
+    //   final.rgb = (rgb * a) + dst.rgb * (1 - a)
+    //   final.a   = a + dst.a * (1 - a)
+    const color = math.Vec4.init(
+        HUD_FLASH_RGB.x() * a,
+        HUD_FLASH_RGB.y() * a,
+        HUD_FLASH_RGB.z() * a,
+        a,
+    );
+    appendInstance(self, .{
+        .rect = math.Vec4.init(0.0, 0.0, viewport_w, viewport_h),
+        .color = color,
+    });
+}
+
+/// Render-side accessor: the `HudUniforms` blob to bind at slot 1.
+pub fn uniforms(self: *const HudFrame) shaders.HudUniforms {
+    assert(self.viewport_size_px.x() > 0);
+    assert(self.viewport_size_px.y() > 0);
+    return .{ .viewport_size = self.viewport_size_px };
+}
+
+/// Render-side accessor: pointer to the instance array's start. The
+/// renderer binds `instance_count` instances starting from this
+/// pointer via `setVertexBytes:length:atIndex:`.
+pub fn instanceBytes(self: *const HudFrame) []const shaders.HudInstance {
+    return self.instances[0..self.instance_count];
+}
+
+// =============================================================================
+// Internals
+// =============================================================================
+
+inline fn appendInstance(self: *HudFrame, inst: shaders.HudInstance) void {
+    assert(self.instance_count < HUD_INSTANCE_CAPACITY);
+    self.instances[self.instance_count] = inst;
+    self.instance_count += 1;
+}
+
+/// Convert a refresh-rate Hz to a per-frame budget in nanoseconds.
+/// Pulled out so a future caller (a config-time validator, say) can
+/// share the math without duplicating the magic constants.
+inline fn budgetNanoseconds(refresh_hz: f64) u64 {
+    assert(refresh_hz > 0);
+    const ns_per_s: f64 = 1.0e9;
+    const ns: f64 = ns_per_s / refresh_hz;
+    return @intFromFloat(ns);
+}
+
+/// Hot-loop bar generator -- primitive args, no `*self` chasing
+/// (CLAUDE rule 20). Writes one `HudInstance` per bar into
+/// `self.instances[self.instance_count..]` and bumps the count.
+///
+/// `samples_ns` is one of the FrameStats rings (typically
+/// `work_samples_ns` — see `update`'s caller comment for the
+/// rationale); `write_index` is the next slot it will write to
+/// (so the most recent sample is at `(write_index - 1) & MASK`).
+/// We render bars left-to-right with the *oldest* sample on the
+/// left.
+fn appendBars(
+    self: *HudFrame,
+    samples_ns: *const [frame_stats.CAPACITY]u64,
+    write_index: u32,
+    samples_len: u32,
+    bar_count: u32,
+    budget_ns: u64,
+    bar_origin_x: f32,
+    bar_floor_y: f32,
+    bar_max_height: f32,
+) void {
+    assert(bar_count > 0);
+    assert(bar_count <= samples_len);
+    assert(budget_ns > 0);
+
+    // The oldest renderable sample sits at `(write_index - bar_count)
+    // mod CAPACITY` once `samples_len >= bar_count`. While the ring
+    // is filling (`samples_len < CAPACITY`), the oldest sample is
+    // simply at index 0.
+    const ring_capacity: u32 = frame_stats.CAPACITY;
+    const ring_mask: u32 = ring_capacity - 1;
+    const start_index: u32 = blk: {
+        if (samples_len < ring_capacity) {
+            // Ring not yet full: the first `samples_len` slots are
+            // the entire history, oldest at slot 0.
+            const offset: u32 = samples_len - bar_count;
+            break :blk offset;
+        }
+        // Ring full: oldest sample is at `write_index`.
+        const offset_back: u32 = bar_count;
+        break :blk (write_index + ring_capacity - offset_back) & ring_mask;
+    };
+
+    const warn_ns: u64 = @intFromFloat(@as(f64, @floatFromInt(budget_ns)) * HUD_THRESHOLD_WARN);
+    const full_scale_ns: u64 = HUD_FRAME_TIME_FULL_SCALE_NS;
+
+    var i: u32 = 0;
+    while (i < bar_count) : (i += 1) {
+        const ring_idx: u32 = (start_index + i) & ring_mask;
+        const dt_ns: u64 = samples_ns[ring_idx];
+
+        // Bar height: clamp dt to full-scale; otherwise dt / full_scale * max_height.
+        const dt_clamped: u64 = if (dt_ns < full_scale_ns) dt_ns else full_scale_ns;
+        const fraction: f32 = @floatCast(
+            @as(f64, @floatFromInt(dt_clamped)) / @as(f64, @floatFromInt(full_scale_ns)),
+        );
+        const h: f32 = fraction * bar_max_height;
+
+        // Bar color from the budget thresholds.
+        const color: math.Vec4 = if (dt_ns >= budget_ns)
+            HUD_BAR_COLOR_BAD
+        else if (dt_ns >= warn_ns)
+            HUD_BAR_COLOR_WARN
+        else
+            HUD_BAR_COLOR_GOOD;
+
+        // Bar position. Bars stack with `HUD_BAR_GAP` between them;
+        // they grow upward from `bar_floor_y` so frame-time spikes
+        // visibly overshoot the budget line.
+        const x: f32 = bar_origin_x + @as(f32, @floatFromInt(i)) * (HUD_BAR_WIDTH + HUD_BAR_GAP);
+        const y: f32 = bar_floor_y - h;
+        appendInstance(self, .{
+            .rect = math.Vec4.init(x, y, HUD_BAR_WIDTH, h),
+            .color = color,
+        });
+    }
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+const testing = std.testing;
+
+test "initInPlace produces an empty HUD frame" {
+    var f: HudFrame = undefined;
+    initInPlace(&f);
+    try testing.expectEqual(@as(u32, 0), f.instance_count);
+    try testing.expect(f.viewport_size_px.x() > 0);
+}
+
+test "budgetNanoseconds: 120 Hz -> ~8.33 ms" {
+    const budget_ns = budgetNanoseconds(120.0);
+    // Allow ±1 ns rounding on the f64 conversion.
+    try testing.expect(budget_ns >= 8_333_332);
+    try testing.expect(budget_ns <= 8_333_334);
+}
+
+test "budgetNanoseconds: 60 Hz -> ~16.67 ms" {
+    const budget_ns = budgetNanoseconds(60.0);
+    try testing.expect(budget_ns >= 16_666_665);
+    try testing.expect(budget_ns <= 16_666_668);
+}
+
+test "update on empty stats produces panel + crosshair (no bars yet)" {
+    // No frames have been recorded yet -- only the panel + crosshair
+    // exist. Bars require at least one sample. Pass 7.3: the
+    // crosshair always renders, even on the very first frame.
+    // Pass 7.4: the muzzle flash slot is *skipped* when intensity
+    // is zero (the idle case), so the panel still occupies slot 0.
+    const clock = @import("../platform/clock.zig");
+    clock.init();
+    var stats: frame_stats.FrameStats = undefined;
+    frame_stats.initInPlace(&stats);
+    // Don't record any frames.
+
+    var hud: HudFrame = undefined;
+    initInPlace(&hud);
+    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 0.0);
+
+    try testing.expectEqual(@as(u32, 1 + HUD_CROSSHAIR_INSTANCES), hud.instance_count);
+    // Panel color matches the constant.
+    try testing.expectEqual(HUD_PANEL_COLOR.x(), hud.instances[0].color.x());
+}
+
+test "update produces panel + N bars + crosshair when samples are present" {
+    const clock = @import("../platform/clock.zig");
+    clock.init();
+    var stats: frame_stats.FrameStats = undefined;
+    frame_stats.initInPlace(&stats);
+    // Disable periodic flush so the test is silent.
+    stats.report_interval_ns = std.math.maxInt(u64);
+
+    // Record 5 frames; bar count = min(5, HUD_BAR_CAPACITY) = 5.
+    // CPU-work value is fake (1 ms) — only the count + ring shape
+    // are exercised here.
+    var i: u32 = 0;
+    while (i < 5) : (i += 1) frame_stats.recordFrame(&stats, 1_000_000);
+
+    var hud: HudFrame = undefined;
+    initInPlace(&hud);
+    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 0.0);
+
+    // 1 panel + 5 bars + 4 crosshair instances; no flash when
+    // `flash_intensity = 0.0`.
+    try testing.expectEqual(@as(u32, 1 + 5 + HUD_CROSSHAIR_INSTANCES), hud.instance_count);
+}
+
+test "crosshair colour reflects the firing flag" {
+    const clock = @import("../platform/clock.zig");
+    clock.init();
+    var stats: frame_stats.FrameStats = undefined;
+    frame_stats.initInPlace(&stats);
+
+    var hud_idle: HudFrame = undefined;
+    initInPlace(&hud_idle);
+    update(&hud_idle, &stats, 120.0, 1280.0, 720.0, false, 0.0);
+
+    var hud_firing: HudFrame = undefined;
+    initInPlace(&hud_firing);
+    update(&hud_firing, &stats, 120.0, 1280.0, 720.0, true, 0.0);
+
+    // The first crosshair instance is the top tick at slot
+    // [1] (panel at [0]; no bars when stats is empty). Compare
+    // against the constant values rather than an inter-test
+    // equality so a future colour tweak still leaves a clear
+    // failure message.
+    const idle_top = hud_idle.instances[1];
+    const firing_top = hud_firing.instances[1];
+    try testing.expectEqual(HUD_CROSSHAIR_COLOR_IDLE.x(), idle_top.color.x());
+    try testing.expectEqual(HUD_CROSSHAIR_COLOR_FIRING.x(), firing_top.color.x());
+    try testing.expect(idle_top.color.x() != firing_top.color.x());
+}
+
+test "crosshair sits on the screen centre" {
+    const clock = @import("../platform/clock.zig");
+    clock.init();
+    var stats: frame_stats.FrameStats = undefined;
+    frame_stats.initInPlace(&stats);
+
+    const w: f32 = 1280.0;
+    const h: f32 = 720.0;
+    const cx: f32 = w * 0.5;
+    const cy: f32 = h * 0.5;
+
+    var hud: HudFrame = undefined;
+    initInPlace(&hud);
+    update(&hud, &stats, 120.0, w, h, false, 0.0);
+
+    // Top tick: x at cx - half_th, y above centre. Slots when
+    // `flash_intensity = 0.0`:
+    //   [0] = panel
+    //   [1] = top tick     (slot index = 1)
+    //   [2] = bottom tick
+    //   [3] = left tick
+    //   [4] = right tick
+    const top = hud.instances[1];
+    try testing.expect(@abs(top.rect.x() - (cx - HUD_CROSSHAIR_THICKNESS_PX * 0.5)) < 1e-3);
+    try testing.expect(@abs(top.rect.y() - (cy - HUD_CROSSHAIR_GAP_PX - HUD_CROSSHAIR_LENGTH_PX)) < 1e-3);
+
+    const right = hud.instances[4];
+    try testing.expect(@abs(right.rect.x() - (cx + HUD_CROSSHAIR_GAP_PX)) < 1e-3);
+    try testing.expect(@abs(right.rect.y() - (cy - HUD_CROSSHAIR_THICKNESS_PX * 0.5)) < 1e-3);
+}
+
+test "HUD instance budget: flash + panel + max bars + crosshair fits exactly" {
+    // Catch a silent budget regression at test time. CLAUDE rule 4
+    // (cap everything) — the comptime block above asserts the size
+    // budget; this asserts the slot accounting.
+    try testing.expectEqual(
+        HUD_INSTANCE_CAPACITY,
+        HUD_FLASH_INSTANCES + 1 + HUD_BAR_CAPACITY + HUD_CROSSHAIR_INSTANCES,
+    );
+}
+
+test "uniforms returns the recorded viewport size" {
+    var hud: HudFrame = undefined;
+    initInPlace(&hud);
+
+    // Manually set viewport_size_px (skipping update) for a focused
+    // test on the accessor.
+    hud.viewport_size_px = math.Vec4.init(1920.0, 1080.0, 0.0, 0.0);
+
+    const u = uniforms(&hud);
+    try testing.expectEqual(@as(f32, 1920.0), u.viewport_size.x());
+    try testing.expectEqual(@as(f32, 1080.0), u.viewport_size.y());
+}
+
+test "update never overflows HUD_INSTANCE_CAPACITY at full bar load + flash" {
+    // Record `HUD_BAR_CAPACITY * 2` frames so the ring saturates at
+    // its capacity; bar_count clamps to HUD_BAR_CAPACITY. With the
+    // flash on (intensity = 1.0) the total emitted is
+    // HUD_FLASH_INSTANCES + 1 panel + HUD_BAR_CAPACITY bars +
+    // crosshair, which must equal HUD_INSTANCE_CAPACITY exactly.
+    // This is the worst case — every other combination strictly
+    // less than HUD_INSTANCE_CAPACITY.
+    const clock = @import("../platform/clock.zig");
+    clock.init();
+    var stats: frame_stats.FrameStats = undefined;
+    frame_stats.initInPlace(&stats);
+    stats.report_interval_ns = std.math.maxInt(u64);
+
+    var i: u32 = 0;
+    while (i < HUD_BAR_CAPACITY * 2) : (i += 1) frame_stats.recordFrame(&stats, 1_000_000);
+
+    var hud: HudFrame = undefined;
+    initInPlace(&hud);
+    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 1.0);
+
+    try testing.expectEqual(HUD_INSTANCE_CAPACITY, hud.instance_count);
+}
+
+test "computeFlashIntensity: returns 0 when never fired" {
+    // `last_fire_ns = 0` is the engine-init sentinel. The helper
+    // must treat it as "flash off" so the engine doesn't need a
+    // separate boolean to track "has the player ever fired?".
+    try testing.expectEqual(@as(f32, 0.0), computeFlashIntensity(0, 1_000_000_000));
+}
+
+test "computeFlashIntensity: 1.0 at fire, 0.0 at end, ~0.5 at midpoint" {
+    const fire_ns: u64 = 1_000_000_000;
+    // At fire instant (now == last_fire): peak.
+    try testing.expectApproxEqAbs(@as(f32, 1.0), computeFlashIntensity(fire_ns, fire_ns), 1e-6);
+    // Halfway through decay.
+    const mid_ns: u64 = fire_ns + HUD_FLASH_DURATION_NS / 2;
+    try testing.expectApproxEqAbs(@as(f32, 0.5), computeFlashIntensity(fire_ns, mid_ns), 1e-2);
+    // At end-of-decay: 0.
+    const end_ns: u64 = fire_ns + HUD_FLASH_DURATION_NS;
+    try testing.expectEqual(@as(f32, 0.0), computeFlashIntensity(fire_ns, end_ns));
+    // Past end-of-decay: still 0 (clamped, not negative).
+    try testing.expectEqual(@as(f32, 0.0), computeFlashIntensity(fire_ns, end_ns + 1_000_000));
+}
+
+test "computeFlashIntensity: returns 0 when now precedes last_fire" {
+    // Defensive against a non-monotonic clock or arithmetic that
+    // re-orders the two timestamps. CLAUDE rule 11 — explicit
+    // positive branch (`now > last_fire`) makes the off-by-one
+    // clear in the source. The test catches an accidental
+    // unsigned wrap if someone replaces the early return with
+    // `elapsed = now - last_fire` without the guard.
+    try testing.expectEqual(@as(f32, 0.0), computeFlashIntensity(2_000_000_000, 1_000_000_000));
+}
+
+test "update emits fullscreen flash rect at slot 0 when intensity > 0" {
+    const clock = @import("../platform/clock.zig");
+    clock.init();
+    var stats: frame_stats.FrameStats = undefined;
+    frame_stats.initInPlace(&stats);
+
+    var hud: HudFrame = undefined;
+    initInPlace(&hud);
+    const w: f32 = 1280.0;
+    const h: f32 = 720.0;
+    update(&hud, &stats, 120.0, w, h, false, 1.0);
+
+    // Slot 0 is the flash; covers the entire drawable.
+    const flash = hud.instances[0];
+    try testing.expectApproxEqAbs(@as(f32, 0.0), flash.rect.x(), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), flash.rect.y(), 1e-5);
+    try testing.expectApproxEqAbs(w, flash.rect.z(), 1e-5);
+    try testing.expectApproxEqAbs(h, flash.rect.w(), 1e-5);
+    // Premultiplied: alpha = peak * intensity = 0.55 * 1.0.
+    try testing.expectApproxEqAbs(HUD_FLASH_PEAK_ALPHA, flash.color.w(), 1e-5);
+    // RGB premultiplied by alpha.
+    try testing.expectApproxEqAbs(
+        HUD_FLASH_RGB.x() * HUD_FLASH_PEAK_ALPHA,
+        flash.color.x(),
+        1e-5,
+    );
+
+    // Total instance count = 1 flash + 1 panel + 4 crosshair (no
+    // bars; empty stats ring).
+    try testing.expectEqual(
+        @as(u32, HUD_FLASH_INSTANCES + 1 + HUD_CROSSHAIR_INSTANCES),
+        hud.instance_count,
+    );
+}
+
+test "update skips the flash slot entirely when intensity == 0" {
+    const clock = @import("../platform/clock.zig");
+    clock.init();
+    var stats: frame_stats.FrameStats = undefined;
+    frame_stats.initInPlace(&stats);
+
+    var hud: HudFrame = undefined;
+    initInPlace(&hud);
+    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 0.0);
+
+    // Slot 0 is the panel (the flash was skipped). The panel's
+    // rect anchors at `HUD_PADDING_X, HUD_PADDING_Y` — NOT the
+    // (0, 0) we'd see for a flash. The two are easy to confuse
+    // visually so the slot ordering matters.
+    try testing.expect(hud.instances[0].rect.x() == HUD_PADDING_X);
+    try testing.expect(hud.instances[0].rect.y() == HUD_PADDING_Y);
+}

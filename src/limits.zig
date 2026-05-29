@@ -1,0 +1,309 @@
+//! All hard caps live here. CLAUDE.md rule 4: put a limit on everything.
+//!
+//! These values are deliberate caps, not hardware limits. They were sized
+//! with back-of-envelope budgets (PLAN.md §6) and are checked at every
+//! buffer boundary with assertions. If we hit one, the assertion fires
+//! and we know the cap is wrong — the data is never wrong.
+//!
+//! Phase 1 only uses a small subset (mostly window-related constants),
+//! but the full set is captured here so we never grow them piecemeal.
+//! Bumping a cap should be a code review event with a clear "why".
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+// =============================================================================
+// Job system (Phase 3)
+// =============================================================================
+
+/// Deliberate cap, not a hardware limit. M1/M2 Pro = 6–8 P-cores;
+/// M3 Max = 12; M4 Max = 16. Beyond 8 we run out of independent work
+/// per frame and lose to scheduling overhead. Bump only after profiling.
+pub const MAX_WORKERS: u32 = 8;
+
+/// One fiber per concurrently-suspended job. Most jobs run to completion
+/// on a worker without suspending; fibers only exist for `wait_for_zero`-
+/// style dependencies. 256 ≫ MAX_WORKERS is plenty.
+pub const MAX_FIBERS: u32 = 256;
+
+pub const MAX_JOBS_PER_FRAME: u32 = 4096;
+
+// =============================================================================
+// ECS (Phase 4)
+// =============================================================================
+
+pub const MAX_ENTITIES: u32 = 4096;
+pub const MAX_ARCHETYPES: u32 = 64;
+pub const ENTITIES_PER_CHUNK: u32 = 1024;
+
+/// Cap on distinct component *types* registered with the world. v1
+/// expects ~6 (Transform, Velocity, BoxBounds, Health, Owner, Tags);
+/// 32 leaves a large safety margin without inflating the
+/// `ComponentMask` past `u32`. The `mask` width is load-bearing —
+/// see `ecs/archetype.zig`'s `comptime` assertion.
+pub const MAX_COMPONENT_TYPES: u8 = 32;
+
+/// Global chunk pool size. Each chunk holds `ENTITIES_PER_CHUNK`
+/// entities, so the algebraic minimum is
+/// `MAX_ENTITIES / ENTITIES_PER_CHUNK = 4`. Doubled for headroom
+/// during entity migration between archetypes (an entity moving
+/// between two near-empty archetypes briefly needs both chunks
+/// alive). 8 chunks × (4 KiB entities + 256 KiB storage) ≈ 2.1 MiB,
+/// well within the per-engine memory envelope.
+pub const MAX_CHUNKS_TOTAL: u16 = 8;
+
+/// Bytes of SoA component storage per chunk. Sized for the
+/// worst-case plausible v1 archetype: ~6 components averaging 32 B
+/// each = 192 B/entity × 1024 entities = 192 KiB, rounded up to
+/// 256 KiB for alignment padding between SoA sections. The Phase 4
+/// concrete mix (Transform 64 + Velocity 16 + BoxBounds 32 ≈ 112 B ×
+/// 1024 ≈ 112 KiB) sits comfortably under this. Bump only if a future
+/// archetype trips the per-archetype layout assertion in
+/// `ecs/archetype.zig`. CLAUDE rule 4: hitting this cap is a
+/// code-review event.
+pub const CHUNK_STORAGE_BYTES: u32 = 256 * 1024;
+
+// =============================================================================
+// Gameplay (Phase 7)
+// =============================================================================
+
+pub const MAX_PLAYERS: u32 = 32; // CS-class
+pub const MAX_PROJECTILES: u32 = 1024;
+pub const MAX_DECALS: u32 = 512;
+pub const MAX_TRACERS: u32 = 128;
+pub const MAX_MUZZLE_FLASHES: u32 = 64;
+
+// =============================================================================
+// Rendering (Phase 6)
+// =============================================================================
+
+pub const MAX_PASSES_PER_FRAME: u32 = 32;
+pub const MAX_RG_RESOURCES: u32 = 64;
+pub const MAX_DRAW_CALLS: u32 = 256;
+pub const MAX_INSTANCES_PER_DRAW: u32 = 4096;
+pub const MAX_VERTICES_TOTAL: u32 = 1 << 18; // 256k vertices resident
+pub const MAX_INDICES_TOTAL: u32 = 1 << 19; // 512k indices
+
+/// 2 × (triangle count) is a safe upper bound for a binary BVH; with
+/// 512k indices that's at most ~170k tris, so ~340k nodes. Round up.
+pub const MAX_BVH_NODES: u32 = 1 << 19;
+
+/// Triple-buffered drawables — the CAMetalLayer default. We use this in
+/// Phase 1 when configuring the Metal layer.
+pub const MAX_DRAWABLES: u32 = 3;
+
+// =============================================================================
+// Simulation (Phase 4)
+// =============================================================================
+
+pub const SIM_HZ: u32 = 128;
+pub const MAX_SUBSTEPS_PER_FRAME: u32 = 4;
+
+// =============================================================================
+// Networking (Phase 8)
+// =============================================================================
+
+pub const NETWORK_MTU: u32 = 1500;
+pub const MAX_NET_PLAYERS: u32 = 32;
+pub const SNAPSHOT_HISTORY_TICKS: u32 = 128; // 1 second @ 128 Hz
+
+/// IPv4 + UDP overhead per datagram, in bytes. Pinned for the
+/// `MAX_PACKET_PAYLOAD_BYTES` derivation below: subtracting it
+/// from `NETWORK_MTU` gives the application payload budget per
+/// datagram. A future IPv6 port would re-pin this to 48 (40 IPv6
+/// header + 8 UDP) and the budget would shrink by 20 bytes.
+pub const IP_UDP_HEADER_BYTES: u32 = 28; // IPv4 (20) + UDP (8)
+
+/// Maximum bytes of application payload (header + body) we ever
+/// put into a single UDP datagram. `1500 - 28 = 1472` is the
+/// strict Ethernet-MTU answer; we round down to 1400 to leave
+/// headroom for VPN / PPPoE / IPsec tunnels that shave off a few
+/// dozen bytes. LAN deathmatch (PLAN's v1 target) won't see any
+/// of those tunnels, but the discipline is correct.
+pub const MAX_PACKET_BYTES: u32 = 1400;
+
+/// Maximum bytes of *body* payload after the 24-byte packet header.
+/// Sized so `serializeHeader` can assert `body.len <=
+/// MAX_PACKET_PAYLOAD_BYTES` and `MAX_PACKET_PAYLOAD_BYTES +
+/// HEADER_BYTES <= MAX_PACKET_BYTES` simultaneously. Phase 8.2's
+/// snapshot delta encoder caps every per-tick blob at this size.
+pub const MAX_PACKET_PAYLOAD_BYTES: u32 = MAX_PACKET_BYTES - 24;
+
+comptime {
+    // Body cap + header cap must fit in our wire-MTU cap, with no
+    // gap. CLAUDE rule 11: positive invariant.
+    assert(MAX_PACKET_PAYLOAD_BYTES + 24 == MAX_PACKET_BYTES);
+    // The wire-MTU cap must fit inside the network MTU minus IP+UDP
+    // overhead, with the chosen safety margin (>= 0). Asserted
+    // positively so a future MTU bump that breaks the inequality
+    // lights up at compile time.
+    assert(MAX_PACKET_BYTES + IP_UDP_HEADER_BYTES <= NETWORK_MTU);
+}
+
+/// Maximum number of concurrent peer connections one socket can
+/// service. For the v1 server: one connection per connected
+/// client (= `MAX_NET_PLAYERS`). For the v1 client: exactly one
+/// (the connection to the server). Sized to the server's worst
+/// case so a client uses the same connection-table type without
+/// branching on role.
+pub const MAX_NET_CONNECTIONS: u32 = MAX_NET_PLAYERS;
+
+/// Per-peer ring capacity for server-side input commands
+/// (`net/input_ring.zig`, Phase 8 Pass 8.7.1). Sized in ticks
+/// at `SIM_HZ = 128` so the ring buffers ~500 ms of inputs:
+/// generous enough that a client predicting ahead by a typical
+/// internet RTT (50–100 ms = 6–13 ticks) plus jitter and out-
+/// of-order delivery still fits, tight enough that the total
+/// memory across `MAX_NET_CONNECTIONS` peers stays in the
+/// 80–100 KiB range (heap-allocated; CLAUDE rule 14).
+///
+/// Power-of-two so the ring's `tick & MASK` indexing is a
+/// single AND, not a modulo. The mask invariant is asserted at
+/// `input_ring.zig`'s comptime block.
+///
+/// Hitting this cap on the server means a client is `> 500 ms`
+/// ahead of server time — which is unrecoverable for a 64 Hz
+/// authoritative sim anyway. The drop counter
+/// (`InputRing.dropped_stale_total`) makes the symptom
+/// attributable in the `[net]` diagnostic line.
+pub const INPUT_RING_TICKS_PER_PEER: u32 = 64;
+
+comptime {
+    assert(INPUT_RING_TICKS_PER_PEER > 0);
+    // Power-of-two: enables `index & mask` wrap in `input_ring.zig`.
+    // Split from the >0 check (CLAUDE rule 3) so a future bump to
+    // 0 lights up the right assertion.
+    assert((INPUT_RING_TICKS_PER_PEER & (INPUT_RING_TICKS_PER_PEER - 1)) == 0);
+}
+
+// =============================================================================
+// Audio (Phase 7)
+// =============================================================================
+
+pub const AUDIO_SAMPLE_RATE: u32 = 48000;
+// Hard cap on the per-callback frame count. The OS picks the
+// actual buffer size based on the output device (DefaultOutput
+// commonly uses 512 frames ≈ 10.7 ms @ 48 kHz; some HAL devices
+// go up to 1024). We sized the cap to 4096 — 4× the largest
+// real-world default — to keep the mixer's per-call assertion
+// meaningful while never tripping on legitimate OS choices.
+// `MaximumFramesPerSlice` is meant for upstream AUs in a graph;
+// it does not constrain the OS-driven output AU's pull size,
+// so we cannot pin this to a smaller number.
+pub const AUDIO_BUFFER_FRAMES: u32 = 4096;
+pub const MAX_SOUND_VOICES: u32 = 64;
+
+/// Per-tick cap on how many audio events a single sim tick may emit
+/// (read by `weapons.update`'s output buffer + the snapshot writer's
+/// assertion). One v1 weapon emits at most 2 events (fire + impact);
+/// 32 players firing on the same tick = 64. The cap is sized at 256
+/// to leave headroom for future per-tick effects (footsteps, item
+/// pickups) without another bump. Hitting it is a code-review event.
+pub const MAX_AUDIO_EVENTS_PER_TICK: u32 = 256;
+
+/// Capacity of the lock-free SPSC ring that decouples sim audio
+/// emission from the CoreAudio render callback (`audio/event_ring.zig`).
+/// Power-of-two so the consumer can wrap with `& MASK`.
+///
+/// Sizing rationale (CLAUDE rule 7, back-of-envelope):
+///   * Sim emits at most `MAX_AUDIO_EVENTS_PER_TICK` events per tick.
+///   * Sim runs up to `MAX_SUBSTEPS_PER_FRAME = 4` ticks per frame.
+///   * Audio polls every `AUDIO_BUFFER_FRAMES / AUDIO_SAMPLE_RATE`
+///     seconds (typically 5–10 ms; up to ~20 ms on USB devices).
+///   * Worst case backlog before the audio thread drains:
+///     `4 ticks * 64 events ≈ 256 events`. 1024 is 4× headroom for
+///     a stalled audio thread (system stress, GC pause in another
+///     process competing for the P-cores).
+///   * Memory cost: 1024 * @sizeOf(AudioEvent) = 1024 * 12 = 12 KiB.
+///
+/// Why not smaller: we *want* the ring to absorb a hiccup without
+/// dropping events. Why not larger: the ring lives on the same
+/// cache lines as sim's hot audio-emit path; oversizing wastes
+/// cache. The `events_dropped_total` diagnostic on the producer
+/// side will catch a bump-needed regression.
+pub const AUDIO_EVENT_RING_CAPACITY: u32 = 1024;
+
+comptime {
+    assert(AUDIO_EVENT_RING_CAPACITY > 0);
+    // Power-of-two: enables `index & mask` wrap in `event_ring.zig`.
+    // Split from the >0 check (CLAUDE rule 3) so a future bump to 0
+    // lights up the right assertion.
+    assert((AUDIO_EVENT_RING_CAPACITY & (AUDIO_EVENT_RING_CAPACITY - 1)) == 0);
+    // Ring must be sized to absorb at least one full sim frame's
+    // worst-case burst. Asserted positively (CLAUDE rule 11).
+    assert(AUDIO_EVENT_RING_CAPACITY >= MAX_AUDIO_EVENTS_PER_TICK * MAX_SUBSTEPS_PER_FRAME);
+}
+
+/// Hard cap on the sample count of any single comptime-baked sound.
+/// At 48 kHz this is 2 s of mono audio, ~96 KiB in `.rodata` per sound
+/// — generous for the v1 short-cue palette (gun fire, impact). Bumping
+/// this is a code-review event because every entry in `audio/sounds.zig`
+/// inflates the binary's `.rodata` by `4 * duration_samples` bytes.
+pub const MAX_SOUND_DURATION_SAMPLES: u32 = 96000;
+
+/// Number of slots in the comptime sound table (`audio/sounds.zig`).
+/// Index 0 is reserved for silence so a stray `sound_id = 0` event is a
+/// no-op rather than a buffer-OOB read; indices 1..N hold the v1 palette
+/// (`SOUND_ID_FIRE`, `SOUND_ID_IMPACT`, …). Sized 8 to leave headroom
+/// for the planned step / jump / hit / death cues without another
+/// limits bump.
+pub const MAX_SOUND_IDS: u32 = 8;
+
+// =============================================================================
+// Window / platform (Phase 1)
+// =============================================================================
+
+/// Phase 1 ships with a single window. Single-window assumption is
+/// invariant for v1 — do not parameterise it without a design discussion.
+pub const MAX_WINDOWS: u32 = 1;
+
+/// Cap on how many ObjC selectors we cache (rule 4: cap everything,
+/// even debug-only structures). 256 covers Cocoa + Metal + IOHID with
+/// room to spare.
+pub const MAX_CACHED_SELECTORS: u32 = 256;
+
+/// Cap on how many ObjC classes we cache. 64 is generous for our use.
+pub const MAX_CACHED_CLASSES: u32 = 64;
+
+/// Default window size on launch (logical points, not pixels). Phase 1
+/// shipped a 1280×720 window; we now ship 2560×1440 (QHD) so the
+/// default fills more of a typical 14"/16" MacBook display. On Retina
+/// the Metal drawable ends up at this × `backingScaleFactor` pixels,
+/// e.g. 5120×2880 on a 2× panel — `metal.zig` calls `setDrawableSize:`
+/// with the scaled value and the depth texture follows.
+///
+/// The renderer treats the drawable size as the source of truth so
+/// resize works without code changes here. The HUD layout (`gfx/hud.zig`)
+/// is anchored to the top-left and scales to any resolution.
+pub const DEFAULT_WINDOW_WIDTH: u32 = 2560;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 1440;
+
+/// Hard cap on the per-frame Cocoa event pump. Real input streams
+/// rarely exceed a couple of dozen events per frame; 1024 is a
+/// generous DoS-style cap so a runaway producer (e.g. tablet pressure
+/// stream) trips an assertion instead of stalling render forever.
+///
+/// Conceptually distinct from `INPUT_RING_CAPACITY` below:
+///   - `MAX_EVENTS_PER_PUMP` bounds AppKit→us throughput per pump call
+///     (DoS guard against a runaway producer).
+///   - `INPUT_RING_CAPACITY` bounds how far the consumer can fall
+///     behind the producer in the SPSC ring.
+/// They share a value today; once Phase 4 runs sim on a worker the
+/// consumer can lag by more than one pump's worth of events and the
+/// ring will be sized larger than the per-pump cap.
+pub const MAX_EVENTS_PER_PUMP: u32 = 1024;
+
+/// Capacity of the SPSC `EventRing` between the AppKit pump (producer,
+/// thread 0) and the engine drain (consumer, thread 0 today; Phase 4
+/// keeps the consumer on thread 0 ahead of sim). Must be a power of
+/// two — `EventRing` uses `& mask` for the wrap, so the assertions
+/// below are load-bearing, not cosmetic.
+pub const INPUT_RING_CAPACITY: u32 = 1024;
+
+comptime {
+    assert(INPUT_RING_CAPACITY > 0);
+    // Power-of-two: enables `index & mask` wrap in `EventRing`. Split
+    // from the >0 check (CLAUDE rule 3) so a future bump to 0 lights
+    // up the right assertion.
+    assert((INPUT_RING_CAPACITY & (INPUT_RING_CAPACITY - 1)) == 0);
+}

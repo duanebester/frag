@@ -1,0 +1,625 @@
+//! Per-player HP table + respawn timing — Phase 8 Pass 8.7.10.
+//!
+//! The plumbing for CS-class deathmatch:
+//!
+//!   1. Apply N damage to a target on every capsule-hit shot
+//!      (`weapon_out.last_shot_kind == .capsule`).
+//!   2. When HP hits 0 the target enters "dead" state — record
+//!      the death tick.
+//!   3. After `RESPAWN_DELAY_TICKS` (8 s at 128 Hz) the dead slot
+//!      is ready to respawn. Caller (sim's `tickOnce`) resets
+//!      the matching `Player` pose at a fresh spawn and calls
+//!      `completeRespawn` to flip HP back to `MAX_HP`.
+//!
+//! What this module deliberately does NOT do
+//! -----------------------------------------
+//!   * Picks a spawn point. Sim owns the spawn-picker because the
+//!     box-map module is a sim dependency, not a health-table
+//!     dependency. The `respawn_count[slot]` field is the only
+//!     hook this module exposes for deterministic per-slot
+//!     rotation — sim reads it as the picker offset.
+//!   * Mutates `Player` or `Weapon` state. Pose / weapon reset
+//!     belongs to `peer_players.peerActivate` (peers) or
+//!     `player.initInPlace` (host); the two-step API leaves the
+//!     state-machine ordering visible at the call site.
+//!   * Wires to the wire format. `PlayerSnapshot.health` is filled
+//!     by sim's snapshot writer reading from this table; the
+//!     wire encoder treats `health: u16` as opaque.
+//!
+//! Indexing
+//! --------
+//! The HP table is sized `MAX_NET_PLAYERS + 1`. Index `i` in
+//! `[0, MAX_NET_PLAYERS)` corresponds to peer connection slot `i`;
+//! index `MAX_NET_PLAYERS` ("HOST_INDEX") corresponds to the
+//! server's local player. `healthIndexForId` translates a wire
+//! `player_ids[]` byte (peer slot or `PLAYER_ID_HOST = 0xFE`) into
+//! the table index — pick a flat-array layout over two separate
+//! buffers because the damage path is "look up by id" and the
+//! single-table form keeps that as a single lookup.
+//!
+//! Why inline in `SimState` (not heap-allocated like
+//! `PlayerHistory`)
+//! -----------------------------------------------------------
+//! Total size is ~360 B — under the CLAUDE rule 14 inline
+//! threshold, in the same size class as `Weapon` (16 B) which is
+//! also inlined. The heap-allocated rings (decal, tracer, audio
+//! event, player history) are heap because they're > 50 KiB. A
+//! 360 B struct that lives on every sim instance has no good
+//! reason to be optional or boxed — it's just state.
+//!
+//! Allocator: zero. Out-pointer init only (CLAUDE rule 13).
+//!
+//! Threading: sim-thread only. Damage application happens inside
+//! `tickOnce` (which is single-threaded by contract); the snapshot
+//! writer reads HP from the same thread that just wrote it. No
+//! atomics, no locks.
+//!
+//! Determinism (Phase 4 Pass 3 replay gate)
+//! ----------------------------------------
+//! The replay harness builds a sim without any peers — the local
+//! player runs through `weapons.update` with `capsules = &.{}`, so
+//! `last_shot_kind` is never `.capsule`, so `applyDamage` is never
+//! invoked. The HP table sits at `MAX_HP` across all 33 slots for
+//! the entire replay. Snapshot HP writes are therefore byte-
+//! identical to the pre-8.7.10 hardcoded `health = 100` path —
+//! the determinism gate stays green by construction.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const limits = @import("../limits.zig");
+const snapshot = @import("snapshot.zig");
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+/// Starting HP for every player on init / respawn / new connection.
+/// 100 matches the hardcoded snapshot value used pre-8.7.10 so the
+/// determinism replay's snapshot bytes don't change in single-
+/// player mode (no peer fires → no damage → HP stays at the
+/// init value forever).
+pub const MAX_HP: u16 = 100;
+
+/// HP removed per capsule-hit shot. 25 → exactly 4 hits to kill,
+/// which is the CS-class "rifle body shot" feel. Constant rather
+/// than per-weapon for v1 because v1 ships one weapon; Phase 7's
+/// future "burst rifle" pass would lift this into the `Weapon`
+/// struct.
+pub const DAMAGE_PER_HIT: u16 = 25;
+
+/// Ticks between death and respawn-ready. `SIM_HZ * 8 = 1024` →
+/// exactly 8 seconds at 128 Hz. Originally tuned to the CS-class
+/// 1-second beat; bumped to 8 s in Pass 7.7 follow-up because v1
+/// has no kill-cam, no scoreboard, and no death animation — a
+/// 1-second respawn left the player disoriented ("wait, was that
+/// me dying or did the bot just teleport?"). 8 s gives a clear
+/// beat to confirm the death, glance at the surrounding map, and
+/// orient before finding themselves at a fresh spawn. Bumping
+/// this surfaces in the diagnostic line (`respawns_total` grows
+/// more slowly than `deaths_total`) but no other code path
+/// depends on the exact value — tests use the symbol, sim's
+/// `applyRespawns` gates on `isRespawnReady(tick)`, both scale
+/// automatically. The `comptime` block below pins the lower
+/// bound (>= 1) so an accidental zero would light up here.
+pub const RESPAWN_DELAY_TICKS: u32 = limits.SIM_HZ * 8;
+
+/// Total entries in the HP table: one per peer slot plus one for
+/// the server's local player (the "host" slot).
+pub const HEALTH_TABLE_SIZE: u32 = limits.MAX_NET_PLAYERS + 1;
+
+/// Index into the HP table for the local player. Picked as
+/// `MAX_NET_PLAYERS` (the slot just past the peer range) so peer
+/// slot indices map to themselves — no off-by-one for the common
+/// case. CLAUDE rule 18: index → count → size conversions are
+/// explicit at the call site (this is the "index" form).
+pub const HOST_INDEX: u32 = limits.MAX_NET_PLAYERS;
+
+comptime {
+    // The host index must lie strictly past every legal peer
+    // slot — a peer with index `HOST_INDEX` would shadow the
+    // host's HP. CLAUDE rule 11 (positive form).
+    assert(HOST_INDEX >= limits.MAX_NET_PLAYERS);
+    // And the table must accommodate it.
+    assert(HOST_INDEX < HEALTH_TABLE_SIZE);
+    // Respawn delay must be at least one tick — a 0-tick delay
+    // would let a dead player re-spawn on the same tick they
+    // died, racing the snapshot writer.
+    assert(RESPAWN_DELAY_TICKS >= 1);
+    // Damage must be positive — `applyDamage(0)` would be a no-op
+    // that still bumps the counter. v1 has one weapon at 25 HP
+    // per shot.
+    assert(DAMAGE_PER_HIT > 0);
+    // 4 hits exactly kills a full-HP target. CS-class invariant.
+    assert(4 * @as(u32, DAMAGE_PER_HIT) >= MAX_HP);
+}
+
+// =============================================================================
+// DamageOutcome
+// =============================================================================
+
+/// Result of one `applyDamage` call. Surfaced as an enum (not a
+/// bool) so the caller's `switch` enumerates every state — CLAUDE
+/// rule 11 (positive form for every case).
+pub const DamageOutcome = enum(u8) {
+    /// Target took damage but is still alive (HP > 0).
+    alive = 0,
+    /// Target's HP transitioned from > 0 to 0 on this hit. The
+    /// `death_tick[slot]` field is set; `deaths_total` is bumped.
+    killed = 1,
+    /// Target was already dead at the start of the call. No HP
+    /// change; no counter bumped. Surfaced as a distinct outcome
+    /// so the caller can record "wasted shot on a corpse" in a
+    /// future diagnostic.
+    already_dead = 2,
+};
+
+// =============================================================================
+// HealthState — flat parallel arrays
+// =============================================================================
+
+/// Per-player HP + death-tick + respawn-counter table, plus
+/// monotonic damage / death / respawn counters. Inlined into
+/// `SimState`; total size ~360 B.
+///
+/// Field ordering (CLAUDE rule 9): the three parallel arrays
+/// first (touched together in the damage path), then the three
+/// counters (touched together in the diagnostic line).
+pub const HealthState = struct {
+    /// Current HP per slot. `0` ↔ "dead". Init at `MAX_HP` for
+    /// every slot. Surfaces in `PlayerSnapshot.health` via the
+    /// snapshot writer; downstream consumers (HUD, scoreboard)
+    /// read the snapshot field, not this array directly.
+    hp: [HEALTH_TABLE_SIZE]u16,
+
+    /// The sim tick at which `hp[slot]` last transitioned to 0.
+    /// Read by `isRespawnReady` to gate respawn against the
+    /// `RESPAWN_DELAY_TICKS` interval. Cleared back to 0 on
+    /// `completeRespawn`. The `tick == 0` value is only valid
+    /// while `hp != 0` (the alive state); on death, sim
+    /// guarantees `tick_index >= 1` (the first published tick is
+    /// 1; tick 0 is the empty-snapshot sentinel).
+    death_tick: [HEALTH_TABLE_SIZE]u32,
+
+    /// Per-slot count of completed respawns since init. Sim's
+    /// respawn helper reads this as the spawn-picker offset so
+    /// a peer that dies twice rotates through both spawn points
+    /// deterministically. Wraps at 2^32 — way past v1's session
+    /// length.
+    respawn_count: [HEALTH_TABLE_SIZE]u32,
+
+    /// Total successful `applyDamage` calls (target was alive at
+    /// call time). Surfaced as `[net] dmg=N`. Monotonic; never
+    /// reset. Wraps at 2^64 — unreachable in any realistic
+    /// session.
+    damage_applied_total: u64,
+
+    /// Total `applyDamage` calls that drove HP to 0. Equal to the
+    /// number of distinct kills across the table. Surfaced as
+    /// `[net] deaths=N`.
+    deaths_total: u64,
+
+    /// Total `completeRespawn` calls. Should track
+    /// `deaths_total` with a delay of `RESPAWN_DELAY_TICKS` per
+    /// kill. Surfaced as `[net] respawns=N`.
+    respawns_total: u64,
+};
+
+comptime {
+    // Algebraic minimum: 33 * 2 + 33 * 4 + 33 * 4 + 24 = 354.
+    // Zig field reordering can inflate by a few bytes; bound the
+    // size between the minimum and 512 B so a future field add
+    // lights up here, not somewhere downstream.
+    assert(@sizeOf(HealthState) >= 354);
+    assert(@sizeOf(HealthState) < 512);
+}
+
+// =============================================================================
+// Init
+// =============================================================================
+
+/// Reset every slot to a fresh-spawn state: full HP, no death,
+/// zero respawns. Out-pointer per CLAUDE rule 13.
+///
+/// Field-by-field so a future field addition with a non-zero
+/// default is a code-review event rather than a silent miss via
+/// `@memset`. CLAUDE rule 5: 18 lines.
+pub fn healthInitInPlace(self: *HealthState) void {
+    var i: u32 = 0;
+    while (i < HEALTH_TABLE_SIZE) : (i += 1) {
+        self.hp[i] = MAX_HP;
+        self.death_tick[i] = 0;
+        self.respawn_count[i] = 0;
+    }
+    self.damage_applied_total = 0;
+    self.deaths_total = 0;
+    self.respawns_total = 0;
+
+    // Two assertions per CLAUDE rule 3 — one at each end of the
+    // array, plus the counters.
+    assert(self.hp[0] == MAX_HP);
+    assert(self.hp[HEALTH_TABLE_SIZE - 1] == MAX_HP);
+    assert(self.damage_applied_total == 0);
+}
+
+// =============================================================================
+// Indexing
+// =============================================================================
+
+/// Translate a wire `player_ids[]` byte into a `HealthState` table
+/// index. `PLAYER_ID_HOST` (0xFE) → `HOST_INDEX`; every other
+/// value must be a legal peer slot (< `MAX_NET_PLAYERS`). The
+/// `PLAYER_ID_NONE` sentinel (0xFF) is never a valid input — the
+/// damage path filters non-capsule shots before reaching here.
+///
+/// CLAUDE rule 20: primitive args; no `self`.
+pub inline fn healthIndexForId(id: u8) u32 {
+    if (id == snapshot.PLAYER_ID_HOST) return HOST_INDEX;
+    // Two assertions per CLAUDE rule 3: positive bound on
+    // peer-slot input, and negation of the no-occupant sentinel.
+    assert(id < limits.MAX_NET_PLAYERS);
+    assert(id != snapshot.PLAYER_ID_NONE);
+    return @as(u32, id);
+}
+
+// =============================================================================
+// Lifecycle: damage + death
+// =============================================================================
+
+/// Apply `damage` HP to the slot identified by `target_id`. Bumps
+/// `damage_applied_total`; on transition-to-0 also stamps
+/// `death_tick[slot] = tick` and bumps `deaths_total`. Returns
+/// the post-call state (`alive` / `killed` / `already_dead`).
+///
+/// A shot on an `already_dead` target is a no-op — no counter
+/// bump, no HP change. The caller (sim's damage application
+/// path) treats this as the steady-state case for "trigger held
+/// while target is mid-respawn"; the diagnostic counters track
+/// "actual hits," not "trigger pulls."
+///
+/// `tick` is the sim's current tick index (truncated to u32 —
+/// `death_tick` is u32-sized because the wire protocol carries
+/// tick numbers as u32 anyway, and at 128 Hz u32 wraps after
+/// ~388 days).
+///
+/// CLAUDE rule 5: 22 lines.
+pub fn applyDamage(
+    self: *HealthState,
+    target_id: u8,
+    damage: u16,
+    tick: u32,
+) DamageOutcome {
+    // Two preconditions per CLAUDE rule 3.
+    assert(damage > 0);
+    assert(damage <= MAX_HP);
+
+    const idx = healthIndexForId(target_id);
+
+    // Already-dead branch first — a corpse can't accumulate
+    // damage. CLAUDE rule 11: positive form ("if the target is
+    // dead").
+    if (self.hp[idx] == 0) return DamageOutcome.already_dead;
+
+    self.damage_applied_total += 1;
+
+    // Kill check. Saturating subtract — `damage >= hp[idx]` is
+    // the "lethal hit" case.
+    if (damage >= self.hp[idx]) {
+        self.hp[idx] = 0;
+        self.death_tick[idx] = tick;
+        self.deaths_total += 1;
+        // Post: target is in the dead state with a stamped tick.
+        assert(self.hp[idx] == 0);
+        assert(self.death_tick[idx] == tick);
+        return DamageOutcome.killed;
+    }
+    self.hp[idx] -= damage;
+    assert(self.hp[idx] > 0);
+    return DamageOutcome.alive;
+}
+
+// =============================================================================
+// Lifecycle: respawn
+// =============================================================================
+
+/// Returns `true` iff `slot_index` is currently dead AND the
+/// respawn delay has elapsed. Read-only — the caller does the
+/// pose reset and then calls `completeRespawn` to commit. CLAUDE
+/// rule 11: the two-step API keeps the "ready to respawn" signal
+/// and the "respawn committed" mutation distinct.
+///
+/// The `tick >= death_tick + RESPAWN_DELAY_TICKS` form is
+/// safe against tick wraparound: at 128 Hz u32 ticks wrap after
+/// ~388 days; we'd see the wraparound only on a never-restarted
+/// server, which is not a v1 concern. A future "long-running
+/// server" pass would gate on the wrap-aware
+/// `(tick - death_tick) >= DELAY` form.
+///
+/// CLAUDE rule 5: 12 lines.
+pub fn isRespawnReady(self: *const HealthState, slot_index: u32, tick: u32) bool {
+    assert(slot_index < HEALTH_TABLE_SIZE);
+    // Two preconditions per CLAUDE rule 3.
+    assert(self.hp[slot_index] <= MAX_HP);
+    if (self.hp[slot_index] != 0) return false;
+    // hp == 0 → death_tick must have been stamped (and is non-
+    // zero because sim's first publishable tick is 1, so death
+    // can't happen before tick 1). CLAUDE rule 11 (positive form).
+    assert(self.death_tick[slot_index] >= 1);
+    return tick >= self.death_tick[slot_index] + RESPAWN_DELAY_TICKS;
+}
+
+/// Returns `true` iff the slot is currently alive (`hp > 0`).
+/// Sim's `tickOnce` and `applyOnePeerInput` gate `weapons.update`
+/// on this so a dead player can't fire, emit tracers, or accumulate
+/// `shots_fired` during the 8-second respawn window. Without the
+/// gate, holding LMB while dead pumps the monotonic counter and
+/// confuses render's `last_observed_shots_fired` muzzle-flash
+/// watcher across the respawn boundary; with it, the counter
+/// stays put at the at-death value and respawn's `weapons.initInPlace`
+/// is the only mutation render sees while dead.
+///
+/// `slot_index` is the `HealthState`-table index, not a wire id;
+/// callers translate via `healthIndexForId` first when starting
+/// from a `PlayerSnapshot.player_ids[]` byte.
+///
+/// CLAUDE rule 11: positive form ("is alive") over negated
+/// `isDead`. CLAUDE rule 20: primitive `*const self`, no
+/// allocation.
+pub inline fn isAlive(self: *const HealthState, slot_index: u32) bool {
+    assert(slot_index < HEALTH_TABLE_SIZE);
+    // Pair of asserts (rule 3): bounds + value-range invariant.
+    assert(self.hp[slot_index] <= MAX_HP);
+    return self.hp[slot_index] > 0;
+}
+
+/// Commit a respawn: flip HP back to `MAX_HP`, clear the death
+/// tick, bump the per-slot and global respawn counters. Caller
+/// MUST have already reset the matching `Player` pose (peer or
+/// host) — this function only manages the HP-table state.
+///
+/// CLAUDE rule 5: 14 lines.
+pub fn completeRespawn(self: *HealthState, slot_index: u32) void {
+    assert(slot_index < HEALTH_TABLE_SIZE);
+    // Pre: caller must have observed the dead state via
+    // `isRespawnReady` immediately before. Asserting positively
+    // here makes that contract a single-call invariant.
+    assert(self.hp[slot_index] == 0);
+
+    self.hp[slot_index] = MAX_HP;
+    self.death_tick[slot_index] = 0;
+    self.respawn_count[slot_index] += 1;
+    self.respawns_total += 1;
+
+    // Post: target is alive with a fresh death-tick sentinel.
+    assert(self.hp[slot_index] == MAX_HP);
+    assert(self.death_tick[slot_index] == 0);
+}
+
+/// Reset one slot to a fresh-spawn state without touching the
+/// counters. Used by the engine in `reconcilePeerPlayers`: a
+/// peer that newly connects starts at full HP regardless of
+/// what the slot held from a prior session. Also used in tests.
+///
+/// Distinct from `completeRespawn`:
+///   * `healthResetSlot` is the "new connection / first init"
+///     path. No counter bumps.
+///   * `completeRespawn` is the "post-death respawn" path. Bumps
+///     `respawns_total` and the per-slot counter.
+///
+/// CLAUDE rule 5: 8 lines.
+pub fn healthResetSlot(self: *HealthState, slot_index: u32) void {
+    assert(slot_index < HEALTH_TABLE_SIZE);
+    self.hp[slot_index] = MAX_HP;
+    self.death_tick[slot_index] = 0;
+    // respawn_count[slot] is intentionally NOT reset — keeping
+    // the per-slot counter monotonic across connect/disconnect
+    // cycles ensures the spawn-picker keeps rotating even after
+    // a slot reuse, which avoids a peer always coming back at
+    // the same spawn point after a reconnect.
+    assert(self.hp[slot_index] == MAX_HP);
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+const testing = std.testing;
+
+test "init: every slot starts at MAX_HP with zero counters" {
+    var h: HealthState = undefined;
+    healthInitInPlace(&h);
+    var i: u32 = 0;
+    while (i < HEALTH_TABLE_SIZE) : (i += 1) {
+        try testing.expectEqual(MAX_HP, h.hp[i]);
+        try testing.expectEqual(@as(u32, 0), h.death_tick[i]);
+        try testing.expectEqual(@as(u32, 0), h.respawn_count[i]);
+    }
+    try testing.expectEqual(@as(u64, 0), h.damage_applied_total);
+    try testing.expectEqual(@as(u64, 0), h.deaths_total);
+    try testing.expectEqual(@as(u64, 0), h.respawns_total);
+}
+
+test "healthIndexForId: peer slot maps to itself; HOST maps to HOST_INDEX" {
+    try testing.expectEqual(@as(u32, 0), healthIndexForId(0));
+    try testing.expectEqual(@as(u32, 1), healthIndexForId(1));
+    try testing.expectEqual(@as(u32, limits.MAX_NET_PLAYERS - 1), healthIndexForId(@intCast(limits.MAX_NET_PLAYERS - 1)));
+    try testing.expectEqual(HOST_INDEX, healthIndexForId(snapshot.PLAYER_ID_HOST));
+}
+
+test "applyDamage: a sub-lethal hit reduces HP and returns .alive" {
+    var h: HealthState = undefined;
+    healthInitInPlace(&h);
+
+    const outcome = applyDamage(&h, 0, DAMAGE_PER_HIT, 1);
+    try testing.expectEqual(DamageOutcome.alive, outcome);
+    try testing.expectEqual(MAX_HP - DAMAGE_PER_HIT, h.hp[0]);
+    try testing.expectEqual(@as(u32, 0), h.death_tick[0]);
+    try testing.expectEqual(@as(u64, 1), h.damage_applied_total);
+    try testing.expectEqual(@as(u64, 0), h.deaths_total);
+}
+
+test "applyDamage: lethal hit zeroes HP, stamps death_tick, returns .killed" {
+    var h: HealthState = undefined;
+    healthInitInPlace(&h);
+
+    // Three sub-lethal hits then one lethal hit.
+    _ = applyDamage(&h, 0, DAMAGE_PER_HIT, 1);
+    _ = applyDamage(&h, 0, DAMAGE_PER_HIT, 2);
+    _ = applyDamage(&h, 0, DAMAGE_PER_HIT, 3);
+    try testing.expectEqual(@as(u16, MAX_HP - 3 * DAMAGE_PER_HIT), h.hp[0]);
+
+    const outcome = applyDamage(&h, 0, DAMAGE_PER_HIT, 4);
+    try testing.expectEqual(DamageOutcome.killed, outcome);
+    try testing.expectEqual(@as(u16, 0), h.hp[0]);
+    try testing.expectEqual(@as(u32, 4), h.death_tick[0]);
+    try testing.expectEqual(@as(u64, 4), h.damage_applied_total);
+    try testing.expectEqual(@as(u64, 1), h.deaths_total);
+}
+
+test "applyDamage: damage exceeding remaining HP still saturates to 0 (no underflow)" {
+    var h: HealthState = undefined;
+    healthInitInPlace(&h);
+
+    // Damage value equal to MAX_HP kills outright on the first hit.
+    const outcome = applyDamage(&h, 0, MAX_HP, 7);
+    try testing.expectEqual(DamageOutcome.killed, outcome);
+    try testing.expectEqual(@as(u16, 0), h.hp[0]);
+    try testing.expectEqual(@as(u32, 7), h.death_tick[0]);
+}
+
+test "applyDamage: already-dead target returns .already_dead and bumps no counter" {
+    var h: HealthState = undefined;
+    healthInitInPlace(&h);
+
+    _ = applyDamage(&h, 0, MAX_HP, 10);
+    const before_dmg = h.damage_applied_total;
+    const before_deaths = h.deaths_total;
+    const before_death_tick = h.death_tick[0];
+
+    const outcome = applyDamage(&h, 0, DAMAGE_PER_HIT, 11);
+    try testing.expectEqual(DamageOutcome.already_dead, outcome);
+    try testing.expectEqual(@as(u16, 0), h.hp[0]);
+    try testing.expectEqual(before_dmg, h.damage_applied_total);
+    try testing.expectEqual(before_deaths, h.deaths_total);
+    // death_tick must not move on a wasted shot on a corpse.
+    try testing.expectEqual(before_death_tick, h.death_tick[0]);
+}
+
+test "applyDamage: HOST slot routes through HOST_INDEX (separate from peer 0)" {
+    var h: HealthState = undefined;
+    healthInitInPlace(&h);
+
+    _ = applyDamage(&h, 0, DAMAGE_PER_HIT, 1); // peer 0
+    _ = applyDamage(&h, snapshot.PLAYER_ID_HOST, DAMAGE_PER_HIT * 2, 1); // host
+
+    try testing.expectEqual(@as(u16, MAX_HP - DAMAGE_PER_HIT), h.hp[0]);
+    try testing.expectEqual(@as(u16, MAX_HP - 2 * DAMAGE_PER_HIT), h.hp[HOST_INDEX]);
+    // Other peer slots untouched.
+    try testing.expectEqual(MAX_HP, h.hp[1]);
+}
+
+test "isRespawnReady: alive slot returns false regardless of tick" {
+    var h: HealthState = undefined;
+    healthInitInPlace(&h);
+    try testing.expect(!isRespawnReady(&h, 0, 0));
+    try testing.expect(!isRespawnReady(&h, 0, 1_000_000));
+}
+
+test "isRespawnReady: false on the death tick; true after the delay; true forever after" {
+    var h: HealthState = undefined;
+    healthInitInPlace(&h);
+    _ = applyDamage(&h, 0, MAX_HP, 100);
+    // Same tick — not ready.
+    try testing.expect(!isRespawnReady(&h, 0, 100));
+    // One tick after death — not yet.
+    try testing.expect(!isRespawnReady(&h, 0, 101));
+    // delay - 1 tick after — not yet.
+    try testing.expect(!isRespawnReady(&h, 0, 100 + RESPAWN_DELAY_TICKS - 1));
+    // Exactly the delay — ready (inclusive).
+    try testing.expect(isRespawnReady(&h, 0, 100 + RESPAWN_DELAY_TICKS));
+    // Far future — still ready (never times out without commit).
+    try testing.expect(isRespawnReady(&h, 0, 100 + RESPAWN_DELAY_TICKS + 10_000));
+}
+
+test "completeRespawn: restores HP, clears death_tick, bumps counters" {
+    var h: HealthState = undefined;
+    healthInitInPlace(&h);
+    _ = applyDamage(&h, 0, MAX_HP, 100);
+
+    completeRespawn(&h, 0);
+    try testing.expectEqual(MAX_HP, h.hp[0]);
+    try testing.expectEqual(@as(u32, 0), h.death_tick[0]);
+    try testing.expectEqual(@as(u32, 1), h.respawn_count[0]);
+    try testing.expectEqual(@as(u64, 1), h.respawns_total);
+}
+
+test "respawn cycle: die → wait → respawn → die again rotates respawn_count" {
+    var h: HealthState = undefined;
+    healthInitInPlace(&h);
+
+    // First death.
+    _ = applyDamage(&h, 0, MAX_HP, 100);
+    try testing.expect(isRespawnReady(&h, 0, 100 + RESPAWN_DELAY_TICKS));
+    completeRespawn(&h, 0);
+    try testing.expectEqual(@as(u32, 1), h.respawn_count[0]);
+
+    // Now take normal damage — back to the alive state.
+    _ = applyDamage(&h, 0, DAMAGE_PER_HIT, 200);
+    try testing.expectEqual(@as(u16, MAX_HP - DAMAGE_PER_HIT), h.hp[0]);
+
+    // Second death.
+    _ = applyDamage(&h, 0, MAX_HP, 300);
+    completeRespawn(&h, 0);
+    try testing.expectEqual(@as(u32, 2), h.respawn_count[0]);
+    try testing.expectEqual(@as(u64, 2), h.respawns_total);
+    try testing.expectEqual(@as(u64, 2), h.deaths_total);
+}
+
+test "healthResetSlot: resets HP/death_tick but preserves respawn_count" {
+    var h: HealthState = undefined;
+    healthInitInPlace(&h);
+    _ = applyDamage(&h, 0, MAX_HP, 100);
+    completeRespawn(&h, 0);
+    // After one death+respawn cycle, respawn_count[0] == 1.
+    try testing.expectEqual(@as(u32, 1), h.respawn_count[0]);
+
+    // Simulate a peer disconnect+reconnect — engine calls
+    // healthResetSlot on the new connection.
+    _ = applyDamage(&h, 0, DAMAGE_PER_HIT, 200); // some damage mid-session
+    healthResetSlot(&h, 0);
+
+    try testing.expectEqual(MAX_HP, h.hp[0]);
+    try testing.expectEqual(@as(u32, 0), h.death_tick[0]);
+    // respawn_count carries forward across reconnects — that's
+    // the documented behaviour (keeps the spawn picker rotating
+    // across slot reuse).
+    try testing.expectEqual(@as(u32, 1), h.respawn_count[0]);
+}
+
+test "HealthState size pin: in the 354..512 B range" {
+    // Algebraic minimum reproduced here for the reader; the
+    // actual size will be slightly higher due to alignment but
+    // bounded by the comptime block above.
+    try testing.expect(@sizeOf(HealthState) >= 354);
+    try testing.expect(@sizeOf(HealthState) < 512);
+}
+
+test "damage on every slot is independent" {
+    var h: HealthState = undefined;
+    healthInitInPlace(&h);
+
+    // Damage each peer slot once with a unique amount; verify
+    // none of the unrelated slots move.
+    var slot: u32 = 0;
+    while (slot < limits.MAX_NET_PLAYERS) : (slot += 1) {
+        _ = applyDamage(&h, @intCast(slot), DAMAGE_PER_HIT, 1);
+    }
+    // Every peer slot should now be at MAX_HP - DAMAGE_PER_HIT.
+    slot = 0;
+    while (slot < limits.MAX_NET_PLAYERS) : (slot += 1) {
+        try testing.expectEqual(@as(u16, MAX_HP - DAMAGE_PER_HIT), h.hp[slot]);
+    }
+    // Host slot untouched.
+    try testing.expectEqual(MAX_HP, h.hp[HOST_INDEX]);
+    try testing.expectEqual(@as(u64, limits.MAX_NET_PLAYERS), h.damage_applied_total);
+}

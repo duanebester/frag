@@ -1,0 +1,467 @@
+//! Tiny render graph -- Phase 6.2.
+//!
+//! `Graph` is a fixed-cap ordered list of `PassDesc`s. Each pass
+//! describes its color + (optional) depth attachment, viewport,
+//! cull/winding state, and a single encode callback that does the
+//! actual `setRenderPipelineState:` / draw work.
+//!
+//! `compile()` validates the graph (no null attachments, format
+//! consistency, count caps). `execute()` walks the array and -- for
+//! each pass -- builds a `MTLRenderPassDescriptor`, creates a render
+//! command encoder, sets viewport + cull + winding, calls the encode
+//! callback, and ends encoding.
+//!
+//! Why this is "tiny"
+//! ------------------
+//! Real render graphs (Frostbite, FrameGraph, RenderGraph) handle:
+//!   * resource lifetime (transient textures, aliasing)
+//!   * automatic barrier insertion
+//!   * pass culling when outputs are unused
+//!   * compute / blit / accel-structure passes alongside render
+//!
+//! gooey3 does *none* of that yet:
+//!   * Every attachment is an externally-owned `MTLTexture` (the
+//!     drawable color, the engine-owned depth) -- no aliasing.
+//!   * Apple Silicon's Metal driver inserts memory barriers between
+//!     sequential render passes against the same texture
+//!     automatically; we never need explicit barriers.
+//!   * We always execute every declared pass; in v1 the graph is
+//!     "opaque, then HUD" and pruning the HUD is a Phase 7 concern.
+//!   * Compute / blit not used.
+//!
+//! What this file *does* buy us:
+//!   * One declarative place that describes "what passes run this
+//!     frame", instead of imperative scattered calls in `frame.zig`.
+//!   * A natural extension point for Phase 6.3's shadow cascade
+//!     (one extra pass with a different color/depth attachment) and
+//!     Phase 7's decals/FX/viewmodel passes.
+//!   * One pass through the pass list at execute-time = one
+//!     well-instrumentable hot path for a future GPU-side timing
+//!     pass.
+//!
+//! Allocation discipline
+//! ---------------------
+//! `Graph` is a value type (~5 KiB at MAX_PASSES_PER_FRAME=32). The
+//! engine owns it inline. `addPass` is the only mutator; `execute`
+//! is read-only. `MTLRenderPassDescriptor.renderPassDescriptor`
+//! returns autoreleased -- the per-frame autorelease pool in
+//! `engine.runOneFrame` drains them.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const limits = @import("../limits.zig");
+const metal_api = @import("../platform/metal_api.zig");
+const objc = @import("../platform/objc.zig");
+
+// =============================================================================
+// Pass description
+// =============================================================================
+
+/// Color attachment 0 spec. The render graph supports exactly one
+/// color attachment per pass in v1; multi-target rendering (MRT) is
+/// a Phase 7 concern (deferred shading is out of scope for v1's
+/// box-map renderer).
+pub const ColorAction = struct {
+    /// Backing `MTLTexture`. Required (non-null).
+    texture: objc.Id,
+    /// What to do with the existing contents at pass start.
+    load: metal_api.MTLLoadAction,
+    /// What to do with the new contents at pass end.
+    store: metal_api.MTLStoreAction,
+    /// Clear value -- only consulted when `load == .clear`.
+    clear: metal_api.MTLClearColor,
+};
+
+/// Depth attachment spec. Optional; passes that don't read or write
+/// depth (the HUD, post-process passes) leave this null.
+pub const DepthAction = struct {
+    texture: objc.Id,
+    load: metal_api.MTLLoadAction,
+    store: metal_api.MTLStoreAction,
+    /// Clear depth in `[0, 1]` -- only consulted when `load == .clear`.
+    /// Metal Z-clip is `[0, 1]` (RH, ZO); 1.0 means "everything is at
+    /// the far plane", the canonical clear-to-far value.
+    clear_value: f32,
+};
+
+/// User-supplied per-pass encoding callback. Called with a freshly-
+/// created render command encoder; the callback issues
+/// `setRenderPipelineState:` + draw calls. The render graph wraps
+/// the callback in a `pushDebugGroup:` / `popDebugGroup` pair using
+/// the pass `name` so Xcode GPU captures show one group per pass.
+///
+/// `ctx` is whatever the pass attached when calling `addPass`. The
+/// callback casts it to its expected type. Zig has no closures, so
+/// this is the standard "userdata pointer" pattern.
+pub const EncodeFn = *const fn (encoder: objc.Id, ctx: ?*const anyopaque) void;
+
+/// One declared pass. Fields ordered most-important-first per CLAUDE
+/// rule 9 (struct field ordering).
+pub const PassDesc = struct {
+    /// Short debug label. Surfaces in Xcode's GPU capture as the
+    /// render-pass name and as the encoder's `pushDebugGroup:` label.
+    /// Stored as a slice into static memory; the graph never copies.
+    name: [:0]const u8,
+    /// Required color attachment (index 0).
+    color: ColorAction,
+    /// Optional depth attachment.
+    depth: ?DepthAction,
+    /// Pixel-space viewport. `znear=0.0`, `zfar=1.0` for v1 (all our
+    /// projections target the standard `[0, 1]` Z-clip range).
+    viewport: metal_api.MTLViewport,
+    /// Backface culling. `.back` for opaque, `.none` for HUD/FX.
+    cull_mode: metal_api.MTLCullMode,
+    /// Winding order interpretation. The geom generators emit CCW.
+    front_facing: metal_api.MTLWinding,
+    /// Encode callback + user pointer. Both must be non-null.
+    encode: EncodeFn,
+    ctx: ?*const anyopaque,
+};
+
+// =============================================================================
+// Graph
+// =============================================================================
+
+/// Fixed-cap ordered pass list. Sized by `limits.MAX_PASSES_PER_FRAME`
+/// (= 32 in v1). At ~152 B per `PassDesc` this is ~4.9 KiB inline,
+/// which is fine to put on the engine struct directly. CLAUDE rule
+/// 14 doesn't apply -- we're well under the 50 KiB threshold.
+pub const Graph = struct {
+    passes: [limits.MAX_PASSES_PER_FRAME]PassDesc,
+    pass_count: u32,
+};
+
+/// Initialise an empty graph. Out-pointer per CLAUDE rule 13.
+pub fn graphInitInPlace(self: *Graph) void {
+    self.pass_count = 0;
+    // We deliberately don't zero the `passes` array -- `addPass`
+    // overwrites every field of `passes[pass_count]` before bumping
+    // the count, so any stale bits are unreachable.
+}
+
+/// Reset the graph for the next frame. The pass list is rebuilt
+/// every frame (the textures change as the drawable rotates), so
+/// `reset` simply zeroes the count. Called at the top of
+/// `gfx_frame.drawFrame` before any `addPass`.
+pub fn reset(self: *Graph) void {
+    self.pass_count = 0;
+}
+
+/// Append one pass. Asserts the cap. CLAUDE rule 4 -- hitting the
+/// cap is a code-review event, not a runtime degradation.
+pub fn addPass(self: *Graph, desc: PassDesc) void {
+    assert(self.pass_count < limits.MAX_PASSES_PER_FRAME);
+    assert(desc.color.texture != null);
+    assert(desc.viewport.width > 0);
+    assert(desc.viewport.height > 0);
+    assert(desc.viewport.zfar >= desc.viewport.znear);
+    // `desc.encode` is a non-optional fn pointer; type system
+    // already proves non-null. We can't assert against `undefined`
+    // -- it's UB by definition.
+    if (desc.depth) |d| assert(d.texture != null);
+
+    self.passes[self.pass_count] = desc;
+    self.pass_count += 1;
+}
+
+/// Validate the graph after all `addPass` calls. Returns `false` if
+/// the graph is in a state that would crash Metal validation at
+/// execute time. This is a defensive layer on top of `addPass`'s
+/// per-pass assertions -- it catches *cross-pass* invariants too.
+///
+/// What we check:
+///   * `pass_count > 0` -- empty graphs aren't useful.
+///   * Each pass's invariants hold (re-asserted; redundant with
+///     `addPass` in Debug, but `ReleaseFast` strips those).
+///   * No pass uses a depth attachment that is the same texture as
+///     its color attachment (that's a Metal validation error).
+///
+/// What we don't check (yet):
+///   * Format compatibility between attachments and the pass's PSO
+///     (the PSO is opaque to the graph -- the encode callback owns
+///     the pipeline binding). Phase 6.3 will revisit if needed.
+pub fn compile(self: *const Graph) bool {
+    if (self.pass_count == 0) return false;
+    var i: u32 = 0;
+    while (i < self.pass_count) : (i += 1) {
+        const p = &self.passes[i];
+        if (p.color.texture == null) return false;
+        if (p.depth) |d| {
+            if (d.texture == null) return false;
+            if (d.texture == p.color.texture) return false;
+        }
+    }
+    return true;
+}
+
+/// Execute every pass against `command_buffer`. Each pass becomes one
+/// `MTLRenderCommandEncoder` -- created, configured, encoded into,
+/// and ended in turn. The graph does not commit or present; that's
+/// the caller's job.
+///
+/// `noinline` per CLAUDE rule 14: the function pulls in selectors
+/// and intermediate ObjC handles for every pass; inlining would
+/// bloat `gfx_frame.drawFrame`'s frame.
+pub noinline fn execute(self: *const Graph, command_buffer: objc.Id) void {
+    assert(command_buffer != null);
+    assert(self.pass_count > 0);
+
+    var i: u32 = 0;
+    while (i < self.pass_count) : (i += 1) {
+        executeOne(&self.passes[i], command_buffer);
+    }
+}
+
+// =============================================================================
+// Internals
+// =============================================================================
+
+fn executeOne(pass: *const PassDesc, command_buffer: objc.Id) void {
+    assert(pass.color.texture != null);
+
+    // 1. Build the render-pass descriptor. Autoreleased -- drained by
+    //    the per-frame pool in `engine.runOneFrame`.
+    const desc = makeRenderPassDescriptor(pass);
+    assert(desc != null);
+
+    // 2. Create the encoder.
+    const encoder: objc.Id = objc.msg(
+        objc.Id,
+        command_buffer,
+        objc.sel("renderCommandEncoderWithDescriptor:"),
+        .{desc},
+    );
+    assert(encoder != null);
+
+    // 3. Push a debug group named after the pass. Visible in Xcode's
+    //    GPU capture timeline; cheap on Apple Silicon.
+    const ns_string_cls = objc.cls("NSString");
+    const ns_name: objc.Id = objc.msg(
+        objc.Id,
+        ns_string_cls,
+        objc.sel("stringWithUTF8String:"),
+        .{@as([*:0]const u8, pass.name.ptr)},
+    );
+    if (ns_name != null) {
+        objc.msg(void, encoder, objc.sel("pushDebugGroup:"), .{ns_name});
+    }
+
+    // 4. Viewport + cull + winding. Set every frame because Phase 6.3
+    //    will let passes share an encoder across draws with different
+    //    states; doing it explicitly per pass is the intent-preserving
+    //    default.
+    objc.msg(void, encoder, objc.sel("setViewport:"), .{pass.viewport});
+    objc.msg(void, encoder, objc.sel("setCullMode:"), .{
+        @as(c_ulong, @intFromEnum(pass.cull_mode)),
+    });
+    objc.msg(void, encoder, objc.sel("setFrontFacingWinding:"), .{
+        @as(c_ulong, @intFromEnum(pass.front_facing)),
+    });
+
+    // 5. Hand off to the user's encode callback.
+    pass.encode(encoder, pass.ctx);
+
+    // 6. Pop debug group + end encoding.
+    if (ns_name != null) {
+        objc.msg0(void, encoder, objc.sel("popDebugGroup"));
+    }
+    objc.msg0(void, encoder, objc.sel("endEncoding"));
+}
+
+fn makeRenderPassDescriptor(pass: *const PassDesc) objc.Id {
+    const desc_cls = objc.cls("MTLRenderPassDescriptor");
+    const desc: objc.Id = objc.msg0(
+        objc.Id,
+        desc_cls,
+        objc.sel("renderPassDescriptor"),
+    );
+    assert(desc != null);
+
+    // Color attachment 0.
+    const color_attachments: objc.Id = objc.msg0(
+        objc.Id,
+        desc,
+        objc.sel("colorAttachments"),
+    );
+    assert(color_attachments != null);
+    const color: objc.Id = objc.msg(
+        objc.Id,
+        color_attachments,
+        objc.sel("objectAtIndexedSubscript:"),
+        .{@as(c_ulong, 0)},
+    );
+    assert(color != null);
+
+    objc.msg(void, color, objc.sel("setTexture:"), .{pass.color.texture});
+    objc.msg(void, color, objc.sel("setLoadAction:"), .{
+        @as(c_ulong, @intFromEnum(pass.color.load)),
+    });
+    objc.msg(void, color, objc.sel("setStoreAction:"), .{
+        @as(c_ulong, @intFromEnum(pass.color.store)),
+    });
+    objc.msg(void, color, objc.sel("setClearColor:"), .{pass.color.clear});
+
+    // Depth attachment, if present.
+    if (pass.depth) |d| {
+        const depth_attachment: objc.Id = objc.msg0(
+            objc.Id,
+            desc,
+            objc.sel("depthAttachment"),
+        );
+        assert(depth_attachment != null);
+        objc.msg(void, depth_attachment, objc.sel("setTexture:"), .{d.texture});
+        objc.msg(void, depth_attachment, objc.sel("setLoadAction:"), .{
+            @as(c_ulong, @intFromEnum(d.load)),
+        });
+        objc.msg(void, depth_attachment, objc.sel("setStoreAction:"), .{
+            @as(c_ulong, @intFromEnum(d.store)),
+        });
+        objc.msg(void, depth_attachment, objc.sel("setClearDepth:"), .{
+            @as(f64, d.clear_value),
+        });
+    }
+
+    return desc;
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+//
+// Pure CPU tests -- no Metal device required. We exercise the
+// graph's bookkeeping (`addPass` → `pass_count`, `compile` →
+// validation), not the `execute` path (which needs live ObjC
+// receivers).
+
+const testing = std.testing;
+
+fn fakeEncode(_: objc.Id, _: ?*const anyopaque) void {}
+
+test "graphInitInPlace produces an empty graph" {
+    var g: Graph = undefined;
+    graphInitInPlace(&g);
+    try testing.expectEqual(@as(u32, 0), g.pass_count);
+}
+
+test "addPass bumps the count and stores the description" {
+    var g: Graph = undefined;
+    graphInitInPlace(&g);
+
+    // Construct a pass with a non-null bogus texture pointer. We
+    // never dereference it -- the graph only stores the address.
+    var bogus_tex: u8 = 0;
+    const tex: objc.Id = @ptrCast(&bogus_tex);
+
+    addPass(&g, .{
+        .name = "test_pass",
+        .color = .{
+            .texture = tex,
+            .load = .clear,
+            .store = .store,
+            .clear = .{ .red = 0, .green = 0, .blue = 0, .alpha = 1 },
+        },
+        .depth = null,
+        .viewport = .{ .x = 0, .y = 0, .width = 100, .height = 100, .znear = 0.0, .zfar = 1.0 },
+        .cull_mode = .back,
+        .front_facing = .counter_clockwise,
+        .encode = fakeEncode,
+        .ctx = null,
+    });
+
+    try testing.expectEqual(@as(u32, 1), g.pass_count);
+    try testing.expectEqualStrings("test_pass", g.passes[0].name);
+    try testing.expect(g.passes[0].depth == null);
+}
+
+test "compile rejects an empty graph" {
+    var g: Graph = undefined;
+    graphInitInPlace(&g);
+    try testing.expect(!compile(&g));
+}
+
+test "compile accepts a single well-formed pass" {
+    var g: Graph = undefined;
+    graphInitInPlace(&g);
+
+    var bogus_tex: u8 = 0;
+    const tex: objc.Id = @ptrCast(&bogus_tex);
+
+    addPass(&g, .{
+        .name = "ok",
+        .color = .{
+            .texture = tex,
+            .load = .clear,
+            .store = .store,
+            .clear = .{ .red = 0, .green = 0, .blue = 0, .alpha = 1 },
+        },
+        .depth = null,
+        .viewport = .{ .x = 0, .y = 0, .width = 100, .height = 100, .znear = 0.0, .zfar = 1.0 },
+        .cull_mode = .back,
+        .front_facing = .counter_clockwise,
+        .encode = fakeEncode,
+        .ctx = null,
+    });
+    try testing.expect(compile(&g));
+}
+
+test "compile rejects a depth attachment that aliases the color attachment" {
+    // Same texture as both color and depth would fail Metal
+    // validation at execute time. Catching it here means the test
+    // surfaces the error at static-analysis time, not on a screen
+    // full of black with a stderr message.
+    var g: Graph = undefined;
+    graphInitInPlace(&g);
+
+    var bogus_tex: u8 = 0;
+    const tex: objc.Id = @ptrCast(&bogus_tex);
+
+    addPass(&g, .{
+        .name = "bad_alias",
+        .color = .{
+            .texture = tex,
+            .load = .clear,
+            .store = .store,
+            .clear = .{ .red = 0, .green = 0, .blue = 0, .alpha = 1 },
+        },
+        .depth = .{
+            .texture = tex,
+            .load = .clear,
+            .store = .dont_care,
+            .clear_value = 1.0,
+        },
+        .viewport = .{ .x = 0, .y = 0, .width = 100, .height = 100, .znear = 0.0, .zfar = 1.0 },
+        .cull_mode = .back,
+        .front_facing = .counter_clockwise,
+        .encode = fakeEncode,
+        .ctx = null,
+    });
+    try testing.expect(!compile(&g));
+}
+
+test "reset zeroes the count without touching the slots" {
+    var g: Graph = undefined;
+    graphInitInPlace(&g);
+
+    var bogus_tex: u8 = 0;
+    const tex: objc.Id = @ptrCast(&bogus_tex);
+    addPass(&g, .{
+        .name = "first",
+        .color = .{
+            .texture = tex,
+            .load = .clear,
+            .store = .store,
+            .clear = .{ .red = 0, .green = 0, .blue = 0, .alpha = 1 },
+        },
+        .depth = null,
+        .viewport = .{ .x = 0, .y = 0, .width = 100, .height = 100, .znear = 0.0, .zfar = 1.0 },
+        .cull_mode = .back,
+        .front_facing = .counter_clockwise,
+        .encode = fakeEncode,
+        .ctx = null,
+    });
+    try testing.expectEqual(@as(u32, 1), g.pass_count);
+
+    reset(&g);
+    try testing.expectEqual(@as(u32, 0), g.pass_count);
+}

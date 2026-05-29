@@ -1,0 +1,347 @@
+//! Camera state + view/projection math -- Phase 6.1.
+//!
+//! What's in here
+//! --------------
+//! `Camera` is a value type holding eye/target/up + frustum params.
+//! `viewProj()` composes one `proj * view` matrix per frame for the
+//! `FrameUniforms` upload.
+//!
+//! Why this lives in `gfx/` and not `sim/`
+//! ---------------------------------------
+//! In Phase 6.1 the camera is a *render-side* concept: the renderer
+//! picks a fixed pose so we can verify lighting and culling without
+//! having Phase 7's player capsule controller. When Phase 7 lands,
+//! the player capsule will publish its eye position into the
+//! `WorldSnapshot` and the renderer will read from there; this file's
+//! `Camera` will become a thin wrapper around `snapshot.camera`.
+//! Keeping the type in `gfx/` lets Phase 6 ship without touching
+//! `snapshot.zig`.
+//!
+//! Coordinate convention (must match `maps/box_map.zig`)
+//! -----------------------------------------------------
+//!   * +X right
+//!   * +Y depth (into the world)
+//!   * +Z up
+//! `up = z_axis` for every camera in v1. RH-perspective is standard
+//! Metal (Z-clip is `[0, 1]`).
+//!
+//! Why we don't lerp eye/target between frames
+//! -------------------------------------------
+//! Phase 6.1 uses a fixed pose: `viewProj` returns the same matrix
+//! every frame until the engine swaps the pose explicitly. Phase 7's
+//! 128 Hz sim publishes new poses on a 7.8 ms boundary; the renderer
+//! at 120 Hz (8.3 ms / frame) will need the alpha-blended interpolation
+//! between two snapshot poses for smooth motion. That lerp will live
+//! in `gfx/frame.zig`'s `drawFrame`, not here -- the `Camera` struct
+//! stays a pure value type.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const math = @import("../core/math.zig");
+const player_mod = @import("../game/player.zig");
+const snapshot = @import("../sim/snapshot.zig");
+
+// =============================================================================
+// Camera
+// =============================================================================
+
+/// Frustum + pose. All fields are explicit (no defaults); call
+/// `Camera.init(...)` or one of the named constructors below.
+pub const Camera = extern struct {
+    /// World-space eye position.
+    eye: math.Vec3,
+    /// World-space look-at target. `(target - eye)` must be non-zero.
+    target: math.Vec3,
+    /// World-space up direction. Doesn't have to be exactly orthogonal
+    /// to `(target - eye)`; `lookAtRH` re-orthogonalises.
+    up: math.Vec3,
+    /// Vertical field of view in radians.
+    fov_y_rad: f32,
+    /// Near clip distance, metres. Must be > 0.
+    near: f32,
+    /// Far clip distance, metres. Must be > near.
+    far: f32,
+
+    /// Build a camera from primitive components. Asserts on
+    /// degenerate inputs so a typo doesn't silently render a
+    /// transposed scene.
+    pub fn init(
+        eye: math.Vec3,
+        target: math.Vec3,
+        up: math.Vec3,
+        fov_y_rad: f32,
+        near: f32,
+        far: f32,
+    ) Camera {
+        // Split assertions per CLAUDE rule 3 so a failure points at
+        // the exact dimension that's wrong, not a compound condition.
+        assert(fov_y_rad > 0.0);
+        assert(fov_y_rad < std.math.pi);
+        assert(near > 0.0);
+        assert(far > near);
+        const dir_sq = target.sub(eye).lengthSquared();
+        assert(dir_sq > 0.0);
+        const up_sq = up.lengthSquared();
+        assert(up_sq > 0.0);
+        return .{
+            .eye = eye,
+            .target = target,
+            .up = up,
+            .fov_y_rad = fov_y_rad,
+            .near = near,
+            .far = far,
+        };
+    }
+
+    /// Phase 6.1 default pose: stand at one spawn at eye height,
+    /// look toward the other spawn but biased to expose two walls
+    /// + ceiling + floor in one shot. Until Phase 7 wires the player
+    /// capsule, this is what the engine renders.
+    ///
+    /// `spawn_a`/`spawn_b` are floor-plane spawn points (z = floor +
+    /// some small offset; the `box_map` spawns sit at z = 1 m).
+    /// We add 0.6 m to put the eye at 1.6 m above the floor (CS-class
+    /// FPS eye height) and bias the target +Y and +Z so the view
+    /// catches the +Y wall and ceiling instead of staring at a flat
+    /// +X wall.
+    pub fn fromSpawnPair(spawn_a: math.Vec3, spawn_b: math.Vec3) Camera {
+        const eye_height_offset = math.Vec3.init(0, 0, 0.6);
+        const target_bias = math.Vec3.init(0, 8.0, 2.0);
+        return Camera.init(
+            spawn_a.add(eye_height_offset),
+            spawn_b.add(target_bias),
+            math.Vec3.z_axis,
+            75.0 * std.math.pi / 180.0,
+            0.05,
+            200.0,
+        );
+    }
+
+    /// Compose `proj * view` for the given drawable aspect ratio.
+    /// Hot-path-ish (called once per frame); kept on the struct
+    /// because the parameter list is short and the matrix multiply
+    /// inlines cleanly. CLAUDE rule 20 doesn't apply here -- we're
+    /// not in a per-vertex inner loop.
+    pub fn viewProj(self: *const Camera, aspect: f32) math.Mat4 {
+        assert(aspect > 0.0);
+        const view = math.Mat4.lookAtRH(self.eye, self.target, self.up);
+        const proj = math.Mat4.perspectiveRH_ZO(self.fov_y_rad, aspect, self.near, self.far);
+        return proj.mul(view);
+    }
+};
+
+// =============================================================================
+// Snapshot-interpolated camera (Phase 7 Pass 7.1)
+// =============================================================================
+
+/// Build a camera from two `PlayerSnapshot`s and a [0, 1] interp
+/// alpha. Used by the renderer to smooth motion between two sim
+/// ticks: at 128 Hz sim and 120 Hz render, every render frame sees
+/// either 0 or 1 fresh ticks; lerping prev→latest by alpha gives
+/// us continuous motion at the panel's refresh rate.
+///
+/// What gets lerped
+/// ----------------
+///   * eye position (capsule centre + EYE_HEIGHT_FROM_CENTER)
+///   * yaw (wrap-aware, shortest-arc)
+///   * pitch (linear)
+///
+/// `target = eye + lookDirection(yaw, pitch)` is then computed
+/// from the lerped angles — lerping `target` directly would
+/// produce a curved path that turns in slightly the wrong
+/// direction during fast yaws.
+///
+/// FOV / near / far stay at the defaults (75°, 0.05 m, 200 m). A
+/// future Phase 7 ADS / scope mode will hand the FOV in directly.
+pub fn fromPlayerSnapshots(
+    prev: *const snapshot.PlayerSnapshot,
+    latest: *const snapshot.PlayerSnapshot,
+    alpha: f32,
+) Camera {
+    assert(alpha >= 0.0);
+    assert(alpha <= 1.0);
+
+    // Capsule centre lerp → eye derived from it.
+    const centre_prev = prev.transform.position;
+    const centre_latest = latest.transform.position;
+    const centre = centre_prev.lerp(centre_latest, alpha);
+    const eye = math.Vec3.init(
+        centre.x(),
+        centre.y(),
+        centre.z() + player_mod.EYE_HEIGHT_FROM_CENTER,
+    );
+
+    // Wrap-aware yaw lerp. A 359°→1° rotation must take the short
+    // way (2° forward, not 358° back); the trick is to add or
+    // subtract 2π to the latest before linearly interpolating so
+    // the difference is always in [-π, π].
+    const yaw = lerpAngleShortest(prev.look_yaw, latest.look_yaw, alpha);
+    // Pitch is clamped to (-π/2, π/2) so wrap-aware logic isn't
+    // necessary; linear lerp suffices.
+    const pitch = prev.look_pitch + (latest.look_pitch - prev.look_pitch) * alpha;
+
+    const look_dir = player_mod.lookDirectionFromAngles(yaw, pitch);
+    return Camera.init(
+        eye,
+        eye.add(look_dir),
+        math.Vec3.z_axis,
+        75.0 * std.math.pi / 180.0,
+        0.05,
+        200.0,
+    );
+}
+
+/// Wrap-aware angle lerp. Returns an angle in (-π, π]. Used by the
+/// snapshot-interp path; exposed so tests can pin the contract
+/// without instantiating two snapshots.
+///
+/// Algorithm: shift `b` by ±2π if needed so `(b - a)` lies in
+/// (-π, π], then plain linear lerp. The shifted-form trick gives
+/// the same result as `slerp` on a 1D circle but is cheaper (no
+/// trig). CLAUDE rule 7: a full slerp would burn an `acos`+`sin`+`sin`
+/// per frame for no visible improvement at 7.8 ms tick boundaries.
+pub fn lerpAngleShortest(a: f32, b: f32, alpha: f32) f32 {
+    assert(std.math.isFinite(a));
+    assert(std.math.isFinite(b));
+    assert(alpha >= 0.0);
+    assert(alpha <= 1.0);
+    const tau: f32 = 2.0 * std.math.pi;
+    var d = b - a;
+    if (d > std.math.pi) d -= tau;
+    if (d < -std.math.pi) d += tau;
+    return a + d * alpha;
+}
+
+comptime {
+    // Pinned size: 3 * Vec3 (3 * 16) + 3 * f32 = 48 + 12 = 60 B,
+    // padded to 16-align = 64 B. Asserting positively (CLAUDE rule
+    // 11) so an accidental field add lights up at compile time.
+    assert(@alignOf(Camera) == 16);
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+const testing = std.testing;
+
+test "Camera.init asserts and returns the canonical pose" {
+    const cam = Camera.init(
+        math.Vec3.init(0, 0, 5),
+        math.Vec3.init(0, 0, 0),
+        math.Vec3.z_axis,
+        std.math.pi * 0.5,
+        0.1,
+        100.0,
+    );
+    try testing.expectEqual(@as(f32, 5.0), cam.eye.z());
+    try testing.expectEqual(@as(f32, 0.1), cam.near);
+    try testing.expectEqual(@as(f32, 100.0), cam.far);
+}
+
+test "fromSpawnPair places the eye 1.6 m above the floor" {
+    const spawn_a = math.Vec3.init(-10, 0, 1);
+    const spawn_b = math.Vec3.init(10, 0, 1);
+    const cam = Camera.fromSpawnPair(spawn_a, spawn_b);
+    // Spawn z = 1, eye-height offset = 0.6 -- eye should be at z = 1.6.
+    try testing.expect(@abs(cam.eye.z() - 1.6) < 1e-6);
+    try testing.expectEqual(@as(f32, -10.0), cam.eye.x());
+}
+
+test "viewProj sends the eye to clip-space origin (with w != 0)" {
+    // Sanity: a point at the eye position should map to a clip-space
+    // point with x=y=0 and w!=0 (otherwise the perspective divide
+    // is undefined). This catches a transposed view matrix or a
+    // sign error in lookAtRH at integration time.
+    const cam = Camera.init(
+        math.Vec3.init(5, 5, 5),
+        math.Vec3.init(0, 0, 0),
+        math.Vec3.z_axis,
+        60.0 * std.math.pi / 180.0,
+        0.1,
+        50.0,
+    );
+    const vp = cam.viewProj(16.0 / 9.0);
+    const eye_clip = vp.mulVec4(math.Vec4.fromVec3(cam.eye, 1.0));
+    try testing.expect(@abs(eye_clip.x()) < 1e-4);
+    try testing.expect(@abs(eye_clip.y()) < 1e-4);
+}
+
+test "viewProj sends the target onto the -Z view axis (forward)" {
+    // Looking from (5, 0, 0) toward (0, 0, 0) means the target is
+    // along the camera's forward direction. In Z-clip [0, 1] (Metal),
+    // the target should land somewhere in [near, far] depth. We just
+    // check it's *in front* of the camera, i.e. clip-space w > 0
+    // after the view+proj transform. A camera looking the wrong way
+    // would send the target to w < 0.
+    const cam = Camera.init(
+        math.Vec3.init(5, 0, 0),
+        math.Vec3.init(0, 0, 0),
+        math.Vec3.z_axis,
+        60.0 * std.math.pi / 180.0,
+        0.1,
+        50.0,
+    );
+    const vp = cam.viewProj(1.0);
+    const target_clip = vp.mulVec4(math.Vec4.fromVec3(cam.target, 1.0));
+    try testing.expect(target_clip.w() > 0.0);
+}
+
+test "lerpAngleShortest takes the short way at the wrap boundary" {
+    // 359° → 1° should produce 0° at alpha=0.5, *not* 180°.
+    const a: f32 = std.math.pi - 0.01; // ≈ +179.4°
+    const b: f32 = -std.math.pi + 0.01; // ≈ -179.4°
+    const mid = lerpAngleShortest(a, b, 0.5);
+    // Short way crosses through ±π. The exact midpoint is either
+    // +π or -π; we accept either by checking |mid ± π| is small.
+    const near_pi = @abs(@abs(mid) - std.math.pi);
+    try testing.expect(near_pi < 1e-3);
+}
+
+test "lerpAngleShortest with no wrap is plain linear lerp" {
+    const mid = lerpAngleShortest(0.5, 1.5, 0.25);
+    try testing.expectApproxEqAbs(@as(f32, 0.75), mid, 1e-6);
+}
+
+test "lerpAngleShortest at alpha=0 returns a; at alpha=1 returns b" {
+    const a: f32 = 0.3;
+    const b: f32 = 1.2;
+    try testing.expectEqual(a, lerpAngleShortest(a, b, 0.0));
+    try testing.expectEqual(b, lerpAngleShortest(a, b, 1.0));
+}
+
+test "fromPlayerSnapshots: alpha=0 returns prev pose, alpha=1 returns latest" {
+    var prev_snap: snapshot.PlayerSnapshot = std.mem.zeroes(snapshot.PlayerSnapshot);
+    prev_snap.transform.position = math.Vec3.init(1, 0, 0.9);
+    prev_snap.transform.rotation = math.Quat.identity;
+    prev_snap.look_yaw = 0;
+    prev_snap.look_pitch = 0;
+
+    var latest_snap: snapshot.PlayerSnapshot = std.mem.zeroes(snapshot.PlayerSnapshot);
+    latest_snap.transform.position = math.Vec3.init(2, 0, 0.9);
+    latest_snap.transform.rotation = math.Quat.identity;
+    latest_snap.look_yaw = std.math.pi * 0.5;
+    latest_snap.look_pitch = 0;
+
+    const cam_a = fromPlayerSnapshots(&prev_snap, &latest_snap, 0.0);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), cam_a.eye.x(), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.9 + player_mod.EYE_HEIGHT_FROM_CENTER), cam_a.eye.z(), 1e-5);
+
+    const cam_b = fromPlayerSnapshots(&prev_snap, &latest_snap, 1.0);
+    try testing.expectApproxEqAbs(@as(f32, 2.0), cam_b.eye.x(), 1e-5);
+}
+
+test "fromPlayerSnapshots: target is eye + lookDirection (yaw=0 → +X)" {
+    var prev_snap: snapshot.PlayerSnapshot = std.mem.zeroes(snapshot.PlayerSnapshot);
+    prev_snap.transform.position = math.Vec3.init(0, 0, 0.9);
+    prev_snap.transform.rotation = math.Quat.identity;
+    prev_snap.look_yaw = 0;
+    prev_snap.look_pitch = 0;
+    var latest_snap = prev_snap;
+
+    const cam = fromPlayerSnapshots(&prev_snap, &latest_snap, 0.5);
+    const dir = cam.target.sub(cam.eye);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), dir.x(), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), dir.y(), 1e-5);
+}

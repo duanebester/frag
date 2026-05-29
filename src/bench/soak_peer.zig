@@ -1,0 +1,747 @@
+//! Per-peer state bundle + shared helpers for the Pass 8.9 bot-
+//! soak harness.
+//!
+//! What this is
+//! ------------
+//! `SoakPeer` is a *miniaturised engine* — the same set of heap
+//! allocations the real `Engine` owns, minus everything Metal /
+//! AppKit / CoreAudio / render-related. Each peer carries its
+//! own `archetype.World`, `snapshot.Snapshots`, sim/net plumbing
+//! rings, `SimState`, `NetState`, and `BotDriver`. The BVH is
+//! shared across every peer via a `*const Bvh` pointer because
+//! it's static geometry — building it ~150 ms once, reusing N+1
+//! times.
+//!
+//! What this is NOT
+//! ----------------
+//! A full engine. There is no:
+//!   * window / event pump
+//!   * Metal device / drawable
+//!   * CoreAudio backend (the audio-event ring is allocated and
+//!     drained inline so it doesn't overrun, but no sound is
+//!     produced)
+//!   * AO pool / mesh upload (the soak doesn't render)
+//!   * HUD / FX pipelines
+//!   * frame_stats
+//!
+//! Why the duplication of engine init logic
+//! ----------------------------------------
+//! The real `Engine.initInPlace` is 400+ lines covering all of
+//! the above. The soak needs the *sim+net* subset only. Forking
+//! a slim copy is shorter than refactoring `Engine` to make its
+//! per-subsystem inits independently callable; PROGRESS.md Pass
+//! 8.9 explicitly green-lit this split ("Why this wasn't folded
+//! into Pass 4.4" section). The fork is contained: the
+//! `soakPeerInitInPlace` function below is the only place that
+//! needs to track changes to the real engine's per-subsystem
+//! ordering.
+//!
+//! Audio events: drained, not played
+//! ---------------------------------
+//! The bot's fire duty cycle pushes audio events onto each
+//! peer's SPSC ring (sim does this unconditionally). With no
+//! CoreAudio thread to consume them, the ring would overrun
+//! within a few hundred ticks. The harness drains the ring
+//! manually at the bottom of each soak tick (in
+//! `soakPeerDrainAudio`) so producer-side overruns stay at zero
+//! and the snapshot writer's "audio events are never lost"
+//! invariant is preserved for the duration of the run. The
+//! drained events are discarded.
+//!
+//! Engineering rules
+//! -----------------
+//! * Heap-allocated (CLAUDE rule 14): the struct is ~few MiB
+//!   per peer once `SnapshotHistory` (~2.4 MiB) and
+//!   `PlayerHistory` (~262 KiB) land.
+//! * `noinline initInPlace` (CLAUDE rule 14): out-pointer init,
+//!   no struct literals in the body.
+//! * Allocator touched only at init/deinit (CLAUDE rule 2).
+//! * Each function under 70 lines (CLAUDE rule 5); the init
+//!   path is split into role-specific helpers.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const archetype = @import("../ecs/archetype.zig");
+const audio_event_ring_mod = @import("../audio/event_ring.zig");
+const box_map = @import("../maps/box_map.zig");
+const bvh_mod = @import("../core/bvh.zig");
+const clock = @import("../platform/clock.zig");
+const components = @import("../sim/components.zig");
+const decal_ring_mod = @import("../sim/decal_ring.zig");
+const health_mod = @import("../sim/health.zig");
+const input_history_mod = @import("../sim/input_history.zig");
+const limits = @import("../limits.zig");
+const net_cli = @import("../net/cli.zig");
+const net_mod = @import("../net/net.zig");
+const peer_players_mod = @import("../sim/peer_players.zig");
+const player_history_mod = @import("../sim/player_history.zig");
+const snapshot = @import("../sim/snapshot.zig");
+const socket = @import("../platform/socket.zig");
+const tick = @import("../sim/tick.zig");
+const tracer_ring_mod = @import("../sim/tracer_ring.zig");
+const transport = @import("../net/transport.zig");
+
+const bot_driver = @import("bot_driver.zig");
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+/// Hard cap on `driveHandshakeMultiPeer`'s step count. Matches the
+/// per-test `STEP_RETRY_CAP` in `net/net.zig`'s test rig — at
+/// 10,000 ticks (~78 s @ 128 Hz) any healthy handshake should
+/// have completed many times over. Hitting this is a bug, not a
+/// slow LAN.
+pub const HANDSHAKE_STEP_CAP: u32 = 10_000;
+
+// =============================================================================
+// SoakPeer
+// =============================================================================
+
+/// One peer in the bot soak. Sized for the dynamic-allocation
+/// budget (~few MiB) including `SnapshotHistory` (~2.4 MiB) and
+/// optionally `PlayerHistory` (~262 KiB) on the server side.
+pub const SoakPeer = struct {
+    // -- Identity --------------------------------------------------------
+    /// `0` for the host (server), `1..=N` for client peers in the
+    /// order they were inited. The host's `slot` doubles as
+    /// `health.HOST_INDEX`'s "self" reference; client `slot`
+    /// values match their handshake-assigned connection-slot
+    /// index on the server (cleaned up by `client_id` on the
+    /// reconcile path).
+    slot: u32,
+
+    /// `true` ↔ this peer is the server. The host fires shots
+    /// through its own `SimState`'s local-player path; client
+    /// peers fire through the server's `applyOnePeerInput`
+    /// path after their input packets land.
+    is_host: bool,
+
+    // -- ECS world + sim ------------------------------------------------
+    /// Borrows `gpa` for lifetime; freed in deinit.
+    world: *archetype.World,
+    snapshots: *snapshot.Snapshots,
+    component_ids: components.Ids,
+    sim: tick.SimState,
+
+    // -- Static geometry (borrowed; not owned) --------------------------
+    /// Shared `*const Bvh` — the harness builds the box-map BVH
+    /// once and hands the same pointer to every peer. ~150 ms
+    /// build cost amortised across N+1 peers.
+    bvh: *const bvh_mod.Bvh,
+
+    // -- Per-peer rings -------------------------------------------------
+    decal_ring: *decal_ring_mod.DecalRing,
+    tracer_ring: *tracer_ring_mod.TracerRing,
+    audio_event_ring: *audio_event_ring_mod.AudioEventRing,
+
+    // -- Server-only state (allocated on every peer, used on host only) -
+    /// Per-net-connection `Player` table. Allocated unconditionally
+    /// (same shape as `Engine.peer_players`) so the per-peer field
+    /// layout matches across roles; only the host's wires it into
+    /// `sim` via `simAttachPeerPlayers`.
+    peer_players: *peer_players_mod.PeerPlayers,
+
+    /// Server-only capsule history ring for lag-comp rewind. Null
+    /// on clients; ~262 KiB per server allocation.
+    player_history: ?*player_history_mod.PlayerHistory,
+
+    // -- Client-only state ---------------------------------------------
+    /// Client-only input + predicted-state ring for reconciliation.
+    /// Null on the server; ~7 KiB per client allocation.
+    input_history: ?*input_history_mod.InputHistory,
+
+    // -- Networking -----------------------------------------------------
+    net: *net_mod.NetState,
+
+    // -- Bot input ------------------------------------------------------
+    driver: bot_driver.BotDriver,
+
+    // -- Held for `deinit` ---------------------------------------------
+    gpa: std.mem.Allocator,
+};
+
+// =============================================================================
+// Init / deinit
+// =============================================================================
+
+/// Build a soak peer. The `cfg` selects role and (for clients)
+/// the server endpoint to connect to. `bvh` is borrowed; the
+/// caller owns the allocation and the same pointer is shared by
+/// every peer in the run.
+///
+/// Out-pointer per CLAUDE rule 13.
+///
+/// CLAUDE rule 5: 56 lines.
+pub noinline fn soakPeerInitInPlace(
+    self: *SoakPeer,
+    gpa: std.mem.Allocator,
+    bvh: *const bvh_mod.Bvh,
+    cfg: net_cli.Config,
+    slot: u32,
+    bot_seed: u64,
+) !void {
+    assert(cfg.mode != .offline);
+    assert(slot < limits.MAX_NET_PLAYERS);
+
+    self.gpa = gpa;
+    self.slot = slot;
+    self.is_host = (cfg.mode == .server);
+    self.bvh = bvh;
+
+    // 1. ECS world + components. Same ordering as the real engine
+    // (`engine.zig` step 5): world first, then snapshots, so the
+    // component IDs the snapshot writer reads exist before the
+    // ring is initialised.
+    self.world = try gpa.create(archetype.World);
+    errdefer gpa.destroy(self.world);
+    archetype.worldInitInPlace(self.world);
+    self.component_ids = components.register(self.world);
+
+    self.snapshots = try gpa.create(snapshot.Snapshots);
+    errdefer gpa.destroy(self.snapshots);
+    snapshot.snapshotsInitInPlace(self.snapshots);
+
+    // 2. Per-peer rings.
+    self.decal_ring = try gpa.create(decal_ring_mod.DecalRing);
+    errdefer gpa.destroy(self.decal_ring);
+    decal_ring_mod.initInPlace(self.decal_ring);
+
+    self.tracer_ring = try gpa.create(tracer_ring_mod.TracerRing);
+    errdefer gpa.destroy(self.tracer_ring);
+    tracer_ring_mod.initInPlace(self.tracer_ring);
+
+    self.audio_event_ring = try gpa.create(audio_event_ring_mod.AudioEventRing);
+    errdefer gpa.destroy(self.audio_event_ring);
+    audio_event_ring_mod.initInPlace(self.audio_event_ring);
+
+    // 3. peer_players (allocated on every peer). Only the host
+    // attaches it to sim — see step 6 below.
+    self.peer_players = try gpa.create(peer_players_mod.PeerPlayers);
+    errdefer gpa.destroy(self.peer_players);
+    peer_players_mod.peerPlayersInitInPlace(self.peer_players);
+
+    // 4. Role-specific history allocations. The client gets
+    // `input_history`; the server gets `player_history`. Each
+    // is null on the other role to keep the per-peer footprint
+    // honest (CLAUDE rule 10: shrink scope).
+    self.input_history = null;
+    self.player_history = null;
+    try soakPeerAllocHistories(self, gpa, cfg.mode);
+
+    // 5. Sim init. Spawns the local player at box-map spawn 0
+    // facing +Y — same convention as `engine.initInPlace`.
+    const spawn = box_map.map.spawns[0];
+    tick.simInitInPlace(
+        &self.sim,
+        self.world,
+        self.snapshots,
+        self.component_ids,
+        bvh,
+        self.decal_ring,
+        self.tracer_ring,
+        self.audio_event_ring,
+        spawn,
+        std.math.pi * 0.5,
+    );
+
+    // 6. Net + bot driver. Driver seeding is mixed with the slot
+    // so each peer in the run produces an independent command
+    // stream from the same global seed (see `bot_driver.zig`).
+    try soakPeerInitNet(self, gpa, cfg);
+    errdefer net_mod.deinit(self.net);
+
+    // 7. Wire sim's peer-apply / history attaches based on role.
+    // The host attaches `peer_players` + the input-lookup adapter;
+    // the client attaches `input_history`. Mirrors the real
+    // engine path in `initInPlace` step 9c.
+    soakPeerAttachSimSurfaces(self, cfg.mode);
+
+    bot_driver.botDriverInitInPlace(&self.driver, bot_seed, slot);
+}
+
+/// Allocate the role-specific history ring. Pulled out of
+/// `soakPeerInitInPlace` for CLAUDE rule 5 (parent under 70 lines).
+fn soakPeerAllocHistories(
+    self: *SoakPeer,
+    gpa: std.mem.Allocator,
+    mode: net_cli.Mode,
+) !void {
+    switch (mode) {
+        .client => {
+            const h = try gpa.create(input_history_mod.InputHistory);
+            errdefer gpa.destroy(h);
+            input_history_mod.inputHistoryInitInPlace(h);
+            self.input_history = h;
+        },
+        .server => {
+            const h = try gpa.create(player_history_mod.PlayerHistory);
+            errdefer gpa.destroy(h);
+            player_history_mod.playerHistoryInitInPlace(h);
+            self.player_history = h;
+        },
+        .offline => unreachable,
+    }
+}
+
+/// Allocate + init the peer's `NetState`. Pulled out for CLAUDE
+/// rule 5. Errors are surfaced unchanged so the parent's
+/// `errdefer` can free the partial allocation.
+fn soakPeerInitNet(
+    self: *SoakPeer,
+    gpa: std.mem.Allocator,
+    cfg: net_cli.Config,
+) !void {
+    self.net = try gpa.create(net_mod.NetState);
+    errdefer gpa.destroy(self.net);
+    try net_mod.initInPlace(self.net, gpa, cfg, 0);
+}
+
+/// Wire sim's optional surfaces onto net + role-specific
+/// histories. Host attaches peer_players + the input-lookup
+/// adapter; client attaches input_history; server attaches
+/// player_history. Pulled out of `soakPeerInitInPlace` for
+/// CLAUDE rule 5.
+fn soakPeerAttachSimSurfaces(self: *SoakPeer, mode: net_cli.Mode) void {
+    switch (mode) {
+        .server => {
+            tick.simAttachPeerPlayers(
+                &self.sim,
+                self.peer_players,
+                @ptrCast(self.net),
+                net_mod.netLookupInputForSim,
+            );
+            tick.simAttachPlayerHistory(&self.sim, self.player_history);
+            tick.simAttachInputHistory(&self.sim, null);
+        },
+        .client => {
+            tick.simAttachPeerPlayers(&self.sim, null, null, null);
+            tick.simAttachInputHistory(&self.sim, self.input_history);
+            tick.simAttachPlayerHistory(&self.sim, null);
+        },
+        .offline => unreachable,
+    }
+}
+
+/// Tear down a soak peer — reverse order of init. The `bvh`
+/// pointer is *not* freed here; the harness owns it.
+pub fn soakPeerDeinit(self: *SoakPeer) void {
+    const gpa = self.gpa;
+    net_mod.deinit(self.net);
+    gpa.destroy(self.net);
+
+    if (self.input_history) |h| {
+        gpa.destroy(h);
+        self.input_history = null;
+    }
+    if (self.player_history) |h| {
+        gpa.destroy(h);
+        self.player_history = null;
+    }
+    gpa.destroy(self.peer_players);
+    gpa.destroy(self.audio_event_ring);
+    gpa.destroy(self.tracer_ring);
+    gpa.destroy(self.decal_ring);
+    gpa.destroy(self.snapshots);
+    gpa.destroy(self.world);
+}
+
+// =============================================================================
+// Per-tick helpers
+// =============================================================================
+
+/// Latest published snapshot pointer, or `null` if sim hasn't
+/// published yet. The render side normally consumes via
+/// `renderClaim`; the soak harness uses this shortcut because
+/// it's the same data and we don't care about the alpha lerp.
+///
+/// CLAUDE rule 5: 5 lines.
+pub fn soakPeerLatestPublished(self: *const SoakPeer) ?*const snapshot.WorldSnapshot {
+    if (!self.sim.initialised and self.sim.tick_index == 0) {
+        // Pre-init: snapshot ring's `published_pair` is the
+        // seeded `(1, 0)` pair, but neither buffer carries a
+        // real publish. Mirror the engine's gate.
+        return null;
+    }
+    return snapshot.renderClaim(self.snapshots).latest;
+}
+
+/// Drain the audio event ring inline so it doesn't overrun
+/// during the soak. The drained events are discarded — the
+/// harness doesn't play sound. Returns the count drained for
+/// per-tick diagnostics.
+///
+/// Capped at one full ring's capacity per call so a buggy
+/// producer can't spin us forever. CLAUDE rule 4.
+pub fn soakPeerDrainAudio(self: *SoakPeer) u32 {
+    var drained: u32 = 0;
+    while (drained < audio_event_ring_mod.Capacity) : (drained += 1) {
+        if (audio_event_ring_mod.tryConsume(self.audio_event_ring) == null) break;
+    }
+    return drained;
+}
+
+/// Server-only reconciliation pass — peer_players ↔ transport
+/// connection table. Identical in spirit to `Engine.reconcilePeerPlayers`
+/// (the production path); copied verbatim against `*SoakPeer`
+/// instead of `*Engine` per PROGRESS.md Pass 8.9 ("a ~30-line
+/// copy of the helper currently in `engine.zig` rewritten
+/// against `*SoakPeer` instead of `*Engine`").
+///
+/// CLAUDE rule 5: 24 lines.
+pub fn reconcilePeerPlayersHarness(self: *SoakPeer) void {
+    assert(self.is_host);
+    const ns = self.net;
+    assert(ns.mode == .server);
+    const pp = self.peer_players;
+
+    var slot: u32 = 0;
+    while (slot < ns.transport.connection_high_water) : (slot += 1) {
+        const conn_connected = ns.transport.connections[slot].state == .connected;
+        const peer_active = pp.state[slot] == .active;
+        if (conn_connected and !peer_active) {
+            const spawn = peer_players_mod.peerSpawnForSlot(slot);
+            peer_players_mod.peerActivate(pp, slot, spawn.xy, spawn.yaw);
+            health_mod.healthResetSlot(&self.sim.health, slot);
+        } else if (!conn_connected and peer_active) {
+            peer_players_mod.peerDeactivate(pp, slot);
+        }
+        // else: stable; no-op.
+    }
+    // Post: every connected peer below the high water has an
+    // active slot. Same sampled-tail assertion the engine uses
+    // (a full linear scan is expensive enough that we'd rather
+    // rely on the per-step transitions being correct).
+    if (ns.transport.connection_high_water > 0) {
+        const top = ns.transport.connection_high_water - 1;
+        if (ns.transport.connections[top].state == .connected) {
+            assert(pp.state[top] == .active);
+        }
+    }
+}
+
+// =============================================================================
+// Multi-peer handshake driver
+// =============================================================================
+
+/// Spin `netTick` over a `*server` peer and every client peer
+/// in `clients` until **all** clients see `state == .connected`
+/// AND the server sees `connectedPeerCount(server) >= clients.len`.
+///
+/// Returns the tick value at which the loop terminated (success
+/// or cap). The caller's subsequent `netTick` calls MUST use a
+/// tick value > `final_tick` so `transportTimeoutSweep` doesn't
+/// see a rewind and disconnect every freshly-promoted peer.
+///
+/// Capped at `HANDSHAKE_STEP_CAP` ticks. Hitting the cap means a
+/// genuine handshake regression; the caller asserts and exits
+/// non-zero so a CI gate catches it.
+///
+/// CLAUDE rule 5: 30 lines.
+pub fn driveHandshakeMultiPeer(
+    server: *SoakPeer,
+    clients: []*SoakPeer,
+    start_tick: u32,
+) MultiPeerDriveResult {
+    assert(server.is_host);
+    assert(clients.len > 0);
+    assert(clients.len <= limits.MAX_NET_PLAYERS);
+
+    var step: u32 = 0;
+    while (step < HANDSHAKE_STEP_CAP) : (step += 1) {
+        const now_tick = start_tick + step;
+
+        net_mod.netTick(server.net, now_tick, null);
+        for (clients) |c| net_mod.netTick(c.net, now_tick, null);
+
+        if (allConnected(server, clients)) {
+            return .{ .ok = true, .final_tick = now_tick };
+        }
+    }
+    return .{ .ok = false, .final_tick = start_tick + HANDSHAKE_STEP_CAP };
+}
+
+/// Outcome of `driveHandshakeMultiPeer`. `final_tick` is the
+/// last tick value handed to `netTick`; subsequent harness
+/// driving must use strictly greater tick values.
+pub const MultiPeerDriveResult = struct {
+    ok: bool,
+    final_tick: u32,
+};
+
+/// `true` iff every client peer in `clients` has its handshake's
+/// server-side slot in the `connected` state AND the server side
+/// reports `connectedPeerCount >= clients.len`. CLAUDE rule 20:
+/// primitive args, no hot-loop `self.field` reads in the inner
+/// per-client check.
+fn allConnected(server: *SoakPeer, clients: []*SoakPeer) bool {
+    if (net_mod.connectedPeerCount(server.net) < clients.len) return false;
+    for (clients) |c| {
+        const conn_index = c.net.client_handshake.server_conn_index;
+        // Tabular bound: `transportCreateConnection` always assigns
+        // a slot < `MAX_NET_CONNECTIONS`. CLAUDE rule 3.
+        assert(conn_index < limits.MAX_NET_CONNECTIONS);
+        if (c.net.transport.connections[conn_index].state != .connected) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+const testing = std.testing;
+
+fn freshBvh(gpa: std.mem.Allocator) !*bvh_mod.Bvh {
+    const b = try gpa.create(bvh_mod.Bvh);
+    bvh_mod.initInPlace(b);
+    bvh_mod.buildFromMesh(b, box_map.map.vertices, box_map.map.indices);
+    return b;
+}
+
+test "SoakPeer: server init/deinit round-trips without leaks" {
+    const gpa = testing.allocator;
+    const bvh = try freshBvh(gpa);
+    defer gpa.destroy(bvh);
+
+    const server = try gpa.create(SoakPeer);
+    defer gpa.destroy(server);
+    try soakPeerInitInPlace(
+        server,
+        gpa,
+        bvh,
+        .{
+            .mode = .server,
+            .listen_endpoint = .{
+                .host_addr = socket.INADDR_LOOPBACK,
+                .host_port = 0,
+                ._pad = 0,
+            },
+            .connect_endpoint = std.mem.zeroes(socket.Endpoint),
+        },
+        0,
+        0xDEADBEEF,
+    );
+    defer soakPeerDeinit(server);
+
+    try testing.expect(server.is_host);
+    try testing.expectEqual(net_cli.Mode.server, server.net.mode);
+    try testing.expect(server.player_history != null);
+    try testing.expect(server.input_history == null);
+}
+
+test "SoakPeer: client init/deinit round-trips without leaks" {
+    const gpa = testing.allocator;
+    const bvh = try freshBvh(gpa);
+    defer gpa.destroy(bvh);
+
+    // Bring up a server first so the client's `initInPlace` can
+    // resolve a real endpoint. (The handshake won't complete
+    // because we never drive `netTick`.)
+    const server = try gpa.create(SoakPeer);
+    defer gpa.destroy(server);
+    try soakPeerInitInPlace(
+        server,
+        gpa,
+        bvh,
+        .{
+            .mode = .server,
+            .listen_endpoint = .{
+                .host_addr = socket.INADDR_LOOPBACK,
+                .host_port = 0,
+                ._pad = 0,
+            },
+            .connect_endpoint = std.mem.zeroes(socket.Endpoint),
+        },
+        0,
+        1,
+    );
+    defer soakPeerDeinit(server);
+    const server_ep = try transport.transportLocalEndpoint(&server.net.transport);
+
+    const client = try gpa.create(SoakPeer);
+    defer gpa.destroy(client);
+    try soakPeerInitInPlace(
+        client,
+        gpa,
+        bvh,
+        .{
+            .mode = .client,
+            .listen_endpoint = std.mem.zeroes(socket.Endpoint),
+            .connect_endpoint = server_ep,
+        },
+        1,
+        2,
+    );
+    defer soakPeerDeinit(client);
+
+    try testing.expect(!client.is_host);
+    try testing.expectEqual(net_cli.Mode.client, client.net.mode);
+    try testing.expect(client.input_history != null);
+    try testing.expect(client.player_history == null);
+}
+
+test "driveHandshakeMultiPeer: 1 server + 1 client connects inside the cap" {
+    const gpa = testing.allocator;
+    const bvh = try freshBvh(gpa);
+    defer gpa.destroy(bvh);
+
+    const server = try gpa.create(SoakPeer);
+    defer gpa.destroy(server);
+    try soakPeerInitInPlace(
+        server,
+        gpa,
+        bvh,
+        .{
+            .mode = .server,
+            .listen_endpoint = .{
+                .host_addr = socket.INADDR_LOOPBACK,
+                .host_port = 0,
+                ._pad = 0,
+            },
+            .connect_endpoint = std.mem.zeroes(socket.Endpoint),
+        },
+        0,
+        100,
+    );
+    defer soakPeerDeinit(server);
+    const server_ep = try transport.transportLocalEndpoint(&server.net.transport);
+
+    const client = try gpa.create(SoakPeer);
+    defer gpa.destroy(client);
+    try soakPeerInitInPlace(
+        client,
+        gpa,
+        bvh,
+        .{
+            .mode = .client,
+            .listen_endpoint = std.mem.zeroes(socket.Endpoint),
+            .connect_endpoint = server_ep,
+        },
+        1,
+        101,
+    );
+    defer soakPeerDeinit(client);
+
+    var clients = [_]*SoakPeer{client};
+    const result = driveHandshakeMultiPeer(server, clients[0..], 1);
+    try testing.expect(result.ok);
+    try testing.expectEqual(@as(u32, 1), net_mod.connectedPeerCount(server.net));
+}
+
+test "soakPeerDrainAudio: empties the ring even when nothing is pushed" {
+    // Regression guard: the audio drain helper must return 0 on
+    // an empty ring (not block, not assert). The bot-soak loop
+    // calls it every tick before any sim has run on the very
+    // first iteration; that path must be a no-op.
+    const gpa = testing.allocator;
+    const bvh = try freshBvh(gpa);
+    defer gpa.destroy(bvh);
+
+    const server = try gpa.create(SoakPeer);
+    defer gpa.destroy(server);
+    try soakPeerInitInPlace(
+        server,
+        gpa,
+        bvh,
+        .{
+            .mode = .server,
+            .listen_endpoint = .{
+                .host_addr = socket.INADDR_LOOPBACK,
+                .host_port = 0,
+                ._pad = 0,
+            },
+            .connect_endpoint = std.mem.zeroes(socket.Endpoint),
+        },
+        0,
+        7,
+    );
+    defer soakPeerDeinit(server);
+
+    try testing.expectEqual(@as(u32, 0), soakPeerDrainAudio(server));
+}
+
+test "SoakPeer: 1 server + 1 client run 256 ticks of sim+net without crashing" {
+    // The minimum-viable soak: build a server and a client,
+    // handshake them, drive 256 ticks of (tickOnce + netTick +
+    // clientSendInput + drainAudio). No verdict; success is
+    // "no crash, no leak, server reports 1 connected peer at
+    // the end".
+    const gpa = testing.allocator;
+    clock.init();
+
+    const bvh = try freshBvh(gpa);
+    defer gpa.destroy(bvh);
+
+    const server = try gpa.create(SoakPeer);
+    defer gpa.destroy(server);
+    try soakPeerInitInPlace(
+        server,
+        gpa,
+        bvh,
+        .{
+            .mode = .server,
+            .listen_endpoint = .{
+                .host_addr = socket.INADDR_LOOPBACK,
+                .host_port = 0,
+                ._pad = 0,
+            },
+            .connect_endpoint = std.mem.zeroes(socket.Endpoint),
+        },
+        0,
+        0xC0FFEE,
+    );
+    defer soakPeerDeinit(server);
+    const server_ep = try transport.transportLocalEndpoint(&server.net.transport);
+
+    const client = try gpa.create(SoakPeer);
+    defer gpa.destroy(client);
+    try soakPeerInitInPlace(
+        client,
+        gpa,
+        bvh,
+        .{
+            .mode = .client,
+            .listen_endpoint = std.mem.zeroes(socket.Endpoint),
+            .connect_endpoint = server_ep,
+        },
+        1,
+        0xBADBEEF,
+    );
+    defer soakPeerDeinit(client);
+
+    var clients = [_]*SoakPeer{client};
+    const hand = driveHandshakeMultiPeer(server, clients[0..], 1);
+    try testing.expect(hand.ok);
+
+    // 256-tick soak. The host ticks AFTER the client so its
+    // applyPeerInputs sees the same-tick input. Skip the
+    // reconcile-on-every-tick optimisation for the test.
+    var i: u32 = 1;
+    while (i <= 256) : (i += 1) {
+        const t = hand.final_tick + i;
+
+        // Client side.
+        const c_cmd = bot_driver.next(&client.driver, t);
+        tick.tickOnce(&client.sim, tick.TICK_PERIOD_S, &c_cmd);
+        const c_latest = soakPeerLatestPublished(client);
+        net_mod.netTick(client.net, t, c_latest);
+        var stamped = c_cmd;
+        stamped.view_tick = client.net.counters.latest_decoded_tick;
+        net_mod.clientSendInput(client.net, t, stamped);
+        _ = soakPeerDrainAudio(client);
+
+        // Server side.
+        const s_cmd = bot_driver.next(&server.driver, t);
+        tick.tickOnce(&server.sim, tick.TICK_PERIOD_S, &s_cmd);
+        const s_latest = soakPeerLatestPublished(server);
+        net_mod.netTick(server.net, t, s_latest);
+        reconcilePeerPlayersHarness(server);
+        _ = soakPeerDrainAudio(server);
+    }
+
+    try testing.expectEqual(@as(u32, 1), net_mod.connectedPeerCount(server.net));
+}

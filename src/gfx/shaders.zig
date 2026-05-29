@@ -1,0 +1,738 @@
+//! MSL shader strings + matching Zig uniform ABI -- Phase 6.1.
+//!
+//! What's in here
+//! --------------
+//! 1. `opaque_msl` -- a single null-terminated MSL source containing
+//!    both the vertex (`opaque_vertex`) and fragment (`opaque_fragment`)
+//!    entry points for the static-lit opaque pass.
+//! 2. `FrameUniforms` -- the Zig extern struct that mirrors the MSL
+//!    `FrameUniforms` struct byte-for-byte. The renderer fills one of
+//!    these per frame and binds it at buffer slot 2.
+//!
+//! Why MSL is here as a string and not a precompiled metallib
+//! ----------------------------------------------------------
+//! `gooey3` ships a single executable with no external assets (PLAN
+//! decision 1). Compiling MSL at process init takes a handful of
+//! milliseconds (Apple's frontend is fast on small shaders) and lets
+//! us keep one source-of-truth for the GPU code visible right next
+//! to the Zig data layout. Phase 6.3 may add a build-time `xcrun
+//! metal` step that produces a `.metallib` blob baked into `.rodata`,
+//! but for the v1 box map (~50 lines of MSL) the compile cost is
+//! invisible against startup latency.
+//!
+//! Why `float4` everywhere instead of `float3`
+//! -------------------------------------------
+//! MSL `float3` has size 12 and alignment 16, which means a struct
+//! containing `float3 a; float b;` packs into 16 bytes -- different
+//! from Zig's `extern struct { Vec3 a; f32 b; }` which is 20 bytes
+//! (Zig's `Vec3` is `@Vector(4, f32)`, size 16). Using `float4`
+//! everywhere (and packing scalars into the unused lanes) makes the
+//! ABI identical on both sides without std140-style padding rules.
+//!
+//! Buffer-binding ABI (no vertex descriptor)
+//! ------------------------------------------
+//!   buffer(0): `device const Vertex* vertices`   -- from `core/mesh.zig`
+//!   buffer(1): `device const float*  ao_pool`    -- from `geom/ao.zig`
+//!   buffer(2): `constant FrameUniforms& U`       -- from this file
+//!
+//! The vertex shader indexes both arrays by `[[vertex_id]]`. We
+//! deliberately skip `MTLVertexDescriptor` + `[[stage_in]]` because
+//! the buffer-binding form lets the MSL `struct Vertex` mirror the
+//! Zig `extern struct Vertex` 1:1; no impedance mismatch to debug.
+//!
+//! Lighting model
+//! --------------
+//! `final = albedo * mix(1, ao, ao_strength) * (ambient + (1 - ambient) * lambert)`
+//! where `lambert = max(dot(n, -sun_dir), 0)`. The geom generators
+//! emit outward-facing normals; `box_map.map.sun_dir` points *from*
+//! the sun *toward* the world (Phase 5 convention). Output is in
+//! linear space; sRGB encoding happens implicitly via the layer's
+//! `bgra8unorm_srgb` pixel format.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const math = @import("../core/math.zig");
+
+// =============================================================================
+// FrameUniforms -- Zig side
+// =============================================================================
+
+/// Per-frame uniforms bound at MSL buffer slot 2. Layout matches the
+/// MSL `FrameUniforms` struct in `opaque_msl` byte-for-byte: every
+/// field is a `Vec4` (or `Mat4`, which is four `Vec4`s), so the
+/// struct is naturally 16-aligned with no padding holes.
+///
+/// Field meanings:
+///   * `view_proj`: `proj * view` matrix; transforms world to clip.
+///   * `sun_dir.xyz`: unit direction *from sun toward world* (Lambert
+///     uses `dot(n, -sun_dir)`). `.w` is unused, must be 0.
+///   * `albedo.xyz`: base linear-space color of the level surfaces.
+///     `.w` is unused, must be 0.
+///   * `params.x`: ambient floor in `[0, 1]`. 0 = pitch-black shadow.
+///   * `params.y`: AO strength in `[0, 1]`. 0 = no AO modulation,
+///     1 = full per-vertex AO.
+///   * `params.z`/`.w`: reserved -- set to 0. Phase 6.2 will use them
+///     for fog distance / inverse far plane.
+pub const FrameUniforms = extern struct {
+    view_proj: math.Mat4,
+    sun_dir: math.Vec4,
+    albedo: math.Vec4,
+    params: math.Vec4,
+};
+
+comptime {
+    // Pinned size + offsets so a future field addition has to update
+    // both Zig and MSL at the same time, not silently drift. CLAUDE
+    // rule 3 -- split assertions for precise failure info.
+    assert(@sizeOf(FrameUniforms) == 64 + 16 + 16 + 16);
+    assert(@sizeOf(FrameUniforms) == 112);
+    assert(@alignOf(FrameUniforms) == 16);
+    assert(@offsetOf(FrameUniforms, "view_proj") == 0);
+    assert(@offsetOf(FrameUniforms, "sun_dir") == 64);
+    assert(@offsetOf(FrameUniforms, "albedo") == 80);
+    assert(@offsetOf(FrameUniforms, "params") == 96);
+}
+
+// =============================================================================
+// Default uniform values
+// =============================================================================
+
+/// Default Phase 6.1 lighting: a soft white albedo, a 25% ambient
+/// floor (so unlit faces aren't pitch black on a 16:9 panel where the
+/// black point is visibly grey), and full AO modulation. Tunable from
+/// the engine if a level dictates.
+pub const default_albedo: math.Vec4 = math.Vec4.init(0.86, 0.86, 0.84, 0.0);
+pub const default_ambient: f32 = 0.25;
+pub const default_ao_strength: f32 = 1.0;
+
+// =============================================================================
+// MSL source -- opaque pass
+// =============================================================================
+
+/// Vertex + fragment shader source for the opaque pass. Null-terminated
+/// because `[NSString stringWithUTF8String:]` requires a C string;
+/// `[:0]const u8` makes the slice usable as both a sized blob and a
+/// null-terminated pointer.
+///
+/// The multiline-literal form produces one linear `.rodata` blob --
+/// no runtime fix-up. An MSL syntax error here surfaces as a
+/// `newLibraryWithSource:` failure during `OpaquePso.initInPlace`,
+/// which we propagate to the caller as `error.MslCompileFailed`.
+pub const opaque_msl: [:0]const u8 =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\
+    \\// Mirrors Zig `core/mesh.zig` `Vertex` (32 B = float4 + float4).
+    \\// `position.xyz` and `normal.xyz` are the meaningful lanes;
+    \\// `.w` is zero-padded by the comptime geom generators.
+    \\struct Vertex {
+    \\    float4 position;
+    \\    float4 normal;
+    \\};
+    \\
+    \\// Mirrors Zig `gfx/shaders.zig` `FrameUniforms` (112 B).
+    \\struct FrameUniforms {
+    \\    float4x4 view_proj;
+    \\    float4   sun_dir;
+    \\    float4   albedo;
+    \\    float4   params; // x=ambient, y=ao_strength, z/w reserved
+    \\};
+    \\
+    \\struct VsOut {
+    \\    float4 position [[position]];
+    \\    float3 normal;
+    \\    float  ao;
+    \\};
+    \\
+    \\vertex VsOut opaque_vertex(
+    \\    uint vid                              [[vertex_id]],
+    \\    device   const Vertex*       vertices [[buffer(0)]],
+    \\    device   const float*        ao_pool  [[buffer(1)]],
+    \\    constant const FrameUniforms& U       [[buffer(2)]])
+    \\{
+    \\    VsOut out;
+    \\    float3 world_pos = vertices[vid].position.xyz;
+    \\    out.position = U.view_proj * float4(world_pos, 1.0);
+    \\    out.normal   = vertices[vid].normal.xyz;
+    \\    out.ao       = ao_pool[vid];
+    \\    return out;
+    \\}
+    \\
+    \\fragment float4 opaque_fragment(
+    \\    VsOut in                              [[stage_in]],
+    \\    constant const FrameUniforms& U       [[buffer(2)]])
+    \\{
+    \\    float3 n        = normalize(in.normal);
+    \\    float  lambert  = saturate(dot(n, -U.sun_dir.xyz));
+    \\    float  ambient  = U.params.x;
+    \\    float  ao_str   = U.params.y;
+    \\    float  ao       = mix(1.0, in.ao, ao_str);
+    \\    float3 lit      = U.albedo.xyz * ao * (ambient + (1.0 - ambient) * lambert);
+    \\    return float4(lit, 1.0);
+    \\}
+;
+
+/// MSL entry-point names. Used by `OpaquePso.initInPlace` to look up
+/// the compiled functions. Pinned here because a typo on either side
+/// is otherwise a runtime "function not found" failure deep inside
+/// pipeline init -- having both names in one place catches the typo
+/// at the test level.
+pub const opaque_vertex_fn_name: [:0]const u8 = "opaque_vertex";
+pub const opaque_fragment_fn_name: [:0]const u8 = "opaque_fragment";
+
+// =============================================================================
+// HUD -- Phase 6.2
+// =============================================================================
+
+/// Per-quad instance data for the HUD pass. One instance is one
+/// solid-colored axis-aligned rectangle in *pixel space* (top-left
+/// origin: x grows right, y grows down). The vertex shader converts
+/// pixel space to NDC using `HudUniforms.viewport_size`.
+///
+/// Layout matches the MSL `HudInstance` struct in `hud_msl`. Both
+/// sides are 32 B = two `float4` lanes; no padding holes.
+///
+/// Field meanings:
+///   * `rect.x`, `rect.y`: top-left corner of the rectangle, pixels.
+///   * `rect.z`: width  in pixels (`> 0`).
+///   * `rect.w`: height in pixels (`> 0`).
+///   * `color`: linear-space premultiplied RGBA. The HUD PSO uses
+///     `(srcColor * 1) + (dstColor * (1 - srcAlpha))` blending, so
+///     `color.rgb` should already be multiplied by `color.a` if you
+///     want a non-stained look. The HUD producer (`gfx/hud.zig`)
+///     emits straight-alpha values and a parallel pre-mul step is
+///     deferred to the producer for clarity.
+pub const HudInstance = extern struct {
+    /// `(x, y, width, height)` in pixels. Top-left origin.
+    rect: math.Vec4,
+    /// Linear-space RGBA. `.a` controls blend weight.
+    color: math.Vec4,
+};
+
+comptime {
+    // Pinned size + offsets so the MSL side and the producer (`hud.zig`)
+    // see the same ABI. CLAUDE rule 3 -- split assertions.
+    assert(@sizeOf(HudInstance) == 32);
+    assert(@alignOf(HudInstance) == 16);
+    assert(@offsetOf(HudInstance, "rect") == 0);
+    assert(@offsetOf(HudInstance, "color") == 16);
+}
+
+/// Per-frame uniforms for the HUD pass. Bound at MSL buffer slot 1
+/// (slot 0 is the instance buffer). Two `Vec4` lanes = 32 B; identical
+/// layout on both sides.
+///
+/// Field meanings:
+///   * `viewport_size.xy`: drawable pixels (width, height). The
+///     vertex shader divides pixel-space coords by this to get NDC.
+///   * `viewport_size.zw`: reserved (set to 0). Phase 6.3's HUD will
+///     use them for a global tint / fade alpha.
+pub const HudUniforms = extern struct {
+    viewport_size: math.Vec4,
+};
+
+comptime {
+    assert(@sizeOf(HudUniforms) == 16);
+    assert(@alignOf(HudUniforms) == 16);
+    assert(@offsetOf(HudUniforms, "viewport_size") == 0);
+}
+
+/// HUD vertex + fragment shader. Six-corners-per-quad expansion via
+/// `[[vertex_id]]` -- no vertex buffer needed, the shader synthesises
+/// the unit-quad corners from `vid % 6`. Per-instance rect+color come
+/// from the instance buffer at `[[buffer(0)]]`. This is the standard
+/// "draw quads without a vertex buffer" pattern; it lets the HUD
+/// producer keep one CPU-side array of `HudInstance` and bind it
+/// directly via `setVertexBuffer:` (or `setVertexBytes:` for small
+/// counts).
+///
+/// We do *not* use `triangle_strip` because we want one
+/// `drawPrimitives:vertexStart:vertexCount:instanceCount:` call to
+/// emit `instance_count` independent rectangles. With `triangle`
+/// primitive type and `vertexCount = 6 * instance_count`... no wait,
+/// instanced rendering replays the same N vertices per instance, so
+/// `vertexCount = 6` and `instanceCount = N` is correct. The shader
+/// uses `vid` (0..5) for the corner and `iid` for the instance index.
+pub const hud_msl: [:0]const u8 =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\
+    \\struct HudInstance {
+    \\    float4 rect;  // x, y, w, h in pixels (top-left origin)
+    \\    float4 color; // linear RGBA
+    \\};
+    \\
+    \\struct HudUniforms {
+    \\    float4 viewport_size; // xy = (width, height) px; zw reserved
+    \\};
+    \\
+    \\struct VsHudOut {
+    \\    float4 position [[position]];
+    \\    float4 color;
+    \\};
+    \\
+    \\// Six corners of the unit quad in (u, v) space. Two CCW tris
+    \\// when the framebuffer's y axis grows down (pixel space) -- which
+    \\// becomes CW after the y-flip into NDC. The HUD PSO disables
+    \\// face culling so winding doesn't matter, but we keep CCW-in-uv
+    \\// for consistency with the opaque pass.
+    \\constant float2 hud_unit_quad[6] = {
+    \\    float2(0.0, 0.0), float2(1.0, 0.0), float2(1.0, 1.0),
+    \\    float2(0.0, 0.0), float2(1.0, 1.0), float2(0.0, 1.0),
+    \\};
+    \\
+    \\vertex VsHudOut hud_vertex(
+    \\    uint vid                                 [[vertex_id]],
+    \\    uint iid                                 [[instance_id]],
+    \\    device   const HudInstance*  instances  [[buffer(0)]],
+    \\    constant const HudUniforms&  U          [[buffer(1)]])
+    \\{
+    \\    VsHudOut out;
+    \\    HudInstance inst = instances[iid];
+    \\    float2 uv  = hud_unit_quad[vid];
+    \\    float2 px  = inst.rect.xy + uv * inst.rect.zw;
+    \\    // Pixel space (top-left origin) -> NDC ([-1, 1], y up).
+    \\    float2 ndc = (px / U.viewport_size.xy) * 2.0 - 1.0;
+    \\    ndc.y = -ndc.y;
+    \\    out.position = float4(ndc, 0.0, 1.0);
+    \\    out.color    = inst.color;
+    \\    return out;
+    \\}
+    \\
+    \\fragment float4 hud_fragment(VsHudOut in [[stage_in]]) {
+    \\    return in.color;
+    \\}
+;
+
+pub const hud_vertex_fn_name: [:0]const u8 = "hud_vertex";
+pub const hud_fragment_fn_name: [:0]const u8 = "hud_fragment";
+
+// =============================================================================
+// FX -- Phase 7 Pass 7.4
+// =============================================================================
+
+/// One instanced quad in world space. Used for decals (oriented
+/// quads aligned to the surface normal), tracers (thin streaks
+/// from eye to contact, billboarded around the streak axis), and
+/// muzzle flashes (camera-facing billboards at the eye).
+///
+/// Encoding
+/// --------
+/// The vertex shader treats the quad as `center + axis_u * (uv.x *
+/// length_u) + axis_v * (uv.y * length_v)` where `uv` is one of
+/// six unit-quad corners (±0.5, ±0.5). `axis_u`/`axis_v` are unit
+/// vectors; the lengths live in `.w` of each. This lets the CPU
+/// producer encode three different FX kinds with one struct shape
+/// — the only difference is which world-space basis it picks.
+///
+/// `color` is **straight RGBA** in linear space; the FX shader
+/// premultiplies in the fragment stage (a future refactor may move
+/// this to the producer). Alpha drives the source-over blend; the
+/// fragment output is `color.rgb * color.a + dst * (1 - color.a)`.
+///
+/// Layout matches the MSL `FxInstance` struct in `fx_msl`. Total
+/// 64 B, 16-aligned; CLAUDE rule 3 — every offset pinned at
+/// comptime so a future field add lights up the assertion at
+/// compile time.
+pub const FxInstance = extern struct {
+    /// World-space center; `.w` reserved (must be 0). All current
+    /// FX kinds (decals, tracers) render as hard quads, so the
+    /// shader has no use for a per-instance scalar here. The slot
+    /// is kept aligned/sized rather than splitting the basis fields
+    /// onto a different layout so a future FX kind that needs a
+    /// per-instance scalar can land without an ABI change. The
+    /// muzzle flash, which would otherwise have been a natural
+    /// consumer, instead ships as a fullscreen HUD overlay (see
+    /// `gfx/hud.zig` — `flash_intensity` parameter on `update`).
+    center: math.Vec4,
+    /// World-space U-axis direction `xyz` + length-along-U in `.w`.
+    /// For decals: tangent perpendicular to the surface normal,
+    ///             length = 2 * decal radius.
+    /// For tracers: along-ray direction (origin -> end),
+    ///             length = |end - origin|.
+    /// For muzzle: camera-right, length = 2 * muzzle radius.
+    axis_u: math.Vec4,
+    /// World-space V-axis direction `xyz` + length-along-V in `.w`.
+    /// For decals: bitangent (cross of normal and tangent),
+    ///             length = 2 * decal radius.
+    /// For tracers: billboard up-axis (perpendicular to streak
+    ///              and view direction), length = 2 * tracer
+    ///              radius.
+    /// For muzzle: camera-up, length = 2 * muzzle radius.
+    axis_v: math.Vec4,
+    /// Linear-space straight-alpha RGBA. Fade scaling already baked
+    /// in by the producer; the shader premultiplies in-fragment.
+    color: math.Vec4,
+};
+
+comptime {
+    assert(@sizeOf(FxInstance) == 64);
+    assert(@alignOf(FxInstance) == 16);
+    assert(@offsetOf(FxInstance, "center") == 0);
+    assert(@offsetOf(FxInstance, "axis_u") == 16);
+    assert(@offsetOf(FxInstance, "axis_v") == 32);
+    assert(@offsetOf(FxInstance, "color") == 48);
+}
+
+/// Per-frame uniforms for the FX pass. Same `view_proj` matrix as
+/// the opaque pass but in its own struct so a future bloom or
+/// tone-mapping uniform can land in the FX path without disturbing
+/// the opaque pass's ABI.
+pub const FxUniforms = extern struct {
+    view_proj: math.Mat4,
+};
+
+comptime {
+    assert(@sizeOf(FxUniforms) == 64);
+    assert(@alignOf(FxUniforms) == 16);
+}
+
+/// FX vertex + fragment shader. Six-corners-per-quad expansion via
+/// `[[vertex_id]]`, instanced by `[[instance_id]]`. The vertex
+/// shader builds the quad in world space from the per-instance
+/// basis and projects via `view_proj`; the fragment shader emits a
+/// premultiplied source-over color.
+pub const fx_msl: [:0]const u8 =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\
+    \\struct FxInstance {
+    \\    float4 center;  // xyz = world position
+    \\    float4 axis_u;  // xyz = unit U-axis, w = length along U
+    \\    float4 axis_v;  // xyz = unit V-axis, w = length along V
+    \\    float4 color;   // straight-alpha linear RGBA
+    \\};
+    \\
+    \\struct FxUniforms {
+    \\    float4x4 view_proj;
+    \\};
+    \\
+    \\struct VsFxOut {
+    \\    float4 position [[position]];
+    \\    float4 color;
+    \\};
+    \\
+    \\// Six corners of a centred unit quad in (u, v) ∈ [-0.5, 0.5].
+    \\// Two CCW tris when looking down -axis_u × axis_v; the FX PSO
+    \\// disables face culling so the quad is visible from both
+    \\// sides (decals on a wall don't depend on which side the
+    \\// player is on).
+    \\constant float2 fx_unit_quad[6] = {
+    \\    float2(-0.5, -0.5), float2(+0.5, -0.5), float2(+0.5, +0.5),
+    \\    float2(-0.5, -0.5), float2(+0.5, +0.5), float2(-0.5, +0.5),
+    \\};
+    \\
+    \\vertex VsFxOut fx_vertex(
+    \\    uint vid                                [[vertex_id]],
+    \\    uint iid                                [[instance_id]],
+    \\    device   const FxInstance*  instances  [[buffer(0)]],
+    \\    constant const FxUniforms&  U          [[buffer(1)]])
+    \\{
+    \\    VsFxOut out;
+    \\    FxInstance inst = instances[iid];
+    \\    float2 uv = fx_unit_quad[vid];
+    \\    float3 world_pos = inst.center.xyz
+    \\                     + inst.axis_u.xyz * (inst.axis_u.w * uv.x)
+    \\                     + inst.axis_v.xyz * (inst.axis_v.w * uv.y);
+    \\    out.position = U.view_proj * float4(world_pos, 1.0);
+    \\    out.color    = inst.color;
+    \\    return out;
+    \\}
+    \\
+    \\fragment float4 fx_fragment(VsFxOut in [[stage_in]]) {
+    \\    // Premultiply the straight-alpha producer's color so the
+    \\    // PSO's source-over blend (src=ONE, dst=ONE_MINUS_SRC_ALPHA)
+    \\    // produces the right output: out.rgb = in.rgb * in.a +
+    \\    // dst.rgb * (1 - in.a), out.a = in.a + dst.a * (1 - in.a).
+    \\    return float4(in.color.rgb * in.color.a, in.color.a);
+    \\}
+;
+
+pub const fx_vertex_fn_name: [:0]const u8 = "fx_vertex";
+pub const fx_fragment_fn_name: [:0]const u8 = "fx_fragment";
+
+// =============================================================================
+// Peer pass -- Phase 7 Pass 7.7
+// =============================================================================
+
+/// Per-peer instance data for the peer-capsule render pass. One
+/// instance is one peer (a remote player or AI bot) rendered as a
+/// `geom/capsule_proxy.zig` mesh translated to `centre.xyz` and
+/// rotated about +Z by the per-instance yaw.
+///
+/// Encoding
+/// --------
+///   * `centre.xyz` is the capsule centre in world space (matches
+///     `PlayerSnapshot.transform.position`, which the player code
+///     keeps at `PLAYER_HEIGHT/2` above the floor when grounded).
+///   * `centre.w` is unused; pinned to 0 by the producer so a
+///     future field add lights up in a diff (CLAUDE rule 21:
+///     buffer bleeds — explicit zero-fill of unused lanes).
+///   * `params.x` = `cos(yaw)`, `params.y` = `sin(yaw)`. The vertex
+///     shader rotates `(local_x, local_y)` by this 2×2 matrix and
+///     leaves `local_z` alone. Pre-computing on the CPU side saves
+///     one `sin`+`cos` per peer per frame in the vertex stage
+///     (called `RING_SEGMENTS * HEMI_RINGS * 2 + ...` times — well
+///     over a thousand vertex invocations per peer).
+///   * `params.z`/`.w` are reserved (must be 0). A future per-peer
+///     vertical squash (crouch) or `pitch` lean would land here
+///     without an ABI change.
+///   * `color` is linear-space straight-alpha RGBA. The fragment
+///     shader writes `color.rgb * lit_factor` with alpha = 1.0;
+///     the peer pass is opaque (no blend) so the alpha channel is
+///     effectively unused. Pinned in the layout so a future
+///     translucent ghost effect lands without a struct bump.
+///
+/// Layout: 48 B (16-aligned). Matches MSL `PeerInstance` byte-for-byte.
+pub const PeerInstance = extern struct {
+    centre: math.Vec4,
+    params: math.Vec4,
+    color: math.Vec4,
+};
+
+comptime {
+    // CLAUDE rule 3 — split assertions. A future field add must
+    // also bump the size; pinning each offset catches a silent
+    // reorder.
+    assert(@sizeOf(PeerInstance) == 48);
+    assert(@alignOf(PeerInstance) == 16);
+    assert(@offsetOf(PeerInstance, "centre") == 0);
+    assert(@offsetOf(PeerInstance, "params") == 16);
+    assert(@offsetOf(PeerInstance, "color") == 32);
+}
+
+/// Per-frame uniforms for the peer pass. `view_proj` is the same
+/// matrix the opaque pass uses (so peer capsules project into the
+/// same screen frame as the level geometry); `sun_dir.xyz` is the
+/// unit direction from the sun toward the world (Lambert uses
+/// `dot(n, -sun_dir.xyz)`) and `sun_dir.w` carries the ambient floor.
+///
+/// Why we don't reuse `FrameUniforms`: the opaque pass binds its
+/// uniforms at MSL slot 2; the peer pass also binds at slot 2 but
+/// passes a *different* struct so a future field add (e.g.
+/// per-peer rim-light direction, fog) doesn't have to grow the
+/// opaque struct. CLAUDE rule 10 — shrink scope.
+pub const PeerUniforms = extern struct {
+    view_proj: math.Mat4,
+    /// `xyz` = unit sun direction (toward world). `.w` = ambient floor in [0,1].
+    sun_dir: math.Vec4,
+};
+
+comptime {
+    assert(@sizeOf(PeerUniforms) == 64 + 16);
+    assert(@sizeOf(PeerUniforms) == 80);
+    assert(@alignOf(PeerUniforms) == 16);
+    assert(@offsetOf(PeerUniforms, "view_proj") == 0);
+    assert(@offsetOf(PeerUniforms, "sun_dir") == 64);
+}
+
+/// Peer pass vertex + fragment MSL. Reads a shared static capsule
+/// mesh from `buffer(0)`, walks `buffer(1)` per instance to find
+/// the (centre, yaw, colour) for the peer, transforms the local
+/// position by yaw + translation, and projects via
+/// `PeerUniforms.view_proj`. The fragment stage runs the same
+/// Lambert + ambient floor the opaque pass uses, modulated by the
+/// per-instance colour so each peer reads as a distinct silhouette.
+///
+/// Why depth write on (vs FX's read-only): peer capsules are
+/// opaque solid geometry. Two peers that overlap on screen must
+/// resolve via depth; an FX tracer that passes behind a peer must
+/// be occluded. CLAUDE rule 11 (positive form): "writes depth so
+/// downstream passes occlude correctly".
+pub const peer_msl: [:0]const u8 =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\
+    \\struct Vertex {
+    \\    float4 position;
+    \\    float4 normal;
+    \\};
+    \\
+    \\struct PeerInstance {
+    \\    float4 centre;  // xyz = world-space capsule centre
+    \\    float4 params;  // x = cos(yaw), y = sin(yaw), z/w reserved
+    \\    float4 color;   // linear RGBA tint
+    \\};
+    \\
+    \\struct PeerUniforms {
+    \\    float4x4 view_proj;
+    \\    float4   sun_dir; // xyz = unit dir from sun, w = ambient floor
+    \\};
+    \\
+    \\struct VsPeerOut {
+    \\    float4 position [[position]];
+    \\    float3 normal_world;
+    \\    float3 tint;
+    \\};
+    \\
+    \\vertex VsPeerOut peer_vertex(
+    \\    uint vid                                [[vertex_id]],
+    \\    uint iid                                [[instance_id]],
+    \\    device   const Vertex*       vertices  [[buffer(0)]],
+    \\    device   const PeerInstance* instances [[buffer(1)]],
+    \\    constant const PeerUniforms& U         [[buffer(2)]])
+    \\{
+    \\    Vertex v = vertices[vid];
+    \\    PeerInstance inst = instances[iid];
+    \\    float c = inst.params.x;
+    \\    float s = inst.params.y;
+    \\
+    \\    // Rotate local (x, y) about +Z by yaw. Leaves local z alone.
+    \\    float3 lp = v.position.xyz;
+    \\    float3 world_pos = float3(
+    \\        c * lp.x - s * lp.y,
+    \\        s * lp.x + c * lp.y,
+    \\        lp.z
+    \\    ) + inst.centre.xyz;
+    \\
+    \\    // Same rotation for the normal (orthonormal rotation
+    \\    // preserves unit length).
+    \\    float3 ln = v.normal.xyz;
+    \\    float3 world_n = float3(
+    \\        c * ln.x - s * ln.y,
+    \\        s * ln.x + c * ln.y,
+    \\        ln.z
+    \\    );
+    \\
+    \\    VsPeerOut out;
+    \\    out.position     = U.view_proj * float4(world_pos, 1.0);
+    \\    out.normal_world = world_n;
+    \\    out.tint         = inst.color.xyz;
+    \\    return out;
+    \\}
+    \\
+    \\fragment float4 peer_fragment(
+    \\    VsPeerOut in                            [[stage_in]],
+    \\    constant const PeerUniforms& U          [[buffer(2)]])
+    \\{
+    \\    float3 n        = normalize(in.normal_world);
+    \\    float  lambert  = saturate(dot(n, -U.sun_dir.xyz));
+    \\    float  ambient  = U.sun_dir.w;
+    \\    float3 lit      = in.tint * (ambient + (1.0 - ambient) * lambert);
+    \\    return float4(lit, 1.0);
+    \\}
+;
+
+pub const peer_vertex_fn_name: [:0]const u8 = "peer_vertex";
+pub const peer_fragment_fn_name: [:0]const u8 = "peer_fragment";
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+const testing = std.testing;
+
+test "FrameUniforms layout is 112 B with field offsets at 0/64/80/96" {
+    // The MSL side asserts the same offsets via its own struct
+    // declaration; this test catches Zig-side drift. If either side
+    // changes we want a *test* failure, not a runtime crash.
+    try testing.expectEqual(@as(usize, 112), @sizeOf(FrameUniforms));
+    try testing.expectEqual(@as(usize, 16), @alignOf(FrameUniforms));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(FrameUniforms, "view_proj"));
+    try testing.expectEqual(@as(usize, 64), @offsetOf(FrameUniforms, "sun_dir"));
+    try testing.expectEqual(@as(usize, 80), @offsetOf(FrameUniforms, "albedo"));
+    try testing.expectEqual(@as(usize, 96), @offsetOf(FrameUniforms, "params"));
+}
+
+test "opaque_msl is non-empty, null-terminated, and contains both entry points" {
+    // Smoke test -- a dropped string segment would otherwise fail
+    // with a "function not found" error during PSO build, which is
+    // hard to localise. Catching it here means the test binary
+    // surfaces the typo before the renderer even starts.
+    try testing.expect(opaque_msl.len > 0);
+    try testing.expect(opaque_msl[opaque_msl.len] == 0);
+    try testing.expect(std.mem.indexOf(u8, opaque_msl, "vertex VsOut opaque_vertex") != null);
+    try testing.expect(std.mem.indexOf(u8, opaque_msl, "fragment float4 opaque_fragment") != null);
+    try testing.expect(std.mem.indexOf(u8, opaque_msl, "[[buffer(0)]]") != null);
+    try testing.expect(std.mem.indexOf(u8, opaque_msl, "[[buffer(1)]]") != null);
+    try testing.expect(std.mem.indexOf(u8, opaque_msl, "[[buffer(2)]]") != null);
+}
+
+test "default uniform values are sane (in range, sRGB-friendly)" {
+    try testing.expect(default_ambient >= 0.0 and default_ambient <= 1.0);
+    try testing.expect(default_ao_strength >= 0.0 and default_ao_strength <= 1.0);
+    try testing.expect(default_albedo.x() > 0.0 and default_albedo.x() <= 1.0);
+    try testing.expect(default_albedo.y() > 0.0 and default_albedo.y() <= 1.0);
+    try testing.expect(default_albedo.z() > 0.0 and default_albedo.z() <= 1.0);
+    // .w is the unused lane.
+    try testing.expectEqual(@as(f32, 0.0), default_albedo.w());
+}
+
+test "HudInstance layout is 32 B with rect at 0 / color at 16" {
+    try testing.expectEqual(@as(usize, 32), @sizeOf(HudInstance));
+    try testing.expectEqual(@as(usize, 16), @alignOf(HudInstance));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(HudInstance, "rect"));
+    try testing.expectEqual(@as(usize, 16), @offsetOf(HudInstance, "color"));
+}
+
+test "HudUniforms layout is 16 B and 16-aligned" {
+    try testing.expectEqual(@as(usize, 16), @sizeOf(HudUniforms));
+    try testing.expectEqual(@as(usize, 16), @alignOf(HudUniforms));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(HudUniforms, "viewport_size"));
+}
+
+test "FxInstance layout: 64 B, fields at 0/16/32/48" {
+    try testing.expectEqual(@as(usize, 64), @sizeOf(FxInstance));
+    try testing.expectEqual(@as(usize, 16), @alignOf(FxInstance));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(FxInstance, "center"));
+    try testing.expectEqual(@as(usize, 16), @offsetOf(FxInstance, "axis_u"));
+    try testing.expectEqual(@as(usize, 32), @offsetOf(FxInstance, "axis_v"));
+    try testing.expectEqual(@as(usize, 48), @offsetOf(FxInstance, "color"));
+}
+
+test "FxUniforms layout: 64 B (one mat4)" {
+    try testing.expectEqual(@as(usize, 64), @sizeOf(FxUniforms));
+    try testing.expectEqual(@as(usize, 16), @alignOf(FxUniforms));
+}
+
+test "fx_msl is non-empty, null-terminated, and contains both entry points" {
+    try testing.expect(fx_msl.len > 0);
+    try testing.expectEqual(@as(u8, 0), fx_msl.ptr[fx_msl.len]);
+    try testing.expect(std.mem.indexOf(u8, fx_msl, fx_vertex_fn_name) != null);
+    try testing.expect(std.mem.indexOf(u8, fx_msl, fx_fragment_fn_name) != null);
+}
+
+test "PeerInstance layout: 48 B, fields at 0/16/32" {
+    try testing.expectEqual(@as(usize, 48), @sizeOf(PeerInstance));
+    try testing.expectEqual(@as(usize, 16), @alignOf(PeerInstance));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(PeerInstance, "centre"));
+    try testing.expectEqual(@as(usize, 16), @offsetOf(PeerInstance, "params"));
+    try testing.expectEqual(@as(usize, 32), @offsetOf(PeerInstance, "color"));
+}
+
+test "PeerUniforms layout: 80 B (mat4 + sun_dir)" {
+    try testing.expectEqual(@as(usize, 80), @sizeOf(PeerUniforms));
+    try testing.expectEqual(@as(usize, 16), @alignOf(PeerUniforms));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(PeerUniforms, "view_proj"));
+    try testing.expectEqual(@as(usize, 64), @offsetOf(PeerUniforms, "sun_dir"));
+}
+
+test "peer_msl is non-empty, null-terminated, and contains both entry points" {
+    // Mirrors the opaque-msl smoke test. A typo'd entry-point name
+    // here would surface as `error.EntryPointNotFound` deep inside
+    // pipeline init; the test catches it for free at compile-test
+    // time.
+    try testing.expect(peer_msl.len > 0);
+    try testing.expectEqual(@as(u8, 0), peer_msl.ptr[peer_msl.len]);
+    try testing.expect(std.mem.indexOf(u8, peer_msl, peer_vertex_fn_name) != null);
+    try testing.expect(std.mem.indexOf(u8, peer_msl, peer_fragment_fn_name) != null);
+    try testing.expect(std.mem.indexOf(u8, peer_msl, "[[buffer(0)]]") != null);
+    try testing.expect(std.mem.indexOf(u8, peer_msl, "[[buffer(1)]]") != null);
+    try testing.expect(std.mem.indexOf(u8, peer_msl, "[[buffer(2)]]") != null);
+    try testing.expect(std.mem.indexOf(u8, peer_msl, "[[instance_id]]") != null);
+}
+
+test "hud_msl is non-empty, null-terminated, and contains both entry points" {
+    // Mirrors the opaque-msl smoke test. A typo'd entry-point name
+    // here would surface as `error.EntryPointNotFound` deep inside
+    // pipeline init; catching it at the test level is much cheaper.
+    try testing.expect(hud_msl.len > 0);
+    try testing.expect(hud_msl[hud_msl.len] == 0);
+    try testing.expect(std.mem.indexOf(u8, hud_msl, "vertex VsHudOut hud_vertex") != null);
+    try testing.expect(std.mem.indexOf(u8, hud_msl, "fragment float4 hud_fragment") != null);
+    try testing.expect(std.mem.indexOf(u8, hud_msl, "[[buffer(0)]]") != null);
+    try testing.expect(std.mem.indexOf(u8, hud_msl, "[[buffer(1)]]") != null);
+    try testing.expect(std.mem.indexOf(u8, hud_msl, "[[vertex_id]]") != null);
+    try testing.expect(std.mem.indexOf(u8, hud_msl, "[[instance_id]]") != null);
+}
