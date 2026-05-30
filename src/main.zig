@@ -340,15 +340,15 @@ comptime {
     // transport's connection table.
     _ = @import("sim/peer_players.zig");
 
-    // Phase 7 Pass 7.7 — peer-capsule render proxies.
-    // `geom/capsule_proxy.zig` bakes a static capsule mesh into
-    // `.rodata` at comptime; `gfx/peers.zig` walks the snapshot's
-    // peer slots each frame to produce one `PeerInstance` per
-    // visible remote player or bot, uploads to a triple-buffered
+    // Phase 7 Pass 7.7 — peer/bot render proxies.
+    // `geom/bot_proxy.zig` bakes a static two-cylinder (body + head)
+    // mesh into `.rodata` at comptime; `gfx/peers.zig` walks the
+    // snapshot's peer slots each frame to produce one `PeerInstance`
+    // per visible remote player or bot, uploads to a triple-buffered
     // ring, and draws via `drawIndexedPrimitives:instanceCount:`.
     // The PSO + render-graph pass live in `gfx/pipelines.zig` and
     // `gfx/frame.zig` (already imported above).
-    _ = @import("geom/capsule_proxy.zig");
+    _ = @import("geom/bot_proxy.zig");
     _ = @import("gfx/peers.zig");
 
     // Phase 7 Pass 7.6 — AI bots for offline play. `ai/bot.zig` owns the

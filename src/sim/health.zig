@@ -89,6 +89,15 @@ pub const MAX_HP: u16 = 100;
 /// struct.
 pub const DAMAGE_PER_HIT: u16 = 25;
 
+/// HP removed by a headshot — a one-tap kill. Pinned to `MAX_HP` so a
+/// single hit on the narrow head volume (`game/player.zig`'s top
+/// cylinder) always drives a full-HP target to 0, regardless of any
+/// future `MAX_HP` retune. This is the CS-class "headshot" reward that
+/// pairs with the 4-shot body TTK above. `applyDamage` asserts
+/// `damage <= MAX_HP`, so the `== MAX_HP` ceiling below is load-bearing,
+/// not cosmetic.
+pub const HEADSHOT_DAMAGE: u16 = MAX_HP;
+
 /// Ticks between a *human* player's death and respawn-ready.
 /// `SIM_HZ * 4 = 512` → 4 seconds at 128 Hz. v1 has no kill-cam,
 /// no scoreboard, and no death animation, so this delay is the
@@ -156,6 +165,12 @@ comptime {
     assert(DAMAGE_PER_HIT > 0);
     // 4 hits exactly kills a full-HP target. CS-class invariant.
     assert(4 * @as(u32, DAMAGE_PER_HIT) >= MAX_HP);
+    // A headshot one-taps: it must remove at least a full bar.
+    assert(HEADSHOT_DAMAGE >= MAX_HP);
+    // ...and never exceed it, or `applyDamage`'s `damage <= MAX_HP`
+    // precondition would trip on the headshot path. CLAUDE rule 3:
+    // split from the lower bound so the failing side is unambiguous.
+    assert(HEADSHOT_DAMAGE <= MAX_HP);
 }
 
 // =============================================================================

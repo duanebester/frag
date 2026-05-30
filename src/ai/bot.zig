@@ -630,8 +630,14 @@ fn chaseAndShoot(
     target: *const player_mod.Player,
 ) input_state.FrameCommand {
     const eye = player_mod.eyePosition(me);
-    const target_eye = player_mod.eyePosition(target);
-    const delta = target_eye.sub(eye);
+    // Aim at the target's body centre, not its eye. The eye line sits
+    // in the head band of the two-cylinder model, so aiming there
+    // would make the bot land one-tap headshots; the torso aim gives
+    // the intended 4-shot body TTK. Perception (`checkLineOfSight`)
+    // still probes the eye — that's a visibility question, not where
+    // the shot lands.
+    const target_aim = player_mod.bodyCenterPosition(target);
+    const delta = target_aim.sub(eye);
     const dx = delta.x();
     const dy = delta.y();
     const dz = delta.z();
@@ -1047,17 +1053,30 @@ test "wrapToPi: maps +3π/2 to -π/2" {
     try testing.expectApproxEqAbs(-0.5 * std.math.pi, a, 1e-5);
 }
 
+/// Test helper: the pitch that aims `me`'s eye straight at
+/// `target`'s body-volume centre. The bot fires only when its pitch
+/// error against this aim point is inside `FIRE_ANGLE_THRESHOLD_RAD`,
+/// so the fire-gate tests pre-set `me.pitch` to this value to put the
+/// bot on-target for a torso shot.
+fn pitchOntoBody(me: *const player_mod.Player, target: *const player_mod.Player) f32 {
+    const eye = player_mod.eyePosition(me);
+    const body = player_mod.bodyCenterPosition(target);
+    const d = body.sub(eye);
+    return std.math.atan2(d.z(), std.math.sqrt(d.x() * d.x() + d.y() * d.y()));
+}
+
 test "botUpdate: when LOS clear, sets fire bit when aim is nearly on-target" {
     const bvh = try emptyBvhForTest();
     defer testing.allocator.destroy(bvh);
 
-    // Bot at origin facing +X (yaw = 0). Target at +X, 5 m away,
-    // at the same eye height. With perfect aim alignment the
-    // bot's yaw error is ~0 → fire bit set.
+    // Bot at origin facing +X (yaw = 0). Target at +X, 5 m away.
+    // The bot aims at the torso (below the eye line), so pre-pitch
+    // it onto the body centre; with yaw error ~0 the fire bit sets.
     var me: player_mod.Player = undefined;
     var them: player_mod.Player = undefined;
     player_mod.initInPlace(&me, math.Vec3.zero, 0); // yaw = 0 = +X
     player_mod.initInPlace(&them, math.Vec3.init(5, 0, 0), std.math.pi);
+    me.pitch = pitchOntoBody(&me, &them);
 
     var bot: Bot = undefined;
     botInitInPlace(&bot, 1, 0);
@@ -1130,8 +1149,9 @@ test "botUpdate: throttles fire to one shot per BOT_FIRE_INTERVAL_TICKS" {
     // full-auto without the cadence gate; verify it instead fires
     // exactly once, stays silent for the whole interval, then
     // fires again on the first tick past it. Methodology: empty
-    // BVH (always-clear LOS), target dead ahead at the same eye
-    // height (yaw error ~0 → chaseAndShoot wants to fire).
+    // BVH (always-clear LOS), target dead ahead with the bot
+    // pre-pitched onto the torso (yaw error ~0, pitch on the body
+    // → chaseAndShoot wants to fire).
     const bvh = try emptyBvhForTest();
     defer testing.allocator.destroy(bvh);
 
@@ -1139,6 +1159,7 @@ test "botUpdate: throttles fire to one shot per BOT_FIRE_INTERVAL_TICKS" {
     var them: player_mod.Player = undefined;
     player_mod.initInPlace(&me, math.Vec3.zero, 0); // yaw = 0 = +X
     player_mod.initInPlace(&them, math.Vec3.init(5, 0, 0), std.math.pi);
+    me.pitch = pitchOntoBody(&me, &them);
 
     var bot: Bot = undefined;
     botInitInPlace(&bot, 1, 0); // slot 0 → first-fire offset 0

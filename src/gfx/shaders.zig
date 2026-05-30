@@ -456,10 +456,10 @@ pub const fx_fragment_fn_name: [:0]const u8 = "fx_fragment";
 // Peer pass -- Phase 7 Pass 7.7
 // =============================================================================
 
-/// Per-peer instance data for the peer-capsule render pass. One
-/// instance is one peer (a remote player or AI bot) rendered as a
-/// `geom/capsule_proxy.zig` mesh translated to `centre.xyz` and
-/// rotated about +Z by the per-instance yaw.
+/// Per-peer instance data for the peer render pass. One instance is
+/// one peer (a remote player or AI bot) rendered as a
+/// `geom/bot_proxy.zig` two-cylinder mesh translated to `centre.xyz`
+/// and rotated about +Z by the per-instance yaw.
 ///
 /// Encoding
 /// --------

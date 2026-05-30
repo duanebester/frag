@@ -445,6 +445,42 @@ pub fn simAttachPlayerHistory(
 // Per-tick step
 // =============================================================================
 
+/// Build the command that actually drives the local player this
+/// tick from the raw input and the host's liveness. A live host
+/// passes its input through untouched; a dead host is frozen --
+/// every control axis zeroed -- so the corpse can't walk, jump,
+/// look, or shoot during the respawn window. The non-input
+/// carry-along fields (`view_tick`, padding) survive so the wire /
+/// history shape stays byte-stable.
+///
+/// Pure function of `(raw, host_alive)` (CLAUDE rule 20): no
+/// `self`, no hidden state, so the live tick and the client
+/// reconciler's replay path can agree on the same frozen command.
+/// Passed `*const` because `FrameCommand` is 32 B (CLAUDE rule 13).
+fn hostCommandForLiveness(
+    raw: *const input_state.FrameCommand,
+    host_alive: bool,
+) input_state.FrameCommand {
+    var out = raw.*;
+    if (host_alive) {
+        // Live: pure pass-through. The blatantly-true assert
+        // documents that invariant (CLAUDE rule 16).
+        assert(out.move_forward == raw.move_forward);
+        return out;
+    }
+    // Dead: strip all body control.
+    out.move_forward = 0;
+    out.move_right = 0;
+    out.jump = 0;
+    out.fire = 0;
+    out.mouse_delta_x = 0;
+    out.mouse_delta_y = 0;
+    // Negative space (CLAUDE rule 11): the carry-along fields are
+    // untouched so `input_history` / the wire codec stay stable.
+    assert(out.view_tick == raw.view_tick);
+    return out;
+}
+
 /// Run a single fixed-timestep tick.
 ///
 /// Public so tests and the Pass 3 determinism harness can drive sim
@@ -472,12 +508,33 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // HP across every slot.
     applyRespawns(self);
 
+    // Pass 7.7 follow-up (death freeze) — resolve the host's
+    // liveness once, up front, and gate this tick's local input on
+    // it. A dead host loses *all* body control: no movement, no
+    // jump, no look, no fire (Halo / CS strip body control on
+    // death; we mirror that). Gravity still runs through
+    // `player_mod.update`, so the corpse settles to the floor
+    // rather than freezing mid-air, and `applyRespawns` (above)
+    // restores control once the respawn delay elapses.
+    //
+    // The freeze is baked into the FrameCommand here -- *not*
+    // hidden inside `player_mod.update` -- because the client
+    // reconciler (`net/reconcile.zig`) replays `player_mod.update`
+    // straight from `input_history`. If the command in the ring
+    // still carried live movement, a replay would re-animate the
+    // corpse and diverge from authoritative state. Recording
+    // `host_cmd` (below) keeps the ring consistent with what
+    // actually drove the capsule. CLAUDE rule 11: positive form
+    // ("alive drives input").
+    const host_alive = health_mod.isAlive(&self.health, health_mod.HOST_INDEX);
+    const host_cmd = hostCommandForLiveness(cmd, host_alive);
+
     // Player update first — the camera pose lives in the snapshot,
     // so the player must be advanced before `writeSnapshot` runs.
     // Order against the ECS integration is irrelevant in Pass 7.2
     // (the player's capsule sweep tests the static BVH only — the
     // moving-collidable archetype isn't part of that mesh).
-    player_mod.update(&self.player, cmd, dt_seconds, self.bvh);
+    player_mod.update(&self.player, &host_cmd, dt_seconds, self.bvh);
 
     // Pass 8.7.2 — advance every active peer player. No-op when
     // sim isn't attached to a `PeerPlayers` (offline / client /
@@ -507,13 +564,14 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // host fire pay zero. CLAUDE rule 8: control plane gate +
     // tight data plane.
     //
-    // Pass 7.7 follow-up — the *outer* alive-gate: when the host
-    // is dead, override `cmd.fire = 0` for `weapons.update`. The
-    // gate sits at the gameplay boundary ("a corpse can't pull a
-    // trigger") rather than inside `weapons.update` so the weapon
-    // module stays a pure function of `(weapon, cmd, player)` —
-    // tests don't need to know about HP. The override has three
-    // load-bearing effects:
+    // Pass 7.7 follow-up — the death freeze above already zeroed
+    // `host_cmd.fire` when the host is dead, so `weapons.update`
+    // sees a clean "no trigger" command from a corpse. The gate
+    // lives at the gameplay boundary (the FrameCommand) rather
+    // than inside `weapons.update` so the weapon module stays a
+    // pure function of `(weapon, cmd, player)` — tests don't need
+    // to know about HP. Three load-bearing effects of the
+    // fire-freeze:
     //   * `shots_fired` stops climbing during the dead window
     //     (otherwise it would drift up at ~9.85 Hz under held
     //     LMB and confuse render's `last_observed_shots_fired`
@@ -526,18 +584,16 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     //     so a stale `FIRED_THIS_TICK` bit can't survive the
     //     death moment.
     // CLAUDE rule 11: positive form ("alive can fire").
-    const host_alive = health_mod.isAlive(&self.health, health_mod.HOST_INDEX);
-    var host_cmd: input_state.FrameCommand = cmd.*;
-    if (!host_alive) host_cmd.fire = 0;
-
-    var host_capsules: [limits.MAX_NET_PLAYERS]weapons.CapsuleTarget = undefined;
+    var host_capsules: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
     var host_capsule_count: u32 = 0;
     // Same `<= 1` bound as the per-peer gate — the cooldown
     // decrement inside `weapons.update` happens before the
     // fire gate, so entry cooldown values of 0 and 1 both
-    // resolve to "fires this tick".
+    // resolve to "fires this tick". `host_cmd.fire` is already
+    // zero when dead, so the `host_alive` term is redundant but
+    // kept as an explicit gate at the call site (CLAUDE rule 19).
     const host_may_fire = host_alive and
-        cmd.fire > 0.5 and
+        host_cmd.fire > 0.5 and
         self.weapon.fire_cooldown_ticks <= 1;
     if (host_may_fire) {
         host_capsule_count = packLivePeerCapsules(self, &host_capsules);
@@ -604,12 +660,20 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     //
     // Called only when a history is attached — server, offline,
     // and test paths short-circuit on null.
+    //
+    // Record `host_cmd` (the death-frozen command), not the raw
+    // `cmd`: the reconciler replays this exact command through
+    // `player_mod.update`, so it must match what actually drove
+    // the capsule this tick or a replay would diverge. On a live
+    // host `host_cmd == cmd`; on a dead host the recorded command
+    // is the zeroed freeze, keeping replay and live prediction in
+    // lockstep.
     if (self.input_history) |history| {
         if (self.tick_index > 0) {
             _ = input_history_mod.inputHistoryRecord(
                 history,
                 @intCast(self.tick_index),
-                cmd.*,
+                host_cmd,
                 &self.player,
             );
         }
@@ -991,7 +1055,7 @@ fn applyOnePeerInput(
     // pay zero per-tick rewind cost. CLAUDE rule 8: control
     // plane (the gate) sits at the boundary; the data plane
     // (the capsule array build) is amortised over the tick.
-    var capsules: [limits.MAX_NET_PLAYERS]weapons.CapsuleTarget = undefined;
+    var capsules: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
     var capsule_count: u32 = 0;
     // Pass 8.7.10 — the `<= 1` bound (not `== 0`) matches
     // exactly what `weapons.update` will resolve to `cooldown == 0`
@@ -1089,7 +1153,7 @@ fn buildLagcompCapsules(
     self: *SimState,
     pp: *peer_players_mod.PeerPlayers,
     firer_slot: u32,
-    out: *[limits.MAX_NET_PLAYERS]weapons.CapsuleTarget,
+    out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
 ) u32 {
     assert(firer_slot < limits.MAX_NET_PLAYERS);
     assert(pp.state[firer_slot] == .active);
@@ -1135,6 +1199,61 @@ fn buildLagcompCapsules(
     return packCapsulesFromSlot(rewind_slot, firer_id_u8, out);
 }
 
+/// Append one player's two hit volumes — a wide body capsule and a
+/// narrow head capsule — to `out` at `count.*`, both tagged with the
+/// same stable `id` but differing `region`. This is the single place
+/// that knows the two-cylinder split; the three pack functions below
+/// all route through it so a future pose change (crouch, prone) lands
+/// in one spot (CLAUDE rule 10: don't duplicate state derivation).
+///
+/// `centre` is the player's capsule centre (= `position`); the body
+/// and head sub-volumes are offset from it by the model constants in
+/// `game/player.zig`, so render and hitbox stay in lockstep.
+///
+/// CLAUDE rule 20: primitive args (a `Vec3` by value is 16 B, under
+/// the `*const` threshold) — no `*self`.
+fn appendPlayerHitboxes(
+    out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
+    count: *u32,
+    centre: math.Vec3,
+    id: u32,
+) void {
+    // Room for both volumes. CLAUDE rule 4 — the array is sized at
+    // `MAX_HIT_CAPSULES = 2 * MAX_NET_PLAYERS`, so the worst-case
+    // packing (every slot occupied) lands exactly at the cap.
+    assert(count.* + 2 <= limits.MAX_HIT_CAPSULES);
+    // CLAUDE rule 21 — ids never collide with the no-id sentinel.
+    assert(id != @as(u32, snapshot.PLAYER_ID_NONE));
+
+    // Body — wide lower cylinder, 4 shots to kill.
+    out[count.*] = .{
+        .centre = math.Vec3.init(
+            centre.x(),
+            centre.y(),
+            centre.z() + player_mod.BODY_CENTER_Z_OFFSET_M,
+        ),
+        .height = player_mod.BODY_HEIGHT_M,
+        .radius = player_mod.BODY_RADIUS_M,
+        .id = id,
+        .region = .body,
+    };
+    count.* += 1;
+
+    // Head — narrow top cylinder, one-tap.
+    out[count.*] = .{
+        .centre = math.Vec3.init(
+            centre.x(),
+            centre.y(),
+            centre.z() + player_mod.HEAD_CENTER_Z_OFFSET_M,
+        ),
+        .height = player_mod.HEAD_HEIGHT_M,
+        .radius = player_mod.HEAD_RADIUS_M,
+        .id = id,
+        .region = .head,
+    };
+    count.* += 1;
+}
+
 /// Pass 7.6 — the no-history sister of `packCapsulesFromSlot`.
 /// Packs the *live* host capsule plus every active peer
 /// (excluding the firer) into `out`. Used when sim has
@@ -1156,7 +1275,7 @@ fn packLiveCapsulesForPeerFirer(
     self: *const SimState,
     pp: *const peer_players_mod.PeerPlayers,
     firer_slot: u32,
-    out: *[limits.MAX_NET_PLAYERS]weapons.CapsuleTarget,
+    out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
 ) u32 {
     assert(firer_slot < limits.MAX_NET_PLAYERS);
     assert(pp.state[firer_slot] == .active);
@@ -1164,48 +1283,37 @@ fn packLiveCapsulesForPeerFirer(
     var count: u32 = 0;
     // Host first. `PLAYER_ID_HOST = 0xFE` never collides with
     // any peer slot index (< 32) — asserted at the snapshot
-    // module's comptime block. CLAUDE rule 3.
-    out[count] = .{
-        .centre = self.player.position,
-        .height = player_mod.PLAYER_HEIGHT,
-        .radius = player_mod.PLAYER_RADIUS,
-        .id = @as(u32, snapshot.PLAYER_ID_HOST),
-    };
-    count += 1;
+    // module's comptime block. CLAUDE rule 3. Two volumes
+    // (body + head) are appended per call.
+    appendPlayerHitboxes(out, &count, self.player.position, @as(u32, snapshot.PLAYER_ID_HOST));
 
     // Active peers, firer excluded.
     var slot: u32 = 0;
     while (slot < limits.MAX_NET_PLAYERS) : (slot += 1) {
         if (pp.state[slot] != .active) continue;
         if (slot == firer_slot) continue;
-        assert(count < limits.MAX_NET_PLAYERS);
         assert(slot < snapshot.PLAYER_ID_HOST);
-        out[count] = .{
-            .centre = pp.players[slot].position,
-            .height = player_mod.PLAYER_HEIGHT,
-            .radius = player_mod.PLAYER_RADIUS,
-            .id = @as(u32, slot),
-        };
-        count += 1;
+        appendPlayerHitboxes(out, &count, pp.players[slot].position, @as(u32, slot));
     }
     return count;
 }
 
-/// Walk the matched history slot and emit one `CapsuleTarget`
-/// per active player whose stable id is *not* the firer's. Pure
-/// function; primitive args (CLAUDE rule 20). Returns the
-/// populated entry count (≤ `MAX_PLAYERS - 1` because the firer
-/// is excluded). The capsule's vertical extent comes from
-/// `PLAYER_HEIGHT` / `PLAYER_RADIUS` — v1 has only the stand
-/// pose, so the height + radius are constants. A future crouch
-/// pose would carry per-slot height in `PlayerHistorySlot` and
-/// be read here.
+/// Walk the matched history slot and emit a body + head
+/// `CapsuleTarget` pair per active player whose stable id is *not*
+/// the firer's. Pure function; primitive args (CLAUDE rule 20).
+/// Returns the populated entry count (≤ `2 * (MAX_PLAYERS - 1)`
+/// because the firer is excluded and each player contributes two
+/// volumes). The volumes' geometry comes from the two-cylinder
+/// model constants in `game/player.zig` via `appendPlayerHitboxes`
+/// — v1 has only the stand pose, so they're constants. A future
+/// crouch pose would carry per-slot height in `PlayerHistorySlot`
+/// and be read there.
 ///
 /// CLAUDE rule 5: 22 lines.
 fn packCapsulesFromSlot(
     rewind_slot: *const player_history_mod.PlayerHistorySlot,
     firer_id: u8,
-    out: *[limits.MAX_NET_PLAYERS]weapons.CapsuleTarget,
+    out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
 ) u32 {
     assert(rewind_slot.player_count >= 1);
     assert(rewind_slot.player_count <= limits.MAX_PLAYERS);
@@ -1221,25 +1329,14 @@ fn packCapsulesFromSlot(
         // an assertion-equivalent invariant for free.)
         if (id == firer_id) continue;
         if (id == snapshot.PLAYER_ID_NONE) continue;
-        // Cap on the output array. The producer-side contract
-        // is `player_count <= MAX_PLAYERS <= MAX_NET_PLAYERS`,
-        // so this loop can't exceed the array; assert positively.
-        assert(count < limits.MAX_NET_PLAYERS);
 
         const p = &rewind_slot.players[i];
         // Cast `id` (a u8 with `PLAYER_ID_HOST = 0xFE` sentinel)
-        // up to `u32` for the `CapsuleTarget.id` field. The cast
-        // is the only conversion in this function; the value
+        // up to `u32` for the `CapsuleTarget.id` field. The value
         // round-trips through the hitscan's `ShotHit.capsule_id`
-        // back to sim's diagnostic (and, in Pass 8.7.10+, the
-        // damage application path).
-        out[count] = .{
-            .centre = p.position,
-            .height = player_mod.PLAYER_HEIGHT,
-            .radius = player_mod.PLAYER_RADIUS,
-            .id = @as(u32, id),
-        };
-        count += 1;
+        // back to sim's diagnostic and the damage application path.
+        // `appendPlayerHitboxes` asserts the output cap internally.
+        appendPlayerHitboxes(out, &count, p.position, @as(u32, id));
     }
     return count;
 }
@@ -1266,7 +1363,7 @@ fn packCapsulesFromSlot(
 /// to the call site.
 fn packLivePeerCapsules(
     self: *const SimState,
-    out: *[limits.MAX_NET_PLAYERS]weapons.CapsuleTarget,
+    out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
 ) u32 {
     const pp = self.peer_players orelse return 0;
 
@@ -1274,20 +1371,12 @@ fn packLivePeerCapsules(
     var slot: u32 = 0;
     while (slot < limits.MAX_NET_PLAYERS) : (slot += 1) {
         if (pp.state[slot] != .active) continue;
-        // Cap on the output array. Loop bound + filter make this
-        // tight: at most `MAX_NET_PLAYERS` active peers, output
-        // array sized to the same. CLAUDE rule 11.
-        assert(count < limits.MAX_NET_PLAYERS);
         // CLAUDE rule 18: explicit cast guard — slot < 32 fits
         // in u8 without alias against `PLAYER_ID_HOST = 0xFE`.
+        // `appendPlayerHitboxes` asserts the output cap internally;
+        // each active peer contributes a body + head pair.
         assert(slot < snapshot.PLAYER_ID_HOST);
-        out[count] = .{
-            .centre = pp.players[slot].position,
-            .height = player_mod.PLAYER_HEIGHT,
-            .radius = player_mod.PLAYER_RADIUS,
-            .id = @as(u32, slot),
-        };
-        count += 1;
+        appendPlayerHitboxes(out, &count, pp.players[slot].position, @as(u32, slot));
     }
     return count;
 }
@@ -1304,7 +1393,13 @@ fn packLivePeerCapsules(
 /// (`packCapsulesFromSlot` for peer fires, `packLivePeerCapsules`
 /// for host fire).
 ///
-/// CLAUDE rule 5: 18 lines.
+/// The damage amount is keyed off the hit region: a `.head` hit is
+/// the headshot one-tap (`HEADSHOT_DAMAGE`); a `.body` hit is the
+/// standard `DAMAGE_PER_HIT` (4 shots to kill). Both volumes carry
+/// the same target id, so attribution is identical — only the
+/// magnitude differs.
+///
+/// CLAUDE rule 5: 22 lines.
 fn applyDamageFromCapsuleHit(
     self: *SimState,
     firer_id: u8,
@@ -1320,11 +1415,19 @@ fn applyDamageFromCapsuleHit(
     const target_id: u8 = @intCast(weapon_out.last_shot_capsule_id);
     assert(target_id != firer_id);
 
+    // Region selects the damage magnitude. The switch is total over
+    // `HitRegion` (CLAUDE rule 11: every case handled), so adding a
+    // future region (e.g. `.limb`) lights up here.
+    const damage: u16 = switch (weapon_out.last_shot_region) {
+        .head => health_mod.HEADSHOT_DAMAGE,
+        .body => health_mod.DAMAGE_PER_HIT,
+    };
+
     const tick_u32: u32 = @intCast(self.tick_index & 0xFFFF_FFFF);
     _ = health_mod.applyDamage(
         &self.health,
         target_id,
-        health_mod.DAMAGE_PER_HIT,
+        damage,
         tick_u32,
     );
 }
@@ -1692,6 +1795,97 @@ test "tickOnce: player input drives players[0] motion in the snapshot" {
     try testing.expect(view.latest.players[0].transform.position.x() > 0.5);
     // y stays at the spawn (no A/D held).
     try testing.expectApproxEqAbs(@as(f32, 0), view.latest.players[0].transform.position.y(), 1e-3);
+}
+
+test "hostCommandForLiveness: a live host passes its input through untouched" {
+    const cmd = input_state.FrameCommand{
+        .move_forward = 1.0,
+        .move_right = -1.0,
+        .jump = 1.0,
+        .fire = 1.0,
+        .mouse_delta_x = 5.0,
+        .mouse_delta_y = -3.0,
+        .view_tick = 42,
+    };
+    const out = hostCommandForLiveness(&cmd, true);
+    try testing.expectEqual(cmd.move_forward, out.move_forward);
+    try testing.expectEqual(cmd.move_right, out.move_right);
+    try testing.expectEqual(cmd.jump, out.jump);
+    try testing.expectEqual(cmd.fire, out.fire);
+    try testing.expectEqual(cmd.mouse_delta_x, out.mouse_delta_x);
+    try testing.expectEqual(cmd.mouse_delta_y, out.mouse_delta_y);
+    try testing.expectEqual(cmd.view_tick, out.view_tick);
+}
+
+test "hostCommandForLiveness: a dead host freezes every control axis but keeps carry-along" {
+    const cmd = input_state.FrameCommand{
+        .move_forward = 1.0,
+        .move_right = -1.0,
+        .jump = 1.0,
+        .fire = 1.0,
+        .mouse_delta_x = 5.0,
+        .mouse_delta_y = -3.0,
+        .view_tick = 42,
+    };
+    const out = hostCommandForLiveness(&cmd, false);
+    try testing.expectEqual(@as(f32, 0), out.move_forward);
+    try testing.expectEqual(@as(f32, 0), out.move_right);
+    try testing.expectEqual(@as(f32, 0), out.jump);
+    try testing.expectEqual(@as(f32, 0), out.fire);
+    try testing.expectEqual(@as(f32, 0), out.mouse_delta_x);
+    try testing.expectEqual(@as(f32, 0), out.mouse_delta_y);
+    // Carry-along fields survive so `input_history` / the wire
+    // codec stay byte-stable across the freeze.
+    try testing.expectEqual(@as(u32, 42), out.view_tick);
+}
+
+test "tickOnce: a dead host is frozen — movement + look input never moves the capsule" {
+    // The death freeze (Pass 7.7 follow-up): a host at hp == 0
+    // loses all body control. We run a few idle ticks (so the
+    // capsule settles and `tick_index` advances past 0 — the
+    // health module requires `death_tick >= 1` while dead), kill
+    // the host directly in the health table, then hold
+    // W+D+jump+look for far less than the respawn delay and assert
+    // the published capsule never advances. A live host would walk
+    // ~WALK_SPEED * dt per tick along its facing.
+    var rig = try TestRig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+
+    var settle: u32 = 0;
+    while (settle < 4) : (settle += 1) {
+        tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
+    }
+
+    const frozen_x = rig.sim.player.position.x();
+    const frozen_y = rig.sim.player.position.y();
+    const frozen_yaw = rig.sim.player.yaw;
+
+    // Kill the host. `death_tick = current tick` keeps the 512-tick
+    // (4 s) respawn delay nowhere near elapsed across this test, so
+    // the host stays dead the whole time. `tick_index == 4` here,
+    // satisfying the health invariant `death_tick >= 1 while dead`.
+    const now_tick: u32 = @intCast(rig.sim.tick_index & 0xFFFF_FFFF);
+    assert(now_tick >= 1);
+    rig.sim.health.hp[health_mod.HOST_INDEX] = 0;
+    rig.sim.health.death_tick[health_mod.HOST_INDEX] = now_tick;
+
+    var cmd = input_state.zero_command;
+    cmd.move_forward = 1; // W
+    cmd.move_right = 1; // D
+    cmd.jump = 1; // Space
+    cmd.mouse_delta_x = 50; // try to turn, too
+
+    var i: u32 = 0;
+    while (i < 64) : (i += 1) tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+
+    // Still dead (delay not elapsed) and never moved.
+    try testing.expectEqual(@as(u16, 0), rig.sim.health.hp[health_mod.HOST_INDEX]);
+    const view = snapshot.renderClaim(rig.snapshots);
+    try testing.expectApproxEqAbs(frozen_x, view.latest.players[0].transform.position.x(), 1e-4);
+    try testing.expectApproxEqAbs(frozen_y, view.latest.players[0].transform.position.y(), 1e-4);
+    // Look is frozen as well — yaw is untouched by the dead mouse
+    // delta.
+    try testing.expectApproxEqAbs(frozen_yaw, rig.sim.player.yaw, 1e-6);
 }
 
 test "tickOnce: integrates motion across the moving-collidable archetype" {
@@ -2246,6 +2440,11 @@ test "peer fire: held trigger increments shots_fired and sets FIRING flag" {
     // event. We don't read those here; the next test verifies
     // them. This one fingerprints `shots_fired` only.
     peer_players_mod.peerActivate(pp, 3, math.Vec3.init(10, 0, 1), std.math.pi);
+    // Nudge the host off the peer's y=0 firing line so the level
+    // shot hits the wall (the test's intent) instead of the host's
+    // head — a headshot would one-tap the host at tick 0 and the
+    // respawn check would assert on the tick-0 death_tick.
+    rig.sim.player.position = math.Vec3.init(0, 5, player_mod.PLAYER_HEIGHT * 0.5);
 
     var fire_cmd = input_state.zero_command;
     fire_cmd.fire = 1;
@@ -2288,6 +2487,10 @@ test "peer fire: FIRING flag pulses on the fire tick, clears on the cooldown tic
     defer testing.allocator.destroy(pp);
 
     peer_players_mod.peerActivate(pp, 0, math.Vec3.init(-10, 0, 1), 0);
+    // Keep the host off the peer's y=0 ray so the level shot doesn't
+    // headshot (one-tap) the host at tick 0. This test only cares
+    // about the FIRING flag pulse, not damage.
+    rig.sim.player.position = math.Vec3.init(0, 5, player_mod.PLAYER_HEIGHT * 0.5);
 
     var fire_cmd = input_state.zero_command;
     fire_cmd.fire = 1;
@@ -2403,6 +2606,9 @@ test "peer fire: deactivate + reactivate clears shots_fired (respawn)" {
     defer testing.allocator.destroy(pp);
 
     peer_players_mod.peerActivate(pp, 6, math.Vec3.init(-10, 0, 1), 0);
+    // Host off the peer's y=0 ray — avoids a tick-0 headshot kill
+    // that's irrelevant to this respawn/counter test.
+    rig.sim.player.position = math.Vec3.init(0, 5, player_mod.PLAYER_HEIGHT * 0.5);
 
     var fire_cmd = input_state.zero_command;
     fire_cmd.fire = 1;
@@ -2974,6 +3180,36 @@ fn fireWithViewTickLookupFn(
     return cmd;
 }
 
+/// World-space centre of a standing player's *body* hit-volume,
+/// given its spawn xy. Players auto-lift their capsule centre to
+/// `PLAYER_HEIGHT/2`, and the body volume sits `BODY_CENTER_Z_OFFSET_M`
+/// below that. Test helper for aiming a firer squarely at the torso
+/// (a body shot) rather than the head — the eye line (1.6 m) falls in
+/// the head band, so a *level* shot between equal-height players is a
+/// headshot.
+fn bodyCentreWorld(spawn_x: f32, spawn_y: f32) math.Vec3 {
+    return math.Vec3.init(
+        spawn_x,
+        spawn_y,
+        player_mod.PLAYER_HEIGHT * 0.5 + player_mod.BODY_CENTER_Z_OFFSET_M,
+    );
+}
+
+/// Point `firer`'s look direction (yaw + pitch) straight at
+/// `target_world` from its eye. Test helper used by the body-damage
+/// tests to aim down into the torso; with zero mouse delta in the
+/// stub command, `player.update` preserves the angles set here.
+fn aimLookAt(firer: *player_mod.Player, target_world: math.Vec3) void {
+    const eye = player_mod.eyePosition(firer);
+    const dx = target_world.x() - eye.x();
+    const dy = target_world.y() - eye.y();
+    const dz = target_world.z() - eye.z();
+    const horiz = std.math.sqrt(dx * dx + dy * dy);
+    assert(horiz > 0.0); // Test geometry never fires straight up/down.
+    firer.yaw = std.math.atan2(dy, dx);
+    firer.pitch = std.math.atan2(dz, horiz);
+}
+
 test "lagcomp: no player_history attached → fires route through world-only path" {
     // The pre-8.7.9 regression guard. With no history attached,
     // peers still fire — they just can't hit other peers because
@@ -2989,6 +3225,11 @@ test "lagcomp: no player_history attached → fires route through world-only pat
     // −X wall. Without history, the capsule list is empty so
     // the fire takes the world-only path and lands on the wall.
     peer_players_mod.peerActivate(pp, 1, math.Vec3.init(10, 0, 1), std.math.pi);
+    // Host off the peer's y=0 ray so the no-history live-capsule
+    // fire lands on the wall, not the host's head — a headshot
+    // would one-tap the host at tick 0 and trip the respawn check.
+    // The lag-comp counters this test asserts are unaffected.
+    rig.sim.player.position = math.Vec3.init(0, 5, player_mod.PLAYER_HEIGHT * 0.5);
 
     var stub: FireWithViewTickStub = .{
         .target_slot = 1,
@@ -3315,6 +3556,10 @@ test "damage: peer 1 hits peer 2 once → hp[2] = MAX_HP - DAMAGE_PER_HIT" {
     // origin is NOT on peer 1's +X ray (y=5 is 5 m off-axis).
     peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
     peer_players_mod.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
+    // Aim into peer 2's torso — a level shot would clip the head
+    // band (eye line 1.6 m) and one-tap, defeating the body-TTK
+    // assertion below.
+    aimLookAt(&pp.players[1], bodyCentreWorld(10, 5));
 
     const h = try allocPlayerHistory(testing.allocator);
     defer testing.allocator.destroy(h);
@@ -3348,6 +3593,56 @@ test "damage: peer 1 hits peer 2 once → hp[2] = MAX_HP - DAMAGE_PER_HIT" {
     try testing.expectEqual(@as(u64, 0), rig.sim.health.deaths_total);
 }
 
+test "damage: a single headshot one-taps peer 2 (HEADSHOT_DAMAGE)" {
+    // The two-cylinder model's headshot path. Peer 1 fires a
+    // *level* shot at peer 2 (both standing, equal height): the
+    // eye line (1.6 m) falls in peer 2's head band, so the ray
+    // resolves to the narrow head volume and applies
+    // `HEADSHOT_DAMAGE == MAX_HP` — a one-tap kill from full HP,
+    // versus the 4-hit body TTK exercised by the test above.
+    var rig = try TestRig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+
+    const pp = try allocPeerPlayers(testing.allocator);
+    defer testing.allocator.destroy(pp);
+
+    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
+    peer_players_mod.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
+    // Deliberately do NOT re-aim: the spawn pose (pitch 0, yaw 0)
+    // sends the ray level down the +X axis at eye height, straight
+    // into peer 2's head.
+
+    const h = try allocPlayerHistory(testing.allocator);
+    defer testing.allocator.destroy(h);
+    simAttachPlayerHistory(&rig.sim, h);
+
+    var stub: FireWithViewTickStub = .{
+        .target_slot = 1,
+        .view_tick = 0,
+        .fire_value = 0,
+        .calls_total = 0,
+    };
+    simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), fireWithViewTickLookupFn);
+
+    // 4 ticks of no-fire to fill the player-history ring.
+    var i: u32 = 0;
+    while (i < 4) : (i += 1) tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
+
+    // One shot, in-window rewind — a headshot kill from full HP.
+    stub.view_tick = 3;
+    stub.fire_value = 1;
+    tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
+
+    try testing.expectEqual(@as(u32, 1), pp.weapons[1].shots_fired);
+    // One hit drove peer 2 from MAX_HP straight to 0.
+    try testing.expectEqual(@as(u16, 0), rig.sim.health.hp[2]);
+    try testing.expectEqual(@as(u64, 1), rig.sim.health.damage_applied_total);
+    try testing.expectEqual(@as(u64, 1), rig.sim.health.deaths_total);
+    // Shooter + host untouched.
+    try testing.expectEqual(health_test_mod.MAX_HP, rig.sim.health.hp[1]);
+    try testing.expectEqual(health_test_mod.MAX_HP, rig.sim.health.hp[health_test_mod.HOST_INDEX]);
+}
+
 test "damage: held fire kills peer 2 after 4 hits; death_tick stamped" {
     var rig = try TestRig.init(testing.allocator);
     defer rig.deinit(testing.allocator);
@@ -3357,6 +3652,9 @@ test "damage: held fire kills peer 2 after 4 hits; death_tick stamped" {
 
     peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
     peer_players_mod.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
+    // Body shots only — aim at the torso so this exercises the
+    // 4-hit body TTK rather than a one-tap headshot.
+    aimLookAt(&pp.players[1], bodyCentreWorld(10, 5));
 
     const h = try allocPlayerHistory(testing.allocator);
     defer testing.allocator.destroy(h);
@@ -3412,6 +3710,8 @@ test "respawn: peer respawns at MAX_HP after RESPAWN_DELAY_TICKS" {
 
     peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
     peer_players_mod.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
+    // Aim at the torso so the kill takes the body's 4-hit TTK.
+    aimLookAt(&pp.players[1], bodyCentreWorld(10, 5));
 
     const h = try allocPlayerHistory(testing.allocator);
     defer testing.allocator.destroy(h);
@@ -3473,6 +3773,8 @@ test "damage: corpse absorbs further shots without bumping damage_applied_total"
 
     peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
     peer_players_mod.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
+    // Aim at the torso so the kill takes exactly 4 body hits.
+    aimLookAt(&pp.players[1], bodyCentreWorld(10, 5));
 
     const h = try allocPlayerHistory(testing.allocator);
     defer testing.allocator.destroy(h);
@@ -3534,6 +3836,9 @@ test "damage: host fires at peer and applies damage via live-capsule path" {
     defer testing.allocator.destroy(pp);
 
     peer_players_mod.peerActivate(pp, 3, math.Vec3.init(5, 0, 1), 0);
+    // Host aims into peer 3's torso (the eye-level shot would be a
+    // headshot one-tap; this test pins the single body hit).
+    aimLookAt(&rig.sim.player, bodyCentreWorld(5, 0));
 
     // No player-history needed for the host's path — host doesn't
     // rewind. But peer 3 won't fire either, so we can wire the
@@ -3573,6 +3878,9 @@ test "damage: peer fires at host → host HP decreases" {
     defer testing.allocator.destroy(pp);
 
     peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-5, 0, 1), 0);
+    // Aim into the host's torso for a single body hit (a level
+    // shot would clip the head band and one-tap).
+    aimLookAt(&pp.players[1], bodyCentreWorld(0, 0));
 
     const h = try allocPlayerHistory(testing.allocator);
     defer testing.allocator.destroy(h);
@@ -3617,6 +3925,9 @@ test "snapshot: PlayerSnapshot.health reflects the live HP table" {
 
     peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
     peer_players_mod.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
+    // Body shot — aim at the torso so the HP drops by one
+    // `DAMAGE_PER_HIT`, not a one-tap headshot.
+    aimLookAt(&pp.players[1], bodyCentreWorld(10, 5));
 
     const h = try allocPlayerHistory(testing.allocator);
     defer testing.allocator.destroy(h);
@@ -3703,6 +4014,8 @@ test "respawn: host respawns after being killed by a peer" {
     defer testing.allocator.destroy(pp);
 
     peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-5, 0, 1), 0);
+    // Aim at the host's torso so the kill takes the body's 4-hit TTK.
+    aimLookAt(&pp.players[1], bodyCentreWorld(0, 0));
 
     const h = try allocPlayerHistory(testing.allocator);
     defer testing.allocator.destroy(h);

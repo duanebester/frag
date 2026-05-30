@@ -56,6 +56,69 @@ pub const PLAYER_HEIGHT: f32 = 1.8;
 /// Affects clamp distance from walls and (Pass 7.2) capsule sweep.
 pub const PLAYER_RADIUS: f32 = 0.4;
 
+// =============================================================================
+// Two-cylinder bot model — body + head
+// =============================================================================
+//
+// The rendered peer/bot proxy (`geom/bot_proxy.zig`) and the hitscan hit
+// volumes (`sim/tick.zig` builds two `weapons.CapsuleTarget`s per player)
+// share these constants so the silhouette the player aims at and the
+// volume the bullet tests are the same shape. Both live in model space
+// with z = 0 at the *capsule centre* (= `Player.position`): the feet sit
+// at `-PLAYER_HEIGHT/2`, the crown at `+PLAYER_HEIGHT/2`.
+//
+// Why two volumes rather than one full-height capsule plus a z-threshold:
+// the head is deliberately *narrower* than the body, so a z-only test on a
+// full-width capsule would register "phantom" headshots beside the visible
+// head. Separate volumes keep the hitbox honest to the model (CLAUDE
+// rule 1: solve it correctly the first time).
+
+/// Head cylinder radius. Under half the body radius — a clearly smaller
+/// target that rewards precise aim. Drives both the rendered head and the
+/// head hit-volume.
+pub const HEAD_RADIUS_M: f32 = 0.18;
+
+/// Head cylinder height (vertical extent of the small top cylinder).
+/// Pinned to `2 * HEAD_RADIUS_M` so the head hit-capsule's central segment
+/// collapses to a point (a sphere of `HEAD_RADIUS_M`): the hit volume then
+/// never bulges above the rendered cylinder's crown. CLAUDE rule 18 — the
+/// `2 *` shows the radius→diameter intent explicitly.
+pub const HEAD_HEIGHT_M: f32 = 2.0 * HEAD_RADIUS_M;
+
+/// Body cylinder radius. Reuses `PLAYER_RADIUS` so the wide lower hitbox
+/// matches the movement capsule the BVH sweep already uses.
+pub const BODY_RADIUS_M: f32 = PLAYER_RADIUS;
+
+/// Body cylinder height — the rest of the standing height under the head.
+pub const BODY_HEIGHT_M: f32 = PLAYER_HEIGHT - HEAD_HEIGHT_M;
+
+/// Model-space z of the *body* hit-capsule centre, relative to the player
+/// capsule centre. The body occupies `[-H/2, H/2 - HEAD_HEIGHT_M]`, whose
+/// midpoint is `-HEAD_HEIGHT_M/2`.
+pub const BODY_CENTER_Z_OFFSET_M: f32 = -(HEAD_HEIGHT_M / 2.0);
+
+/// Model-space z of the *head* hit-capsule centre, relative to the player
+/// capsule centre. The head occupies `[H/2 - HEAD_HEIGHT_M, H/2]`, whose
+/// midpoint is `(H - HEAD_HEIGHT_M)/2`.
+pub const HEAD_CENTER_Z_OFFSET_M: f32 = (PLAYER_HEIGHT - HEAD_HEIGHT_M) / 2.0;
+
+comptime {
+    // CLAUDE rule 3 — split assertions, one invariant each.
+    // The head must be a strictly smaller target than the body, else the
+    // "small one on top" framing (and the headshot reward) is meaningless.
+    assert(HEAD_RADIUS_M < BODY_RADIUS_M);
+    // Body must be a valid capsule (height >= 2*radius) for the hit trace.
+    assert(BODY_HEIGHT_M > 2.0 * BODY_RADIUS_M);
+    // Head hit-capsule degenerates to a sphere; its segment half-length is
+    // exactly zero, which `weapons.traceShotWithCapsules` accepts (>= 0).
+    assert(HEAD_HEIGHT_M >= 2.0 * HEAD_RADIUS_M);
+    // The two stacked cylinders must reconstruct the full standing height
+    // with no gap or overlap. CLAUDE rule 11: positive form.
+    assert(BODY_HEIGHT_M + HEAD_HEIGHT_M == PLAYER_HEIGHT);
+    // Head sits above the body: its centre is higher than the body's.
+    assert(HEAD_CENTER_Z_OFFSET_M > BODY_CENTER_Z_OFFSET_M);
+}
+
 /// Eye height above the *capsule centre*, not above the feet. The
 /// capsule centre sits at z = PLAYER_HEIGHT/2 = 0.9 m when standing,
 /// so the eye is at 0.9 + 0.7 = 1.6 m above the floor — the
@@ -281,6 +344,22 @@ pub fn eyePosition(self: *const Player) math.Vec3 {
         self.position.x(),
         self.position.y(),
         self.position.z() + EYE_HEIGHT_FROM_CENTER,
+    );
+}
+
+/// World-space centre of the *body* hit-volume (the wide lower
+/// cylinder of the two-cylinder model). The AI aims here rather than
+/// at the eye: the eye line (1.6 m) falls inside the head band, so
+/// aiming at the eye would make bots land one-tap headshots. Aiming
+/// at the torso gives the standard 4-shot body TTK and leaves
+/// headshots as a player-skill reward. Shares `BODY_CENTER_Z_OFFSET_M`
+/// with the hitbox so the aim point and the volume it targets can't
+/// drift apart.
+pub fn bodyCenterPosition(self: *const Player) math.Vec3 {
+    return math.Vec3.init(
+        self.position.x(),
+        self.position.y(),
+        self.position.z() + BODY_CENTER_Z_OFFSET_M,
     );
 }
 

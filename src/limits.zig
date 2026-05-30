@@ -68,6 +68,17 @@ pub const CHUNK_STORAGE_BYTES: u32 = 256 * 1024;
 // =============================================================================
 
 pub const MAX_PLAYERS: u32 = 32; // CS-class
+
+/// Hard cap on hit-capsule targets a single hitscan probe may test
+/// (`weapons.traceShotWithCapsules`, `sim/tick.zig`'s per-fire
+/// target arrays). Each player contributes TWO volumes — a wide
+/// body and a narrow head (`game/player.zig`'s two-cylinder model) —
+/// so this is twice `MAX_NET_PLAYERS`. Worst case is one shot from
+/// the host fired while all 32 player slots are occupied: 32 targets
+/// × 2 volumes = 64. Bounds the per-fire stack array; hitting it is
+/// a code-review event (CLAUDE rule 4).
+pub const MAX_HIT_CAPSULES: u32 = MAX_NET_PLAYERS * 2;
+
 pub const MAX_PROJECTILES: u32 = 1024;
 pub const MAX_DECALS: u32 = 512;
 pub const MAX_TRACERS: u32 = 128;

@@ -106,18 +106,27 @@ pub const HUD_FLASH_INSTANCES: u32 = 1;
 /// against any background.
 pub const HUD_CROSSHAIR_INSTANCES: u32 = 4;
 
+/// Death-overlay instance budget (death-freeze follow-up). Three
+/// rects, emitted only while the local player is dead: the
+/// fullscreen dim, the respawn-bar track, and the draining fill.
+/// Reserved as a fixed slot count (like `HUD_FLASH_INSTANCES`) so
+/// `HUD_BAR_CAPACITY` stays a single stable comptime constant the
+/// budget check can pin down -- the dead + flash + full-bar frame
+/// is the worst case and must still fit the 4096 B ceiling.
+pub const HUD_DEATH_INSTANCES: u32 = 3;
+
 /// One bar per recent frame. = `HUD_INSTANCE_CAPACITY - 1 (panel) -
-/// HUD_FLASH_INSTANCES - HUD_CROSSHAIR_INSTANCES`. Sized so the
-/// total instance buffer hits the 4096 B ceiling on the nose;
-/// producing one extra instance would trip Metal's validation
-/// assertion.
+/// HUD_FLASH_INSTANCES - HUD_DEATH_INSTANCES - HUD_CROSSHAIR_INSTANCES`.
+/// Sized so the worst-case frame (dead + flashing + full bar
+/// history) hits the 4096 B ceiling on the nose; producing one
+/// extra instance would trip Metal's validation assertion.
 pub const HUD_BAR_CAPACITY: u32 =
-    HUD_INSTANCE_CAPACITY - 1 - HUD_FLASH_INSTANCES - HUD_CROSSHAIR_INSTANCES;
+    HUD_INSTANCE_CAPACITY - 1 - HUD_FLASH_INSTANCES - HUD_DEATH_INSTANCES - HUD_CROSSHAIR_INSTANCES;
 
 comptime {
     assert(HUD_BAR_CAPACITY > 0);
     assert(HUD_INSTANCE_CAPACITY >=
-        HUD_FLASH_INSTANCES + 1 + HUD_BAR_CAPACITY + HUD_CROSSHAIR_INSTANCES);
+        HUD_FLASH_INSTANCES + HUD_DEATH_INSTANCES + 1 + HUD_BAR_CAPACITY + HUD_CROSSHAIR_INSTANCES);
     assert(HUD_INSTANCE_CAPACITY <= limits.MAX_INSTANCES_PER_DRAW);
     // Stays at or under Apple's documented `setVertexBytes:` ceiling.
     // Going over by even 32 B (one extra instance) trips the
@@ -248,6 +257,51 @@ pub const HUD_FLASH_PEAK_ALPHA: f32 = 0.18;
 /// punchiest perceptual fall-off and the simplest arithmetic.
 pub const HUD_FLASH_DURATION_NS: u64 = 80_000_000;
 
+// Death overlay + respawn-bar tunables (death-freeze follow-up).
+// Drawn last in the HUD pass (topmost in source-over order) when
+// the local player is dead: a fullscreen dim to read as "you're
+// out", plus a draining horizontal bar that empties over the
+// respawn window. All colours are premultiplied straight RGB * a,
+// matching the flash/panel convention the HUD PSO blends with.
+
+/// Fullscreen dim while dead. Premultiplied black at 0.6 alpha --
+/// enough to clearly read as a death state without fully hiding
+/// the arena (the world + respawn bar stay legible underneath).
+/// Black premultiplied is `(0, 0, 0, a)`.
+pub const HUD_DEATH_OVERLAY_COLOR: math.Vec4 = math.Vec4.init(0.0, 0.0, 0.0, 0.6);
+
+/// Respawn-bar width as a fraction of the drawable width. 0.35
+/// reads as a deliberate UI element at any resolution without
+/// spanning the whole screen.
+pub const HUD_DEATH_BAR_WIDTH_FRAC: f32 = 0.35;
+
+/// Respawn-bar height, pixels.
+pub const HUD_DEATH_BAR_HEIGHT_PX: f32 = 16.0;
+
+/// Vertical centre of the respawn bar as a fraction of drawable
+/// height. 0.6 sits just below the screen centre -- clear of the
+/// crosshair's eyeline but still central enough to draw the eye.
+pub const HUD_DEATH_BAR_CENTER_Y_FRAC: f32 = 0.6;
+
+/// Inset (pixels) of the draining fill inside the track, so the
+/// track reads as a thin frame around the fill on all four sides.
+pub const HUD_DEATH_BAR_INSET_PX: f32 = 2.0;
+
+/// Respawn-bar track (backing) colour. Premultiplied black at
+/// 0.7 alpha -- a fixed-length reference the fill drains against.
+pub const HUD_DEATH_BAR_TRACK_COLOR: math.Vec4 = math.Vec4.init(0.0, 0.0, 0.0, 0.7);
+
+/// Respawn-bar fill colour. Premultiplied warm red (opaque
+/// `(0.90, 0.22, 0.20)` * 0.95) so death rhymes with the firing
+/// crosshair and budget-breach bar -- one shared "red = bad"
+/// language across the HUD.
+pub const HUD_DEATH_BAR_FILL_COLOR: math.Vec4 = math.Vec4.init(
+    0.90 * 0.95,
+    0.22 * 0.95,
+    0.20 * 0.95,
+    0.95,
+);
+
 // =============================================================================
 // HudFrame
 // =============================================================================
@@ -300,6 +354,13 @@ pub fn initInPlace(self: *HudFrame) void {
 /// HUD_FLASH_PEAK_ALPHA * flash_intensity`. The engine drives the
 /// decay through `computeFlashIntensity`; HUD just plumbs the
 /// shape.
+///
+/// `dead` (death-freeze follow-up) gates the death overlay: when
+/// true, a fullscreen dim + a draining respawn bar are appended
+/// last (topmost). `respawn_remaining` is the fraction of the
+/// respawn window still left, in `[0, 1]` -- 1.0 the instant the
+/// player dies, draining to 0.0 at respawn-ready. Ignored when
+/// `dead` is false; the engine derives it from sim's health table.
 pub fn update(
     self: *HudFrame,
     stats: *const frame_stats.FrameStats,
@@ -308,12 +369,16 @@ pub fn update(
     drawable_height_px: f32,
     firing: bool,
     flash_intensity: f32,
+    dead: bool,
+    respawn_remaining: f32,
 ) void {
     assert(drawable_width_px > 0);
     assert(drawable_height_px > 0);
     assert(display_refresh_hz > 0);
     assert(flash_intensity >= 0.0);
     assert(flash_intensity <= 1.0);
+    assert(respawn_remaining >= 0.0);
+    assert(respawn_remaining <= 1.0);
 
     self.viewport_size_px = math.Vec4.init(
         drawable_width_px,
@@ -392,10 +457,20 @@ pub fn update(
 
     // Crosshair last so it sits on top of the panel + bars in
     // submission order. Metal honours submission order for
-    // overlapping primitives within the same draw call —
+    // overlapping primitives within the same draw call --
     // `instances[i+1]` blends over `instances[i]` because both
     // emit at depth 0 and the HUD pass disables depth testing.
     appendCrosshair(self, drawable_width_px, drawable_height_px, firing);
+
+    // Death overlay strictly last so the dim + respawn bar sit on
+    // top of everything else, including the crosshair (a dead
+    // player can't aim, so dimming the reticle reinforces the
+    // state). Emits nothing when alive -- the alive path stays
+    // byte-for-byte the Pass 7.4 HUD. CLAUDE rule 11: positive
+    // form ("dead draws the overlay").
+    if (dead) {
+        appendDeathOverlay(self, drawable_width_px, drawable_height_px, respawn_remaining);
+    }
 }
 
 // =============================================================================
@@ -512,6 +587,69 @@ fn appendFlash(
     appendInstance(self, .{
         .rect = math.Vec4.init(0.0, 0.0, viewport_w, viewport_h),
         .color = color,
+    });
+}
+
+// =============================================================================
+// Death overlay
+// =============================================================================
+
+/// Append the death overlay: a fullscreen dim plus a draining
+/// horizontal respawn bar. Called from `update` only when the
+/// local player is dead. Always emits exactly `HUD_DEATH_INSTANCES`
+/// (3) instances so the slot budget is a fixed reservation; the
+/// fill rect degenerates to zero width at `respawn_remaining == 0`
+/// (no fragments, but the slot is still consumed).
+///
+/// `respawn_remaining` is the fraction of the respawn window left,
+/// in `[0, 1]`: the fill spans the full track at 1.0 (just died)
+/// and drains to nothing at 0.0 (about to respawn).
+fn appendDeathOverlay(
+    self: *HudFrame,
+    viewport_w: f32,
+    viewport_h: f32,
+    respawn_remaining: f32,
+) void {
+    assert(viewport_w > 0);
+    assert(viewport_h > 0);
+    assert(respawn_remaining >= 0.0);
+    assert(respawn_remaining <= 1.0);
+    // Reservation invariant (CLAUDE rule 3): the three rects must
+    // fit the slots `HUD_BAR_CAPACITY` was shrunk to make room for.
+    assert(self.instance_count + HUD_DEATH_INSTANCES <= HUD_INSTANCE_CAPACITY);
+
+    // 1. Fullscreen dim, covering the whole drawable.
+    appendInstance(self, .{
+        .rect = math.Vec4.init(0.0, 0.0, viewport_w, viewport_h),
+        .color = HUD_DEATH_OVERLAY_COLOR,
+    });
+
+    // 2. Respawn bar geometry: centred horizontally, sat just
+    //    below screen centre. `bar_x`/`bar_y` are the top-left of
+    //    the track; the shader treats `rect = (x, y, w, h)` in
+    //    pixels.
+    const bar_full_w: f32 = viewport_w * HUD_DEATH_BAR_WIDTH_FRAC;
+    const bar_h: f32 = HUD_DEATH_BAR_HEIGHT_PX;
+    const bar_x: f32 = (viewport_w - bar_full_w) * 0.5;
+    const bar_y: f32 = viewport_h * HUD_DEATH_BAR_CENTER_Y_FRAC - bar_h * 0.5;
+
+    // 2a. Track: fixed-length backing so the drain reads against a
+    //     stable reference.
+    appendInstance(self, .{
+        .rect = math.Vec4.init(bar_x, bar_y, bar_full_w, bar_h),
+        .color = HUD_DEATH_BAR_TRACK_COLOR,
+    });
+
+    // 2b. Fill: inset on all sides so the track frames it, width
+    //     scaled by the remaining fraction. At `respawn_remaining
+    //     == 0` the width is 0 (degenerate rect, no fragments).
+    const inset: f32 = HUD_DEATH_BAR_INSET_PX;
+    const fill_track_w: f32 = bar_full_w - inset * 2.0;
+    const fill_w: f32 = fill_track_w * respawn_remaining;
+    assert(fill_w >= 0.0);
+    appendInstance(self, .{
+        .rect = math.Vec4.init(bar_x + inset, bar_y + inset, fill_w, bar_h - inset * 2.0),
+        .color = HUD_DEATH_BAR_FILL_COLOR,
     });
 }
 
@@ -667,7 +805,7 @@ test "update on empty stats produces panel + crosshair (no bars yet)" {
 
     var hud: HudFrame = undefined;
     initInPlace(&hud);
-    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 0.0);
+    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 0.0, false, 0.0);
 
     try testing.expectEqual(@as(u32, 1 + HUD_CROSSHAIR_INSTANCES), hud.instance_count);
     // Panel color matches the constant.
@@ -690,10 +828,10 @@ test "update produces panel + N bars + crosshair when samples are present" {
 
     var hud: HudFrame = undefined;
     initInPlace(&hud);
-    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 0.0);
+    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 0.0, false, 0.0);
 
     // 1 panel + 5 bars + 4 crosshair instances; no flash when
-    // `flash_intensity = 0.0`.
+    // `flash_intensity = 0.0`, no death overlay when `dead = false`.
     try testing.expectEqual(@as(u32, 1 + 5 + HUD_CROSSHAIR_INSTANCES), hud.instance_count);
 }
 
@@ -705,11 +843,11 @@ test "crosshair colour reflects the firing flag" {
 
     var hud_idle: HudFrame = undefined;
     initInPlace(&hud_idle);
-    update(&hud_idle, &stats, 120.0, 1280.0, 720.0, false, 0.0);
+    update(&hud_idle, &stats, 120.0, 1280.0, 720.0, false, 0.0, false, 0.0);
 
     var hud_firing: HudFrame = undefined;
     initInPlace(&hud_firing);
-    update(&hud_firing, &stats, 120.0, 1280.0, 720.0, true, 0.0);
+    update(&hud_firing, &stats, 120.0, 1280.0, 720.0, true, 0.0, false, 0.0);
 
     // The first crosshair instance is the top tick at slot
     // [1] (panel at [0]; no bars when stats is empty). Compare
@@ -736,7 +874,7 @@ test "crosshair sits on the screen centre" {
 
     var hud: HudFrame = undefined;
     initInPlace(&hud);
-    update(&hud, &stats, 120.0, w, h, false, 0.0);
+    update(&hud, &stats, 120.0, w, h, false, 0.0, false, 0.0);
 
     // Top tick: x at cx - half_th, y above centre. Slots when
     // `flash_intensity = 0.0`:
@@ -760,7 +898,7 @@ test "HUD instance budget: flash + panel + max bars + crosshair fits exactly" {
     // budget; this asserts the slot accounting.
     try testing.expectEqual(
         HUD_INSTANCE_CAPACITY,
-        HUD_FLASH_INSTANCES + 1 + HUD_BAR_CAPACITY + HUD_CROSSHAIR_INSTANCES,
+        HUD_FLASH_INSTANCES + HUD_DEATH_INSTANCES + 1 + HUD_BAR_CAPACITY + HUD_CROSSHAIR_INSTANCES,
     );
 }
 
@@ -777,14 +915,16 @@ test "uniforms returns the recorded viewport size" {
     try testing.expectEqual(@as(f32, 1080.0), u.viewport_size.y());
 }
 
-test "update never overflows HUD_INSTANCE_CAPACITY at full bar load + flash" {
+test "update never overflows HUD_INSTANCE_CAPACITY at the dead + flash + full-bar worst case" {
     // Record `HUD_BAR_CAPACITY * 2` frames so the ring saturates at
-    // its capacity; bar_count clamps to HUD_BAR_CAPACITY. With the
-    // flash on (intensity = 1.0) the total emitted is
-    // HUD_FLASH_INSTANCES + 1 panel + HUD_BAR_CAPACITY bars +
-    // crosshair, which must equal HUD_INSTANCE_CAPACITY exactly.
-    // This is the worst case — every other combination strictly
-    // less than HUD_INSTANCE_CAPACITY.
+    // its capacity; bar_count clamps to HUD_BAR_CAPACITY. The true
+    // worst case is every overlay active at once: flash on
+    // (intensity = 1.0) AND dead (the 3 death-overlay rects). Total
+    // = HUD_FLASH_INSTANCES + HUD_DEATH_INSTANCES + 1 panel +
+    // HUD_BAR_CAPACITY bars + crosshair, which must equal
+    // HUD_INSTANCE_CAPACITY exactly -- every other combination is
+    // strictly less. A regression here would trip Metal's 4096 B
+    // `setVertexBytes:` ceiling.
     const clock = @import("../platform/clock.zig");
     clock.init();
     var stats: frame_stats.FrameStats = undefined;
@@ -796,7 +936,7 @@ test "update never overflows HUD_INSTANCE_CAPACITY at full bar load + flash" {
 
     var hud: HudFrame = undefined;
     initInPlace(&hud);
-    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 1.0);
+    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 1.0, true, 1.0);
 
     try testing.expectEqual(HUD_INSTANCE_CAPACITY, hud.instance_count);
 }
@@ -842,7 +982,7 @@ test "update emits fullscreen flash rect at slot 0 when intensity > 0" {
     initInPlace(&hud);
     const w: f32 = 1280.0;
     const h: f32 = 720.0;
-    update(&hud, &stats, 120.0, w, h, false, 1.0);
+    update(&hud, &stats, 120.0, w, h, false, 1.0, false, 0.0);
 
     // Slot 0 is the flash; covers the entire drawable.
     const flash = hud.instances[0];
@@ -875,7 +1015,7 @@ test "update skips the flash slot entirely when intensity == 0" {
 
     var hud: HudFrame = undefined;
     initInPlace(&hud);
-    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 0.0);
+    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 0.0, false, 0.0);
 
     // Slot 0 is the panel (the flash was skipped). The panel's
     // rect anchors at `HUD_PADDING_X, HUD_PADDING_Y` — NOT the
@@ -883,4 +1023,83 @@ test "update skips the flash slot entirely when intensity == 0" {
     // visually so the slot ordering matters.
     try testing.expect(hud.instances[0].rect.x() == HUD_PADDING_X);
     try testing.expect(hud.instances[0].rect.y() == HUD_PADDING_Y);
+}
+
+test "update emits the death overlay (dim + draining bar) only when dead" {
+    const clock = @import("../platform/clock.zig");
+    clock.init();
+    var stats: frame_stats.FrameStats = undefined;
+    frame_stats.initInPlace(&stats);
+
+    const w: f32 = 1280.0;
+    const h: f32 = 720.0;
+
+    // Alive: no death instances. Empty stats ring -> panel + 4
+    // crosshair only.
+    var alive: HudFrame = undefined;
+    initInPlace(&alive);
+    update(&alive, &stats, 120.0, w, h, false, 0.0, false, 0.0);
+    try testing.expectEqual(@as(u32, 1 + HUD_CROSSHAIR_INSTANCES), alive.instance_count);
+
+    // Dead: the same baseline plus exactly HUD_DEATH_INSTANCES more,
+    // appended last (topmost).
+    var dead: HudFrame = undefined;
+    initInPlace(&dead);
+    update(&dead, &stats, 120.0, w, h, false, 0.0, true, 1.0);
+    try testing.expectEqual(
+        @as(u32, 1 + HUD_CROSSHAIR_INSTANCES + HUD_DEATH_INSTANCES),
+        dead.instance_count,
+    );
+
+    // The three death rects are the final three slots: dim, track,
+    // fill (in that order).
+    const dim = dead.instances[dead.instance_count - 3];
+    const track = dead.instances[dead.instance_count - 2];
+    const fill = dead.instances[dead.instance_count - 1];
+
+    // Dim covers the whole drawable with the overlay colour.
+    try testing.expectApproxEqAbs(@as(f32, 0.0), dim.rect.x(), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), dim.rect.y(), 1e-5);
+    try testing.expectApproxEqAbs(w, dim.rect.z(), 1e-5);
+    try testing.expectApproxEqAbs(h, dim.rect.w(), 1e-5);
+    try testing.expectEqual(HUD_DEATH_OVERLAY_COLOR.w(), dim.color.w());
+
+    // At respawn_remaining = 1.0 the fill spans the inset track
+    // width exactly.
+    const expect_full_w = w * HUD_DEATH_BAR_WIDTH_FRAC - HUD_DEATH_BAR_INSET_PX * 2.0;
+    try testing.expectApproxEqAbs(expect_full_w, fill.rect.z(), 1e-3);
+    // The fill is the warm-red death colour, distinct from the
+    // track.
+    try testing.expectEqual(HUD_DEATH_BAR_FILL_COLOR.x(), fill.color.x());
+    try testing.expect(track.color.x() != fill.color.x());
+}
+
+test "death respawn bar drains with the remaining fraction" {
+    const clock = @import("../platform/clock.zig");
+    clock.init();
+    var stats: frame_stats.FrameStats = undefined;
+    frame_stats.initInPlace(&stats);
+
+    const w: f32 = 1280.0;
+    const h: f32 = 720.0;
+    const inset_track_w = w * HUD_DEATH_BAR_WIDTH_FRAC - HUD_DEATH_BAR_INSET_PX * 2.0;
+
+    // Half-remaining: fill width is half the inset track.
+    var half: HudFrame = undefined;
+    initInPlace(&half);
+    update(&half, &stats, 120.0, w, h, false, 0.0, true, 0.5);
+    const half_fill = half.instances[half.instance_count - 1];
+    try testing.expectApproxEqAbs(inset_track_w * 0.5, half_fill.rect.z(), 1e-3);
+
+    // Fully drained: fill width is zero (degenerate, but the slot
+    // is still emitted so the budget accounting holds).
+    var empty: HudFrame = undefined;
+    initInPlace(&empty);
+    update(&empty, &stats, 120.0, w, h, false, 0.0, true, 0.0);
+    const empty_fill = empty.instances[empty.instance_count - 1];
+    try testing.expectApproxEqAbs(@as(f32, 0.0), empty_fill.rect.z(), 1e-5);
+    try testing.expectEqual(
+        @as(u32, 1 + HUD_CROSSHAIR_INSTANCES + HUD_DEATH_INSTANCES),
+        empty.instance_count,
+    );
 }

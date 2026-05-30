@@ -2,10 +2,10 @@
 //!
 //! What this file is
 //! -----------------
-//! The render-side complement to `geom/capsule_proxy.zig`. The
+//! The render-side complement to `geom/bot_proxy.zig`. The
 //! engine owns:
 //!
-//!   * One **static capsule mesh** uploaded once at init
+//!   * One **static two-cylinder mesh** uploaded once at init
 //!     (the vertex + index buffers live inside `PeerBuffers`).
 //!   * One **triple-buffered ring** of per-frame `MTLBuffer`s
 //!     holding `PeerInstance[]` -- one slot per inflight drawable so
@@ -45,7 +45,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const capsule_proxy = @import("../geom/capsule_proxy.zig");
+const bot_proxy = @import("../geom/bot_proxy.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const metal_api = @import("../platform/metal_api.zig");
@@ -93,9 +93,9 @@ pub fn peerFrameInitInPlace(self: *PeerFrame) void {
 // PeerBuffers -- triple-buffered GPU ring + the shared static mesh
 // =============================================================================
 
-/// Bundles the static capsule mesh handles and the triple-buffered
-/// instance MTLBuffer ring. The mesh's vertex/index buffers are
-/// uploaded once at init from `capsule_proxy.bake()`; the instance
+/// Bundles the static two-cylinder mesh handles and the triple-
+/// buffered instance MTLBuffer ring. The mesh's vertex/index buffers
+/// are uploaded once at init from `bot_proxy.bake()`; the instance
 /// ring is re-written every frame.
 ///
 /// We keep the mesh handles inside this struct (rather than a
@@ -130,7 +130,7 @@ pub const PeerBuffers = struct {
 /// `noinline` per CLAUDE rule 14 -- we pull in several `objc_msgSend`
 /// trampolines and the inlined version would bloat engine init.
 ///
-/// The mesh data comes from `capsule_proxy.bake()` (comptime), so
+/// The mesh data comes from `bot_proxy.bake()` (comptime), so
 /// the source slices live in `.rodata` and the upload is a single
 /// `newBufferWithBytes:` call per buffer. Same `StorageModeShared`
 /// the level mesh uses (Apple Silicon unified memory; no separate
@@ -138,7 +138,7 @@ pub const PeerBuffers = struct {
 pub noinline fn peerBuffersInitInPlace(self: *PeerBuffers, device: objc.Id) void {
     assert(device != null);
 
-    const mesh_data = comptime capsule_proxy.bake();
+    const mesh_data = comptime bot_proxy.bake();
 
     // CLAUDE rule 3 -- split assertions for each precondition.
     assert(mesh_data.vertices.len > 0);

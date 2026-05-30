@@ -274,9 +274,9 @@ pub const Engine = struct {
     /// Pass 7.7 — peer-capsule render state.
     /// `peer_pso` is the compiled MSL + pipeline + depth-stencil
     /// for the peer pass (one instanced capsule per visible peer).
-    /// `peer_buffers` holds the shared static capsule mesh
+    /// `peer_buffers` holds the shared static two-cylinder bot mesh
     /// (vertex + index buffers uploaded once at init from
-    /// `geom/capsule_proxy.zig`) plus the triple-buffered ring of
+    /// `geom/bot_proxy.zig`) plus the triple-buffered ring of
     /// per-frame instance MTLBuffers.
     /// `peer_frame` is the CPU-side staging for the current frame's
     /// instance list — populated from the published snapshot by
@@ -1070,14 +1070,14 @@ fn logStartupBanner(self: *const Engine) void {
     // and the baked mesh's vertex/index counts so a tessellation
     // bump surfaces in stderr alongside the other render budgets.
     const ms_peer_pso = @as(f64, @floatFromInt(self.peer_pso_build_ns)) / 1.0e6;
-    const capsule_proxy = @import("geom/capsule_proxy.zig");
+    const bot_proxy = @import("geom/bot_proxy.zig");
     std.debug.print(
-        "gooey3 phase 7.7: peer_pso_ms={d:.2} max_peers={d} capsule_verts={d} capsule_tris={d}\n",
+        "gooey3 phase 7.7: peer_pso_ms={d:.2} max_peers={d} bot_verts={d} bot_tris={d}\n",
         .{
             ms_peer_pso,
             gfx_peers.MAX_PEER_INSTANCES,
-            capsule_proxy.TOTAL_VERTS,
-            capsule_proxy.TOTAL_INDICES / 3,
+            bot_proxy.TOTAL_VERTS,
+            bot_proxy.TOTAL_INDICES / 3,
         },
     );
     // Phase 7 Pass 7.5 banner — audio. Reports whether the AU
@@ -1422,6 +1422,19 @@ pub fn runOneFrame(self: *Engine) bool {
         self.last_observed_shots_fired = latest_shots;
     }
     const flash_intensity = gfx_hud.computeFlashIntensity(self.last_fire_ns, now_ns);
+
+    // Pass 7.7 follow-up (death freeze) — local-player death state
+    // for the HUD's dim overlay + draining respawn bar. Read
+    // straight from sim's inline `HealthState`: the sim already ran
+    // this frame's ticks above on this same (main) thread, so the
+    // read is current and race-free. `hp == 0` is the dead state;
+    // `hostRespawnRemaining` turns the host's death tick into the
+    // `[0, 1]` drain fraction. Offline / server modes drive this
+    // honestly; a client's local host slot never dies in its own
+    // health table (the server is authoritative), so the overlay
+    // there awaits the networked-death seam — documented, not wired.
+    const host_dead = self.sim.health.hp[health_mod.HOST_INDEX] == 0;
+    const respawn_remaining = hostRespawnRemaining(self, host_dead);
     gfx_hud.update(
         &self.hud,
         &self.stats,
@@ -1430,6 +1443,8 @@ pub fn runOneFrame(self: *Engine) bool {
         @floatCast(self.renderer.drawable_pixels.height),
         firing,
         flash_intensity,
+        host_dead,
+        respawn_remaining,
     );
 
     // 6. Draw the lit scene + FX + HUD via the render graph. Build
@@ -1983,6 +1998,41 @@ fn readShotsFiredCount(self: *const Engine) u32 {
     const view = snapshot.renderClaim(self.snapshots);
     if (view.latest.player_count == 0) return 0;
     return view.latest.players[0].shots_fired;
+}
+
+/// Fraction of the host's respawn window still remaining, in
+/// `[0, 1]`: 1.0 the instant the host dies, draining to 0.0 when
+/// the respawn becomes ready. The HUD turns this into the
+/// draining respawn bar's fill width. Returns 0 when alive (the
+/// HUD ignores the value in that case, but a defined return keeps
+/// the call site total).
+///
+/// Reads sim's live tick + the host's `death_tick`; the host
+/// always uses the human `RESPAWN_DELAY_TICKS` window (peers and
+/// bots can differ via `peer_respawn_delay_ticks`, but the local
+/// player is always a human). Single-threaded with the sim step,
+/// so the read is current.
+///
+/// CLAUDE rule 17: a cosmetic HUD readout must never abort a
+/// frame, so the "clock ran backwards" negative space recovers to
+/// a full bar rather than asserting.
+fn hostRespawnRemaining(self: *const Engine, host_dead: bool) f32 {
+    if (!host_dead) return 0.0;
+    const delay: u32 = health_mod.RESPAWN_DELAY_TICKS;
+    assert(delay >= 1); // health.zig pins this at comptime; restate locally.
+    const death_tick: u32 = self.sim.health.death_tick[health_mod.HOST_INDEX];
+    const now_tick: u32 = @intCast(self.sim.tick_index & 0xFFFF_FFFF);
+    if (now_tick < death_tick) return 1.0; // see doc comment.
+    const elapsed: u32 = now_tick - death_tick;
+    const elapsed_clamped: u32 = if (elapsed < delay) elapsed else delay;
+    const remaining_ticks: u32 = delay - elapsed_clamped;
+    const fraction: f32 =
+        @as(f32, @floatFromInt(remaining_ticks)) / @as(f32, @floatFromInt(delay));
+    // Pair of post-conditions (CLAUDE rule 3): the fraction is a
+    // well-formed `[0, 1]` the HUD's own asserts also require.
+    assert(fraction >= 0.0);
+    assert(fraction <= 1.0);
+    return fraction;
 }
 
 /// Reconcile sim's `peer_players` with the transport's connection

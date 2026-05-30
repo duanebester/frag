@@ -220,6 +220,21 @@ pub const ShotHitKind = enum(u8) {
     capsule = 2,
 };
 
+/// Which body region of a player a `.capsule` hit landed on. Each
+/// player is packed as two hit volumes (a wide body capsule and a
+/// narrow head capsule — see `game/player.zig`'s two-cylinder model);
+/// the trace echoes back which one the ray struck so the damage path
+/// can apply the body TTK (4 shots) or the headshot one-tap.
+///
+/// Backed by `u8` so it tucks into `CapsuleTarget`'s existing
+/// trailing pad without growing the struct. Only meaningful when the
+/// owning `ShotHit.kind == .capsule`; `.body` is the inert default on
+/// the world / miss paths (CLAUDE rule 21: every field always defined).
+pub const HitRegion = enum(u8) {
+    body = 0,
+    head = 1,
+};
+
 /// Result of a single hitscan probe.
 pub const ShotHit = struct {
     /// Whether the ray landed on any tested surface (world or
@@ -254,6 +269,11 @@ pub const ShotHit = struct {
     /// Pass 8.7.9 uses this to attribute peer-vs-peer hits back to
     /// the target's connection slot.
     capsule_id: u32,
+    /// Which body region the capsule hit landed on. Valid only when
+    /// `kind == .capsule`; `.body` on `.miss` / `.world` (an inert
+    /// default — the damage path only reads it on the capsule branch).
+    /// Copied verbatim from the winning `CapsuleTarget.region`.
+    region: HitRegion,
     /// Parametric distance along the ray, clamped to
     /// `HITSCAN_MAX_RANGE_M` on miss.
     distance: f32,
@@ -288,14 +308,24 @@ pub const CapsuleTarget = struct {
     /// Caller's identifier (Pass 8.7.9 uses the peer's connection-
     /// slot index, or `PLAYER_ID_HOST` when the host is a target).
     /// Echoed back through `ShotHit.capsule_id` on hit so the
-    /// caller can attribute the damage.
+    /// caller can attribute the damage. The two volumes of one
+    /// player share the same `id` and differ only in `region`.
     id: u32,
+    /// Which body region this volume represents — a wide `.body`
+    /// capsule or the narrow `.head` capsule on top. Echoed back
+    /// through `ShotHit.region` so the damage path picks the body
+    /// TTK or the headshot one-tap. Defaults to `.body` so a target
+    /// built without a head volume (the common single-capsule test
+    /// fixture) still reads as a body hit; production callers in
+    /// `sim/tick.zig` set it explicitly for both volumes.
+    region: HitRegion = .body,
 };
 
 comptime {
-    // 16 (centre) + 4 (height) + 4 (radius) + 4 (id) + 4 (pad to
-    // 16-align). Pinned so a future field add (e.g. crouched-pose
-    // adjustment) lights up here.
+    // 16 (centre) + 4 (height) + 4 (radius) + 4 (id) + 1 (region)
+    // + 3 (pad to 16-align). The region byte lands in the trailing
+    // pad the previous layout already wasted, so the size is
+    // unchanged. Pinned so a future field add lights up here.
     assert(@sizeOf(CapsuleTarget) == 32);
     assert(@alignOf(CapsuleTarget) == 16);
 }
@@ -334,6 +364,7 @@ pub fn traceShot(
             .normal = math.Vec3.z_axis,
             .tri_id = HIT_ID_NONE,
             .capsule_id = HIT_ID_NONE,
+            .region = .body,
             .distance = HITSCAN_MAX_RANGE_M,
         };
     }
@@ -359,6 +390,7 @@ pub fn traceShot(
         .normal = normal,
         .tri_id = ray_hit.tri_id,
         .capsule_id = HIT_ID_NONE,
+        .region = .body,
         .distance = ray_hit.t,
     };
 }
@@ -390,7 +422,7 @@ pub fn traceShotWithCapsules(
 ) ShotHit {
     assert(std.math.isFinite(origin.x()));
     assert(std.math.isFinite(direction.x()));
-    assert(capsules.len <= limits.MAX_NET_PLAYERS);
+    assert(capsules.len <= limits.MAX_HIT_CAPSULES);
 
     // Start with the world-only result; this gives us the "world
     // wins ties" property automatically because we only replace
@@ -446,6 +478,7 @@ pub fn traceShotWithCapsules(
                     .normal = capsuleHitNormal(hit_pos, seg_a, seg_b),
                     .tri_id = HIT_ID_NONE,
                     .capsule_id = target.id,
+                    .region = target.region,
                     .distance = t,
                 };
             }
@@ -572,10 +605,15 @@ pub const UpdateOutputs = struct {
     last_shot_kind: ShotHitKind,
     /// Pass 8.7.9 — stable identifier of the capsule that was
     /// hit (the firer's `CapsuleTarget.id`, which sim sets to the
-    /// target's connection-slot index / `PLAYER_ID_HOST`). Valid
-    /// iff `last_shot_kind == .capsule`; `HIT_ID_NONE` otherwise.
+    /// target's connection-slot index / `PLAYER_ID_HOST`).
+    /// Valid iff `last_shot_kind == .capsule`; `HIT_ID_NONE` otherwise.
     /// Pass 8.7.10+ will turn this into damage application.
     last_shot_capsule_id: u32,
+    /// Which body region this tick's capsule hit landed on. Valid iff
+    /// `last_shot_kind == .capsule`; `.body` otherwise. Sim's
+    /// `applyDamageFromCapsuleHit` reads it to choose the body TTK
+    /// (`DAMAGE_PER_HIT`) or the headshot one-tap (`HEADSHOT_DAMAGE`).
+    last_shot_region: HitRegion,
 };
 
 /// Per-tick weapon driver. Wires `cmd.fire` to the cooldown gate;
@@ -617,6 +655,7 @@ pub fn update(
     // through `update` populates every field of `out`.
     out.last_shot_kind = .miss;
     out.last_shot_capsule_id = HIT_ID_NONE;
+    out.last_shot_region = .body;
 
     // 3. Fire gate. `cmd.fire` is the held bit (1.0 == held); we
     // treat any positive value as "trigger pulled" so a future
@@ -674,6 +713,7 @@ fn tryFireShot(
     // them positively above.
     out.last_shot_kind = shot.kind;
     out.last_shot_capsule_id = shot.capsule_id;
+    out.last_shot_region = shot.region;
 
     // Tracer for *every* shot (hit or miss) — the streak terminates
     // at the BVH contact on hit, or at the ray's max-range terminus
