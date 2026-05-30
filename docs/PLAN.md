@@ -166,78 +166,128 @@ dedicated worker, **not** kicked from the render loop.
 
 ## 4. Source tree
 
+> This tree is a snapshot and drifts as the engine grows. `tree src/` is the
+> source of truth; re-generate this section when it diverges (see
+> `docs/ARCHITECTURE_CLEANUP.md` item 1). Per-file blurbs are lifted from each
+> file's header comment.
+
 ```
 gooey3/
 ├── docs/
-│   └── PLAN.md                      this document
-├── build.zig                        single executable, links system frameworks
+│   ├── PLAN.md                      this document
+│   ├── PROGRESS.md                  pass-by-pass build log
+│   ├── PERF.md                      telemetry / perf roadmap
+│   ├── ARCHITECTURE_CLEANUP.md      structural-debt backlog
+│   └── ZIG_0_16_NOTES.md            language-version migration notes
+├── build.zig                        run / test / bench / bot-soak steps
 ├── build.zig.zon                    no .dependencies block
 └── src/
     ├── main.zig                     entry point
     ├── engine.zig                   top-level Engine, owns all state
-    ├── limits.zig                   all hard caps in one file
+    ├── limits.zig                   all hard caps in one file (CLAUDE rule 4)
+    ├── frame_stats.zig              rolling per-frame timing (avg/min/max)
+    ├── bot_soak.zig                 `bot-soak` main — 8-bot LAN deathmatch soak
+    ├── parallel_for_bench.zig       `bench` main — Phase 3/4 budget gates
     │
-    ├── platform/
+    ├── platform/                    (Apple-only system glue)
     │   ├── objc.zig                 objc_msgSend glue, sel/cls helpers
-    │   ├── cocoa.zig                NSApp, NSWindow, NSEvent loop
-    │   ├── metal_api.zig            Metal type definitions (enums, structs)
-    │   ├── metal.zig                MTLDevice, queue, layer, encoders
-    │   ├── input.zig                IOHIDManager raw mouse + NSEvent keys
-    │   ├── audio.zig                CoreAudio output unit
-    │   └── clock.zig                mach_absolute_time, host clock
+    │   ├── cocoa.zig                NSApp, NSWindow, AppKit glue
+    │   ├── app_delegate.zig         Cmd+Q / close-button clean-exit
+    │   ├── metal_api.zig            Metal type definitions
+    │   ├── metal.zig                MTLDevice, layer, clear pass
+    │   ├── input.zig                NSView mouse + keyboard routing
+    │   ├── mouse.zig                mouse capture + cursor hide
+    │   ├── coreaudio.zig            CoreAudio AudioUnit (HAL) bindings
+    │   ├── socket.zig               UDP / IPv4 BSD socket primitives
+    │   └── clock.zig                mach_absolute_time monotonic clock
     │
-    ├── core/
-    │   ├── pool.zig                 Pool(T, N), BoundedQueue, BoundedStack
-    │   ├── arena.zig                gpa, level_arena, frame_arena[2]
-    │   ├── math.zig                 Vec3, Vec4, Mat4, Quat, Ray, AABB
+    ├── core/                        (leaf kernel — no upward deps)
+    │   ├── pool.zig                 Pool(T,N), bounded queue/stack
+    │   ├── arena.zig                gpa, level/frame arenas, sentinel
+    │   ├── math.zig                 Vec3/4, Mat4, Quat, Ray, AABB
+    │   ├── mesh.zig                 static-mesh vertex layout
     │   ├── frustum.zig              Plane, Frustum, frustum-AABB test
-    │   ├── bvh.zig                  static BVH (built at comptime)
+    │   ├── bvh.zig                  static SAH BVH for level geometry
     │   ├── rng.zig                  xoshiro256** (deterministic)
-    │   └── log.zig                  scoped, lock-free per-thread ring
+    │   └── log.zig                  per-thread lock-free log ring
     │
     ├── jobs/
-    │   ├── workers.zig              pinned worker threads
-    │   ├── deque.zig                Chase-Lev work-stealing deque
-    │   ├── fiber.zig                arm64 context-swap (asm)
-    │   └── counter.zig              atomic-counter sync
+    │   ├── mod.zig                  public job-system surface
+    │   ├── workers.zig              pinned worker pool
+    │   ├── deque.zig                Chase–Lev work-stealing deque
+    │   ├── fiber.zig                arm64 stackful fibers (asm)
+    │   └── counter.zig              atomic counter + waiter list
     │
     ├── ecs/
     │   └── archetype.zig            SoA chunk storage, queries
     │
-    ├── sim/
-    │   ├── tick.zig                 fixed 128 Hz loop
+    ├── sim/                         (fixed 128 Hz simulation — 14 files)
+    │   ├── tick.zig                 fixed-timestep tick driver
     │   ├── snapshot.zig             triple-buffered render snapshot
-    │   ├── physics.zig              capsule controller, sweep, step-up
-    │   ├── hitscan.zig              ray vs BVH + capsules
-    │   └── weapons.zig              fire-rate, recoil, hitscan/projectile
+    │   ├── components.zig           v1 ECS components
+    │   ├── physics.zig              physics hot loops
+    │   ├── broadphase.zig           sweep-and-prune broadphase
+    │   ├── capsule.zig              capsule-vs-mesh sweep
+    │   ├── weapons.zig              hitscan weapon
+    │   ├── health.zig               per-player HP + respawn timing
+    │   ├── decal_ring.zig           decal ring buffer (512)
+    │   ├── tracer_ring.zig          tracer ring buffer
+    │   ├── peer_players.zig         per-peer Player sim state
+    │   ├── player_history.zig       per-tick capsule history (lag-comp)
+    │   ├── input_history.zig        client-side input history ring
+    │   └── replay.zig               replay determinism harness
     │
     ├── geom/
-    │   ├── comptime.zig             box/wedge/cylinder/prism, triangulate, vertex-cache reorder
-    │   ├── ao.zig                   per-vertex AO bake at init (raycasts vs the BVH)
-    │   └── primitives.zig           runtime helpers (e.g. capsule for players)
+    │   ├── comptime.zig             comptime geometry generators + map bake
+    │   ├── ao.zig                   per-vertex AO baker (raycasts vs BVH)
+    │   └── bot_proxy.zig            two-cylinder humanoid render proxy
     │
     ├── audio/
-    │   ├── synth.zig                comptime PCM generators (square, noise)
-    │   ├── sounds.zig               const PCM arrays for shoot/step/etc.
-    │   └── mixer.zig                positional mix into CoreAudio buffer
+    │   ├── synth.zig                comptime PCM synth primitives
+    │   ├── sounds.zig               comptime-baked sound table
+    │   ├── mixer.zig                positional real-time mixer
+    │   └── event_ring.zig           lock-free SPSC sim → audio ring
     │
-    ├── gfx/
+    ├── gfx/                         (Metal render path — 9 files)
     │   ├── rg.zig                   tiny render graph (~10 passes)
-    │   ├── pipelines.zig            opaque PSO, transparent PSO, shadow PSO
-    │   ├── shaders.zig              MSL strings as multiline `const`s
-    │   └── frame.zig                drawFrame(snapshot, alpha)
+    │   ├── pipelines.zig            pipeline state objects
+    │   ├── shaders.zig              MSL strings + Zig uniform ABI
+    │   ├── buffers.zig              static-mesh GPU buffers
+    │   ├── camera.zig               camera state + view/proj math
+    │   ├── frame.zig                per-frame render encoding
+    │   ├── fx.zig                   FX pass producer + buffers
+    │   ├── hud.zig                  HUD pass producer
+    │   └── peers.zig                peer-capsule pass + GPU buffer ring
+    │
+    ├── net/                         (Phase 8 networking — 13 files)
+    │   ├── net.zig                  per-engine network orchestrator
+    │   ├── cli.zig                  net CLI parsing
+    │   ├── transport.zig            UDP transport: socket + connection table
+    │   ├── connection.zig           per-peer connection record
+    │   ├── packet.zig               wire header + reliable-ack book-keeping
+    │   ├── handshake.zig            handshake protocol + heartbeat
+    │   ├── quantise.zig             wire-format quantisation primitives
+    │   ├── snapshot_delta.zig       snapshot delta encoder/decoder
+    │   ├── snapshot_history.zig     engine-level snapshot history ring
+    │   ├── baseline_ring.zig        per-connection seq → tick ring
+    │   ├── input_packet.zig         input packet wire format
+    │   ├── input_ring.zig           per-peer server-side input ring
+    │   └── reconcile.zig            client-side prediction reconciliation
     │
     ├── ai/
     │   └── bot.zig                  patrol + see-player + shoot
     │
     ├── game/
-    │   ├── player.zig               player components, spawn, respawn
-    │   ├── projectile.zig
-    │   ├── decals.zig               ring buffer of 512
-    │   └── fx.zig                   tracers, muzzle flashes
+    │   ├── player.zig               player capsule controller
+    │   └── input_state.zig          held-state input snapshot
+    │
+    ├── bench/
+    │   ├── util.zig                 shared bench/soak timing utilities
+    │   ├── bot_driver.zig           BotDriver re-export shim
+    │   └── soak_peer.zig            per-peer state bundle + soak helpers
     │
     └── maps/
-        └── box_map.zig              comptime-baked starter map (one box arena)
+        └── box_map.zig              comptime-baked box-arena map
 ```
 
 ---
@@ -778,4 +828,19 @@ dependencies — they are the _source of insights_.
 - Pre-compiled `.metallib` shipped in the bundle (vs runtime MSL compile)
 - HDR / wide-color output
 - Spectator camera, demo recording, replay
+- Networked-death feedback for the local player on a **client**. The death
+  freeze (input lock) and the HUD death overlay + draining respawn bar both
+  key off the host's slot in sim's inline `HealthState`
+  (`sim.health.hp[HOST_INDEX]`). That slot is authoritative in offline and
+  server modes, so both the freeze and the overlay drive correctly there.
+  On a pure client, the local player's own slot never transitions to dead in
+  its local table — the server owns damage — so neither the freeze nor the
+  overlay fires until a networked-death signal is wired. The seam: read the
+  authoritative liveness from the decoded server snapshot
+  (`players[my_slot].health == 0`) instead of (or in addition to) the local
+  health table, and feed that into both `tick.hostCommandForLiveness` (so the
+  client's predicted capsule also freezes, keeping prediction/reconcile in
+  lockstep) and `engine.runOneFrame`'s `host_dead` / `hostRespawnRemaining`
+  computation for the HUD. Deferred because v1's primary play mode is
+  offline-vs-bots (host slot), where it already works.
 - Cross-platform (deliberately deferred forever for v1)

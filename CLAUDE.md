@@ -3,7 +3,7 @@
 These rules govern every line of code in `gooey3`. They were invented and proven
 by AAA engine teams (Naughty Dog, id Software, Bungie, Frostbite, TigerBeetle)
 and they're the difference between an engine that "runs" and an engine that
-*sprints* — sub-millisecond GPU frames, deterministic frame times, no hitches,
+_sprints_ — sub-millisecond GPU frames, deterministic frame times, no hitches,
 no allocator jitter.
 
 `gooey3` is an Apple-Silicon-only Metal-only first-person shooter engine in
@@ -67,7 +67,7 @@ pub const MAX_SUBSTEPS_PER_FRAME: u32 = 4;
 
 This prevents infinite loops and tail latency spikes. If you hit a limit,
 **fail fast** — `unreachable` or `@panic` in debug, abort in release. We
-*want* the crash, because it tells us the cap is wrong, not that the data is
+_want_ the crash, because it tells us the cap is wrong, not that the data is
 wrong.
 
 ### 5. **70-Line Function Limit**
@@ -204,7 +204,7 @@ no `mach-*`, no `zigimg`, no SDL. `build.zig.zon` has no `.dependencies`
 block. Period.
 
 The patterns from `gooey/src/platform/macos/` (objc_msgSend glue, Metal
-type definitions, AppKit window management) are *patterns to copy*, not
+type definitions, AppKit window management) are _patterns to copy_, not
 modules to import. Each dependency is a supply chain risk and a foothold
 for accidental complexity.
 
@@ -281,8 +281,8 @@ Code alone is not documentation.
 - When writing a test, describe the goal and methodology at the top — help
   the reader get up to speed or skip over sections without forcing them to
   dive in
-- For shaders (MSL), comments above each pass explain *why* this layout
-  (memoryless? tile? deferred?), not just *what* it does
+- For shaders (MSL), comments above each pass explain _why_ this layout
+  (memoryless? tile? deferred?), not just _what_ it does
 
 ### 17. **All Errors Must Be Handled**
 
@@ -293,8 +293,8 @@ Every error return must be handled — no silent discards, no blind
 `catch unreachable` without justification.
 
 For `gooey3`: Metal errors during init are abort-the-process; errors during
-a frame are *recovered* (skip the frame, log, continue). Network packet
-parsing errors are *dropped* (log, increment counter, continue) — never
+a frame are _recovered_ (skip the frame, log, continue). Network packet
+parsing errors are _dropped_ (log, increment counter, continue) — never
 crash the server because of a malformed packet.
 
 ### 18. **Off-By-One Discipline**
@@ -326,7 +326,7 @@ defaults:
 
 This improves readability and avoids latent, potentially catastrophic bugs
 if defaults ever change. Especially relevant for Metal pipeline state
-descriptors — *always* spell out blend mode, depth/stencil state, sample
+descriptors — _always_ spell out blend mode, depth/stencil state, sample
 count, even if they're the "obvious" values.
 
 ### 20. **Hot Loop Extraction**
@@ -393,3 +393,25 @@ optimization.
 For MSL shader compilation, treat `metal -Wall -Werror` as the standard.
 Warnings in shaders are even more dangerous because they often indicate
 undefined behavior on a specific GPU family.
+
+### 24. **Test File Organization**
+
+Inline `test` blocks are the Zig default and keep tests next to the code
+they exercise — but a few thousand lines of tests in front of an
+orchestrator turns navigation into a scroll hunt. Pin one rule so the tree
+doesn't drift into 4000-line files:
+
+- **Keep inline tests** for leaf modules (`core/`, and any file under
+  **~1000 production lines**). Tests next to code is idiomatic and works
+  well at that size.
+- **Split** the suite into a sibling `*_test.zig` once a file crosses
+  **~1000 production lines**, wired with `test { _ = @import("foo_test.zig"); }`
+  at the bottom of `foo.zig`. The orchestrator stays readable; the tests
+  stay runnable under the same `zig build test`.
+
+Why a line threshold and not "always split": splitting a 200-line leaf
+module scatters context for no benefit, while _not_ splitting a god-file
+buries the production logic. ~1000 production lines is the point where the
+scroll cost outweighs the locality. This is CLAUDE rule 10 (shrink scope)
+applied at file granularity. Count _production_ lines, not total — a file
+that is 800 logic + 2000 tests has already crossed the line.
