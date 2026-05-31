@@ -1,8 +1,12 @@
 //! Per-frame render encoding -- Phase 6.2 + Phase 7 Pass 7.4.
 //!
-//! `drawFrame` builds a `rg.Graph` describing the frame's render
-//! passes, executes the graph against a single command buffer, then
-//! presents and commits. v1 has four passes:
+//! The frame is split across two entry points (PERF_FINDINGS lever 5b,
+//! §11): `acquireDrawable` blocks on `nextDrawable` for the vsync wait,
+//! and `encodeAndPresent` builds a `rg.Graph` describing the frame's
+//! render passes, executes the graph against a single command buffer,
+//! then presents and commits. The frame loop calls them with input +
+//! sim work in between, so the just-in-time late-latch can sample the
+//! freshest input after the wait. `encodeAndPresent` runs four passes:
 //!
 //!   1. **opaque** -- clears color + depth, draws the box-map mesh
 //!      with the `OpaquePso`. CCW back-face culling, depth on +
@@ -35,8 +39,8 @@
 //!
 //! Allocation discipline
 //! ---------------------
-//! `drawFrame` runs after the sentinel allocator is armed. It must
-//! not allocate -- every ObjC method dispatch is on an existing
+//! `encodeAndPresent` runs after the sentinel allocator is armed. It
+//! must not allocate -- every ObjC method dispatch is on an existing
 //! object or returns autoreleased into the per-frame pool. The
 //! `MTLRenderPassDescriptor`s built inside `rg.execute` are
 //! autoreleased; the encoders are not retained beyond `endEncoding`.
@@ -115,60 +119,96 @@ pub const FxContext = struct {
 // Public API
 // =============================================================================
 
-/// Encode and submit one frame.
+/// Acquire the next drawable, blocking under display sync (lever 5b
+/// split of the former `drawFrame`, PERF_FINDINGS §11).
 ///
-/// Returns `false` when `nextDrawable` returned nil (Metal can do
-/// this during display reconfig); the caller treats that as a
-/// dropped frame and skips stats recording.
+/// Returns the drawable `id`, or `null` when `nextDrawable` returned nil
+/// (Metal can do this during display reconfig); the caller treats `null`
+/// as a dropped frame and skips the encode + sim work, mirroring the old
+/// `drawFrame` early-return contract so the photon↔input pairing stays
+/// 1:1 (no `present_timer.attach` happens without a drawable).
 ///
-/// `vsync_wait_ns_out` receives the wall-clock time spent blocked
-/// inside `nextDrawable` waiting for vsync / a free drawable. With
-/// `setDisplaySyncEnabled:YES` this is typically 1/refresh minus
-/// our prior CPU work — i.e. it absorbs the slack so cadence stays
-/// pinned to the panel. Subtracting it from the wall-clock frame
-/// time gives an honest "CPU work this frame" reading for the HUD.
-/// On a dropped frame we still write a value (zero), so the caller
-/// can rely on the out-pointer being initialised after the call.
+/// `vsync_wait_ns_out` receives the wall-clock time spent blocked inside
+/// `nextDrawable` waiting for vsync / a free drawable. With
+/// `setDisplaySyncEnabled:YES` this is typically 1/refresh minus our
+/// prior CPU work — i.e. it absorbs the slack so cadence stays pinned to
+/// the panel. Subtracting it from the wall-clock frame time gives an
+/// honest "CPU work this frame" reading for the HUD. Always written
+/// (even on the nil path), so the caller can rely on it after the call.
+///
+/// Why this is its own function under lever 5b: the frame loop acquires
+/// the drawable *first* (paying the vsync wait), then late-latches input
+/// and runs sim, then calls `encodeAndPresent`. Splitting the block off
+/// `drawFrame` is what lets the input drain see the events that arrive
+/// *during* the wait, which the old "drain then block" order missed.
+pub fn acquireDrawable(renderer: *const metal.Renderer, vsync_wait_ns_out: *u64) objc.Id {
+    assert(renderer.layer != null);
+
+    // Initialise the out-param up-front so every return path leaves it
+    // well-defined (CLAUDE rule 11: handle the negative space).
+    vsync_wait_ns_out.* = 0;
+
+    const before_drawable_ns: u64 = clock.nowNanoseconds();
+    const drawable: objc.Id = objc.msg0(objc.Id, renderer.layer, objc.sel("nextDrawable"));
+    const after_drawable_ns: u64 = clock.nowNanoseconds();
+    assert(after_drawable_ns >= before_drawable_ns);
+    vsync_wait_ns_out.* = after_drawable_ns - before_drawable_ns;
+
+    // May be null — the caller's documented dropped-frame path.
+    return drawable;
+}
+
+/// Encode and present one frame onto an already-acquired `drawable`
+/// (lever 5b split of the former `drawFrame`, PERF_FINDINGS §11).
+///
+/// Returns `false` only when the render graph fails to compile (a
+/// validation bug, not a runtime event); the caller counts that as a
+/// dropped frame. The nil-`nextDrawable` case is handled upstream by
+/// `acquireDrawable`, so by the time we get here the drawable is live.
 ///
 /// `latency_input_ns` is the newest (freshest) fresh fire/look input
 /// timestamp the frame acted on (ns, mach scale; 0 if none) for the
 /// PERF.md Tier 2 click-to-photon measurement — the input the frame's
 /// render actually reflects, so it's the cause the player perceives
-/// (PERF_FINDINGS §7 lever 1). On the present path it is enqueued and
-/// the drawable's present handler is attached together (`present_timer`)
-/// so the photon stays paired 1:1 with this input; a dropped
-/// `nextDrawable` does neither, keeping the pairing aligned.
+/// (PERF_FINDINGS §7 lever 1). It is enqueued and the drawable's present
+/// handler is attached together (`present_timer`) so the photon stays
+/// paired 1:1 with this input. Under lever 5b this is the input the
+/// just-in-time late-latch captured moments earlier, so the pairing now
+/// charges latency to genuinely fresher hardware input.
+///
+/// `present_at_time_s` is this frame's scanout deadline (PERF_FINDINGS
+/// lever 5a, §11), in the `CACurrentMediaTime()` timebase, read from the
+/// CADisplayLink's `targetTimestamp` and threaded down from the frame
+/// loop. We present with `presentDrawable:atTime:` so the compositor
+/// schedules scanout against the deadline instead of "next vsync after
+/// commit." A value of 0 means "present as soon as possible" — Metal's
+/// documented behaviour for `atTime:0.0` — which is exactly the
+/// pre-lever-5a `presentDrawable:` semantics, so a path with no deadline
+/// (a null display-link sender) degrades cleanly.
 ///
 /// `noinline` per CLAUDE rule 14 -- the function pulls in selectors
 /// + autoreleased intermediates; inlining would bloat
 /// `engine.runOneFrame`.
-pub noinline fn drawFrame(
+pub noinline fn encodeAndPresent(
     renderer: *const metal.Renderer,
     graph: *rg.Graph,
     opaque_ctx: *const OpaqueContext,
     peer_ctx: *const PeerContext,
     fx_ctx: *const FxContext,
     hud_ctx: *const HudContext,
-    vsync_wait_ns_out: *u64,
+    drawable: objc.Id,
     latency_input_ns: u64,
+    present_at_time_s: f64,
 ) bool {
     assert(renderer.device != null);
     assert(renderer.command_queue != null);
-    assert(renderer.layer != null);
     assert(renderer.depth_texture != null);
-
-    // Initialise the out-param up-front so every return path leaves
-    // it well-defined (CLAUDE rule 11: handle the negative space).
-    vsync_wait_ns_out.* = 0;
-
-    // 1. Acquire the next drawable. Blocks under display sync until
-    // one is free. Nil return is rare but legitimate.
-    const before_drawable_ns: u64 = clock.nowNanoseconds();
-    const drawable: objc.Id = objc.msg0(objc.Id, renderer.layer, objc.sel("nextDrawable"));
-    if (drawable == null) return false;
-    const after_drawable_ns: u64 = clock.nowNanoseconds();
-    assert(after_drawable_ns >= before_drawable_ns);
-    vsync_wait_ns_out.* = after_drawable_ns - before_drawable_ns;
+    // The drawable was acquired by `acquireDrawable`; a nil here would be
+    // a caller bug (it must skip this function on the dropped path).
+    assert(drawable != null);
+    // The deadline is a real time or the 0 "present ASAP" sentinel; a
+    // negative value would be a threading bug from the display-link seam.
+    assert(present_at_time_s >= 0);
 
     const color_texture: objc.Id = objc.msg0(objc.Id, drawable, objc.sel("texture"));
     assert(color_texture != null);
@@ -367,9 +407,18 @@ pub noinline fn drawFrame(
     // the handler is registered before the present is scheduled.
     present_timer.attach(drawable, latency_input_ns);
 
-    // 7. Present + commit. Order matters -- Metal validation rejects
-    // a present scheduled after commit.
-    objc.msg(void, command_buffer, objc.sel("presentDrawable:"), .{drawable});
+    // 7. Present-at-time + commit (PERF_FINDINGS lever 5a). Order matters
+    // -- Metal validation rejects a present scheduled after commit.
+    // `presentDrawable:atTime:` hands the compositor the scanout deadline
+    // so it schedules against `present_at_time_s` rather than the implicit
+    // "next vsync after commit" of the bare `presentDrawable:`; a 0
+    // deadline is Metal's "present ASAP" sentinel (the prior behaviour).
+    objc.msg(
+        void,
+        command_buffer,
+        objc.sel("presentDrawable:atTime:"),
+        .{ drawable, present_at_time_s },
+    );
     objc.msg0(void, command_buffer, objc.sel("commit"));
 
     return true;

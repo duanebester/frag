@@ -369,3 +369,25 @@ comptime {
     // up the right assertion.
     assert((INPUT_RING_CAPACITY & (INPUT_RING_CAPACITY - 1)) == 0);
 }
+
+/// Hard cap on the late-latch event pump (PERF_FINDINGS lever 5b, §11).
+/// After acquiring the drawable, `runOneFrame` bounded-pumps already-
+/// queued `NSEvent`s so the input drain sees the freshest hardware
+/// input the moment before sim runs — the just-in-time slot that shaves
+/// the model's `input_wait` term. The cap is the CLAUDE rule 4 loop
+/// bound: the pump dequeues with a `distantPast` deadline (never blocks),
+/// so it stops the instant the queue drains or this many events have been
+/// dispatched, whichever comes first. 64 is comfortably above realistic
+/// per-frame input (a 1 kHz mouse yields ~8 moves per 8.33 ms frame, plus
+/// a click or two); a frame that hits the cap leaves the rest queued for
+/// the next drain rather than unbounding the pump. Set to 0 to skip the
+/// pump entirely — the A/B escape hatch that reverts to pre-5b draining.
+pub const MAX_LATE_LATCH_EVENTS: u32 = 64;
+
+comptime {
+    // The pump bound must not exceed the ring it feeds: a single frame
+    // can never dispatch more events than the ring can hold without the
+    // `EventRing` drop path engaging, so bounding the pump at or below
+    // capacity keeps the late-latch path inside the ring's contract.
+    assert(MAX_LATE_LATCH_EVENTS <= INPUT_RING_CAPACITY);
+}

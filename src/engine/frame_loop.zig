@@ -47,6 +47,7 @@ const pawn = @import("../game/player.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const metal = @import("../platform/metal.zig");
+const objc = @import("../platform/objc.zig");
 const network = @import("../net/net.zig");
 const peers = @import("../sim/peer_players.zig");
 const snapshot = @import("../sim/snapshot.zig");
@@ -68,7 +69,22 @@ const Engine = engine_root.Engine;
 /// (captured inside `runSimPhase`, just before `tickAdvance`) is
 /// returned and threaded into the render phase so the camera interp
 /// alpha matches the tick the snapshot was published at.
-pub fn runOneFrame(self: *Engine) bool {
+///
+/// `target_timestamp_s` is this frame's scanout deadline (lever 5a, §11),
+/// in the `CACurrentMediaTime()` timebase, supplied by the CADisplayLink
+/// `step:` callback. It is threaded through the render phase into
+/// `encodeAndPresent`'s `presentDrawable:atTime:` so the compositor
+/// schedules scanout against the deadline rather than "next vsync after
+/// commit."
+///
+/// Lever 5b (PERF_FINDINGS §11) reordered the body: the drawable is now
+/// acquired *before* input, so the blocking vsync wait happens first and
+/// a bounded late-latch pump can drain the events AppKit queued *during*
+/// that wait — input the old "drain then block" order could not see until
+/// the next frame. Only the drawable acquisition and the pump move ahead
+/// of the drain; the determinism-load-bearing input→sim→render ordering
+/// of the phases themselves is preserved.
+pub fn runOneFrame(self: *Engine, target_timestamp_s: f64) bool {
     assert(self.running);
 
     const pool = cocoa.pushAutoreleasePool();
@@ -82,14 +98,39 @@ pub fn runOneFrame(self: *Engine) bool {
     // now reflect input-drain + sim + render only.
     const cpu_work_start_ns: u64 = clock.nowNanoseconds();
 
-    // Phases run in a fixed order; see the doc comment for why the
-    // `now_ns` anchor is produced by sim and consumed by render. The
-    // input phase also returns the oldest fresh fire/look timestamp this
-    // frame (PERF.md Tier 2), threaded into render so the present can
-    // tag the photon with the input it first reflects.
-    const input_ns = runInputPhase(self);
-    const now_ns = runSimPhase(self);
-    const vsync_wait_ns = runRenderPhase(self, now_ns, input_ns);
+    // Lever 5b (PERF_FINDINGS §11) — acquire the drawable first so the
+    // blocking `nextDrawable` vsync wait is paid before we latch input.
+    // `acquireDrawable` always writes `vsync_wait_ns` (even on the nil
+    // path), so the CPU-work subtraction below stays well-defined.
+    var vsync_wait_ns: u64 = 0;
+    const drawable = gfx_frame.acquireDrawable(&self.renderer, &vsync_wait_ns);
+
+    if (drawable != null) {
+        // Bounded late-latch pump: dispatch the NSEvents AppKit queued
+        // while `nextDrawable` blocked the run loop, so the drain below
+        // sees this frame's freshest hardware input instead of last
+        // frame's. `MAX_LATE_LATCH_EVENTS == 0` makes this a no-op — the
+        // A/B escape hatch back to pre-5b draining (CLAUDE rule 19:
+        // the cap is passed explicitly at the call site).
+        _ = cocoa.pumpPendingEvents(self.ns_app, limits.MAX_LATE_LATCH_EVENTS);
+
+        // Phases run in a fixed order; see the doc comment for why the
+        // `now_ns` anchor is produced by sim and consumed by render. The
+        // input phase also returns the newest fresh fire/look timestamp
+        // this frame (PERF.md Tier 2), threaded into render so the present
+        // can tag the photon with the input it reflects.
+        const input_ns = runInputPhase(self);
+        const now_ns = runSimPhase(self);
+        runRenderPhase(self, now_ns, input_ns, target_timestamp_s, drawable);
+    } else {
+        // `nextDrawable` returned nil — common during display reconfig.
+        // Skip the pump + input + sim + encode cleanly: with no present
+        // handler attached, the photon↔input pairing stays 1:1 (the same
+        // contract the old `drawFrame` nil-return held). Sim is clock-
+        // paced via `tickAdvance`, so the next non-dropped frame's
+        // catch-up substeps absorb the tick we skip here.
+        self.frames_dropped += 1;
+    }
 
     // 7. Record this frame's wall-clock time + CPU work time. The
     // reporter flushes a one-liner to stderr at most once per
@@ -330,15 +371,24 @@ fn runSimPhase(self: *Engine) u64 {
 }
 
 /// Frame phase 3 — render. Builds the HUD + per-pass contexts from the
-/// published snapshot and submits the render graph. Returns the vsync
-/// wait so `runOneFrame` can subtract it from wall time to recover the
-/// true CPU work. Steps 5–6 of the former `runOneFrame`, moved verbatim.
-/// `now_ns` is the sim phase's clock anchor, not a fresh read — see
-/// `runOneFrame`'s doc comment for why that matters. `latency_input_ns`
-/// is the oldest fresh fire/look timestamp this frame (0 if none),
-/// threaded into `drawFrame` so the present can tag the photon for
-/// click-to-photon (PERF.md Tier 2).
-fn runRenderPhase(self: *Engine, now_ns: u64, latency_input_ns: u64) u64 {
+/// published snapshot and encodes + presents the render graph onto
+/// `drawable`, which `runOneFrame` already acquired (lever 5b). Steps 5–6
+/// of the former `runOneFrame`. `now_ns` is the sim phase's clock anchor,
+/// not a fresh read — see `runOneFrame`'s doc comment for why that
+/// matters. `latency_input_ns` is the newest fresh fire/look timestamp
+/// this frame (0 if none), threaded into `encodeAndPresent` so the
+/// present can tag the photon for click-to-photon (PERF.md Tier 2).
+/// `target_timestamp_s` is this frame's scanout deadline (lever 5a, §11),
+/// passed on for `presentDrawable:atTime:`. The vsync wait was measured
+/// up front by `acquireDrawable`, so this phase no longer returns it.
+fn runRenderPhase(
+    self: *Engine,
+    now_ns: u64,
+    latency_input_ns: u64,
+    target_timestamp_s: f64,
+    drawable: objc.Id,
+) void {
+    assert(drawable != null);
     // 5. Update HUD: rebuild the instance list from the FrameStats
     // ring. Done before the draw because the HUD context that goes
     // into the render graph reads `self.hud.instances`.
@@ -528,23 +578,22 @@ fn runRenderPhase(self: *Engine, now_ns: u64, latency_input_ns: u64) u64 {
         .pso = &self.hud_pso,
         .frame = &self.hud,
     };
-    var vsync_wait_ns: u64 = 0;
-    if (!gfx_frame.drawFrame(
+    if (!gfx_frame.encodeAndPresent(
         &self.renderer,
         &self.graph,
         &opaque_ctx,
         &peer_ctx,
         &fx_ctx,
         &hud_ctx,
-        &vsync_wait_ns,
+        drawable,
         latency_input_ns,
+        target_timestamp_s,
     )) {
-        // `nextDrawable` returned nil — common during display
-        // reconfiguration. We bump a counter and keep going.
+        // The render graph failed to compile — a validation bug, not a
+        // runtime event (the nil-drawable drop is handled by the caller).
+        // Count it as a dropped frame and keep going.
         self.frames_dropped += 1;
     }
-
-    return vsync_wait_ns;
 }
 
 /// Build the per-frame uniform blob handed to the opaque PSO.

@@ -321,7 +321,7 @@ pub fn unbind() void {
 }
 
 /// Begin a frame's per-pass timing: advance to the next region and
-/// reset its staged pass count. Call once per frame in `drawFrame`
+/// reset its staged pass count. Call once per frame in `encodeAndPresent`
 /// after `rg.reset`, before any pass is configured. No-op when disabled.
 pub fn beginFrame() void {
     if (!enabled) return;
@@ -378,7 +378,7 @@ pub fn configureDescriptor(render_pass_descriptor: objc.Id, pass_id: u32) void {
 
 /// Attach the per-region completion handler to `command_buffer` and
 /// publish this frame's staged pass count/ids. Call just before
-/// `commit` in `drawFrame`, alongside `gpu_timer.attach`. No-op when
+/// `commit` in `encodeAndPresent`, alongside `gpu_timer.attach`. No-op when
 /// disabled or when the frame configured no timed passes.
 pub fn attach(command_buffer: objc.Id) void {
     if (!enabled) return;

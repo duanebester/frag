@@ -54,6 +54,20 @@ const NS_APPLICATION_ACTIVATION_POLICY_REGULAR: i64 = 0;
 /// checked promptly rather than on the next real input.
 const NS_EVENT_TYPE_APPLICATION_DEFINED: u64 = 15;
 
+/// `NSEventMaskAny = NSUIntegerMax` — every event type. Passed to
+/// `nextEventMatchingMask:` by the lever-5b late-latch pump so it
+/// dequeues whatever input AppKit has already queued (mouse, key,
+/// button) without filtering by class.
+const NS_EVENT_MASK_ANY: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// `NSDefaultRunLoopMode` is an `NSString *` Foundation exports. The
+/// late-latch pump dequeues in the default mode (matching the manual
+/// pump gooey1 used); events that arrive during an AppKit tracking loop
+/// — e.g. a live resize, which is not gameplay — are simply latched on a
+/// later frame instead. Reading this `extern var` yields the string `id`,
+/// the same dance `display_link.zig` uses for `NSRunLoopCommonModes`.
+extern "c" var NSDefaultRunLoopMode: ?*anyopaque;
+
 /// `NSWindowStyleMask` bit positions. We use the four "standard window"
 /// flags. PLAN.md is single-window v1, so we don't expose options.
 const NS_WINDOW_STYLE_MASK_TITLED: u64 = 1 << 0;
@@ -181,6 +195,63 @@ fn postWakeEvent(ns_app: objc.Id) void {
 
     const post = objc.sel("postEvent:atStart:");
     objc.msg(void, ns_app, post, .{ event, @as(bool, true) });
+}
+
+/// Late-latch event pump (PERF_FINDINGS lever 5b, §11). Dequeue and
+/// dispatch up to `max_events` already-queued `NSEvent`s *without
+/// blocking*, returning how many were dispatched.
+///
+/// Why this exists. Lever 2 (§9) deleted the engine's hand-rolled
+/// `nextEvent`/`sendEvent` loop and handed pacing to `[NSApp run]` +
+/// `CADisplayLink`. But `nextDrawable` blocks the main thread *inside*
+/// the `step:` callback, and while it blocks the run loop is not pumping
+/// — so input that arrives during the vsync wait does not reach the ring
+/// until the next frame. Lever 5b relocates a *bounded* pump to the
+/// just-in-time slot: after the drawable is acquired, we drain the events
+/// AppKit queued during the wait so the sim runs against the freshest
+/// hardware input. Each dispatched event flows through `[NSApp sendEvent:]`
+/// to the input view's handlers (`mouseMoved:`, `keyDown:`, …), which push
+/// onto the same `EventRing` AppKit's native dispatch fills — so the drain
+/// downstream is identical; only the timing of when the events land moves.
+///
+/// Non-blocking + bounded by contract (CLAUDE rule 4):
+///   - `untilDate:` is `[NSDate distantPast]`, so `nextEventMatchingMask:`
+///     returns `nil` immediately once the queue is empty — never waits.
+///   - the loop is capped at `max_events`; a `max_events == 0` caller
+///     skips the pump entirely (the lever-5b A/B escape hatch).
+///
+/// No `step:` re-entrancy: `sendEvent:` dispatches *input* events to view
+/// handlers, which only push to the ring. The `CADisplayLink` tick is a
+/// run-loop source, not an `NSEvent`, so it cannot be dequeued here.
+/// Thread 0 only; the caller's autorelease pool covers the dispatched
+/// events' autoreleased intermediates.
+pub fn pumpPendingEvents(ns_app: objc.Id, max_events: u32) u32 {
+    assert(ns_app != null);
+    if (max_events == 0) return 0;
+
+    const ns_date = objc.cls("NSDate");
+    const distant_past: objc.Id = objc.msg0(objc.Id, ns_date, objc.sel("distantPast"));
+    assert(distant_past != null);
+
+    const next_sel = objc.sel("nextEventMatchingMask:untilDate:inMode:dequeue:");
+    const send_sel = objc.sel("sendEvent:");
+
+    var dispatched: u32 = 0;
+    while (dispatched < max_events) : (dispatched += 1) {
+        const event: objc.Id = objc.msg(objc.Id, ns_app, next_sel, .{
+            NS_EVENT_MASK_ANY, // mask: NSEventMask (NSUInteger)
+            distant_past, // untilDate: nil-equivalent — poll, don't block
+            NSDefaultRunLoopMode, // inMode: NSString *
+            @as(bool, true), // dequeue: remove from the queue
+        });
+        // Empty queue — stop before the counter ticks so the return value
+        // is the true dispatched count, not the cap.
+        if (event == null) break;
+        objc.msg(void, ns_app, send_sel, .{event});
+    }
+
+    assert(dispatched <= max_events);
+    return dispatched;
 }
 
 // =============================================================================

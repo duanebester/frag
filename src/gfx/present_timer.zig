@@ -134,7 +134,7 @@ pub fn unbind() void {
 
 /// Enqueue the frame's pending input timestamp and attach the present
 /// handler to `drawable`. Call once per presented frame, on the main
-/// thread, just before `presentDrawable:` in `drawFrame`. Together these
+/// thread, just before `presentDrawable:` in `encodeAndPresent`. Together these
 /// two steps preserve the 1:1 photon↔input pairing (see the file
 /// header). `input_ns` is the newest (freshest) fresh fire/look input
 /// timestamp the frame acted on, or `0` when the frame carried no fresh

@@ -1217,17 +1217,22 @@ fn activateBotPeerSlots(self: *Engine) void {
 /// so the display-link module never imports `engine.zig` (CLAUDE rule 6:
 /// explicit, cycle-free control flow). Returns `true` to keep running.
 ///
+/// `target_timestamp_s` is this frame's scanout deadline (lever 5a, §11),
+/// in the `CACurrentMediaTime()` timebase; we thread it straight into
+/// `runOneFrame` so the render path can present against it. It is the only
+/// argument — the display-link seam carries nothing else into the frame.
+///
 /// The `running` pre-check guards `runOneFrame`'s `assert(self.running)`
 /// precondition: under `[NSApp run]` the quit delegate can flip `running`
 /// false *between* vsync ticks (mid event dispatch), so a tick can land
 /// after shutdown began. We report "stop" without entering the frame.
-fn stepThunk(context: *anyopaque) bool {
+fn stepThunk(context: *anyopaque, target_timestamp_s: f64) bool {
     const self: *Engine = @ptrCast(@alignCast(context));
     assert(self.ns_app != null);
     assert(self.display_link != null);
 
     if (self.running) {
-        const keep_running = frame_loop.runOneFrame(self);
+        const keep_running = frame_loop.runOneFrame(self, target_timestamp_s);
 
         // PERF.md lever 3: request native fullscreen exactly once, after
         // the first windowed frame has presented and while `[NSApp run]`

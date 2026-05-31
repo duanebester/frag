@@ -153,7 +153,7 @@ pub fn graphInitInPlace(self: *Graph) void {
 /// Reset the graph for the next frame. The pass list is rebuilt
 /// every frame (the textures change as the drawable rotates), so
 /// `reset` simply zeroes the count. Called at the top of
-/// `gfx_frame.drawFrame` before any `addPass`.
+/// `gfx_frame.encodeAndPresent` before any `addPass`.
 pub fn reset(self: *Graph) void {
     self.pass_count = 0;
 }
@@ -216,7 +216,7 @@ pub fn compile(self: *const Graph) bool {
 ///
 /// `noinline` per CLAUDE rule 14: the function pulls in selectors
 /// and intermediate ObjC handles for every pass; inlining would
-/// bloat `gfx_frame.drawFrame`'s frame.
+/// bloat `gfx_frame.encodeAndPresent`'s frame.
 pub noinline fn execute(self: *const Graph, command_buffer: objc.Id) void {
     assert(command_buffer != null);
     assert(self.pass_count > 0);

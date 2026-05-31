@@ -37,7 +37,10 @@
 //! Worst-case click-to-photon, in present intervals `T = 1/refresh`:
 //!
 //!   input_wait (≤ 1 T)  — an input can arrive just after a frame's
-//!                          input poll and waits a frame to be read;
+//!                          input poll and waits a frame to be read.
+//!                          PERF.md lever 5b late-latches input after the
+//!                          drawable is acquired, so this term is gone
+//!                          (`INPUT_WAIT_FRAMES` = 0);
 //!   sim_quantize (≤ 1 sim tick) — the input is consumed on the next
 //!                          sim tick boundary. PERF.md lever 4 rotates
 //!                          the camera at render rate, so this term is
@@ -53,12 +56,15 @@
 //!
 //! best-case is ~1 T (read immediately, presented the next vsync). The
 //! median sits between. At the 120 Hz design target with
-//! `MAX_DRAWABLES = 2` the worst case is now ~25.0 ms (3 T, no sim-tick
-//! term) — under the 50 ms gate. PERF.md lever 3 (native fullscreen,
-//! direct scanout) removed the compositor frame (`COMPOSITOR_FRAMES`
-//! 1→0, ~41 → ~32.8 ms); PERF.md lever 4 (view-angle decoupling) then
-//! removed the 7.81 ms sim-quantize term from perceived aim
-//! (`SIM_QUANTIZE_TICKS` 1→0, ~32.8 → ~25.0 ms).
+//! `MAX_DRAWABLES = 2` the worst case is now ~16.7 ms (2 T, no sim-tick
+//! or input-wait term) — well under the 50 ms gate. The ladder that got
+//! here: PERF.md lever 3 (native fullscreen, direct scanout) removed the
+//! compositor frame (`COMPOSITOR_FRAMES` 1→0, ~41 → ~32.8 ms); lever 4
+//! (view-angle decoupling) removed the 7.81 ms sim-quantize term from
+//! perceived aim (`SIM_QUANTIZE_TICKS` 1→0, ~32.8 → ~25.0 ms); lever 5b
+//! (just-in-time late-latch) removed the input-wait frame
+//! (`INPUT_WAIT_FRAMES` 1→0, ~25.0 → ~16.7 ms), device-verified at
+//! median 11.95 ms / worst 16.68 ms (see the `INPUT_WAIT_FRAMES` knob).
 //!
 //! Reconciling with the live device (PERF_FINDINGS)
 //! ------------------------------------------------
@@ -93,6 +99,18 @@
 //! refresh-independent (it scales with `SIM_HZ`, not `T`), so removing
 //! it matters most on faster panels — the headline fast-panel win.
 //!
+//! Lever 5b (just-in-time late-latch, PERF_FINDINGS §11) is the
+//! model's input-wait step. The frame now acquires the drawable first,
+//! bounded-pumps pending `NSEvent`s (`cocoa.pumpPendingEvents`), then
+//! drains + sims — so the sim runs against input latched moments before
+//! encode rather than a frame stale. `INPUT_WAIT_FRAMES` is 0. Verified
+//! on device (plugged-in 120 Hz): locked 120 fps / 0 hitches over 2060
+//! frames, continuous-aim median 11.95 ms / p99 16.23 ms / worst
+//! 16.68 ms, faults=0 — the worst case down from the lever-4/5a ~24.85 ms
+//! (3 frames) to ~2 frames, the input-wait frame gone. Calibration knob:
+//! set it to 1 to model a pre-5b build, or pair with
+//! `MAX_LATE_LATCH_EVENTS = 0` to model the pump disabled.
+//!
 //! CLAUDE notes: rule 2 (the only state is the inline `LatencyStats`
 //! ring; no per-iteration allocation), rule 4 (`SAMPLE_COUNT` capped),
 //! rule 7 (the model is the prediction; the gate is where it meets the
@@ -126,11 +144,31 @@ const REFRESH_NS: u64 = @intFromFloat(1.0e9 / MODEL_REFRESH_HZ);
 const SIM_TICK_NS: u64 = @intFromFloat(1.0e9 / @as(f64, @floatFromInt(limits.SIM_HZ)));
 
 /// Pipeline-depth terms, in present intervals, for the worst case.
-/// `input_wait` (1 T) + `present_depth` (MAX_DRAWABLES · T) +
-/// `compositor` (COMPOSITOR_FRAMES · T, 0 in the fullscreen build); the
-/// sim quantization adds `SIM_QUANTIZE_TICKS` sim ticks on top. See the
-/// file header.
-const INPUT_WAIT_FRAMES: u64 = 1;
+/// `input_wait` (INPUT_WAIT_FRAMES · T) + `present_depth`
+/// (MAX_DRAWABLES · T) + `compositor` (COMPOSITOR_FRAMES · T, 0 in the
+/// fullscreen build); the sim quantization adds `SIM_QUANTIZE_TICKS` sim
+/// ticks on top. See the file header.
+///
+/// PERF_FINDINGS lever 5b (just-in-time late-latch, §11) drove this
+/// `1→0`. Before 5b the frame drained input, *then* blocked on
+/// `nextDrawable`, so the freshest hardware input always waited one
+/// present interval for the next frame — the `input_wait` term. 5b
+/// acquires the drawable first and bounded-pumps pending `NSEvent`s in
+/// the just-in-time slot (`cocoa.pumpPendingEvents`), so the sim runs
+/// against input latched moments before encode, not a frame stale.
+///
+/// Device-verified before the flip (the implement→verify→flip order
+/// levers 3/4 followed): a plugged-in 120 Hz ProMotion run held a locked
+/// 120.0 fps / 0 hitches over 2060 frames (GPU ~0.2 ms, overruns=0) and
+/// read continuous-aim click-to-photon **median 11.95 ms, p99 16.23 ms,
+/// worst 16.68 ms** (1156 samples, best windows ~8.1 ms), `[PASS]`,
+/// faults=0. The worst case collapsed from the lever-4/5a ~24.85 ms
+/// (~3 frames) to ~16.68 ms (~2 frames) — the structural `input_wait`
+/// frame, gone — and the post-flip model worst (16.67 ms) matches the
+/// device worst to a hair. The median now sits inside the 12.5 ms
+/// Stretch tier. It stays a calibration knob: set it to 1 to model a
+/// pre-5b build, or with `MAX_LATE_LATCH_EVENTS = 0` (the pump disabled).
+const INPUT_WAIT_FRAMES: u64 = 0;
 const PRESENT_DEPTH_FRAMES: u64 = limits.MAX_DRAWABLES;
 
 /// WindowServer compositor depth, in present intervals. A windowed

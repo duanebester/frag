@@ -136,7 +136,7 @@ pub fn unbind() void {
 }
 
 /// Attach the completion handler to `command_buffer`. Call just before
-/// `commit` in `drawFrame`. No-op-safe: if `bind` was never called
+/// `commit` in `encodeAndPresent`. No-op-safe: if `bind` was never called
 /// (e.g. a headless path), the selector is null and we skip.
 pub fn attach(command_buffer: objc.Id) void {
     assert(command_buffer != null);

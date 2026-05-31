@@ -32,7 +32,7 @@
 //! 128 Hz sim publishes new poses on a 7.8 ms boundary; the renderer
 //! at 120 Hz (8.3 ms / frame) will need the alpha-blended interpolation
 //! between two snapshot poses for smooth motion. That lerp will live
-//! in `gfx/frame.zig`'s `drawFrame`, not here -- the `Camera` struct
+//! in `gfx/frame.zig`'s `encodeAndPresent`, not here -- the `Camera` struct
 //! stays a pure value type.
 
 const std = @import("std");

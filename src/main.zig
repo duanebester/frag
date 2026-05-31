@@ -128,6 +128,11 @@ comptime {
     _ = @import("platform/clock.zig");
     _ = @import("platform/metal_api.zig");
     _ = @import("platform/objc.zig");
+    // PERF_FINDINGS lever 5a: the `dispatch` seam (deadline forwarding +
+    // the one-shot stop) is device-free — it drives the `Owner` callback
+    // with synthetic `targetTimestamp`s, no live CADisplayLink needed.
+    // The ObjC `step:` / `createForView` half stays integration territory.
+    _ = @import("platform/display_link.zig");
     // `cocoa.zig`, `metal.zig`, `input.zig`, `app_delegate.zig` have
     // no unit tests today — every test in them would need a live
     // NSApplication / Metal device, which is integration territory.
