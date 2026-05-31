@@ -1024,12 +1024,16 @@ winning on a faster panel needs three invariants, in priority order:
    constant-width bug here would pin a fast panel to slow-panel latency
    invisibly (CLAUDE rule 15 logic applied to timing).
 3. **Minimise frame count `N`, then keep it minimal as `T` shrinks.**
-   `present_depth` is already at the `MAX_DRAWABLES = 2` floor; the
-   compositor frame is the next removal (Lever 3, direct scanout);
+   `present_depth` is at `MAX_DRAWABLES = 2` — long treated here as the
+   floor, but **§12 questions that**: at depth 2 the rendered drawable
+   still waits one slot before scanout, and with GPU ~0.2 ms of an
+   8.33 ms budget there may be the headroom to run depth 1 and shed it.
+   The compositor frame is removed by Lever 3 (direct scanout);
    present-at-time (Lever 5, `targetTimestamp`) shaves `input_wait`
    toward 0. Target `N ≈ 2`,
-   stretch `N ≈ 1.5` — and because these are all expressed in `T`, the
-   millisecond win compounds automatically on a faster panel.
+   stretch `N ≈ 1.5`, reach `N ≈ 1` if §12's depth-1 experiment holds —
+   and because these are all expressed in `T`, the millisecond win
+   compounds automatically on a faster panel.
 
 A fallback for Lever 4, if full view-decoupling is deferred: **raise
 `SIM_HZ`** (256 → 3.9 ms tick, 512 → 2.0 ms). It is the blunt instrument
@@ -1056,3 +1060,125 @@ that creeps past `T` turns the latency win into a dropped-frame storm.
 - Dan Luu, _"Computer latency: 1977–2017"_ — measured end-to-end
   keypress-to-screen latencies (the 165 Hz rig at ~50 ms) and the
   ~2.5-frames-of-buffering-regardless-of-refresh finding.
+
+---
+
+## 12. The recoverable half-frame — is `MAX_DRAWABLES = 2` really the floor?
+
+A design review (Lever 5b landed, continuous-aim median ~12 ms at
+120 Hz) surfaced a framing error this doc had been carrying, plus three
+unverified levers it had never recorded. This section corrects the
+framing and lays out the experiment ladder. **Nothing here is
+device-verified yet**; no model knob (`latency_bench.zig`) moves until a
+device run earns it, the same implement→verify→flip discipline Levers
+3/4/5 followed.
+
+### The framing error: 12 ms is not the scanout wall
+
+Earlier sections imply the ~12 ms continuous-aim median is essentially
+done — it sits in the §11 Stretch tier (`N ≈ 1.5` frames) and §11's
+"Scaling" point 3 calls `present_depth` "already at the
+`MAX_DRAWABLES = 2` floor." Both undersell the headroom. The honest
+decomposition at 120 Hz (`T = 8.33 ms`):
+
+- **Hard floor: ~1 frame (8.33 ms).** Input latched just before a vsync,
+  scanned out at that vsync. On a composited/Direct-to-Display stack
+  this is the real wall (see "what's blocked" below).
+- **Measured: ~1.5 frames (12 ms).** So **~4 ms (~half a frame) sits
+  _above_ the floor** and is _not_ scanout — it is present-queue depth +
+  present scheduling, both structural and potentially recoverable.
+- **The tell is the idle.** Steady state is CPU ~0.06 ms + GPU ~0.2 ms =
+  **~0.26 ms of work in an 8.33 ms frame** (§3). The frame spends ~8 ms
+  blocked in `nextDrawable`. That idle is latency we _could_ trade away;
+  we are nowhere near compute-bound, so "12 ms is the floor" was wrong.
+
+So the target ladder gains a rung the doc had ruled out: **reach
+`N ≈ 1` (~8.5 ms)** is plausible _without_ any sub-frame trick, purely
+by removing the queue frame and confirming the present lands on the
+immediate next vsync.
+
+### What _is_ blocked (verified online) — sub-1-frame, not the half-frame
+
+The instinct to "race the beam" toward sub-scanout latency is the right
+frontier but the wrong _wall_: it is genuinely closed on Metal, and we
+confirmed it against MoltenVK (Khronos' Vulkan-on-Metal layer, which
+must map every Vulkan present mode onto Metal and so documents Metal's
+display model precisely):
+
+- **Metal's only no-vsync knob is `displaySyncEnabled = NO`.** MoltenVK
+  maps Vulkan's `VK_PRESENT_MODE_IMMEDIATE_KHR` to exactly
+  `displaySyncEnabledMVK = NO` on the `CAMetalLayer` and nothing finer
+  (`MVKSwapchain.mm`). There is no tearing-with-scanline control.
+- **2–3 drawables, FIFO.** Metal caps the swapchain at 2–3 images
+  (MoltenVK guide, "Swapchains"); there is no deep mailbox.
+- **Fullscreen uses Direct-to-Display** (skips compositing — our
+  Lever 3), but the guide warns Metal then "may hold onto each swapchain
+  image a little longer," which is the underrun risk a shallow queue
+  must be device-checked against.
+- **No current-scanline query.** Metal/macOS exposes no analog of
+  `D3DKMTGetScanLine` / `RasterStatus.ScanLine`; MoltenVK implements
+  only _past_-present timing (`VK_GOOGLE_display_timing`) and
+  present-wait, never "where is the beam now." Blur Busters-style beam
+  racing (0.1–0.5 ms scanbehind) needs that poll, so it is unavailable.
+
+Conclusion: **going _below_ one frame is confirmed blocked**; **getting
+_from_ 1.5 _to_ ~1 frame is not** — it needs none of the blocked
+capabilities. The two were being conflated.
+
+### The experiment ladder (proposed, unverified)
+
+Ordered by confidence. Each is an A/B behind an escape-hatch constant,
+device-verified before any model knob flips.
+
+- **⏳ Lever 12a — `MAX_DRAWABLES` 2 → 1** (_structural; high
+  confidence_). At depth 2 the drawable we render waits one slot before
+  scanout; depth 1 removes that frame. The GPU headroom (~0.2 ms of
+  8.33 ms) says the shallower queue should not underrun — but the
+  MoltenVK Direct-to-Display warning above means this is _exactly_ the
+  case where a held drawable could stall, so it **must** be device-
+  verified for pacing (locked 120 fps / 0 hitches / `overruns=0`) before
+  belief. Expected win: ~1 frame off the median toward the ~8.5 ms
+  `N ≈ 1` floor. If it holds, flip `latency_bench.MAX_DRAWABLES`-derived
+  `present_depth` and correct §11's "already at the floor" line.
+  Escape hatch: the existing `limits.MAX_DRAWABLES` constant is the A/B.
+- **⏳ Lever 12b — present-timing A/B (`atTime:0` vs `targetTimestamp`)**
+  (_structural; medium confidence_). Lever 5a presents
+  `presentDrawable:atTime: targetTimestamp`. If the CADisplayLink
+  deadline is the frame-_after_-next (K+2) rather than the immediate
+  next vsync (K+1), present-at-time would schedule scanout a full frame
+  _later_ than a bare `presentDrawable:` (≡ `atTime:0`, "ASAP"). That
+  would be a silent frame of latency hiding inside a lever we landed as
+  "neither helping nor hurting" (§11 5a). Test: A/B `atTime:0` against
+  the deadline on device and keep whichever photon lands sooner. No code
+  risk — both are one-line present calls.
+- **⏳ Lever 12c — `displaySyncEnabled = NO` + uncapped present**
+  (_experimental; low confidence_). The macOS echo of Blur Busters'
+  "ultra-high-flip-rate VSYNC OFF ≈ lagless VSYNC ON": present many times
+  per interval so the freshest frame is the one scanned out, buying
+  sub-frame freshness without a scanline poll. Only plausibly meaningful
+  under Direct-to-Display fullscreen (Lever 3); on a composited path the
+  WindowServer samples its own vsync and the extra presents are wasted
+  (and may tear or stutter). This is the _only_ lever that could nibble
+  below the 1-frame wall, but it fights the verified grain of the
+  platform, so it ranks last and ships only if 12a/12b leave residual
+  the player can feel.
+
+### Why this is worth doing now (CLAUDE rule 1)
+
+The half-frame is ~4 ms at 120 Hz — but it is expressed in `T`, so it is
+~2 ms at 240 Hz and ~1.3 ms at 360 Hz of _pure structural_ latency, and
+frame count is the currency that widens the gap over mainstream engines
+(§11 "Scaling"). Removing the queue frame once compounds on every panel
+we ever attach. Deferring it leaves a frame on the table that no
+amount of compute optimisation — already 30× under budget — can recover.
+
+### Sources
+
+- Khronos **MoltenVK** — `Docs/MoltenVK_Runtime_UserGuide.md`
+  ("Swapchains": Metal's 2–3 image cap, Direct-to-Display in fullscreen
+  and its hold-longer caveat) and `GPUObjects/MVKSwapchain.mm`
+  (`displaySyncEnabledMVK = (presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR)`).
+  The authoritative public mapping of the Metal display model.
+- Blur Busters (Mark Rejhon), _"Lagless VSYNC ON Algorithm For
+  Emulators: True Beam Racing"_ — the sub-millisecond scanbehind ceiling
+  and why it requires a scanline poll Metal does not expose.
