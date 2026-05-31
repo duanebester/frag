@@ -85,33 +85,96 @@ pub fn fmtNs(ns: u64) struct { value: f64, unit: []const u8 } {
 
 /// Print one verdict row: name, median, p99, two targets, and a
 /// `[PASS]` / `[FAIL]` verdict (both targets must be met for
-/// `PASS`).
+/// `PASS`). Returns `true` on PASS so the caller can fold the
+/// verdict into a `Verdict` accumulator and thread it to the
+/// process exit code (PERF.md Tier 5 `perf-gate`). The return is
+/// the whole point of a gated row, not gratuitous dimensionality
+/// (CLAUDE rule 10) — a row whose verdict no one reads can't gate.
 ///
 /// The 32-column name field is wide enough for every row in
 /// today's tables; if a future row needs more, bump it here in
 /// one place rather than at every call site. CLAUDE rule 9
 /// (descriptive names with units last).
 ///
-/// CLAUDE rule 5: 14 lines.
+/// CLAUDE rule 5: 15 lines.
 pub fn printRow(
     name: []const u8,
     median_ns: u64,
     p99_ns: u64,
     target_median_ns: u64,
     target_p99_ns: u64,
-) void {
+) bool {
     const m = fmtNs(median_ns);
     const p = fmtNs(p99_ns);
     const tm = fmtNs(target_median_ns);
     const tp = fmtNs(target_p99_ns);
     const ok_median = median_ns <= target_median_ns;
     const ok_p99 = p99_ns <= target_p99_ns;
-    const verdict = if (ok_median and ok_p99) "PASS" else "FAIL";
+    const passed = ok_median and ok_p99;
+    const verdict = if (passed) "PASS" else "FAIL";
     std.debug.print(
         "  {s:<32} median {d:>6.2} {s:<3}  p99 {d:>6.2} {s:<3}  (target {d:.0}{s} / {d:.0}{s})  [{s}]\n",
         .{ name, m.value, m.unit, p.value, p.unit, tm.value, tm.unit, tp.value, tp.unit, verdict },
     );
+    return passed;
 }
+
+/// Running tally of gated-row verdicts for one bench binary. Each
+/// `printRow` result is folded in via `record`; at the end of
+/// `main` the bench calls `exitOnFailure`, which prints a one-line
+/// summary and exits the process non-zero if any gated row failed.
+/// That non-zero exit is what makes `zig build perf-gate` fail the
+/// build (PERF.md Tier 5) — `addRunArtifact` treats a non-zero exit
+/// as a step failure.
+///
+/// Why an explicit accumulator and not a hidden module-global: the
+/// engine's whole design favours visible, passed-by-pointer state
+/// over spooky action at a distance (CLAUDE rule 10). The verdict
+/// threads through the bench's helpers like any other state.
+pub const Verdict = struct {
+    rows_gated: u32 = 0,
+    rows_failed: u32 = 0,
+
+    /// Fold one gated row's result in. `passed` is `printRow`'s
+    /// return value.
+    pub fn record(self: *Verdict, passed: bool) void {
+        assert(self.rows_failed <= self.rows_gated);
+        self.rows_gated += 1;
+        if (passed) {
+            // Row met both targets — nothing to tally.
+        } else {
+            self.rows_failed += 1;
+        }
+        assert(self.rows_failed <= self.rows_gated);
+    }
+
+    /// True when at least one gated row failed its target.
+    pub fn anyFailed(self: *const Verdict) bool {
+        assert(self.rows_failed <= self.rows_gated);
+        return self.rows_failed > 0;
+    }
+
+    /// Print a one-line summary and exit non-zero if any gated row
+    /// failed. Called once at the end of a bench `main`. On the PASS
+    /// path it returns normally so `main`'s `defer`s (e.g. the
+    /// allocator leak check) still run; on FAIL it `exit(1)`s
+    /// immediately — a failing gate is already a "go fix it" signal,
+    /// so skipping the leak check on that path is acceptable.
+    pub fn exitOnFailure(self: *const Verdict) void {
+        assert(self.rows_failed <= self.rows_gated);
+        if (self.rows_failed > 0) {
+            std.debug.print(
+                "\n[perf-gate] {d}/{d} gated row(s) FAILED — see the [FAIL] rows above.\n",
+                .{ self.rows_failed, self.rows_gated },
+            );
+            std.process.exit(1);
+        }
+        std.debug.print(
+            "\n[perf-gate] all {d} gated row(s) PASSED.\n",
+            .{self.rows_gated},
+        );
+    }
+};
 
 /// Print one informational row: name, median, p99, no targets,
 /// no verdict. Used by Pass 8.9's per-subsystem rows
@@ -175,4 +238,29 @@ test "fmtNs: unit picker boundaries" {
 test "fmtNs: value scaling is exact at unit boundaries" {
     try testing.expectEqual(@as(f64, 1.0), fmtNs(1_000).value);
     try testing.expectEqual(@as(f64, 1.0), fmtNs(1_000_000).value);
+}
+
+test "printRow returns the verdict: PASS when both targets met, FAIL otherwise" {
+    // median + p99 both within target -> PASS (true).
+    try testing.expect(printRow("under both", 100, 200, 100, 200));
+    // median over target -> FAIL (false).
+    try testing.expect(!printRow("median over", 101, 200, 100, 200));
+    // p99 over target -> FAIL (false).
+    try testing.expect(!printRow("p99 over", 100, 201, 100, 200));
+}
+
+test "Verdict: records pass/fail and only fails the gate on a regression" {
+    var v: Verdict = .{};
+    try testing.expect(!v.anyFailed());
+
+    v.record(true);
+    v.record(true);
+    try testing.expectEqual(@as(u32, 2), v.rows_gated);
+    try testing.expectEqual(@as(u32, 0), v.rows_failed);
+    try testing.expect(!v.anyFailed());
+
+    v.record(false);
+    try testing.expectEqual(@as(u32, 3), v.rows_gated);
+    try testing.expectEqual(@as(u32, 1), v.rows_failed);
+    try testing.expect(v.anyFailed());
 }

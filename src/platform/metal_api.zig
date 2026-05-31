@@ -47,6 +47,17 @@ pub const CGRect = extern struct {
     size: CGSize,
 };
 
+/// `NSRange` — `(NSUInteger location, NSUInteger length)`. Both are
+/// `unsigned long` (8 bytes) on arm64 macOS, so this is two `c_ulong`.
+/// Passed by value to `-[MTLCounterSampleBuffer resolveCounterRange:]`
+/// (PERF.md Tier 1b). Reproduced here to avoid pulling in a Foundation
+/// header; the C ABI passes the 16-byte aggregate in two GPRs, which
+/// the `objc.msg` call-site cast handles like any other extern struct.
+pub const NSRange = extern struct {
+    location: c_ulong,
+    length: c_ulong,
+};
+
 /// `<https://developer.apple.com/documentation/metal/mtlclearcolor>`.
 /// Four doubles. Used for `setClearColor:` on a render-pass descriptor.
 pub const MTLClearColor = extern struct {
@@ -73,6 +84,35 @@ pub const MTLViewport = extern struct {
 // =============================================================================
 // Enums
 // =============================================================================
+
+/// `<https://developer.apple.com/documentation/metal/mtlcountersamplingpoint>`.
+/// Where in the GPU pipeline a `MTLCounterSampleBuffer` sample may be
+/// taken. Apple Silicon supports **stage-boundary** sampling (start of
+/// vertex stage, end of fragment stage) for render encoders; the
+/// draw/dispatch/blit/tile boundaries are for other GPU families. Tier
+/// 1b queries `supportsCounterSampling:` with `at_stage_boundary`
+/// before wiring anything up and no-ops the whole feature when it's
+/// unsupported (PERF.md §12 open question on counter-set availability).
+pub const MTLCounterSamplingPoint = enum(c_ulong) {
+    at_stage_boundary = 0,
+    at_draw_boundary = 1,
+    at_blit_boundary = 2,
+    at_dispatch_boundary = 3,
+    at_tile_dispatch_boundary = 4,
+};
+
+/// `MTLCounterDontSample` (`NSUIntegerMax`) — written into a stage's
+/// sample index on a `MTLRenderPassSampleBufferAttachmentDescriptor`
+/// to mean "do not take a timestamp at this stage boundary". Tier 1b
+/// times only the vertex-start → fragment-end span, so the two
+/// interior boundaries are set to this sentinel.
+pub const MTL_COUNTER_DONT_SAMPLE: c_ulong = std.math.maxInt(c_ulong);
+
+/// `MTLCounterErrorValue` (`UINT64_MAX`) — the value a resolved
+/// timestamp carries when the GPU could not record it (e.g. the pass
+/// stage never executed). Tier 1b's resolve loop drops any sample that
+/// reads as this sentinel rather than feeding garbage into the ring.
+pub const MTL_COUNTER_ERROR_VALUE: u64 = std.math.maxInt(u64);
 
 // Compile-time check: ObjC `NSUInteger` and our enum tag size must match.
 // On arm64 macOS, `NSUInteger` is `unsigned long` (8 bytes / `c_ulong`).

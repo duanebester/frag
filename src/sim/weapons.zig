@@ -44,14 +44,14 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const bvh_mod = @import("../core/bvh.zig");
-const decal_ring_mod = @import("decal_ring.zig");
+const accel = @import("../core/bvh.zig");
+const decal = @import("decal_ring.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
-const player_mod = @import("../game/player.zig");
+const pawn = @import("../game/player.zig");
 const snapshot = @import("snapshot.zig");
-const tracer_ring_mod = @import("tracer_ring.zig");
+const tracer = @import("tracer_ring.zig");
 
 // =============================================================================
 // Tunables
@@ -346,7 +346,7 @@ comptime {
 pub fn traceShot(
     origin: math.Vec3,
     direction: math.Vec3,
-    bvh: *const bvh_mod.Bvh,
+    bvh: *const accel.Bvh,
 ) ShotHit {
     // Two assertions per CLAUDE rule 3.
     assert(std.math.isFinite(origin.x()));
@@ -354,7 +354,7 @@ pub fn traceShot(
     // Ray.init asserts `|direction|² ≈ 1` to within 1e-3.
     const ray = math.Ray.init(origin, direction);
 
-    const ray_hit = bvh_mod.traceRay(bvh, ray, HITSCAN_MAX_RANGE_M);
+    const ray_hit = accel.traceRay(bvh, ray, HITSCAN_MAX_RANGE_M);
     if (!ray_hit.hit) {
         // Miss. Terminal point along the ray, sentinel normal.
         return .{
@@ -409,7 +409,7 @@ pub fn traceShot(
 ///
 /// Determinism (PLAN decision 11): identical inputs produce a
 /// bit-identical `ShotHit`. The only float ops are those inside
-/// `bvh_mod.traceRay` and `math.rayIntersectCapsule`, both
+/// `accel.traceRay` and `math.rayIntersectCapsule`, both
 /// libm-free.
 ///
 /// CLAUDE rule 20: primitive args + two slices, no `*self`.
@@ -417,7 +417,7 @@ pub fn traceShot(
 pub fn traceShotWithCapsules(
     origin: math.Vec3,
     direction: math.Vec3,
-    bvh: *const bvh_mod.Bvh,
+    bvh: *const accel.Bvh,
     capsules: []const CapsuleTarget,
 ) ShotHit {
     assert(std.math.isFinite(origin.x()));
@@ -550,12 +550,12 @@ fn muzzlePosition(yaw: f32, eye: math.Vec3, dir: math.Vec3) math.Vec3 {
 /// options struct when arguments could be mixed up.
 pub const UpdateInputs = struct {
     /// Player whose eye + look direction sources the ray.
-    player: *const player_mod.Player,
+    player: *const pawn.Player,
     /// Per-frame command. Only `cmd.fire` is read here; the rest is
     /// the player's domain.
     cmd: *const input_state.FrameCommand,
     /// Static-level BVH. Pass-through to `traceShot`.
-    bvh: *const bvh_mod.Bvh,
+    bvh: *const accel.Bvh,
     /// Sim's current tick index. Stamped onto every emitted decal,
     /// tracer, and audio event so the FX pass (7.4) and audio
     /// mixer (7.5) can time-fade them deterministically.
@@ -578,8 +578,8 @@ pub const UpdateInputs = struct {
 /// one-field struct change rather than a positional-arg
 /// re-shuffle at every call site.
 pub const UpdateRings = struct {
-    decals: *decal_ring_mod.DecalRing,
-    tracers: *tracer_ring_mod.TracerRing,
+    decals: *decal.DecalRing,
+    tracers: *tracer.TracerRing,
 };
 
 /// Outputs from `update`. The caller (`tick.tickOnce`) inspects
@@ -699,8 +699,8 @@ fn tryFireShot(
     // `capsules.len == 0`, which is the local-player path and
     // every Pass 7.3-era call site — critical for the Phase 4
     // Pass 3 determinism replay gate.
-    const eye = player_mod.eyePosition(inputs.player);
-    const dir = player_mod.lookDirection(inputs.player);
+    const eye = pawn.eyePosition(inputs.player);
+    const dir = pawn.lookDirection(inputs.player);
     const shot = if (inputs.capsules.len == 0)
         traceShot(eye, dir, inputs.bvh)
     else
@@ -726,7 +726,7 @@ fn tryFireShot(
     // only the rendered start moves; `shot.position` (the hit) is the
     // same. See `muzzlePosition` + the `MUZZLE_*_M` constants.
     const muzzle = muzzlePosition(inputs.player.yaw, eye, dir);
-    tracer_ring_mod.push(rings.tracers, .{
+    tracer.push(rings.tracers, .{
         .origin = muzzle,
         .end = shot.position,
         .color = TRACER_COLOR_RGBA,
@@ -761,7 +761,7 @@ fn tryFireShot(
     if (shot.hit) {
         weapon.event_flags |= EVENT_HIT_THIS_TICK;
         if (shot.kind == .world) {
-            decal_ring_mod.push(rings.decals, .{
+            decal.push(rings.decals, .{
                 .position = shot.position,
                 .normal = shot.normal,
                 .color = DECAL_COLOR_RGBA,
@@ -824,17 +824,17 @@ fn makeAudioEvent(
 const testing = std.testing;
 const box_map = @import("../maps/box_map.zig");
 
-fn boxMapBvh() !*bvh_mod.Bvh {
-    const bvh = try testing.allocator.create(bvh_mod.Bvh);
-    bvh_mod.initInPlace(bvh);
-    bvh_mod.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
+fn boxMapBvh() !*accel.Bvh {
+    const bvh = try testing.allocator.create(accel.Bvh);
+    accel.initInPlace(bvh);
+    accel.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
     return bvh;
 }
 
-fn emptyBvh() !*bvh_mod.Bvh {
-    const bvh = try testing.allocator.create(bvh_mod.Bvh);
-    bvh_mod.initInPlace(bvh);
-    bvh_mod.buildFromMesh(bvh, &.{}, &.{});
+fn emptyBvh() !*accel.Bvh {
+    const bvh = try testing.allocator.create(accel.Bvh);
+    accel.initInPlace(bvh);
+    accel.buildFromMesh(bvh, &.{}, &.{});
     return bvh;
 }
 
@@ -903,13 +903,13 @@ test "update with cmd.fire=0 leaves the weapon alone" {
 
     var w: Weapon = undefined;
     initInPlace(&w);
-    var d_ring: decal_ring_mod.DecalRing = undefined;
-    decal_ring_mod.initInPlace(&d_ring);
-    var t_ring: tracer_ring_mod.TracerRing = undefined;
-    tracer_ring_mod.initInPlace(&t_ring);
+    var d_ring: decal.DecalRing = undefined;
+    decal.initInPlace(&d_ring);
+    var t_ring: tracer.TracerRing = undefined;
+    tracer.initInPlace(&t_ring);
     var out: UpdateOutputs = undefined;
-    var p: player_mod.Player = undefined;
-    player_mod.initInPlace(&p, math.Vec3.init(0, 0, 1), 0);
+    var p: pawn.Player = undefined;
+    pawn.initInPlace(&p, math.Vec3.init(0, 0, 1), 0);
 
     var cmd: input_state.FrameCommand = input_state.zero_command;
     cmd.fire = 0;
@@ -919,8 +919,8 @@ test "update with cmd.fire=0 leaves the weapon alone" {
     try testing.expectEqual(@as(u32, 0), w.shots_fired);
     try testing.expectEqual(@as(u32, 0), w.event_flags);
     try testing.expectEqual(@as(u32, 0), out.audio_event_count);
-    try testing.expectEqual(@as(u32, 0), decal_ring_mod.liveCount(&d_ring));
-    try testing.expectEqual(@as(u32, 0), tracer_ring_mod.liveCount(&t_ring));
+    try testing.expectEqual(@as(u32, 0), decal.liveCount(&d_ring));
+    try testing.expectEqual(@as(u32, 0), tracer.liveCount(&t_ring));
 }
 
 test "update with cmd.fire=1 on a fresh weapon fires + emits audio + tracer (no decal on empty BVH)" {
@@ -929,13 +929,13 @@ test "update with cmd.fire=1 on a fresh weapon fires + emits audio + tracer (no 
 
     var w: Weapon = undefined;
     initInPlace(&w);
-    var d_ring: decal_ring_mod.DecalRing = undefined;
-    decal_ring_mod.initInPlace(&d_ring);
-    var t_ring: tracer_ring_mod.TracerRing = undefined;
-    tracer_ring_mod.initInPlace(&t_ring);
+    var d_ring: decal.DecalRing = undefined;
+    decal.initInPlace(&d_ring);
+    var t_ring: tracer.TracerRing = undefined;
+    tracer.initInPlace(&t_ring);
     var out: UpdateOutputs = undefined;
-    var p: player_mod.Player = undefined;
-    player_mod.initInPlace(&p, math.Vec3.init(0, 0, 1), 0);
+    var p: pawn.Player = undefined;
+    pawn.initInPlace(&p, math.Vec3.init(0, 0, 1), 0);
 
     var cmd: input_state.FrameCommand = input_state.zero_command;
     cmd.fire = 1;
@@ -952,9 +952,9 @@ test "update with cmd.fire=1 on a fresh weapon fires + emits audio + tracer (no 
     // Cooldown armed.
     try testing.expectEqual(FIRE_COOLDOWN_TICKS, w.fire_cooldown_ticks);
     // No decal on miss.
-    try testing.expectEqual(@as(u32, 0), decal_ring_mod.liveCount(&d_ring));
+    try testing.expectEqual(@as(u32, 0), decal.liveCount(&d_ring));
     // But a tracer is always emitted, hit or miss.
-    try testing.expectEqual(@as(u32, 1), tracer_ring_mod.liveCount(&t_ring));
+    try testing.expectEqual(@as(u32, 1), tracer.liveCount(&t_ring));
     try testing.expectEqual(@as(u32, 42), t_ring.tracers[0].tick_spawned);
     try testing.expectEqual(TRACER_COLOR_RGBA, t_ring.tracers[0].color);
 }
@@ -965,13 +965,13 @@ test "update with held fire respects the cooldown" {
 
     var w: Weapon = undefined;
     initInPlace(&w);
-    var d_ring: decal_ring_mod.DecalRing = undefined;
-    decal_ring_mod.initInPlace(&d_ring);
-    var t_ring: tracer_ring_mod.TracerRing = undefined;
-    tracer_ring_mod.initInPlace(&t_ring);
+    var d_ring: decal.DecalRing = undefined;
+    decal.initInPlace(&d_ring);
+    var t_ring: tracer.TracerRing = undefined;
+    tracer.initInPlace(&t_ring);
     var out: UpdateOutputs = undefined;
-    var p: player_mod.Player = undefined;
-    player_mod.initInPlace(&p, math.Vec3.init(0, 0, 1), 0);
+    var p: pawn.Player = undefined;
+    pawn.initInPlace(&p, math.Vec3.init(0, 0, 1), 0);
 
     var cmd: input_state.FrameCommand = input_state.zero_command;
     cmd.fire = 1;
@@ -1003,18 +1003,18 @@ test "update with cmd.fire=1 on box-map BVH hits + pushes a decal + tracer + emi
 
     var w: Weapon = undefined;
     initInPlace(&w);
-    var d_ring: decal_ring_mod.DecalRing = undefined;
-    decal_ring_mod.initInPlace(&d_ring);
-    var t_ring: tracer_ring_mod.TracerRing = undefined;
-    tracer_ring_mod.initInPlace(&t_ring);
+    var d_ring: decal.DecalRing = undefined;
+    decal.initInPlace(&d_ring);
+    var t_ring: tracer.TracerRing = undefined;
+    tracer.initInPlace(&t_ring);
     var out: UpdateOutputs = undefined;
 
     // Player at the origin, looking +X (yaw=0, pitch=0). Far +X
     // wall is at x = 32. Eye height is z = 0.9 + 0.7 = 1.6 m;
     // shot travels 32 m horizontally and lands on the +X wall's
     // -X face.
-    var p: player_mod.Player = undefined;
-    player_mod.initInPlace(&p, math.Vec3.init(0, 0, 1), 0);
+    var p: pawn.Player = undefined;
+    pawn.initInPlace(&p, math.Vec3.init(0, 0, 1), 0);
 
     var cmd: input_state.FrameCommand = input_state.zero_command;
     cmd.fire = 1;
@@ -1026,9 +1026,9 @@ test "update with cmd.fire=1 on box-map BVH hits + pushes a decal + tracer + emi
     try testing.expectEqual(@as(u32, 2), out.audio_event_count);
     try testing.expectEqual(SOUND_ID_FIRE, out.audio_events_out[0].sound_id);
     try testing.expectEqual(SOUND_ID_IMPACT, out.audio_events_out[1].sound_id);
-    try testing.expectEqual(@as(u32, 1), decal_ring_mod.liveCount(&d_ring));
+    try testing.expectEqual(@as(u32, 1), decal.liveCount(&d_ring));
     // Tracer streak runs from the muzzle to the contact point.
-    try testing.expectEqual(@as(u32, 1), tracer_ring_mod.liveCount(&t_ring));
+    try testing.expectEqual(@as(u32, 1), tracer.liveCount(&t_ring));
     try testing.expectEqual(@as(u32, 7), t_ring.tracers[0].tick_spawned);
     // Tracer originates at the muzzle, offset forward/right/down from
     // the eye (not the eye itself). At yaw=0 the forward axis is +X,
@@ -1121,14 +1121,14 @@ test "traceShotWithCapsules: capsule-only hit on empty BVH" {
     // (origin x = 10, capsule body surface at x = 0.4).
     const targets = [_]CapsuleTarget{
         .{
-            .centre = math.Vec3.init(0, 0, player_mod.PLAYER_HEIGHT * 0.5),
-            .height = player_mod.PLAYER_HEIGHT,
-            .radius = player_mod.PLAYER_RADIUS,
+            .centre = math.Vec3.init(0, 0, pawn.PLAYER_HEIGHT * 0.5),
+            .height = pawn.PLAYER_HEIGHT,
+            .radius = pawn.PLAYER_RADIUS,
             .id = 7,
         },
     };
     const hit = traceShotWithCapsules(
-        math.Vec3.init(10, 0, player_mod.PLAYER_HEIGHT * 0.5),
+        math.Vec3.init(10, 0, pawn.PLAYER_HEIGHT * 0.5),
         math.Vec3.init(-1, 0, 0),
         bvh,
         &targets,
@@ -1153,14 +1153,14 @@ test "traceShotWithCapsules: world occludes capsule — wall in front" {
     // wall first.
     const targets = [_]CapsuleTarget{
         .{
-            .centre = math.Vec3.init(50, 0, player_mod.PLAYER_HEIGHT * 0.5),
-            .height = player_mod.PLAYER_HEIGHT,
-            .radius = player_mod.PLAYER_RADIUS,
+            .centre = math.Vec3.init(50, 0, pawn.PLAYER_HEIGHT * 0.5),
+            .height = pawn.PLAYER_HEIGHT,
+            .radius = pawn.PLAYER_RADIUS,
             .id = 3,
         },
     };
     const hit = traceShotWithCapsules(
-        math.Vec3.init(0, 0, player_mod.PLAYER_HEIGHT * 0.5),
+        math.Vec3.init(0, 0, pawn.PLAYER_HEIGHT * 0.5),
         math.Vec3.init(1, 0, 0),
         bvh,
         &targets,
@@ -1182,14 +1182,14 @@ test "traceShotWithCapsules: capsule occludes world — player in front of wall"
     // capsule wins.
     const targets = [_]CapsuleTarget{
         .{
-            .centre = math.Vec3.init(5, 0, player_mod.PLAYER_HEIGHT * 0.5),
-            .height = player_mod.PLAYER_HEIGHT,
-            .radius = player_mod.PLAYER_RADIUS,
+            .centre = math.Vec3.init(5, 0, pawn.PLAYER_HEIGHT * 0.5),
+            .height = pawn.PLAYER_HEIGHT,
+            .radius = pawn.PLAYER_RADIUS,
             .id = 9,
         },
     };
     const hit = traceShotWithCapsules(
-        math.Vec3.init(0, 0, player_mod.PLAYER_HEIGHT * 0.5),
+        math.Vec3.init(0, 0, pawn.PLAYER_HEIGHT * 0.5),
         math.Vec3.init(1, 0, 0),
         bvh,
         &targets,
@@ -1209,20 +1209,20 @@ test "traceShotWithCapsules: closer of two capsules wins" {
     // from origin; the closer one (id=1, x=5) should be the hit.
     const targets = [_]CapsuleTarget{
         .{
-            .centre = math.Vec3.init(10, 0, player_mod.PLAYER_HEIGHT * 0.5),
-            .height = player_mod.PLAYER_HEIGHT,
-            .radius = player_mod.PLAYER_RADIUS,
+            .centre = math.Vec3.init(10, 0, pawn.PLAYER_HEIGHT * 0.5),
+            .height = pawn.PLAYER_HEIGHT,
+            .radius = pawn.PLAYER_RADIUS,
             .id = 2,
         },
         .{
-            .centre = math.Vec3.init(5, 0, player_mod.PLAYER_HEIGHT * 0.5),
-            .height = player_mod.PLAYER_HEIGHT,
-            .radius = player_mod.PLAYER_RADIUS,
+            .centre = math.Vec3.init(5, 0, pawn.PLAYER_HEIGHT * 0.5),
+            .height = pawn.PLAYER_HEIGHT,
+            .radius = pawn.PLAYER_RADIUS,
             .id = 1,
         },
     };
     const hit = traceShotWithCapsules(
-        math.Vec3.init(0, 0, player_mod.PLAYER_HEIGHT * 0.5),
+        math.Vec3.init(0, 0, pawn.PLAYER_HEIGHT * 0.5),
         math.Vec3.init(1, 0, 0),
         bvh,
         &targets,
@@ -1240,14 +1240,14 @@ test "traceShotWithCapsules: capsule miss on empty BVH → miss result" {
     // Capsule at y = 5; fire +X — ray flies past.
     const targets = [_]CapsuleTarget{
         .{
-            .centre = math.Vec3.init(0, 5, player_mod.PLAYER_HEIGHT * 0.5),
-            .height = player_mod.PLAYER_HEIGHT,
-            .radius = player_mod.PLAYER_RADIUS,
+            .centre = math.Vec3.init(0, 5, pawn.PLAYER_HEIGHT * 0.5),
+            .height = pawn.PLAYER_HEIGHT,
+            .radius = pawn.PLAYER_RADIUS,
             .id = 0,
         },
     };
     const hit = traceShotWithCapsules(
-        math.Vec3.init(-10, 0, player_mod.PLAYER_HEIGHT * 0.5),
+        math.Vec3.init(-10, 0, pawn.PLAYER_HEIGHT * 0.5),
         math.Vec3.init(1, 0, 0),
         bvh,
         &targets,
@@ -1269,20 +1269,20 @@ test "traceShotWithCapsules: order independence — reversing target slice gives
     defer testing.allocator.destroy(bvh);
 
     const cap_near: CapsuleTarget = .{
-        .centre = math.Vec3.init(5, 0, player_mod.PLAYER_HEIGHT * 0.5),
-        .height = player_mod.PLAYER_HEIGHT,
-        .radius = player_mod.PLAYER_RADIUS,
+        .centre = math.Vec3.init(5, 0, pawn.PLAYER_HEIGHT * 0.5),
+        .height = pawn.PLAYER_HEIGHT,
+        .radius = pawn.PLAYER_RADIUS,
         .id = 11,
     };
     const cap_far: CapsuleTarget = .{
-        .centre = math.Vec3.init(10, 0, player_mod.PLAYER_HEIGHT * 0.5),
-        .height = player_mod.PLAYER_HEIGHT,
-        .radius = player_mod.PLAYER_RADIUS,
+        .centre = math.Vec3.init(10, 0, pawn.PLAYER_HEIGHT * 0.5),
+        .height = pawn.PLAYER_HEIGHT,
+        .radius = pawn.PLAYER_RADIUS,
         .id = 22,
     };
     const fwd = [_]CapsuleTarget{ cap_near, cap_far };
     const rev = [_]CapsuleTarget{ cap_far, cap_near };
-    const origin = math.Vec3.init(0, 0, player_mod.PLAYER_HEIGHT * 0.5);
+    const origin = math.Vec3.init(0, 0, pawn.PLAYER_HEIGHT * 0.5);
     const dir = math.Vec3.init(1, 0, 0);
     const a = traceShotWithCapsules(origin, dir, bvh, &fwd);
     const b = traceShotWithCapsules(origin, dir, bvh, &rev);
@@ -1321,14 +1321,14 @@ test "traceShotWithCapsules: strict-less improvement — world wins exact-equal 
     defer testing.allocator.destroy(bvh);
     const targets = [_]CapsuleTarget{
         .{
-            .centre = math.Vec3.init(35, 0, player_mod.PLAYER_HEIGHT * 0.5),
-            .height = player_mod.PLAYER_HEIGHT,
-            .radius = player_mod.PLAYER_RADIUS,
+            .centre = math.Vec3.init(35, 0, pawn.PLAYER_HEIGHT * 0.5),
+            .height = pawn.PLAYER_HEIGHT,
+            .radius = pawn.PLAYER_RADIUS,
             .id = 4,
         },
     };
     const hit = traceShotWithCapsules(
-        math.Vec3.init(0, 0, player_mod.PLAYER_HEIGHT * 0.5),
+        math.Vec3.init(0, 0, pawn.PLAYER_HEIGHT * 0.5),
         math.Vec3.init(1, 0, 0),
         bvh,
         &targets,
@@ -1347,14 +1347,14 @@ test "traceShotWithCapsules: capsule hit normal is unit-length radial outward" {
     // should point +Y (radially outward from axis at x=5).
     const targets = [_]CapsuleTarget{
         .{
-            .centre = math.Vec3.init(5, 0, player_mod.PLAYER_HEIGHT * 0.5),
-            .height = player_mod.PLAYER_HEIGHT,
-            .radius = player_mod.PLAYER_RADIUS,
+            .centre = math.Vec3.init(5, 0, pawn.PLAYER_HEIGHT * 0.5),
+            .height = pawn.PLAYER_HEIGHT,
+            .radius = pawn.PLAYER_RADIUS,
             .id = 5,
         },
     };
     const hit = traceShotWithCapsules(
-        math.Vec3.init(5, 5, player_mod.PLAYER_HEIGHT * 0.5),
+        math.Vec3.init(5, 5, pawn.PLAYER_HEIGHT * 0.5),
         math.Vec3.init(0, -1, 0),
         bvh,
         &targets,
@@ -1381,14 +1381,14 @@ test "traceShotWithCapsules: 32-capsule fan-out works (no heap growth)" {
     while (i < limits.MAX_NET_PLAYERS) : (i += 1) {
         const fi: f32 = @floatFromInt(i);
         targets[i] = .{
-            .centre = math.Vec3.init(2.0 + fi * 2.0, 0, player_mod.PLAYER_HEIGHT * 0.5),
-            .height = player_mod.PLAYER_HEIGHT,
-            .radius = player_mod.PLAYER_RADIUS,
+            .centre = math.Vec3.init(2.0 + fi * 2.0, 0, pawn.PLAYER_HEIGHT * 0.5),
+            .height = pawn.PLAYER_HEIGHT,
+            .radius = pawn.PLAYER_RADIUS,
             .id = i,
         };
     }
     const hit = traceShotWithCapsules(
-        math.Vec3.init(0, 0, player_mod.PLAYER_HEIGHT * 0.5),
+        math.Vec3.init(0, 0, pawn.PLAYER_HEIGHT * 0.5),
         math.Vec3.init(1, 0, 0),
         bvh,
         targets[0..],
@@ -1418,9 +1418,9 @@ test "traceShotWithCapsules: 32-capsule fan-out works (no heap growth)" {
 // The test rig builds a `Player` + `Weapon` + `DecalRing` +
 // `TracerRing`, then drives one `update` call per scenario.
 
-fn freshPlayer() player_mod.Player {
-    var p: player_mod.Player = undefined;
-    player_mod.initInPlace(&p, math.Vec3.init(0, 0, 0), 0);
+fn freshPlayer() pawn.Player {
+    var p: pawn.Player = undefined;
+    pawn.initInPlace(&p, math.Vec3.init(0, 0, 0), 0);
     return p;
 }
 
@@ -1430,15 +1430,15 @@ fn freshWeapon() Weapon {
     return w;
 }
 
-fn freshDecalRing() !*decal_ring_mod.DecalRing {
-    const r = try testing.allocator.create(decal_ring_mod.DecalRing);
-    decal_ring_mod.initInPlace(r);
+fn freshDecalRing() !*decal.DecalRing {
+    const r = try testing.allocator.create(decal.DecalRing);
+    decal.initInPlace(r);
     return r;
 }
 
-fn freshTracerRing() !*tracer_ring_mod.TracerRing {
-    const r = try testing.allocator.create(tracer_ring_mod.TracerRing);
-    tracer_ring_mod.initInPlace(r);
+fn freshTracerRing() !*tracer.TracerRing {
+    const r = try testing.allocator.create(tracer.TracerRing);
+    tracer.initInPlace(r);
     return r;
 }
 
@@ -1533,9 +1533,9 @@ test "update: capsule hit (non-empty capsules) reports kind + id" {
 
     const targets = [_]CapsuleTarget{
         .{
-            .centre = math.Vec3.init(5, 0, player_mod.eyePosition(&player).z()),
-            .height = player_mod.PLAYER_HEIGHT,
-            .radius = player_mod.PLAYER_RADIUS,
+            .centre = math.Vec3.init(5, 0, pawn.eyePosition(&player).z()),
+            .height = pawn.PLAYER_HEIGHT,
+            .radius = pawn.PLAYER_RADIUS,
             .id = 7,
         },
     };

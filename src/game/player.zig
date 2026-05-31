@@ -38,7 +38,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const box_map = @import("../maps/box_map.zig");
-const bvh_mod = @import("../core/bvh.zig");
+const accel = @import("../core/bvh.zig");
 const capsule = @import("../sim/capsule.zig");
 const input_state = @import("input_state.zig");
 const math = @import("../core/math.zig");
@@ -265,7 +265,7 @@ pub fn update(
     self: *Player,
     cmd: *const input_state.FrameCommand,
     dt_seconds: f32,
-    bvh: *const bvh_mod.Bvh,
+    bvh: *const accel.Bvh,
 ) void {
     assert(dt_seconds > 0);
     assert(std.math.isFinite(dt_seconds));
@@ -426,18 +426,18 @@ const testing = std.testing;
 /// path is the no-collision pass-through. Tests free it via
 /// `defer testing.allocator.destroy(bvh)`. Heap allocation is
 /// required because `Bvh` is several MiB (CLAUDE rule 14).
-fn emptyBvh() !*bvh_mod.Bvh {
-    const b = try testing.allocator.create(bvh_mod.Bvh);
-    bvh_mod.initInPlace(b);
+fn emptyBvh() !*accel.Bvh {
+    const b = try testing.allocator.create(accel.Bvh);
+    accel.initInPlace(b);
     return b;
 }
 
 /// Allocate + build a real Bvh from the box map for collision
 /// integration tests.
-fn boxMapBvh() !*bvh_mod.Bvh {
-    const b = try testing.allocator.create(bvh_mod.Bvh);
-    bvh_mod.initInPlace(b);
-    bvh_mod.buildFromMesh(b, box_map.map.vertices, box_map.map.indices);
+fn boxMapBvh() !*accel.Bvh {
+    const b = try testing.allocator.create(accel.Bvh);
+    accel.initInPlace(b);
+    accel.buildFromMesh(b, box_map.map.vertices, box_map.map.indices);
     return b;
 }
 

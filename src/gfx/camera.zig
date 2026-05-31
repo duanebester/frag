@@ -39,7 +39,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const math = @import("../core/math.zig");
-const player_mod = @import("../game/player.zig");
+const pawn = @import("../game/player.zig");
 const snapshot = @import("../sim/snapshot.zig");
 
 // =============================================================================
@@ -169,7 +169,7 @@ pub fn fromPlayerSnapshots(
     const eye = math.Vec3.init(
         centre.x(),
         centre.y(),
-        centre.z() + player_mod.EYE_HEIGHT_FROM_CENTER,
+        centre.z() + pawn.EYE_HEIGHT_FROM_CENTER,
     );
 
     // Wrap-aware yaw lerp. A 359°→1° rotation must take the short
@@ -181,7 +181,7 @@ pub fn fromPlayerSnapshots(
     // necessary; linear lerp suffices.
     const pitch = prev.look_pitch + (latest.look_pitch - prev.look_pitch) * alpha;
 
-    const look_dir = player_mod.lookDirectionFromAngles(yaw, pitch);
+    const look_dir = pawn.lookDirectionFromAngles(yaw, pitch);
     return Camera.init(
         eye,
         eye.add(look_dir),
@@ -326,7 +326,7 @@ test "fromPlayerSnapshots: alpha=0 returns prev pose, alpha=1 returns latest" {
 
     const cam_a = fromPlayerSnapshots(&prev_snap, &latest_snap, 0.0);
     try testing.expectApproxEqAbs(@as(f32, 1.0), cam_a.eye.x(), 1e-5);
-    try testing.expectApproxEqAbs(@as(f32, 0.9 + player_mod.EYE_HEIGHT_FROM_CENTER), cam_a.eye.z(), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.9 + pawn.EYE_HEIGHT_FROM_CENTER), cam_a.eye.z(), 1e-5);
 
     const cam_b = fromPlayerSnapshots(&prev_snap, &latest_snap, 1.0);
     try testing.expectApproxEqAbs(@as(f32, 2.0), cam_b.eye.x(), 1e-5);

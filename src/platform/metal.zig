@@ -8,7 +8,7 @@
 //! Why we ship vsync via `setDisplaySyncEnabled:true` in Phase 1
 //! --------------------------------------------------------------
 //! `nextDrawable` blocks until the system is willing to hand us a
-//! drawable. With display sync enabled and a 3-deep drawable pool
+//! drawable. With display sync enabled and a shallow drawable pool
 //! (`MAX_DRAWABLES`), this gives us free 120 Hz pacing on a ProMotion
 //! panel without needing a CVDisplayLink yet. Phase 6 will swap to a
 //! display-link-driven render thread (PLAN architecture diagram §3),
@@ -297,6 +297,44 @@ pub fn ensureDepthTexture(self: *Renderer) bool {
     return true;
 }
 
+/// Force the layer's `drawableSize` to match `ns_view`'s current bounds
+/// in pixels (= bounds points x `scale_factor`). Returns the new pixel
+/// size so the caller can assert it changed.
+///
+/// Why this exists (PERF.md lever 3). In windowed mode AppKit keeps a
+/// layer-backed view's `CAMetalLayer.drawableSize` in step with the
+/// view bounds, so the per-frame `ensureDepthTexture` poll alone catches
+/// resizes. The native-fullscreen reparent breaks that coupling — the
+/// first attempt's tell-tale was that *no* `[gfx] resize` ever printed,
+/// so the drawable stayed windowed-sized while the view filled the
+/// panel. Setting `drawableSize` explicitly from the post-transition
+/// bounds restores the invariant; the next `ensureDepthTexture` poll
+/// then sees the mismatch, rebuilds the depth attachment, and logs the
+/// resize. We deliberately do *not* rebuild the depth texture here —
+/// keeping that on the single per-frame poll avoids two code paths
+/// racing the same `depth_texture` slot (CLAUDE rule 10).
+pub fn syncDrawableSize(
+    self: *Renderer,
+    ns_view: objc.Id,
+    scale_factor: f64,
+) metal_api.CGSize {
+    assert(self.layer != null);
+    assert(ns_view != null);
+    assert(scale_factor > 0);
+
+    const bounds: metal_api.CGRect = objc.msg0(metal_api.CGRect, ns_view, objc.sel("bounds"));
+    assert(bounds.size.width > 0);
+    assert(bounds.size.height > 0);
+
+    const pixels = metal_api.CGSize{
+        .width = bounds.size.width * scale_factor,
+        .height = bounds.size.height * scale_factor,
+    };
+    const set_drawable_size = objc.sel("setDrawableSize:");
+    objc.msg(void, self.layer, set_drawable_size, .{pixels});
+    return pixels;
+}
+
 // =============================================================================
 // Depth texture
 // =============================================================================
@@ -382,9 +420,10 @@ fn configureLayer(
     const set_display_sync = objc.sel("setDisplaySyncEnabled:");
     objc.msg(void, layer, set_display_sync, .{@as(bool, true)});
 
-    // Triple-buffered drawables — the CAMetalLayer default and the
-    // textbook value for vsync rendering. Capped in `limits.zig` so the
-    // value here is documented.
+    // Drawable-pool depth. One shallower than the CAMetalLayer default
+    // of 3: we trade throughput headroom we never use (GPU ~1 ms of an
+    // 8.33 ms frame) for ~1 frame less present-queue latency. See
+    // `limits.MAX_DRAWABLES` for the full rationale (PERF_FINDINGS).
     const set_max_drawables = objc.sel("setMaximumDrawableCount:");
     objc.msg(void, layer, set_max_drawables, .{@as(c_ulong, limits.MAX_DRAWABLES)});
 

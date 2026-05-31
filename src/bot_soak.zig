@@ -80,10 +80,10 @@ const builtin = @import("builtin");
 const bench_util = @import("bench/util.zig");
 const bot_driver = @import("bench/bot_driver.zig");
 const box_map = @import("maps/box_map.zig");
-const bvh_mod = @import("core/bvh.zig");
+const accel = @import("core/bvh.zig");
 const clock = @import("platform/clock.zig");
 const limits = @import("limits.zig");
-const net_mod = @import("net/net.zig");
+const network = @import("net/net.zig");
 const socket = @import("platform/socket.zig");
 const soak_peer = @import("bench/soak_peer.zig");
 const tick = @import("sim/tick.zig");
@@ -211,10 +211,10 @@ pub fn main(init: std.process.Init) !void {
     // pass below.
     std.debug.print("\nbuilding shared BVH from box-map mesh...\n", .{});
     const t_bvh_start = clock.nowNanoseconds();
-    const bvh = try gpa.create(bvh_mod.Bvh);
+    const bvh = try gpa.create(accel.Bvh);
     defer gpa.destroy(bvh);
-    bvh_mod.initInPlace(bvh);
-    bvh_mod.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
+    accel.initInPlace(bvh);
+    accel.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
     const bvh_ns = clock.nowNanoseconds() - t_bvh_start;
     {
         const m = bench_util.fmtNs(bvh_ns);
@@ -229,29 +229,39 @@ pub fn main(init: std.process.Init) !void {
     const records_8bot = try gpa.create(TickRecords);
     defer gpa.destroy(records_8bot);
 
+    // PERF.md Tier 5: tally every gated row (each pass's `total` row
+    // plus the scaling-ratio gate) so the process exits non-zero on a
+    // regression and fails `zig build perf-gate`.
+    var verdict: bench_util.Verdict = .{};
+
     // --- Pass A: 1-bot baseline -------------------------------------
     std.debug.print("\n=== 1-bot baseline (loss = 0.00) ===\n", .{});
     try runSoakPass(gpa, bvh, 1, 0.0, records_baseline);
-    const baseline_total_median = summariseAndPrint(records_baseline, arena, io, "1bot_total", null) catch unreachable;
+    const baseline_total_median = summariseAndPrint(records_baseline, arena, io, "1bot_total", null, &verdict) catch unreachable;
 
     // --- Pass B: 8-bot @ 0% loss -----------------------------------
     std.debug.print("\n=== 8-bot soak (loss = 0.00) ===\n", .{});
     try runSoakPass(gpa, bvh, N_CLIENTS, 0.0, records_8bot);
-    const total_median_0pct = summariseAndPrint(records_8bot, arena, io, "8bot_total", "bot_soak_0pct.csv") catch unreachable;
+    const total_median_0pct = summariseAndPrint(records_8bot, arena, io, "8bot_total", "bot_soak_0pct.csv", &verdict) catch unreachable;
 
     // --- Pass C: 8-bot @ 5% loss -----------------------------------
     std.debug.print("\n=== 8-bot soak (loss = 0.05) ===\n", .{});
     try runSoakPass(gpa, bvh, N_CLIENTS, 0.05, records_8bot);
-    const total_median_5pct = summariseAndPrint(records_8bot, arena, io, "8bot_total", "bot_soak_5pct.csv") catch unreachable;
+    const total_median_5pct = summariseAndPrint(records_8bot, arena, io, "8bot_total", "bot_soak_5pct.csv", &verdict) catch unreachable;
 
     // --- Scaling-ratio gate ----------------------------------------
-    printScalingGate(baseline_total_median, total_median_0pct);
+    printScalingGate(baseline_total_median, total_median_0pct, &verdict);
 
     std.debug.print("\ndone. PLAN.md §7 Phase 8 done-when verified iff every above row is [PASS].\n", .{});
 
     // Silence unused-parameter warnings on the loss values; they
     // already flowed through the per-pass calls above.
     _ = total_median_5pct;
+
+    // Exit non-zero if any gated row regressed (PERF.md `perf-gate`).
+    // The soak invariants already fail via `try` error returns; this
+    // adds the timing-target verdicts to the same exit-code gate.
+    verdict.exitOnFailure();
 }
 
 // =============================================================================
@@ -271,7 +281,7 @@ pub fn main(init: std.process.Init) !void {
 /// CLAUDE rule 5: 56 lines.
 fn runSoakPass(
     gpa: std.mem.Allocator,
-    bvh: *const bvh_mod.Bvh,
+    bvh: *const accel.Bvh,
     n_clients: u32,
     loss_fraction: f32,
     records: *TickRecords,
@@ -396,12 +406,12 @@ fn drainSoakTicks(
         const t_sim_end = clock.nowNanoseconds();
 
         const t_nt_start = clock.nowNanoseconds();
-        net_mod.netTick(server.net, t, null); // no auto-publish
+        network.netTick(server.net, t, null); // no auto-publish
         const t_nt_end = clock.nowNanoseconds();
 
         const t_enc_start = clock.nowNanoseconds();
         const latest = soak_peer.soakPeerLatestPublished(server);
-        if (latest) |snap| net_mod.serverPublishToPeers(server.net, snap, t);
+        if (latest) |snap| network.serverPublishToPeers(server.net, snap, t);
         const t_enc_end = clock.nowNanoseconds();
 
         soak_peer.reconcilePeerPlayersHarness(server);
@@ -439,14 +449,14 @@ fn runClientsOneTick(clients: []*soak_peer.SoakPeer, t: u32) void {
         const c_cmd = bot_driver.next(&c.driver, t);
         tick.tickOnce(&c.sim, tick.TICK_PERIOD_S, &c_cmd);
         const c_latest = soak_peer.soakPeerLatestPublished(c);
-        net_mod.netTick(c.net, t, c_latest);
+        network.netTick(c.net, t, c_latest);
 
         // Same view_tick stamp the production engine applies in
         // `engine.runOneFrame`. Without it the server's lag-comp
         // rewind has nothing to rewind to.
         var stamped = c_cmd;
         stamped.view_tick = c.net.counters.latest_decoded_tick;
-        net_mod.clientSendInput(c.net, t, stamped);
+        network.clientSendInput(c.net, t, stamped);
 
         _ = soak_peer.soakPeerDrainAudio(c);
     }
@@ -472,6 +482,7 @@ fn summariseAndPrint(
     io: std.Io,
     tag: []const u8,
     csv_path: ?[]const u8,
+    verdict: *bench_util.Verdict,
 ) !u64 {
     assert(records.count == SOAK_TICKS);
 
@@ -509,9 +520,10 @@ fn summariseAndPrint(
     const enc = bench_util.medianAndP99(enc_samples);
     const other = bench_util.medianAndP99(other_samples);
 
-    // Verdict row.
+    // Verdict row. Folded into the Tier 5 gate accumulator so a
+    // regression here exits the process non-zero (PERF.md `perf-gate`).
     const total_name = try std.fmt.allocPrint(arena, "{s}", .{tag});
-    bench_util.printRow(total_name, total.median, total.p99, TARGET_TOTAL_MEDIAN_NS, TARGET_TOTAL_P99_NS);
+    verdict.record(bench_util.printRow(total_name, total.median, total.p99, TARGET_TOTAL_MEDIAN_NS, TARGET_TOTAL_P99_NS));
 
     // Informational sub-rows.
     bench_util.printInfoRow("  sim (tickOnce)", sim.median, sim.p99);
@@ -583,21 +595,32 @@ fn writeCsv(records: *const TickRecords, io: std.Io, csv_path: []const u8) !void
     std.debug.print("  [csv] wrote {d} rows to {s}\n", .{ records.count, csv_path });
 }
 
-/// Print the 8-bot / 1-bot per-tick scaling-ratio gate. CLAUDE
-/// rule 5: 14 lines. Strictly informational — the verdict's PASS/
-/// FAIL surfaces in the row text, not via an error return.
-fn printScalingGate(baseline_total_median: u64, eightbot_total_median: u64) void {
+/// Print the 8-bot / 1-bot per-tick scaling-ratio gate and fold its
+/// PASS/FAIL into `verdict` (PERF.md Tier 5). The verdict surfaces in
+/// the row text and, via the accumulator, in the process exit code —
+/// not via an error return. CLAUDE rule 5: 18 lines.
+fn printScalingGate(
+    baseline_total_median: u64,
+    eightbot_total_median: u64,
+    verdict: *bench_util.Verdict,
+) void {
     std.debug.print("\n=== Scaling ratio (8-bot / 1-bot) ===\n", .{});
     if (baseline_total_median == 0) {
+        // A zero baseline means the 1-bot pass produced no measurable
+        // work — the harness is broken, so the gate cannot pass.
+        // Record a failure so `perf-gate` flags it rather than
+        // silently skipping a gated row.
         std.debug.print("  WARN: 1-bot baseline median is zero; cannot compute ratio.\n", .{});
+        verdict.record(false);
         return;
     }
     const ratio: f64 = @as(f64, @floatFromInt(eightbot_total_median)) / @as(f64, @floatFromInt(baseline_total_median));
     const ok = ratio >= SCALING_RATIO_LOW and ratio <= SCALING_RATIO_HIGH;
-    const verdict = if (ok) "PASS" else "FAIL";
+    verdict.record(ok);
+    const verdict_str = if (ok) "PASS" else "FAIL";
     std.debug.print(
         "  ratio = {d:.2}x  (target [{d:.0}x, {d:.0}x] = linear ± 50%)  [{s}]\n",
-        .{ ratio, SCALING_RATIO_LOW, SCALING_RATIO_HIGH, verdict },
+        .{ ratio, SCALING_RATIO_LOW, SCALING_RATIO_HIGH, verdict_str },
     );
 }
 
@@ -619,7 +642,7 @@ fn assertSoakInvariants(
     // 1. All N clients reach connected — checked by handshake
     //    already. Re-check at the end: every client must still
     //    be connected.
-    const connected_now = net_mod.connectedPeerCount(server.net);
+    const connected_now = network.connectedPeerCount(server.net);
     if (connected_now < n_clients) {
         std.debug.print(
             "  INVARIANT FAIL: only {d}/{d} peers still connected at end of soak\n",

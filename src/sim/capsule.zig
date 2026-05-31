@@ -61,7 +61,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const bvh_mod = @import("../core/bvh.zig");
+const accel = @import("../core/bvh.zig");
 const math = @import("../core/math.zig");
 
 // =============================================================================
@@ -266,13 +266,13 @@ pub fn capsuleSegTriClosest(
 ///   * `radius` is the cylindrical radius
 ///
 /// The function performs no allocations; the BVH walk uses a fixed
-/// `[bvh_mod.MAX_TRAVERSE_DEPTH]u32` stack on the caller's frame.
+/// `[accel.MAX_TRAVERSE_DEPTH]u32` stack on the caller's frame.
 pub fn moveAndSlide(
     pos: math.Vec3,
     motion: math.Vec3,
     height: f32,
     radius: f32,
-    bvh: *const bvh_mod.Bvh,
+    bvh: *const accel.Bvh,
 ) MoveResult {
     // Pre-conditions (CLAUDE rule 3 — split per assertion).
     assert(height > 0);
@@ -334,7 +334,7 @@ fn findDeepestContact(
     pos: math.Vec3,
     height: f32,
     radius: f32,
-    bvh: *const bvh_mod.Bvh,
+    bvh: *const accel.Bvh,
 ) Contact {
     // Capsule segment endpoints.
     const half_seg = (height * 0.5) - radius;
@@ -357,7 +357,7 @@ fn findDeepestContact(
 
     var deepest: Contact = .{ .found = false, .normal = math.Vec3.zero, .penetration = 0 };
 
-    var stack: [bvh_mod.MAX_TRAVERSE_DEPTH]u32 = undefined;
+    var stack: [accel.MAX_TRAVERSE_DEPTH]u32 = undefined;
     var depth: u32 = 1;
     stack[0] = 0;
 
@@ -370,7 +370,7 @@ fn findDeepestContact(
         if (node.isLeaf()) {
             testLeaf(bvh, node, seg_a, seg_b, radius, &deepest);
         } else {
-            assert(depth + 2 <= bvh_mod.MAX_TRAVERSE_DEPTH);
+            assert(depth + 2 <= accel.MAX_TRAVERSE_DEPTH);
             stack[depth] = node.data + 1;
             stack[depth + 1] = node.data;
             depth += 2;
@@ -384,8 +384,8 @@ fn findDeepestContact(
 /// segment, updating `*out_deepest` with the deepest penetration
 /// seen so far.
 fn testLeaf(
-    bvh: *const bvh_mod.Bvh,
-    node: bvh_mod.Node,
+    bvh: *const accel.Bvh,
+    node: accel.Node,
     seg_a: math.Vec3,
     seg_b: math.Vec3,
     radius: f32,
@@ -598,9 +598,9 @@ test "moveAndSlide: empty BVH returns position + motion unchanged" {
     // Bvh is several MiB — heap-allocate per CLAUDE rule 14.
     // `tri_count == 0` after `initInPlace` short-circuits the
     // sweep, so we don't need to build anything.
-    const bvh = try testing.allocator.create(bvh_mod.Bvh);
+    const bvh = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh);
-    bvh_mod.initInPlace(bvh);
+    accel.initInPlace(bvh);
 
     const result = moveAndSlide(
         math.Vec3.init(1, 2, 3),
@@ -620,10 +620,10 @@ test "moveAndSlide: capsule resting on the floor stays grounded" {
     // z = 0.4 and the lower hemisphere bottom at z = 0 (touching
     // the floor surface). Move down by 1 mm; expect push-out to
     // restore us at exactly the floor with on_ground = true.
-    const bvh = try testing.allocator.create(bvh_mod.Bvh);
+    const bvh = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh);
-    bvh_mod.initInPlace(bvh);
-    bvh_mod.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
+    accel.initInPlace(bvh);
+    accel.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
 
     const result = moveAndSlide(
         math.Vec3.init(0, 0, 0.9),
@@ -650,10 +650,10 @@ test "moveAndSlide: capsule walking into a wall is stopped" {
     // WALK_SPEED * TICK_PERIOD_S = 6 / 128 = 47 mm — well under
     // the 0.5 m brush thickness. The 64-tick "wall block" test
     // in `player.zig` exercises the multi-tick approach matter.
-    const bvh = try testing.allocator.create(bvh_mod.Bvh);
+    const bvh = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh);
-    bvh_mod.initInPlace(bvh);
-    bvh_mod.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
+    accel.initInPlace(bvh);
+    accel.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
 
     const start = math.Vec3.init(31.5, 0, 0.9);
     const result = moveAndSlide(
@@ -670,10 +670,10 @@ test "moveAndSlide: capsule walking into a wall is stopped" {
 }
 
 test "moveAndSlide: capsule trying to fall through the floor is stopped" {
-    const bvh = try testing.allocator.create(bvh_mod.Bvh);
+    const bvh = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh);
-    bvh_mod.initInPlace(bvh);
-    bvh_mod.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
+    accel.initInPlace(bvh);
+    accel.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
 
     // Centre starts at 0.7 m — lower segment endpoint at 0.2 m,
     // 0.2 m above the floor surface (under-radius, so already
@@ -708,10 +708,10 @@ test "moveAndSlide: walking into a corner converges within MAX_PUSH_ITERATIONS" 
     // reason as the wall test — discrete sweep doesn't survive
     // tunneling. Two ticks at WALK_SPEED * dt give about 100 mm
     // each, plenty inside a 500 mm wall.
-    const bvh = try testing.allocator.create(bvh_mod.Bvh);
+    const bvh = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh);
-    bvh_mod.initInPlace(bvh);
-    bvh_mod.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
+    accel.initInPlace(bvh);
+    accel.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
 
     const start = math.Vec3.init(31.5, 31.5, 0.9);
     const result = moveAndSlide(

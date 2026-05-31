@@ -374,7 +374,7 @@ inline fn aabbsOverlapYZ(a: components.BoxBounds, b: components.BoxBounds) bool 
 // in sort-tie handling or active-set bookkeeping.
 
 const testing = std.testing;
-const rng_mod = @import("../core/rng.zig");
+const random = @import("../core/rng.zig");
 
 test "SAP: zero entities returns 0" {
     var scratch: Scratch = undefined;
@@ -480,18 +480,18 @@ test "SAP: oracle parity on randomised dense workload (N=64)" {
     defer gpa.destroy(scratch);
     scratch.initInPlace();
 
-    var r: rng_mod.Rng = undefined;
-    rng_mod.initInPlace(&r, 0xDEADBEEF_CAFE);
+    var r: random.Rng = undefined;
+    random.initInPlace(&r, 0xDEADBEEF_CAFE);
     const n: u32 = 64;
     var bounds: [64]components.BoxBounds = undefined;
     var i: u32 = 0;
     while (i < n) : (i += 1) {
-        const cx = rng_mod.next_range_f32(&r, -4.0, 4.0);
-        const cy = rng_mod.next_range_f32(&r, -4.0, 4.0);
-        const cz = rng_mod.next_range_f32(&r, -4.0, 4.0);
-        const hx = rng_mod.next_range_f32(&r, 0.5, 2.0);
-        const hy = rng_mod.next_range_f32(&r, 0.5, 2.0);
-        const hz = rng_mod.next_range_f32(&r, 0.5, 2.0);
+        const cx = random.next_range_f32(&r, -4.0, 4.0);
+        const cy = random.next_range_f32(&r, -4.0, 4.0);
+        const cz = random.next_range_f32(&r, -4.0, 4.0);
+        const hx = random.next_range_f32(&r, 0.5, 2.0);
+        const hy = random.next_range_f32(&r, 0.5, 2.0);
+        const hz = random.next_range_f32(&r, 0.5, 2.0);
         bounds[i] = .{
             .min = math.Vec3.init(cx - hx, cy - hy, cz - hz),
             .max = math.Vec3.init(cx + hx, cy + hy, cz + hz),
@@ -514,17 +514,17 @@ test "SAP: oracle parity on randomised sparse workload (N=512)" {
 
     const seeds = [_]u64{ 0xA11_C0DE, 0xBADF00D_1, 0x1337_5EED };
     for (seeds) |seed| {
-        var r: rng_mod.Rng = undefined;
-        rng_mod.initInPlace(&r, seed);
+        var r: random.Rng = undefined;
+        random.initInPlace(&r, seed);
         const n: u32 = 512;
         var bounds: [512]components.BoxBounds = undefined;
         const arena_half: f32 = 32.0;
         const entity_half: f32 = 0.5;
         var i: u32 = 0;
         while (i < n) : (i += 1) {
-            const cx = rng_mod.next_range_f32(&r, -arena_half, arena_half);
-            const cy = rng_mod.next_range_f32(&r, -arena_half, arena_half);
-            const cz = rng_mod.next_range_f32(&r, -arena_half, arena_half);
+            const cx = random.next_range_f32(&r, -arena_half, arena_half);
+            const cy = random.next_range_f32(&r, -arena_half, arena_half);
+            const cz = random.next_range_f32(&r, -arena_half, arena_half);
             bounds[i] = .{
                 .min = math.Vec3.init(cx - entity_half, cy - entity_half, cz - entity_half),
                 .max = math.Vec3.init(cx + entity_half, cy + entity_half, cz + entity_half),

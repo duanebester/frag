@@ -73,11 +73,11 @@ const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
 
-const counter_mod = @import("counter.zig");
-const deque_mod = @import("deque.zig");
-const fiber_mod = @import("fiber.zig");
+const counters = @import("counter.zig");
+const work_deque = @import("deque.zig");
+const fibers = @import("fiber.zig");
 const limits = @import("../limits.zig");
-const rng_mod = @import("../core/rng.zig");
+const random = @import("../core/rng.zig");
 
 comptime {
     // Same dependency as counter.zig / deque.zig: the acq/rel
@@ -92,7 +92,7 @@ comptime {
 // =============================================================================
 
 /// Re-export so callers don't have to chase through `counter.zig`.
-pub const Counter = counter_mod.Counter;
+pub const Counter = counters.Counter;
 
 /// One unit of work pushed onto a worker's deque. `func(payload)` is
 /// run inside a fiber; the trampoline decrements `counter` (if any)
@@ -129,7 +129,7 @@ comptime {
 /// bench tiles 1M elements into ~256 jobs per worker, well below.
 pub const PER_WORKER_DEQUE_CAPACITY: u32 = 1024;
 
-const Deque = deque_mod.WorkStealingDeque(Job, PER_WORKER_DEQUE_CAPACITY);
+const Deque = work_deque.WorkStealingDeque(Job, PER_WORKER_DEQUE_CAPACITY);
 
 comptime {
     // Per-worker buffer cost. 1024 × 24 = 24 KiB of buffer, plus 3
@@ -179,14 +179,14 @@ pub const Worker = struct {
     /// CPU state to switch back to when a fiber's job completes.
     /// `runJob` writes its address into the fiber's
     /// `scheduler_context` slot before swapping in.
-    scheduler_context: fiber_mod.Context,
+    scheduler_context: fibers.Context,
 
     /// Per-worker xoshiro256** for victim selection. Seeded
     /// distinctly per worker so two workers don't pick the same
     /// victim every step. CLAUDE rule 11 — we want positive
     /// non-correlation as a stated invariant, not a hopeful
     /// accident.
-    rng: rng_mod.Rng,
+    rng: random.Rng,
 
     /// Stable index into `WorkerSet.workers`. Used both as the
     /// "don't pick myself" guard for victim selection and as the
@@ -222,7 +222,7 @@ pub const Worker = struct {
     /// steady-state mutex-free. Deeper caches would require a
     /// matching change to job-graph nesting depth, which Phase 4
     /// will introduce alongside actual fiber suspension.
-    fiber_cache: ?*fiber_mod.Fiber,
+    fiber_cache: ?*fibers.Fiber,
 };
 
 // =============================================================================
@@ -245,7 +245,7 @@ pub const WorkerSet = struct {
     /// for every job; one `WorkerSet` per `Pools` is the engine's
     /// shape, but the indirection lets tests share one fiber pool
     /// across two worker sets if needed.
-    pools: *fiber_mod.Pools,
+    pools: *fibers.Pools,
 
     /// How many of the `workers[]` slots are actually live. Always
     /// `1 ≤ worker_count ≤ MAX_WORKERS`. Set by `initInPlace`,
@@ -270,7 +270,7 @@ pub const WorkerSet = struct {
     /// `spawnHelpers()` next.
     pub noinline fn initInPlace(
         self: *WorkerSet,
-        pools: *fiber_mod.Pools,
+        pools: *fibers.Pools,
         requested_workers: u32,
     ) void {
         assert(requested_workers > 0);
@@ -475,7 +475,7 @@ fn stealOne(w: *Worker) ?Job {
 fn pickVictim(w: *Worker, n: u32) u32 {
     assert(n > 1);
     while (true) {
-        const r = rng_mod.next_u32_below(&w.rng, n);
+        const r = random.next_u32_below(&w.rng, n);
         if (r != w.worker_index) return r;
     }
 }
@@ -500,11 +500,11 @@ fn runJob(w: *Worker, job: Job) void {
     };
     fiber.scheduler_context = &w.scheduler_context;
 
-    var sw: fiber_mod.Switch = .{
+    var sw: fibers.Switch = .{
         .old = &w.scheduler_context,
         .new = &fiber.context,
     };
-    _ = fiber_mod.contextSwitch(&sw);
+    _ = fibers.contextSwitch(&sw);
 
     // Trampoline switched back to us. The fiber's job ran to
     // completion and the counter (if any) was decremented inside
@@ -517,7 +517,7 @@ fn runJob(w: *Worker, job: Job) void {
 /// fiber (no lock). Cache-miss: acquire from the global pool. The
 /// cache is single-slot, single-owner (this worker's thread), so
 /// no atomics needed.
-fn obtainFiber(w: *Worker, job: Job) ?*fiber_mod.Fiber {
+fn obtainFiber(w: *Worker, job: Job) ?*fibers.Fiber {
     if (w.fiber_cache) |fiber| {
         w.fiber_cache = null;
         w.set.pools.recycle(fiber, .normal, job.func, job.payload, job.counter);
@@ -529,7 +529,7 @@ fn obtainFiber(w: *Worker, job: Job) ?*fiber_mod.Fiber {
 /// Stash a freshly-completed fiber in the worker's cache, or
 /// release to the global pool if the cache is already full. "Full"
 /// here means "holding one fiber" — see the doc on `fiber_cache`.
-fn parkFiberInCache(w: *Worker, fiber: *fiber_mod.Fiber) void {
+fn parkFiberInCache(w: *Worker, fiber: *fibers.Fiber) void {
     assert(fiber.kind == .normal);
     if (w.fiber_cache == null) {
         w.fiber_cache = fiber;
@@ -552,7 +552,7 @@ fn initWorker(w: *Worker, set: *WorkerSet, index: u32) void {
     // other in the array don't end up with adjacent state vectors.
     // The xoshiro init internally splitmixes again, so this is
     // belt-and-braces.
-    w.rng = rng_mod.init(@as(u64, index) *% 0x9E3779B97F4A7C15 +% 0x12345);
+    w.rng = random.init(@as(u64, index) *% 0x9E3779B97F4A7C15 +% 0x12345);
     w.scheduler_context = .{ .sp = 0, .fp = 0, .pc = 0 };
     w.worker_index = index;
     w.set = set;
@@ -705,8 +705,8 @@ const AddSlot = struct {
     value: u64,
 };
 
-fn allocPools() !*fiber_mod.Pools {
-    const pools = try testing.allocator.create(fiber_mod.Pools);
+fn allocPools() !*fibers.Pools {
+    const pools = try testing.allocator.create(fibers.Pools);
     pools.initInPlace();
     return pools;
 }

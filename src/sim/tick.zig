@@ -63,21 +63,33 @@ const assert = std.debug.assert;
 const archetype = @import("../ecs/archetype.zig");
 const audio_event_ring = @import("../audio/event_ring.zig");
 const box_map = @import("../maps/box_map.zig");
-const bvh_mod = @import("../core/bvh.zig");
+const accel = @import("../core/bvh.zig");
 const components = @import("components.zig");
-const decal_ring_mod = @import("decal_ring.zig");
-const health_mod = @import("health.zig");
-const input_history_mod = @import("input_history.zig");
+const decal = @import("decal_ring.zig");
+const vitals = @import("health.zig");
+const input_log = @import("input_history.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
-const peer_players_mod = @import("peer_players.zig");
-const physics = @import("physics.zig");
-const player_history_mod = @import("player_history.zig");
-const player_mod = @import("../game/player.zig");
+const peers = @import("peer_players.zig");
+const pose_history = @import("player_history.zig");
+const pawn = @import("../game/player.zig");
 const snapshot = @import("snapshot.zig");
-const tracer_ring_mod = @import("tracer_ring.zig");
+const tracer = @import("tracer_ring.zig");
 const weapons = @import("weapons.zig");
+
+// Per-tick systems extracted from this driver (Architecture Cleanup
+// item 3). `tickOnce` is the orchestrator that calls into these in a
+// fixed order; the ordering is determinism-critical (PLAN decision
+// 11) and is the single place it is encoded. Each system imports this
+// module back for `SimState` (a file-level import cycle Zig resolves
+// lazily — the systems only name `tick.SimState` inside fn bodies).
+const movement = @import("systems/movement.zig");
+const snapshot_write = @import("systems/snapshot_write.zig");
+const peer_input = @import("systems/peer_input.zig");
+const lagcomp = @import("systems/lagcomp.zig");
+const damage = @import("systems/damage.zig");
+const respawn = @import("systems/respawn.zig");
 
 // =============================================================================
 // Constants
@@ -125,14 +137,14 @@ pub const SimState = struct {
     /// pass-through. The replay determinism harness uses the real
     /// box-map BVH so its player path is bit-for-bit identical to
     /// the engine's.
-    bvh: *const bvh_mod.Bvh,
+    bvh: *const accel.Bvh,
 
     /// Local player capsule. Pass 7.1 owns one instance inline
     /// (single-player only); Phase 8 will move this into the ECS
     /// keyed by network entity id, sharing layout with
     /// `WorldSnapshot.players[]`. Pinned 64 B — one cache line,
     /// fits comfortably inside `SimState`.
-    player: player_mod.Player,
+    player: pawn.Player,
 
     /// Local player's weapon (Pass 7.3). Pinned 16 B inline. The
     /// engine never spawns a second weapon today; Phase 8 will move
@@ -148,14 +160,14 @@ pub const SimState = struct {
     /// `.capsule` hit, so the table stays at `MAX_HP` across
     /// every slot — bit-for-bit identical snapshot output to
     /// Pass 8.7.9 (the determinism replay gate).
-    health: health_mod.HealthState,
+    health: vitals.HealthState,
 
     /// Static-level decal ring (Pass 7.3). Borrowed pointer; the
     /// engine heap-allocates the 24 KB ring once at startup and
     /// hands the pointer in. Each tick, `weapons.update` may push
     /// onto it; `writeSnapshot` copies the live entries into the
     /// per-tick `WorldSnapshot.decals[]`.
-    decal_ring: *decal_ring_mod.DecalRing,
+    decal_ring: *decal.DecalRing,
 
     /// Static-level tracer ring (Pass 7.4). Borrowed pointer; the
     /// engine heap-allocates the ~6 KB ring once at startup. Each
@@ -163,7 +175,7 @@ pub const SimState = struct {
     /// entries into the per-tick `WorldSnapshot.tracers[]`. The FX
     /// render pass fades them by age and skips entries older than
     /// `FX_TRACER_LIFETIME_TICKS`.
-    tracer_ring: *tracer_ring_mod.TracerRing,
+    tracer_ring: *tracer.TracerRing,
 
     /// Lock-free SPSC ring of audio events (Pass 7.5.1). Borrowed
     /// pointer; the engine heap-allocates the 12 KiB ring once at
@@ -187,7 +199,7 @@ pub const SimState = struct {
     /// and (b) the offline path can stay bit-for-bit identical to
     /// Pass 7 without a sentinel "empty" `PeerPlayers`. CLAUDE
     /// rule 10: shrink scope — the pointer is only set when needed.
-    peer_players: ?*peer_players_mod.PeerPlayers,
+    peer_players: ?*peers.PeerPlayers,
 
     /// Per-peer input lookup callback (Pass 8.7.2). `null` unless
     /// the engine wired it (server mode only). When non-null,
@@ -221,7 +233,7 @@ pub const SimState = struct {
     /// in client mode after `simInitInPlace`.
     ///
     /// When non-null, `tickOnce` records `(tick_index, cmd, player)`
-    /// at the end of each tick (after `player_mod.update` has run)
+    /// at the end of each tick (after `pawn.update` has run)
     /// so the reconciler can compare predicted vs. authoritative
     /// state when a server snapshot lands. The record skips
     /// `tick_index == 0` to preserve the ring's empty-slot
@@ -233,7 +245,7 @@ pub const SimState = struct {
     /// Pass 7 simplifies the determinism replay harness — it
     /// builds a sim without a history attached and verifies the
     /// same byte-identical output. CLAUDE rule 10: shrink scope.
-    input_history: ?*input_history_mod.InputHistory,
+    input_history: ?*input_log.InputHistory,
 
     /// Per-tick server-side capsule history ring (Pass 8.7.6).
     /// `null` in client, offline, and test modes — only the
@@ -257,7 +269,7 @@ pub const SimState = struct {
     /// identical to Pass 8.7.5 — `tickOnce`'s recording short-
     /// circuit on null is the single guard, no extra branches
     /// elsewhere.
-    player_history: ?*player_history_mod.PlayerHistory,
+    player_history: ?*pose_history.PlayerHistory,
 
     // Per-tick state.
     /// Sim's monotonic tick index. Starts at 0; incremented after
@@ -322,9 +334,9 @@ pub fn simInitInPlace(
     world: *archetype.World,
     snapshots: *snapshot.Snapshots,
     ids: components.Ids,
-    bvh: *const bvh_mod.Bvh,
-    decal_ring: *decal_ring_mod.DecalRing,
-    tracer_ring: *tracer_ring_mod.TracerRing,
+    bvh: *const accel.Bvh,
+    decal_ring: *decal.DecalRing,
+    tracer_ring: *tracer.TracerRing,
     audio_events: *audio_event_ring.AudioEventRing,
     spawn_xy: math.Vec3,
     spawn_yaw: f32,
@@ -336,14 +348,14 @@ pub fn simInitInPlace(
     self.decal_ring = decal_ring;
     self.tracer_ring = tracer_ring;
     self.audio_events = audio_events;
-    player_mod.initInPlace(&self.player, spawn_xy, spawn_yaw);
+    pawn.initInPlace(&self.player, spawn_xy, spawn_yaw);
     weapons.initInPlace(&self.weapon);
     // Pass 8.7.10 — every slot starts at MAX_HP. In offline /
     // client / test modes nothing ever fires a `.capsule` hit so
     // the table stays at MAX_HP forever, which keeps the snapshot
     // writer's `health` field bit-for-bit identical to the pre-
     // 8.7.10 hardcoded `100`.
-    health_mod.healthInitInPlace(&self.health);
+    vitals.healthInitInPlace(&self.health);
     // Pass 8.7.2 fields default to "no peer players" — the engine
     // attaches the trio explicitly in server mode. Null trio is
     // the offline / client / test path.
@@ -353,7 +365,7 @@ pub fn simInitInPlace(
     // Default to the human respawn cadence; the engine overrides
     // this for offline bot peers via direct field assignment
     // after attaching the bot lookup. CLAUDE rule 19.
-    self.peer_respawn_delay_ticks = health_mod.RESPAWN_DELAY_TICKS;
+    self.peer_respawn_delay_ticks = vitals.RESPAWN_DELAY_TICKS;
     // Pass 8.7.3 — client wires this via `simAttachInputHistory`
     // after `simInitInPlace`. Server / offline / test paths leave
     // it null and skip the per-tick record.
@@ -384,7 +396,7 @@ pub fn simInitInPlace(
 /// CLAUDE rule 5: 16 lines.
 pub fn simAttachPeerPlayers(
     self: *SimState,
-    peer_players: ?*peer_players_mod.PeerPlayers,
+    peer_players: ?*peers.PeerPlayers,
     ctx: ?*anyopaque,
     lookup: ?PeerInputLookupFn,
 ) void {
@@ -410,7 +422,7 @@ pub fn simAttachPeerPlayers(
 /// CLAUDE rule 5: 8 lines.
 pub fn simAttachInputHistory(
     self: *SimState,
-    history: ?*input_history_mod.InputHistory,
+    history: ?*input_log.InputHistory,
 ) void {
     self.input_history = history;
     // Post: subsequent reads see what we just stored. Asserted
@@ -433,7 +445,7 @@ pub fn simAttachInputHistory(
 /// CLAUDE rule 5: 8 lines.
 pub fn simAttachPlayerHistory(
     self: *SimState,
-    history: ?*player_history_mod.PlayerHistory,
+    history: ?*pose_history.PlayerHistory,
 ) void {
     self.player_history = history;
     // Post: subsequent reads see what we just stored. Asserted
@@ -506,27 +518,27 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // the post-respawn state on the same tick). No-op in offline
     // / client / test modes where the health table stays at full
     // HP across every slot.
-    applyRespawns(self);
+    respawn.applyRespawns(self);
 
     // Pass 7.7 follow-up (death freeze) — resolve the host's
     // liveness once, up front, and gate this tick's local input on
     // it. A dead host loses *all* body control: no movement, no
     // jump, no look, no fire (Halo / CS strip body control on
     // death; we mirror that). Gravity still runs through
-    // `player_mod.update`, so the corpse settles to the floor
+    // `pawn.update`, so the corpse settles to the floor
     // rather than freezing mid-air, and `applyRespawns` (above)
     // restores control once the respawn delay elapses.
     //
     // The freeze is baked into the FrameCommand here -- *not*
-    // hidden inside `player_mod.update` -- because the client
-    // reconciler (`net/reconcile.zig`) replays `player_mod.update`
+    // hidden inside `pawn.update` -- because the client
+    // reconciler (`net/reconcile.zig`) replays `pawn.update`
     // straight from `input_history`. If the command in the ring
     // still carried live movement, a replay would re-animate the
     // corpse and diverge from authoritative state. Recording
     // `host_cmd` (below) keeps the ring consistent with what
     // actually drove the capsule. CLAUDE rule 11: positive form
     // ("alive drives input").
-    const host_alive = health_mod.isAlive(&self.health, health_mod.HOST_INDEX);
+    const host_alive = vitals.isAlive(&self.health, vitals.HOST_INDEX);
     const host_cmd = hostCommandForLiveness(cmd, host_alive);
 
     // Player update first — the camera pose lives in the snapshot,
@@ -534,7 +546,7 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // Order against the ECS integration is irrelevant in Pass 7.2
     // (the player's capsule sweep tests the static BVH only — the
     // moving-collidable archetype isn't part of that mesh).
-    player_mod.update(&self.player, &host_cmd, dt_seconds, self.bvh);
+    pawn.update(&self.player, &host_cmd, dt_seconds, self.bvh);
 
     // Pass 8.7.2 — advance every active peer player. No-op when
     // sim isn't attached to a `PeerPlayers` (offline / client /
@@ -547,7 +559,7 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // integration so a future shared-archetype pass that puts
     // peer players + projectiles in the same chunk integrates
     // them in one swing.
-    applyPeerInputs(self, dt_seconds);
+    peer_input.applyPeerInputs(self, dt_seconds);
 
     // Weapon next, after the player so the eye + look direction
     // reflect this tick's camera pose. `weapon_out` is a stack
@@ -596,7 +608,7 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
         host_cmd.fire > 0.5 and
         self.weapon.fire_cooldown_ticks <= 1;
     if (host_may_fire) {
-        host_capsule_count = packLivePeerCapsules(self, &host_capsules);
+        host_capsule_count = lagcomp.packLivePeerCapsules(self, &host_capsules);
     }
 
     var weapon_out: weapons.UpdateOutputs = undefined;
@@ -622,9 +634,9 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // because `packLivePeerCapsules` walks only peer slots).
     // When dead the `host_cmd.fire = 0` override above leaves
     // `last_shot_kind == .miss`, so the call is a no-op.
-    applyDamageFromCapsuleHit(self, snapshot.PLAYER_ID_HOST, &weapon_out);
+    damage.applyDamageFromCapsuleHit(self, snapshot.PLAYER_ID_HOST, &weapon_out);
 
-    integrateMovingCollidables(self.world, self.ids, dt_seconds);
+    movement.integrateMovingCollidables(self.world, self.ids, dt_seconds);
 
     // Push this tick's audio events into the ring BEFORE the
     // snapshot publish. The ring is independent of the snapshot's
@@ -642,7 +654,7 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // is what makes the buffer visible to render under acquire.
     const write_index = snapshot.simAcquireWriteIndex(self.snapshots);
     const buf = snapshot.simWriteBuffer(self.snapshots, write_index);
-    writeSnapshot(self, buf, &weapon_out);
+    snapshot_write.writeSnapshot(self, buf, &weapon_out);
     snapshot.simPublish(self.snapshots, write_index);
 
     // Pass 8.7.3 — record the just-completed tick's (cmd, predicted
@@ -663,14 +675,14 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     //
     // Record `host_cmd` (the death-frozen command), not the raw
     // `cmd`: the reconciler replays this exact command through
-    // `player_mod.update`, so it must match what actually drove
+    // `pawn.update`, so it must match what actually drove
     // the capsule this tick or a replay would diverge. On a live
     // host `host_cmd == cmd`; on a dead host the recorded command
     // is the zeroed freeze, keeping replay and live prediction in
     // lockstep.
     if (self.input_history) |history| {
         if (self.tick_index > 0) {
-            _ = input_history_mod.inputHistoryRecord(
+            _ = input_log.inputHistoryRecord(
                 history,
                 @intCast(self.tick_index),
                 host_cmd,
@@ -696,7 +708,7 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // and test paths short-circuit on null.
     if (self.player_history) |history| {
         if (self.tick_index > 0) {
-            _ = player_history_mod.playerHistoryRecord(
+            _ = pose_history.playerHistoryRecord(
                 history,
                 @intCast(self.tick_index),
                 buf,
@@ -764,116 +776,8 @@ pub fn tickAdvance(self: *SimState, now_ns: u64, frame_cmd: *const input_state.F
 }
 
 // =============================================================================
-// Internal: physics dispatch
+// Internal: audio-event drain
 // =============================================================================
-
-/// Run integrate_motion + integrate_aabbs across every chunk of
-/// every archetype that includes the moving-collidable mask.
-///
-/// We iterate archetypes by linear scan (PLAN §4 — `MAX_ARCHETYPES
-/// = 64`, scan is < 100 ns). Pass 3's bench will measure whether
-/// this needs to become a kicked job-per-chunk fan-out; today the
-/// callback runs serially on the calling thread.
-fn integrateMovingCollidables(
-    world: *archetype.World,
-    ids: components.Ids,
-    dt_seconds: f32,
-) void {
-    const required: archetype.ComponentMask =
-        components.movingCollidableMask(ids);
-
-    var ctx: IntegrateCtx = .{ .ids = ids, .dt_seconds = dt_seconds };
-
-    var ai: u8 = 0;
-    while (ai < world.archetype_count) : (ai += 1) {
-        const arch_mask = world.archetypes[ai].mask;
-        // Inclusion test: archetype mask must contain every bit in
-        // `required`. Future archetypes that add components on top
-        // of moving-collidable still match.
-        if ((arch_mask & required) != required) continue;
-        archetype.forEachChunk(world, ai, &ctx, integrateChunk);
-    }
-}
-
-const IntegrateCtx = struct {
-    ids: components.Ids,
-    dt_seconds: f32,
-};
-
-/// Per-chunk callback. Resolves the SoA component bases and hands
-/// the primitive pointers to the hot loops.
-fn integrateChunk(ctx_opaque: *anyopaque, view: *const archetype.ChunkView) void {
-    const ctx: *IntegrateCtx = @ptrCast(@alignCast(ctx_opaque));
-    assert(view.entity_count <= limits.ENTITIES_PER_CHUNK);
-
-    const transforms = archetype.componentArrayT(view, components.Transform, ctx.ids.transform);
-    const velocities = archetype.componentArrayT(view, components.Velocity, ctx.ids.velocity);
-    const bounds = archetype.componentArrayT(view, components.BoxBounds, ctx.ids.box_bounds);
-
-    physics.integrate_motion(transforms, velocities, view.entity_count, ctx.dt_seconds);
-    physics.integrate_aabbs(bounds, velocities, view.entity_count, ctx.dt_seconds);
-}
-
-// =============================================================================
-// Internal: snapshot writeback
-// =============================================================================
-
-/// Populate a snapshot buffer with the current world state.
-///
-/// Pass 7.5.1 scope: tag the tick, write `players[0]` (with `firing`
-/// flag), copy the live decal ring into `decals[0..decal_count]`,
-/// copy the live tracer ring into `tracers[0..tracer_count]`. Audio
-/// events are no longer written here — they go directly into the
-/// SPSC ring (`audio/event_ring.zig`) earlier in the tick, so the
-/// audio thread sees them whether or not this snapshot is the one
-/// that survives long enough to reach the audio callback.
-fn writeSnapshot(
-    self: *const SimState,
-    buf: *snapshot.WorldSnapshot,
-    weapon_out: *const weapons.UpdateOutputs,
-) void {
-    _ = weapon_out; // Audio events flow through the SPSC ring now.
-    buf.tick = self.tick_index;
-
-    // Pass 8.7.2: `writePlayers` packs slot 0 (local) plus every
-    // active peer slot into `players[0..player_count]`. Pre-8.7.2
-    // this was a single `writePlayerZero` setting `player_count=1`;
-    // the new helper preserves the slot-0 == local invariant and
-    // appends peers in connection-slot ascending order so render
-    // ordering is deterministic across runs (Phase 4 Pass 3's
-    // determinism gate).
-    writePlayers(self, buf);
-    buf.projectile_count = 0;
-    writeDecals(self, buf);
-    writeTracers(self, buf);
-
-    // CLAUDE rule 21 (buffer bleeds): we explicitly do *not* zero
-    // the trailing arrays beyond [0..count). The producer contract
-    // is "indices [0..count) are valid; the rest is don't-care,"
-    // and the consumer respects that. Wire-format serialisation
-    // (Phase 8) will read only `0..count`.
-    //
-    // The struct's `_pad*` fields are zero-initialised at
-    // `Snapshots` init time and never touched again.
-}
-
-/// Copy the live decal ring into the snapshot's `decals[]` slice.
-/// Out-pointer per CLAUDE rule 13. The ring's capacity matches the
-/// snapshot's (`MAX_DECALS = 512`) so no truncation is possible.
-fn writeDecals(self: *const SimState, buf: *snapshot.WorldSnapshot) void {
-    const written = decal_ring_mod.copyLive(self.decal_ring, buf.decals[0..]);
-    assert(written <= limits.MAX_DECALS);
-    buf.decal_count = written;
-}
-
-/// Copy the live tracer ring into the snapshot's `tracers[]` slice.
-/// Same shape as `writeDecals`; the ring's capacity matches the
-/// snapshot's (`MAX_TRACERS = 128`) so no truncation is possible.
-fn writeTracers(self: *const SimState, buf: *snapshot.WorldSnapshot) void {
-    const written = tracer_ring_mod.copyLive(self.tracer_ring, buf.tracers[0..]);
-    assert(written <= limits.MAX_TRACERS);
-    buf.tracer_count = written;
-}
 
 /// Push this tick's weapon-emitted audio events into the SPSC ring
 /// drained by the CoreAudio render callback. Pass 7.5.1's fix for
@@ -885,12 +789,18 @@ fn writeTracers(self: *const SimState, buf: *snapshot.WorldSnapshot) void {
 /// non-stop combat with the audio thread frozen, far past any
 /// realistic stall.
 ///
+/// Kept in the driver (rather than a `systems/` leaf) because both
+/// fire paths drain through it: the host fire in `tickOnce` and the
+/// peer fire in `peer_input.applyOnePeerInput`, which calls it as
+/// `tick.pushAudioEvents`. It takes only `(ring, weapon_out)` — no
+/// `SimState` — so it carries no upward coupling.
+///
 /// CLAUDE rule 17: `push` returns false on overrun. We honour the
 /// signal by ignoring it here — the ring's own `overruns_total`
 /// counter is the diagnostic, and dropping events is the right
 /// behaviour when the audio thread can't keep up (better than
 /// blocking sim).
-fn pushAudioEvents(
+pub fn pushAudioEvents(
     ring: *audio_event_ring.AudioEventRing,
     weapon_out: *const weapons.UpdateOutputs,
 ) void {
@@ -900,761 +810,6 @@ fn pushAudioEvents(
     while (i < weapon_out.audio_event_count) : (i += 1) {
         _ = audio_event_ring.push(ring, weapon_out.audio_events_out[i]);
     }
-}
-
-/// Write `players[0]` from the local player capsule. Out-pointer
-/// per CLAUDE rule 13. Body rotation is yaw-only (CS-style); pitch
-/// rides on the explicit `look_pitch` field.
-///
-/// Pass 7.3: read `weapon.event_flags` to set the `FIRING` bit for
-/// this tick. The bit is cleared next tick by `weapons.update` so
-/// render gets a one-tick pulse to drive a crosshair flash + a
-/// (future) muzzle-flash billboard.
-fn writePlayerZero(self: *const SimState, buf: *snapshot.WorldSnapshot) void {
-    const p = &self.player;
-    var flags: u16 = 0;
-    if (p.on_ground) flags |= snapshot.PLAYER_FLAG_ON_GROUND;
-    if (self.weapon.event_flags & weapons.EVENT_FIRED_THIS_TICK != 0) {
-        flags |= snapshot.PLAYER_FLAG_FIRING;
-    }
-
-    // Body rotation = yaw-only quaternion around +Z.
-    const body_rotation = math.Quat.fromAxisAngle(math.Vec3.z_axis, p.yaw);
-
-    buf.players[0] = .{
-        .transform = .{
-            .position = p.position,
-            .rotation = body_rotation,
-        },
-        .velocity = .{ .linear = p.velocity },
-        // Pass 8.7.10 — read from the live HP table instead of
-        // the hardcoded 100. The host's slot is `HOST_INDEX`; in
-        // offline / client / replay modes nothing damages it so
-        // it stays at `MAX_HP` forever, keeping the output
-        // byte-identical to the pre-8.7.10 path.
-        .health = self.health.hp[health_mod.HOST_INDEX],
-        .flags = flags,
-        .look_yaw = p.yaw,
-        .look_pitch = p.pitch,
-        // Monotonic counter — render diff-detects this against
-        // its `last_observed_shots_fired` to drive the muzzle
-        // flash without depending on the FIRING bit surviving
-        // multi-substep publishes (see PlayerSnapshot doc).
-        .shots_fired = self.weapon.shots_fired,
-    };
-    buf.player_count = 1;
-}
-
-// =============================================================================
-// Internal: peer-player apply + snapshot writeback (Pass 8.7.2)
-// =============================================================================
-
-/// Walk every active peer slot and advance its `Player` for this
-/// tick. No-op when sim isn't attached to a `PeerPlayers` (offline,
-/// client, tests). The two `?` checks (`peer_players`,
-/// `peer_input_lookup`) are independent: a future test that wants to
-/// run peer-players with synthetic inputs could attach the
-/// `PeerPlayers` pointer without the lookup callback and pre-populate
-/// `last_input_cmd[]` directly — the loop then drives each peer with
-/// its carry-forward command every tick.
-///
-/// CLAUDE rule 5: 22 lines.
-fn applyPeerInputs(self: *SimState, dt_seconds: f32) void {
-    const pp = self.peer_players orelse return;
-    assert(dt_seconds > 0.0);
-
-    var slot: u32 = 0;
-    while (slot < limits.MAX_NET_PLAYERS) : (slot += 1) {
-        if (pp.state[slot] != .active) continue;
-        applyOnePeerInput(self, pp, slot, dt_seconds);
-    }
-}
-
-/// Apply one tick of input + integration to peer slot `slot`. Split
-/// out from `applyPeerInputs` so the parent stays a flat dispatch
-/// (CLAUDE rule 5 / rule 6 — "push ifs up, fors down").
-///
-/// Lookup contract: a fresh ring entry refreshes the peer's cached
-/// command and updates `last_input_tick`. A null lookup result
-/// (UDP drop, out-of-order arrival, ring window exceeded) replays
-/// the previous tick's command — the standard FPS netcode policy
-/// for missing inputs. CLAUDE rule 17: every error / missing-data
-/// path has an explicit fallback rather than a silent fail.
-///
-/// Pass 8.7.5 — the peer's weapon is driven from the same command
-/// via `weapons.update` against the *shared* decal / tracer / audio
-/// rings. Order against the local player's weapon update (in the
-/// caller's parent `tickOnce`): peers fire *first*, local player
-/// last. The ordering is deterministic (locked by connection-slot
-/// ascending) and bit-for-bit reproducible — critical for the
-/// Phase 4 Pass 3 replay gate that the eventual lag-comp pass
-/// inherits.
-///
-/// CLAUDE rule 5: 38 lines.
-fn applyOnePeerInput(
-    self: *SimState,
-    pp: *peer_players_mod.PeerPlayers,
-    slot: u32,
-    dt_seconds: f32,
-) void {
-    assert(slot < limits.MAX_NET_PLAYERS);
-    assert(pp.state[slot] == .active);
-
-    // Refresh the cached input if the lookup callback is wired and
-    // has an entry for this tick. The lookup callback is null on
-    // attach paths that pre-populate `last_input_cmd` directly
-    // (test path); in that case we use whatever the caller seeded.
-    //
-    // Pass 8.7.7 — on a fresh hit, also record the firer's
-    // reported `view_tick` (the tick the peer believed the server
-    // was at when the input was produced). The lag-comp rewind
-    // (Pass 8.7.8) reads `pp.last_input_view_tick[slot]` to pick
-    // the player-history slot to replay the peer's hitscan
-    // against. On a carry-forward (lookup returned null) we leave
-    // the field alone because the underlying input — and the
-    // peer's intent at that tick — hasn't changed.
-    if (self.peer_input_lookup) |lookup| {
-        const ctx = self.peer_input_ctx.?; // attach invariant
-        if (lookup(ctx, slot, self.tick_index)) |fresh| {
-            pp.last_input_cmd[slot] = fresh;
-            pp.last_input_tick[slot] = @intCast(self.tick_index);
-            pp.last_input_view_tick[slot] = fresh.view_tick;
-        }
-        // else: keep `last_input_cmd[slot]` as-is (carry-forward).
-    }
-
-    // Apply whichever command is live for this tick. `player_mod.update`
-    // is the same code path the local player runs through, so the
-    // peer's motion is bit-for-bit identical to the local player
-    // given the same input — the basis for client-side prediction
-    // in Pass 8.7.3.
-    //
-    // Pass 7.7 follow-up — alive-gate symmetric to the host's
-    // gate in `tickOnce`: when the peer is dead, override
-    // `cmd.fire = 0` before `weapons.update`. Movement still
-    // runs (last input carries the peer through whatever motion
-    // they were committing on the tick of death, then friction /
-    // gravity settles them), but no shots fire, no audio, no
-    // tracer / decal, `shots_fired` stops climbing. Same
-    // rationale block as the host gate — see the longer comment
-    // there for why the override sits at the call site rather
-    // than inside `weapons.update`. CLAUDE rule 11: positive form.
-    const peer_alive = health_mod.isAlive(&self.health, slot);
-    var cmd = pp.last_input_cmd[slot];
-    if (!peer_alive) cmd.fire = 0;
-    player_mod.update(&pp.players[slot], &cmd, dt_seconds, self.bvh);
-
-    // Pass 8.7.9 — build the lag-comp capsule target array
-    // *before* invoking `weapons.update`. The array is
-    // stack-allocated and lives only for the duration of this
-    // call; on the no-rewind path (no history attached, peer
-    // hasn't reported a view_tick yet, out-of-window drop) the
-    // slice is empty and `weapons.update` falls through to the
-    // Pass 7.3 world-only hitscan. The build is gated on "may
-    // fire this tick" so peers walking around without firing
-    // pay zero per-tick rewind cost. CLAUDE rule 8: control
-    // plane (the gate) sits at the boundary; the data plane
-    // (the capsule array build) is amortised over the tick.
-    var capsules: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
-    var capsule_count: u32 = 0;
-    // Pass 8.7.10 — the `<= 1` bound (not `== 0`) matches
-    // exactly what `weapons.update` will resolve to `cooldown == 0`
-    // POST its in-function decrement. Entry cooldown = 0 means
-    // a fresh weapon (decrement skipped, gate fires); entry
-    // cooldown = 1 means the cooldown just elapsed this tick
-    // (decrement applies, gate fires). Pre-8.7.10 the gate read
-    // `== 0` and the second case routed through the world-only
-    // path — invisible to 8.7.9's `>= 1` assertions but a
-    // silent damage-loss bug under held fire. CLAUDE rule 18:
-    // explicit comparison against the post-decrement value.
-    // Pass 7.7 follow-up: the alive-gate above zeroed `cmd.fire`
-    // for dead peers, so `may_fire` resolves to false through
-    // the existing `cmd.fire > 0.5` check — no extra branch
-    // needed here.
-    const may_fire = cmd.fire > 0.5 and pp.weapons[slot].fire_cooldown_ticks <= 1;
-    if (may_fire) {
-        capsule_count = buildLagcompCapsules(self, pp, slot, &capsules);
-    }
-
-    // Pass 8.7.5 — fire the peer's weapon against the same
-    // command. The eye position + look direction inside
-    // `weapons.update` are read from `&pp.players[slot]`, which
-    // we just advanced; ordering here matches the local-player
-    // sequence (`player_mod.update` → `weapons.update`) in
-    // `tickOnce`. Tracers, decals, and audio events flow into
-    // the shared rings owned by sim — every connected client
-    // sees the peer's shot through the same render and audio
-    // paths that surface the host's own fire.
-    //
-    // Pass 8.7.9 — `capsules` is the rewound target array (or
-    // empty when there's nothing to rewind to). `weapons.update`
-    // chooses between `traceShot` and `traceShotWithCapsules`
-    // based on the slice length; the world-only path stays
-    // bit-for-bit identical to Pass 7.3 for the empty case.
-    var weapon_out: weapons.UpdateOutputs = undefined;
-    weapons.update(
-        &pp.weapons[slot],
-        .{
-            .player = &pp.players[slot],
-            .cmd = &cmd,
-            .bvh = self.bvh,
-            .tick_index = self.tick_index,
-            .capsules = capsules[0..capsule_count],
-        },
-        .{
-            .decals = self.decal_ring,
-            .tracers = self.tracer_ring,
-        },
-        &weapon_out,
-    );
-    pushAudioEvents(self.audio_events, &weapon_out);
-
-    // Pass 8.7.9 — capsule-hit counter. The fire gate inside
-    // `weapons.update` may have suppressed the shot (cooldown
-    // not yet zero, or `cmd.fire == 0`); in that case the
-    // initialised `last_shot_kind == .miss` from
-    // `weapons.update`'s entry is what we read. CLAUDE rule 11:
-    // positive form ("this fire resolved on a capsule").
-    if (weapon_out.last_shot_kind == .capsule) {
-        if (self.player_history) |hist| {
-            assert(weapon_out.last_shot_capsule_id != weapons.HIT_ID_NONE);
-            hist.capsule_hits_total += 1;
-        }
-    }
-
-    // Pass 8.7.10 — apply damage on a capsule hit. The firer's
-    // id is the peer's connection-slot index (fits in u8 because
-    // `slot < MAX_NET_PLAYERS = 32 < PLAYER_ID_HOST = 0xFE`).
-    // No-op when `last_shot_kind != .capsule` (the function's
-    // first branch).
-    assert(slot < snapshot.PLAYER_ID_HOST);
-    const firer_id_u8: u8 = @intCast(slot);
-    applyDamageFromCapsuleHit(self, firer_id_u8, &weapon_out);
-}
-
-/// Build the capsule target array for one peer's rewound
-/// hitscan. Returns the populated entry count; the caller passes
-/// `out[0..count]` to `weapons.update` via `UpdateInputs.capsules`.
-///
-/// Resolution policy:
-///   * No `player_history` attached → 0 targets (Pass 7.3
-///     fall-back, world-only hit-test).
-///   * `last_input_view_tick == 0` → 0 targets (peer hasn't yet
-///     received its first snapshot; no rewind requested).
-///   * `view_tick` outside the ring window → 0 targets, bump
-///     `out_of_window_drops_total`.
-///   * `view_tick` ahead of `latest_tick` → clamp to most-recent
-///     recorded slot (steady-state case on sub-RTT-tick latency).
-///   * Otherwise → build targets from the matched slot, skipping
-///     the firer's own row (identified by `player_ids[i] == slot`).
-///
-/// CLAUDE rule 5: 38 lines.
-fn buildLagcompCapsules(
-    self: *SimState,
-    pp: *peer_players_mod.PeerPlayers,
-    firer_slot: u32,
-    out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
-) u32 {
-    assert(firer_slot < limits.MAX_NET_PLAYERS);
-    assert(pp.state[firer_slot] == .active);
-
-    // No-history path: server hasn't attached the ring (offline
-    // + bots mode — Pass 7.6) or a test rig is running peer-
-    // players without lag-comp. We do **not** fall through to
-    // "world only" here because that would prevent a bot from
-    // ever damaging the host. Instead, pack the live host +
-    // peer capsules (excluding firer) so the bot's fire goes
-    // against the current authoritative pose. This is the
-    // analogue of `packLivePeerCapsules` for the host's fire,
-    // adapted to include the host as a *target* and exclude
-    // the firer. CLAUDE rule 11: positive form — "no history
-    // means live targets", not "no history means no targets".
-    const hist = self.player_history orelse return packLiveCapsulesForPeerFirer(self, pp, firer_slot, out);
-
-    const view_tick = pp.last_input_view_tick[firer_slot];
-    const outcome = player_history_mod.playerHistoryRewind(hist, view_tick);
-    const rewind_slot: *const player_history_mod.PlayerHistorySlot = switch (outcome) {
-        .slot => |s| s,
-        .clamped => |s| s,
-        .no_request => return 0,
-        .out_of_window => {
-            hist.out_of_window_drops_total += 1;
-            return 0;
-        },
-    };
-
-    // Made it to a valid slot — this fire goes through the rewind
-    // path. Bump the counter once per fire regardless of the
-    // capsule resolution outcome (a fire against world-only
-    // geometry within the rewind window still consulted the
-    // ring).
-    hist.rewound_fires_total += 1;
-
-    // The firer's connection-slot index fits in `u8` (cap = 32)
-    // and never collides with `PLAYER_ID_HOST = 0xFE` because
-    // peers can't be the host. CLAUDE rule 18: explicit cast guard.
-    assert(firer_slot < snapshot.PLAYER_ID_HOST);
-    const firer_id_u8: u8 = @intCast(firer_slot);
-
-    return packCapsulesFromSlot(rewind_slot, firer_id_u8, out);
-}
-
-/// Append one player's two hit volumes — a wide body capsule and a
-/// narrow head capsule — to `out` at `count.*`, both tagged with the
-/// same stable `id` but differing `region`. This is the single place
-/// that knows the two-cylinder split; the three pack functions below
-/// all route through it so a future pose change (crouch, prone) lands
-/// in one spot (CLAUDE rule 10: don't duplicate state derivation).
-///
-/// `centre` is the player's capsule centre (= `position`); the body
-/// and head sub-volumes are offset from it by the model constants in
-/// `game/player.zig`, so render and hitbox stay in lockstep.
-///
-/// CLAUDE rule 20: primitive args (a `Vec3` by value is 16 B, under
-/// the `*const` threshold) — no `*self`.
-fn appendPlayerHitboxes(
-    out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
-    count: *u32,
-    centre: math.Vec3,
-    id: u32,
-) void {
-    // Room for both volumes. CLAUDE rule 4 — the array is sized at
-    // `MAX_HIT_CAPSULES = 2 * MAX_NET_PLAYERS`, so the worst-case
-    // packing (every slot occupied) lands exactly at the cap.
-    assert(count.* + 2 <= limits.MAX_HIT_CAPSULES);
-    // CLAUDE rule 21 — ids never collide with the no-id sentinel.
-    assert(id != @as(u32, snapshot.PLAYER_ID_NONE));
-
-    // Body — wide lower cylinder, 4 shots to kill.
-    out[count.*] = .{
-        .centre = math.Vec3.init(
-            centre.x(),
-            centre.y(),
-            centre.z() + player_mod.BODY_CENTER_Z_OFFSET_M,
-        ),
-        .height = player_mod.BODY_HEIGHT_M,
-        .radius = player_mod.BODY_RADIUS_M,
-        .id = id,
-        .region = .body,
-    };
-    count.* += 1;
-
-    // Head — narrow top cylinder, one-tap.
-    out[count.*] = .{
-        .centre = math.Vec3.init(
-            centre.x(),
-            centre.y(),
-            centre.z() + player_mod.HEAD_CENTER_Z_OFFSET_M,
-        ),
-        .height = player_mod.HEAD_HEIGHT_M,
-        .radius = player_mod.HEAD_RADIUS_M,
-        .id = id,
-        .region = .head,
-    };
-    count.* += 1;
-}
-
-/// Pass 7.6 — the no-history sister of `packCapsulesFromSlot`.
-/// Packs the *live* host capsule plus every active peer
-/// (excluding the firer) into `out`. Used when sim has
-/// `peer_players` attached but no `player_history` ring — the
-/// offline + bots configuration. The host's id is
-/// `PLAYER_ID_HOST`; peer ids are their connection-slot index.
-///
-/// Why not collapse with `packLivePeerCapsules`: that function
-/// is called from the host's fire and excludes the host
-/// implicitly (the host isn't in `pp`). This function is
-/// called from a peer's fire and needs the host *as a target*
-/// plus the firer-exclusion. The two have opposite
-/// inclusion/exclusion rules, so a shared helper would have to
-/// take a discriminating flag — not worth the consolidation
-/// when the two leaves are 20 lines each.
-///
-/// CLAUDE rule 5: 26 lines.
-fn packLiveCapsulesForPeerFirer(
-    self: *const SimState,
-    pp: *const peer_players_mod.PeerPlayers,
-    firer_slot: u32,
-    out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
-) u32 {
-    assert(firer_slot < limits.MAX_NET_PLAYERS);
-    assert(pp.state[firer_slot] == .active);
-
-    var count: u32 = 0;
-    // Host first. `PLAYER_ID_HOST = 0xFE` never collides with
-    // any peer slot index (< 32) — asserted at the snapshot
-    // module's comptime block. CLAUDE rule 3. Two volumes
-    // (body + head) are appended per call.
-    appendPlayerHitboxes(out, &count, self.player.position, @as(u32, snapshot.PLAYER_ID_HOST));
-
-    // Active peers, firer excluded.
-    var slot: u32 = 0;
-    while (slot < limits.MAX_NET_PLAYERS) : (slot += 1) {
-        if (pp.state[slot] != .active) continue;
-        if (slot == firer_slot) continue;
-        assert(slot < snapshot.PLAYER_ID_HOST);
-        appendPlayerHitboxes(out, &count, pp.players[slot].position, @as(u32, slot));
-    }
-    return count;
-}
-
-/// Walk the matched history slot and emit a body + head
-/// `CapsuleTarget` pair per active player whose stable id is *not*
-/// the firer's. Pure function; primitive args (CLAUDE rule 20).
-/// Returns the populated entry count (≤ `2 * (MAX_PLAYERS - 1)`
-/// because the firer is excluded and each player contributes two
-/// volumes). The volumes' geometry comes from the two-cylinder
-/// model constants in `game/player.zig` via `appendPlayerHitboxes`
-/// — v1 has only the stand pose, so they're constants. A future
-/// crouch pose would carry per-slot height in `PlayerHistorySlot`
-/// and be read there.
-///
-/// CLAUDE rule 5: 22 lines.
-fn packCapsulesFromSlot(
-    rewind_slot: *const player_history_mod.PlayerHistorySlot,
-    firer_id: u8,
-    out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
-) u32 {
-    assert(rewind_slot.player_count >= 1);
-    assert(rewind_slot.player_count <= limits.MAX_PLAYERS);
-
-    var count: u32 = 0;
-    var i: u32 = 0;
-    while (i < rewind_slot.player_count) : (i += 1) {
-        const id = rewind_slot.player_ids[i];
-        // Skip the firer's own row — a peer can't shoot itself.
-        // (We also defensively skip `PLAYER_ID_NONE`, which
-        // should never appear inside [0..player_count) given
-        // the writer's contract; the equality test makes that
-        // an assertion-equivalent invariant for free.)
-        if (id == firer_id) continue;
-        if (id == snapshot.PLAYER_ID_NONE) continue;
-
-        const p = &rewind_slot.players[i];
-        // Cast `id` (a u8 with `PLAYER_ID_HOST = 0xFE` sentinel)
-        // up to `u32` for the `CapsuleTarget.id` field. The value
-        // round-trips through the hitscan's `ShotHit.capsule_id`
-        // back to sim's diagnostic and the damage application path.
-        // `appendPlayerHitboxes` asserts the output cap internally.
-        appendPlayerHitboxes(out, &count, p.position, @as(u32, id));
-    }
-    return count;
-}
-
-// =============================================================================
-// Pass 8.7.10 — host fire current-capsule packing + damage + respawn loop
-// =============================================================================
-
-/// Build the capsule target array for the host's *live* fire. No
-/// rewind — the host's view IS the authoritative state, so we
-/// pack each active peer's current pose. The host's own row is
-/// implicitly excluded because `PeerPlayers` only carries peers
-/// (the host is `SimState.player`, separate state).
-///
-/// Returns the populated entry count. The output slice handed to
-/// `weapons.update` is `out[0..count]`; empty when no peers are
-/// active (single-player / no connections).
-///
-/// CLAUDE rule 5: 22 lines.
-/// CLAUDE rule 20: primitive args bar `*SimState`, which is the
-/// least-bad option here because the function reads from
-/// `peer_players.{state, players}` and adding two pointer args
-/// for `pp.state` / `pp.players` would only push the indirection
-/// to the call site.
-fn packLivePeerCapsules(
-    self: *const SimState,
-    out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
-) u32 {
-    const pp = self.peer_players orelse return 0;
-
-    var count: u32 = 0;
-    var slot: u32 = 0;
-    while (slot < limits.MAX_NET_PLAYERS) : (slot += 1) {
-        if (pp.state[slot] != .active) continue;
-        // CLAUDE rule 18: explicit cast guard — slot < 32 fits
-        // in u8 without alias against `PLAYER_ID_HOST = 0xFE`.
-        // `appendPlayerHitboxes` asserts the output cap internally;
-        // each active peer contributes a body + head pair.
-        assert(slot < snapshot.PLAYER_ID_HOST);
-        appendPlayerHitboxes(out, &count, pp.players[slot].position, @as(u32, slot));
-    }
-    return count;
-}
-
-/// Apply damage from a resolved capsule shot. No-op when
-/// `last_shot_kind != .capsule` — callers don't need to wrap the
-/// invocation in an extra branch; the function returns cleanly on
-/// a miss / world-only hit.
-///
-/// `firer_id` is the stable wire-format identity of the shooter
-/// (peer slot index for peer fires, `PLAYER_ID_HOST` for host
-/// fire). Used for the self-hit defensive assertion; the actual
-/// self-exclusion happens at the capsule-list construction site
-/// (`packCapsulesFromSlot` for peer fires, `packLivePeerCapsules`
-/// for host fire).
-///
-/// The damage amount is keyed off the hit region: a `.head` hit is
-/// the headshot one-tap (`HEADSHOT_DAMAGE`); a `.body` hit is the
-/// standard `DAMAGE_PER_HIT` (4 shots to kill). Both volumes carry
-/// the same target id, so attribution is identical — only the
-/// magnitude differs.
-///
-/// CLAUDE rule 5: 22 lines.
-fn applyDamageFromCapsuleHit(
-    self: *SimState,
-    firer_id: u8,
-    weapon_out: *const weapons.UpdateOutputs,
-) void {
-    if (weapon_out.last_shot_kind != .capsule) return;
-
-    // Two preconditions per CLAUDE rule 3: the capsule id must
-    // be a real value (post 8.7.9's wire contract) and must fit
-    // in u8 (the stable identity space).
-    assert(weapon_out.last_shot_capsule_id != weapons.HIT_ID_NONE);
-    assert(weapon_out.last_shot_capsule_id <= 0xFF);
-    const target_id: u8 = @intCast(weapon_out.last_shot_capsule_id);
-    assert(target_id != firer_id);
-
-    // Region selects the damage magnitude. The switch is total over
-    // `HitRegion` (CLAUDE rule 11: every case handled), so adding a
-    // future region (e.g. `.limb`) lights up here.
-    const damage: u16 = switch (weapon_out.last_shot_region) {
-        .head => health_mod.HEADSHOT_DAMAGE,
-        .body => health_mod.DAMAGE_PER_HIT,
-    };
-
-    const tick_u32: u32 = @intCast(self.tick_index & 0xFFFF_FFFF);
-    _ = health_mod.applyDamage(
-        &self.health,
-        target_id,
-        damage,
-        tick_u32,
-    );
-}
-
-/// Walk the health table at the top of `tickOnce` and respawn
-/// every dead slot whose death-tick + delay has elapsed. The
-/// pose reset goes through `peerActivate` (peers) or
-/// `player.initInPlace` (host) so the respawned player starts
-/// at full HP, zero velocity, on the ground.
-///
-/// Spawn picker: round-robins over `box_map.map.spawns` keyed
-/// by `slot + respawn_count[slot]`, so a peer that dies twice
-/// alternates between the two box-map spawns. CLAUDE rule 16:
-/// the rotation matters because two peers respawning at the
-/// same instant would otherwise pile up at the same spawn.
-///
-/// CLAUDE rule 5: 32 lines.
-fn applyRespawns(self: *SimState) void {
-    const tick_u32: u32 = @intCast(self.tick_index & 0xFFFF_FFFF);
-
-    // Walk peer slots first, then the host slot. Order matters
-    // only for the diagnostic counter — every respawn that fires
-    // bumps `respawns_total` once.
-    var i: u32 = 0;
-    while (i < limits.MAX_NET_PLAYERS) : (i += 1) {
-        const ready = health_mod.isRespawnReadyWithDelay(
-            &self.health,
-            i,
-            tick_u32,
-            self.peer_respawn_delay_ticks,
-        );
-        if (!ready) continue;
-        respawnPeerSlot(self, i);
-        health_mod.completeRespawn(&self.health, i);
-    }
-
-    // Host slot.
-    if (health_mod.isRespawnReady(&self.health, health_mod.HOST_INDEX, tick_u32)) {
-        respawnHost(self);
-        health_mod.completeRespawn(&self.health, health_mod.HOST_INDEX);
-    }
-}
-
-/// Reset peer slot `slot` to a fresh spawn pose + weapon. Only
-/// the active-slot branch does work; an inactive slot (peer
-/// disconnected while dead) is left alone — a future
-/// `peerActivate` will reset the pose on reconnect, and the
-/// matching `healthResetSlot` (in `engine.reconcilePeerPlayers`)
-/// will reset HP.
-///
-/// CLAUDE rule 5: 18 lines.
-fn respawnPeerSlot(self: *SimState, slot: u32) void {
-    assert(slot < limits.MAX_NET_PLAYERS);
-    const pp = self.peer_players orelse return;
-    if (pp.state[slot] != .active) return;
-
-    // Spawn-picker offset: per-slot respawn count provides
-    // deterministic rotation across deaths. Wrap into the
-    // box-map's spawn array length via the picker.
-    const offset = self.health.respawn_count[slot];
-    const spawn = peer_players_mod.peerSpawnForSlot(slot +% offset);
-    peer_players_mod.peerActivate(pp, slot, spawn.xy, spawn.yaw);
-
-    // Post: peer is alive at the new spawn with a fresh weapon.
-    assert(pp.state[slot] == .active);
-    assert(pp.weapons[slot].shots_fired == 0);
-}
-
-/// Reset the host's pose + weapon to a fresh spawn. Mirrors
-/// `respawnPeerSlot` but for the local player: writes to
-/// `self.player` and `self.weapon` directly (the host has no
-/// `PeerPlayers` row — the local player IS the engine's primary
-/// player capsule).
-///
-/// CLAUDE rule 5: 12 lines.
-fn respawnHost(self: *SimState) void {
-    // Same picker logic as `respawnPeerSlot` — the host gets a
-    // deterministic spawn rotation based on its own respawn
-    // count. The host conceptually owns "slot 0" of the spawn
-    // round-robin; `respawn_count[HOST_INDEX]` increments on
-    // each commit.
-    const offset = self.health.respawn_count[health_mod.HOST_INDEX];
-    const spawn = peer_players_mod.peerSpawnForSlot(offset);
-    player_mod.initInPlace(&self.player, spawn.xy, spawn.yaw);
-    weapons.initInPlace(&self.weapon);
-
-    // Post: local player is alive at the new spawn with a fresh weapon.
-    assert(self.weapon.shots_fired == 0);
-    assert(self.player.on_ground);
-}
-
-/// Populate `players[0..player_count]` with the local player at
-/// slot 0 followed by every active peer slot in connection-slot
-/// ascending order, plus the parallel `player_ids[0..player_count]`
-/// stable identity array. CLAUDE rule 5: 38 lines.
-///
-/// Pass 8.7.4: the `player_ids` block lets the client locate
-/// *its* slot in the snapshot by matching its handshake-assigned
-/// connection slot index against `player_ids[i]`. Before 8.7.4
-/// the client assumed `my_slot = 1` (the only valid value in
-/// single-peer testing); a second peer would have collided.
-///
-/// Producer contract: every `player_ids[i]` for `i < player_count`
-/// is either `PLAYER_ID_HOST` (slot 0) or a peer connection-slot
-/// index. Trailing slots `i >= player_count` are filled with
-/// `PLAYER_ID_NONE` for hygiene — a stray `0` (which is a valid
-/// peer slot index) in the visible range would silently shadow
-/// connection slot 0 in the reconciler's scan.
-fn writePlayers(self: *const SimState, buf: *snapshot.WorldSnapshot) void {
-    // Local player always owns slot 0 — even when zero peers are
-    // connected. Existing renderer code reads `players[0]` for the
-    // camera; that invariant must hold across all modes.
-    writePlayerZero(self, buf);
-    buf.player_ids[0] = snapshot.PLAYER_ID_HOST;
-
-    // Walk in ascending slot order so a peer's snapshot index is
-    // deterministic given the connection-table snapshot. CLAUDE
-    // rule 11 (positive form): increment `count` only when we
-    // actually wrote a slot.
-    var count: u32 = 1;
-    if (self.peer_players) |pp| {
-        var slot: u32 = 0;
-        while (slot < limits.MAX_NET_PLAYERS) : (slot += 1) {
-            if (pp.state[slot] != .active) continue;
-            // Cap at `MAX_PLAYERS` — with the local player at
-            // slot 0 there's room for `MAX_PLAYERS - 1` peers in
-            // the snapshot. The `MAX_NET_CONNECTIONS = MAX_PLAYERS
-            // = 32` overlap means a 32nd peer would lose its
-            // snapshot slot here; the assert below makes that case
-            // visible rather than silently truncated.
-            if (count >= limits.MAX_PLAYERS) break;
-            // Pass 8.7.5 — the per-snapshot writer now reads the
-            // peer's weapon to surface `shots_fired` + the
-            // one-tick `FIRING` flag. Pre-8.7.5 the writer hard-
-            // coded `shots_fired = 0` because peers couldn't
-            // fire; the read order (player → weapon) matches
-            // the order they were just advanced in
-            // `applyOnePeerInput`.
-            // Pass 8.7.10 — read HP from the live table. Peer
-            // slot index maps directly to the health-table index
-            // (no `healthIndexForId` indirection here — we're in
-            // the peer-only loop, no `PLAYER_ID_HOST` case).
-            writePeerSnapshotSlot(
-                &pp.players[slot],
-                &pp.weapons[slot],
-                self.health.hp[slot],
-                &buf.players[count],
-            );
-            // Connection slot index fits in u8 (cap = 32). CLAUDE
-            // rule 18: explicit cast guard.
-            assert(slot < snapshot.PLAYER_ID_HOST);
-            buf.player_ids[count] = @intCast(slot);
-            count += 1;
-        }
-    }
-    buf.player_count = count;
-    assert(buf.player_count >= 1);
-    assert(buf.player_count <= limits.MAX_PLAYERS);
-
-    // Producer hygiene: fill every trailing id with the
-    // "unoccupied" sentinel so a consumer scanning past
-    // `player_count` cannot silently match a zero-initialised
-    // entry against a real peer slot. CLAUDE rule 21.
-    var trailing: u32 = count;
-    while (trailing < limits.MAX_PLAYERS) : (trailing += 1) {
-        buf.player_ids[trailing] = snapshot.PLAYER_ID_NONE;
-    }
-    assert(buf.player_ids[0] == snapshot.PLAYER_ID_HOST);
-}
-
-/// Encode one peer's `Player` + `Weapon` + HP into a
-/// `PlayerSnapshot` slot. Mirrors `writePlayerZero` for peers —
-/// same flags, same monotonic `shots_fired` field, same one-tick
-/// `FIRING` pulse. Out-pointer per CLAUDE rule 13.
-///
-/// Pass 8.7.10: added `hp` primitive arg — sim reads from the
-/// per-slot health table and passes the value through. Keeps
-/// the function pure (CLAUDE rule 20: primitive args, no `self`).
-///
-/// Pass 8.7.5: pre-8.7.5 this helper hard-coded `shots_fired = 0`
-/// and never set `FIRING`, because peers couldn't fire. The
-/// addition wires the peer's matching `Weapon` through; remote
-/// clients then diff `shots_fired` between consecutive snapshots
-/// to drive a muzzle-flash on the peer's body — same trick the
-/// local renderer uses for `last_observed_shots_fired`.
-///
-/// CLAUDE rule 5: 26 lines.
-fn writePeerSnapshotSlot(
-    p: *const player_mod.Player,
-    w: *const weapons.Weapon,
-    hp: u16,
-    dst: *snapshot.PlayerSnapshot,
-) void {
-    var flags: u16 = 0;
-    if (p.on_ground) flags |= snapshot.PLAYER_FLAG_ON_GROUND;
-    // Pass 8.7.5 — surface this tick's fire pulse so remote
-    // clients can drive an edge-triggered muzzle flash on the
-    // peer's body. CLAUDE rule 11: positive form ("the bit is
-    // set when fire happened this tick"), not negation of "no
-    // fire".
-    if (w.event_flags & weapons.EVENT_FIRED_THIS_TICK != 0) {
-        flags |= snapshot.PLAYER_FLAG_FIRING;
-    }
-
-    const body_rotation = math.Quat.fromAxisAngle(math.Vec3.z_axis, p.yaw);
-
-    dst.* = .{
-        .transform = .{
-            .position = p.position,
-            .rotation = body_rotation,
-        },
-        .velocity = .{ .linear = p.velocity },
-        // Pass 8.7.10 — sim reads from the per-slot HP table
-        // and passes the value through. Local peer HP changes
-        // from `MAX_HP` only when this peer was hit on the
-        // server; in offline / client / replay modes nothing
-        // damages peers so the field stays at `MAX_HP`.
-        .health = hp,
-        .flags = flags,
-        .look_yaw = p.yaw,
-        .look_pitch = p.pitch,
-        // Pass 8.7.5 — the peer's monotonic shot counter. Render
-        // diff-detects this between snapshots to drive a remote
-        // muzzle flash, exactly as it does for the local player
-        // via `engine.last_observed_shots_fired`.
-        .shots_fired = w.shots_fired,
-    };
 }
 
 // =============================================================================
@@ -1670,9 +825,9 @@ const testing = std.testing;
 const TestRig = struct {
     world: *archetype.World,
     snapshots: *snapshot.Snapshots,
-    bvh: *bvh_mod.Bvh,
-    decal_ring: *decal_ring_mod.DecalRing,
-    tracer_ring: *tracer_ring_mod.TracerRing,
+    bvh: *accel.Bvh,
+    decal_ring: *decal.DecalRing,
+    tracer_ring: *tracer.TracerRing,
     audio_events: *audio_event_ring.AudioEventRing,
     ids: components.Ids,
     sim: SimState,
@@ -1693,26 +848,26 @@ const TestRig = struct {
         // contact => no push-out => `on_ground=false` forever),
         // breaking the `PLAYER_FLAG_ON_GROUND` assertions below.
         // Build cost is ~tens of µs for 72 tris; tests stay fast.
-        const b = try allocator.create(bvh_mod.Bvh);
+        const b = try allocator.create(accel.Bvh);
         errdefer allocator.destroy(b);
-        bvh_mod.initInPlace(b);
-        bvh_mod.buildFromMesh(b, box_map.map.vertices, box_map.map.indices);
+        accel.initInPlace(b);
+        accel.buildFromMesh(b, box_map.map.vertices, box_map.map.indices);
 
         // Pass 7.3: SimState carries a DecalRing pointer for the
         // hitscan decal accumulator. Tests don't fire by default
         // (`zero_command.fire == 0`) so the ring stays empty unless
         // a test explicitly sets `cmd.fire = 1`.
-        const dr = try allocator.create(decal_ring_mod.DecalRing);
+        const dr = try allocator.create(decal.DecalRing);
         errdefer allocator.destroy(dr);
-        decal_ring_mod.initInPlace(dr);
+        decal.initInPlace(dr);
 
         // Pass 7.4: SimState carries a TracerRing pointer for the
         // hitscan tracer streak accumulator. Same lifetime contract
         // as the decal ring — the test rig owns it for the rig's
         // lifetime and frees it in `deinit`.
-        const tr = try allocator.create(tracer_ring_mod.TracerRing);
+        const tr = try allocator.create(tracer.TracerRing);
         errdefer allocator.destroy(tr);
-        tracer_ring_mod.initInPlace(tr);
+        tracer.initInPlace(tr);
 
         // Pass 7.5.1: SimState carries an AudioEventRing pointer
         // for the lock-free SPSC handoff to the CoreAudio mixer.
@@ -1866,8 +1021,8 @@ test "tickOnce: a dead host is frozen — movement + look input never moves the 
     // satisfying the health invariant `death_tick >= 1 while dead`.
     const now_tick: u32 = @intCast(rig.sim.tick_index & 0xFFFF_FFFF);
     assert(now_tick >= 1);
-    rig.sim.health.hp[health_mod.HOST_INDEX] = 0;
-    rig.sim.health.death_tick[health_mod.HOST_INDEX] = now_tick;
+    rig.sim.health.hp[vitals.HOST_INDEX] = 0;
+    rig.sim.health.death_tick[vitals.HOST_INDEX] = now_tick;
 
     var cmd = input_state.zero_command;
     cmd.move_forward = 1; // W
@@ -1879,7 +1034,7 @@ test "tickOnce: a dead host is frozen — movement + look input never moves the 
     while (i < 64) : (i += 1) tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
 
     // Still dead (delay not elapsed) and never moved.
-    try testing.expectEqual(@as(u16, 0), rig.sim.health.hp[health_mod.HOST_INDEX]);
+    try testing.expectEqual(@as(u16, 0), rig.sim.health.hp[vitals.HOST_INDEX]);
     const view = snapshot.renderClaim(rig.snapshots);
     try testing.expectApproxEqAbs(frozen_x, view.latest.players[0].transform.position.x(), 1e-4);
     try testing.expectApproxEqAbs(frozen_y, view.latest.players[0].transform.position.y(), 1e-4);
@@ -1991,8 +1146,7 @@ test "tickAdvance: divides accumulated mouse delta evenly across substeps" {
     const ran = tickAdvance(&rig.sim, 3 * TICK_PERIOD_NS, &cmd);
     try testing.expectEqual(@as(u32, 3), ran);
 
-    const player_mod_local = @import("../game/player.zig");
-    const expected: f32 = -90 * player_mod_local.MOUSE_SENSITIVITY_RAD_PER_POINT;
+    const expected: f32 = -90 * pawn.MOUSE_SENSITIVITY_RAD_PER_POINT;
     try testing.expectApproxEqAbs(expected, rig.sim.player.yaw, 1e-5);
 }
 
@@ -2062,9 +1216,9 @@ fn stubLookupFn(
     return stub.cmd;
 }
 
-fn allocPeerPlayers(allocator: std.mem.Allocator) !*peer_players_mod.PeerPlayers {
-    const pp = try allocator.create(peer_players_mod.PeerPlayers);
-    peer_players_mod.peerPlayersInitInPlace(pp);
+fn allocPeerPlayers(allocator: std.mem.Allocator) !*peers.PeerPlayers {
+    const pp = try allocator.create(peers.PeerPlayers);
+    peers.peerPlayersInitInPlace(pp);
     return pp;
 }
 
@@ -2079,7 +1233,7 @@ test "peer apply: no peer_players attached → player_count stays 1" {
 
     const view = snapshot.renderClaim(rig.snapshots);
     try testing.expectEqual(@as(u32, 1), view.latest.player_count);
-    try testing.expectEqual(@as(?*peer_players_mod.PeerPlayers, null), rig.sim.peer_players);
+    try testing.expectEqual(@as(?*peers.PeerPlayers, null), rig.sim.peer_players);
 }
 
 test "peer apply: attached but no active slots → player_count stays 1" {
@@ -2119,8 +1273,8 @@ test "peer apply: active slot with fresh input advances the peer player" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    const spawn = peer_players_mod.peerSpawnForSlot(3); // slot 3 → spawn 1, yaw π
-    peer_players_mod.peerActivate(pp, 3, spawn.xy, spawn.yaw);
+    const spawn = peers.peerSpawnForSlot(3); // slot 3 → spawn 1, yaw π
+    peers.peerActivate(pp, 3, spawn.xy, spawn.yaw);
     const start_x = pp.players[3].position.x();
 
     var w_cmd = input_state.zero_command;
@@ -2163,8 +1317,8 @@ test "peer apply: null lookup result carries forward last_input_cmd" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    const spawn = peer_players_mod.peerSpawnForSlot(0); // slot 0 → spawn 0, yaw 0
-    peer_players_mod.peerActivate(pp, 0, spawn.xy, spawn.yaw);
+    const spawn = peers.peerSpawnForSlot(0); // slot 0 → spawn 0, yaw 0
+    peers.peerActivate(pp, 0, spawn.xy, spawn.yaw);
     const start_x = pp.players[0].position.x();
 
     var w_cmd = input_state.zero_command;
@@ -2206,8 +1360,8 @@ test "peer apply: snapshot packs active slots compactly in ascending order" {
     defer testing.allocator.destroy(pp);
 
     // Distinct yaws so we can fingerprint each slot in the snapshot.
-    peer_players_mod.peerActivate(pp, 2, math.Vec3.init(5, 5, 1), 0.1);
-    peer_players_mod.peerActivate(pp, 7, math.Vec3.init(-5, -5, 1), 0.7);
+    peers.peerActivate(pp, 2, math.Vec3.init(5, 5, 1), 0.1);
+    peers.peerActivate(pp, 7, math.Vec3.init(-5, -5, 1), 0.7);
 
     var stub: StubLookup = .{
         .target_slot = 999, // matches no slot
@@ -2239,7 +1393,7 @@ test "peer apply: deactivate mid-run removes the peer from subsequent snapshots"
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 4, math.Vec3.init(5, 0, 1), 0);
+    peers.peerActivate(pp, 4, math.Vec3.init(5, 0, 1), 0);
     var stub: StubLookup = .{
         .target_slot = 4,
         .start_tick = 0,
@@ -2252,7 +1406,7 @@ test "peer apply: deactivate mid-run removes the peer from subsequent snapshots"
     tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
     try testing.expectEqual(@as(u32, 2), snapshot.renderClaim(rig.snapshots).latest.player_count);
 
-    peer_players_mod.peerDeactivate(pp, 4);
+    peers.peerDeactivate(pp, 4);
     tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
     try testing.expectEqual(@as(u32, 1), snapshot.renderClaim(rig.snapshots).latest.player_count);
 }
@@ -2267,7 +1421,7 @@ test "peer apply: detach via null re-enables the offline path" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(5, 0, 1), 0);
+    peers.peerActivate(pp, 1, math.Vec3.init(5, 0, 1), 0);
     var stub: StubLookup = .{
         .target_slot = 1,
         .start_tick = 0,
@@ -2328,8 +1482,8 @@ test "player_ids: active peers get their connection slot index in ascending orde
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 2, math.Vec3.init(5, 5, 1), 0.0);
-    peer_players_mod.peerActivate(pp, 7, math.Vec3.init(-5, -5, 1), 0.0);
+    peers.peerActivate(pp, 2, math.Vec3.init(5, 5, 1), 0.0);
+    peers.peerActivate(pp, 7, math.Vec3.init(-5, -5, 1), 0.0);
 
     var stub: StubLookup = .{
         .target_slot = 999,
@@ -2369,8 +1523,8 @@ test "player_ids: deactivate shifts ids down and clears the freed slot" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(5, 0, 1), 0.0);
-    peer_players_mod.peerActivate(pp, 4, math.Vec3.init(-5, 0, 1), 0.0);
+    peers.peerActivate(pp, 1, math.Vec3.init(5, 0, 1), 0.0);
+    peers.peerActivate(pp, 4, math.Vec3.init(-5, 0, 1), 0.0);
 
     var stub: StubLookup = .{
         .target_slot = 999,
@@ -2389,7 +1543,7 @@ test "player_ids: deactivate shifts ids down and clears the freed slot" {
     }
 
     // Connection slot 1 drops; only slot 4 remains active.
-    peer_players_mod.peerDeactivate(pp, 1);
+    peers.peerDeactivate(pp, 1);
     tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
     {
         const view = snapshot.renderClaim(rig.snapshots);
@@ -2422,8 +1576,6 @@ test "player_ids: deactivate shifts ids down and clears the freed slot" {
 // peer weapon → local weapon) is exercised end-to-end — the same
 // path the engine uses in server mode.
 
-const audio_event_ring_mod = @import("../audio/event_ring.zig");
-
 test "peer fire: held trigger increments shots_fired and sets FIRING flag" {
     // The peer pulls the trigger on every tick. With the weapon's
     // 13-tick cooldown (FIRE_COOLDOWN_TICKS), 16 ticks at
@@ -2439,12 +1591,12 @@ test "peer fire: held trigger increments shots_fired and sets FIRING flag" {
     // the box-map's −X wall and emit a decal + an impact audio
     // event. We don't read those here; the next test verifies
     // them. This one fingerprints `shots_fired` only.
-    peer_players_mod.peerActivate(pp, 3, math.Vec3.init(10, 0, 1), std.math.pi);
+    peers.peerActivate(pp, 3, math.Vec3.init(10, 0, 1), std.math.pi);
     // Nudge the host off the peer's y=0 firing line so the level
     // shot hits the wall (the test's intent) instead of the host's
     // head — a headshot would one-tap the host at tick 0 and the
     // respawn check would assert on the tick-0 death_tick.
-    rig.sim.player.position = math.Vec3.init(0, 5, player_mod.PLAYER_HEIGHT * 0.5);
+    rig.sim.player.position = math.Vec3.init(0, 5, pawn.PLAYER_HEIGHT * 0.5);
 
     var fire_cmd = input_state.zero_command;
     fire_cmd.fire = 1;
@@ -2486,11 +1638,11 @@ test "peer fire: FIRING flag pulses on the fire tick, clears on the cooldown tic
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 0, math.Vec3.init(-10, 0, 1), 0);
+    peers.peerActivate(pp, 0, math.Vec3.init(-10, 0, 1), 0);
     // Keep the host off the peer's y=0 ray so the level shot doesn't
     // headshot (one-tap) the host at tick 0. This test only cares
     // about the FIRING flag pulse, not damage.
-    rig.sim.player.position = math.Vec3.init(0, 5, player_mod.PLAYER_HEIGHT * 0.5);
+    rig.sim.player.position = math.Vec3.init(0, 5, pawn.PLAYER_HEIGHT * 0.5);
 
     var fire_cmd = input_state.zero_command;
     fire_cmd.fire = 1;
@@ -2541,7 +1693,7 @@ test "peer fire: pushes tracer + audio events into the shared rings" {
     // ray will travel toward the −X wall — a finite hit on the
     // box-map BVH. That gives us a decal + an impact audio event
     // in addition to the always-emitted tracer + fire event.
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(10, 0, 1), std.math.pi);
+    peers.peerActivate(pp, 1, math.Vec3.init(10, 0, 1), std.math.pi);
 
     // Pass 7.7 follow-up: decals are now only emitted on
     // `kind == .world` hits (capsule hits used to also stamp
@@ -2555,7 +1707,7 @@ test "peer fire: pushes tracer + audio events into the shared rings" {
     // geometry. CLAUDE rule 11: positive form on the post-move
     // invariant — the host's new y=5 places it well clear of
     // any +X → −X ray.
-    rig.sim.player.position = math.Vec3.init(-10, 5, player_mod.PLAYER_HEIGHT * 0.5);
+    rig.sim.player.position = math.Vec3.init(-10, 5, pawn.PLAYER_HEIGHT * 0.5);
 
     var fire_cmd = input_state.zero_command;
     fire_cmd.fire = 1;
@@ -2569,7 +1721,7 @@ test "peer fire: pushes tracer + audio events into the shared rings" {
     simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), stubLookupFn);
 
     // Pre-tick: rings are empty.
-    try testing.expectEqual(@as(u64, 0), audio_event_ring_mod.pendingCount(rig.audio_events));
+    try testing.expectEqual(@as(u64, 0), audio_event_ring.pendingCount(rig.audio_events));
 
     tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
 
@@ -2586,7 +1738,7 @@ test "peer fire: pushes tracer + audio events into the shared rings" {
     // when the shot lands on geometry. The box-map's −X wall is
     // ~22 m away from the +10 spawn, so the ray hits within
     // `HITSCAN_MAX_RANGE_M = 128 m` and an impact event fires.
-    try testing.expectEqual(@as(u64, 2), audio_event_ring_mod.pendingCount(rig.audio_events));
+    try testing.expectEqual(@as(u64, 2), audio_event_ring.pendingCount(rig.audio_events));
 
     // Decal: the impact left a mark on the −X wall.
     try testing.expect(view.latest.decal_count >= 1);
@@ -2605,10 +1757,10 @@ test "peer fire: deactivate + reactivate clears shots_fired (respawn)" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 6, math.Vec3.init(-10, 0, 1), 0);
+    peers.peerActivate(pp, 6, math.Vec3.init(-10, 0, 1), 0);
     // Host off the peer's y=0 ray — avoids a tick-0 headshot kill
     // that's irrelevant to this respawn/counter test.
-    rig.sim.player.position = math.Vec3.init(0, 5, player_mod.PLAYER_HEIGHT * 0.5);
+    rig.sim.player.position = math.Vec3.init(0, 5, pawn.PLAYER_HEIGHT * 0.5);
 
     var fire_cmd = input_state.zero_command;
     fire_cmd.fire = 1;
@@ -2628,8 +1780,8 @@ test "peer fire: deactivate + reactivate clears shots_fired (respawn)" {
     // Drop the peer, then bring it back up. The reactivate must
     // reset the weapon — the peer_players test pins that, this
     // test pins the snapshot-visible consequence.
-    peer_players_mod.peerDeactivate(pp, 6);
-    peer_players_mod.peerActivate(pp, 6, math.Vec3.init(-10, 0, 1), 0);
+    peers.peerDeactivate(pp, 6);
+    peers.peerActivate(pp, 6, math.Vec3.init(-10, 0, 1), 0);
     try testing.expectEqual(@as(u32, 0), pp.weapons[6].shots_fired);
 
     // Tick once more without firing (stub still returns fire=1,
@@ -2664,8 +1816,8 @@ test "peer fire: two peers firing land independent shots_fired in slot order" {
     // Two distinct spawn positions — the box-map BVH catches
     // each shot at a different wall, so the rays produce
     // independent decals + impact events.
-    peer_players_mod.peerActivate(pp, 2, math.Vec3.init(-10, 0, 1), 0);
-    peer_players_mod.peerActivate(pp, 5, math.Vec3.init(10, 0, 1), std.math.pi);
+    peers.peerActivate(pp, 2, math.Vec3.init(-10, 0, 1), 0);
+    peers.peerActivate(pp, 5, math.Vec3.init(10, 0, 1), std.math.pi);
 
     // Custom stub that fires for *both* target slots. The
     // existing `StubLookup` only matches a single slot, so we
@@ -2734,9 +1886,9 @@ fn twoSlotFireLookupFn(
 // this pass is the data-substrate-plus-wiring half of the
 // rewind path.
 
-fn allocPlayerHistory(allocator: std.mem.Allocator) !*player_history_mod.PlayerHistory {
-    const h = try allocator.create(player_history_mod.PlayerHistory);
-    player_history_mod.playerHistoryInitInPlace(h);
+fn allocPlayerHistory(allocator: std.mem.Allocator) !*pose_history.PlayerHistory {
+    const h = try allocator.create(pose_history.PlayerHistory);
+    pose_history.playerHistoryInitInPlace(h);
     return h;
 }
 
@@ -2783,7 +1935,7 @@ test "player_history: attached → records once per tick keyed by published tick
     // `tickOnce` and calls `playerHistoryRecord(h, 0, ...)`
     // directly *does* bump that counter (see
     // `player_history.zig`'s own test suite).
-    try testing.expect(player_history_mod.playerHistoryLookup(h, 0) == null);
+    try testing.expect(pose_history.playerHistoryLookup(h, 0) == null);
     try testing.expectEqual(@as(u64, 0), h.skipped_tick_zero_total);
 
     // Ticks 1..4 land.
@@ -2791,7 +1943,7 @@ test "player_history: attached → records once per tick keyed by published tick
     try testing.expectEqual(@as(u32, 4), h.latest_tick);
     var t: u32 = 1;
     while (t <= 4) : (t += 1) {
-        const slot = player_history_mod.playerHistoryLookup(h, t);
+        const slot = pose_history.playerHistoryLookup(h, t);
         try testing.expect(slot != null);
         try testing.expectEqual(t, slot.?.tick);
         // Local player only — host at slot 0, no peers.
@@ -2819,9 +1971,9 @@ test "player_history: recorded pose tracks the local player's motion" {
     while (i < 8) : (i += 1) tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
 
     // First recorded tick is 1 (tick 0 is the sentinel).
-    const t1 = player_history_mod.playerHistoryLookup(h, 1);
+    const t1 = pose_history.playerHistoryLookup(h, 1);
     try testing.expect(t1 != null);
-    const t7 = player_history_mod.playerHistoryLookup(h, 7);
+    const t7 = pose_history.playerHistoryLookup(h, 7);
     try testing.expect(t7 != null);
 
     // Monotonic x-position: a later tick must be further along
@@ -2853,7 +2005,7 @@ test "player_history: recorded entry matches the published snapshot byte-for-byt
     // Latest published is tick 2.
     const view = snapshot.renderClaim(rig.snapshots);
     try testing.expectEqual(@as(u64, 2), view.latest.tick);
-    const recorded = player_history_mod.playerHistoryLookup(h, 2);
+    const recorded = pose_history.playerHistoryLookup(h, 2);
     try testing.expect(recorded != null);
 
     // Fields that the recorder reads must match the snapshot.
@@ -2878,8 +2030,8 @@ test "player_history: with peers attached, recorded entry carries every active p
 
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
-    peer_players_mod.peerActivate(pp, 2, math.Vec3.init(5, 0, 1), 0);
-    peer_players_mod.peerActivate(pp, 7, math.Vec3.init(-5, 0, 1), 0);
+    peers.peerActivate(pp, 2, math.Vec3.init(5, 0, 1), 0);
+    peers.peerActivate(pp, 7, math.Vec3.init(-5, 0, 1), 0);
 
     var stub: StubLookup = .{
         .target_slot = 999, // no slot matches; all peers carry forward zero_command
@@ -2898,7 +2050,7 @@ test "player_history: with peers attached, recorded entry carries every active p
     tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
     tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
 
-    const slot = player_history_mod.playerHistoryLookup(h, 1);
+    const slot = pose_history.playerHistoryLookup(h, 1);
     try testing.expect(slot != null);
     try testing.expectEqual(@as(u32, 3), slot.?.player_count); // host + 2 peers
     try testing.expectEqual(snapshot.PLAYER_ID_HOST, slot.?.player_ids[0]);
@@ -2953,8 +2105,8 @@ test "view_tick: fresh peer input refreshes pp.last_input_view_tick" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    const spawn = peer_players_mod.peerSpawnForSlot(4);
-    peer_players_mod.peerActivate(pp, 4, spawn.xy, spawn.yaw);
+    const spawn = peers.peerSpawnForSlot(4);
+    peers.peerActivate(pp, 4, spawn.xy, spawn.yaw);
 
     var fresh = input_state.zero_command;
     fresh.view_tick = 7;
@@ -2989,8 +2141,8 @@ test "view_tick: carry-forward tick does NOT overwrite stored view_tick" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    const spawn = peer_players_mod.peerSpawnForSlot(1);
-    peer_players_mod.peerActivate(pp, 1, spawn.xy, spawn.yaw);
+    const spawn = peers.peerSpawnForSlot(1);
+    peers.peerActivate(pp, 1, spawn.xy, spawn.yaw);
 
     var fresh = input_state.zero_command;
     fresh.view_tick = 42;
@@ -3028,8 +2180,8 @@ test "view_tick: starts at 0 and stays at 0 with no fresh input" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    const spawn = peer_players_mod.peerSpawnForSlot(0);
-    peer_players_mod.peerActivate(pp, 0, spawn.xy, spawn.yaw);
+    const spawn = peers.peerSpawnForSlot(0);
+    peers.peerActivate(pp, 0, spawn.xy, spawn.yaw);
 
     // Stub returns null for every tick (target_slot mismatched).
     var stub: StubLookup = .{
@@ -3060,8 +2212,8 @@ test "view_tick: peer respawn (re-activate) zeroes the stored view_tick" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    const spawn = peer_players_mod.peerSpawnForSlot(2);
-    peer_players_mod.peerActivate(pp, 2, spawn.xy, spawn.yaw);
+    const spawn = peers.peerSpawnForSlot(2);
+    peers.peerActivate(pp, 2, spawn.xy, spawn.yaw);
 
     var fresh = input_state.zero_command;
     fresh.view_tick = 100;
@@ -3079,7 +2231,7 @@ test "view_tick: peer respawn (re-activate) zeroes the stored view_tick" {
 
     // Re-activate: zeroes view_tick along with last_input_cmd /
     // last_input_tick / weapon state.
-    peer_players_mod.peerActivate(pp, 2, spawn.xy, spawn.yaw);
+    peers.peerActivate(pp, 2, spawn.xy, spawn.yaw);
     try testing.expectEqual(@as(u32, 0), pp.last_input_view_tick[2]);
 }
 
@@ -3094,10 +2246,10 @@ test "view_tick: multiple peers carry independent view_tick values" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    const sa = peer_players_mod.peerSpawnForSlot(0);
-    peer_players_mod.peerActivate(pp, 0, sa.xy, sa.yaw);
-    const sb = peer_players_mod.peerSpawnForSlot(5);
-    peer_players_mod.peerActivate(pp, 5, sb.xy, sb.yaw);
+    const sa = peers.peerSpawnForSlot(0);
+    peers.peerActivate(pp, 0, sa.xy, sa.yaw);
+    const sb = peers.peerSpawnForSlot(5);
+    peers.peerActivate(pp, 5, sb.xy, sb.yaw);
 
     // Stub that returns slot-dependent view_ticks. Re-implement
     // the dispatch inline because `StubLookup` only carries one
@@ -3191,7 +2343,7 @@ fn bodyCentreWorld(spawn_x: f32, spawn_y: f32) math.Vec3 {
     return math.Vec3.init(
         spawn_x,
         spawn_y,
-        player_mod.PLAYER_HEIGHT * 0.5 + player_mod.BODY_CENTER_Z_OFFSET_M,
+        pawn.PLAYER_HEIGHT * 0.5 + pawn.BODY_CENTER_Z_OFFSET_M,
     );
 }
 
@@ -3199,8 +2351,8 @@ fn bodyCentreWorld(spawn_x: f32, spawn_y: f32) math.Vec3 {
 /// `target_world` from its eye. Test helper used by the body-damage
 /// tests to aim down into the torso; with zero mouse delta in the
 /// stub command, `player.update` preserves the angles set here.
-fn aimLookAt(firer: *player_mod.Player, target_world: math.Vec3) void {
-    const eye = player_mod.eyePosition(firer);
+fn aimLookAt(firer: *pawn.Player, target_world: math.Vec3) void {
+    const eye = pawn.eyePosition(firer);
     const dx = target_world.x() - eye.x();
     const dy = target_world.y() - eye.y();
     const dz = target_world.z() - eye.z();
@@ -3224,12 +2376,12 @@ test "lagcomp: no player_history attached → fires route through world-only pat
     // Peer at the +X spawn facing −X → shots travel toward the
     // −X wall. Without history, the capsule list is empty so
     // the fire takes the world-only path and lands on the wall.
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(10, 0, 1), std.math.pi);
+    peers.peerActivate(pp, 1, math.Vec3.init(10, 0, 1), std.math.pi);
     // Host off the peer's y=0 ray so the no-history live-capsule
     // fire lands on the wall, not the host's head — a headshot
     // would one-tap the host at tick 0 and trip the respawn check.
     // The lag-comp counters this test asserts are unaffected.
-    rig.sim.player.position = math.Vec3.init(0, 5, player_mod.PLAYER_HEIGHT * 0.5);
+    rig.sim.player.position = math.Vec3.init(0, 5, pawn.PLAYER_HEIGHT * 0.5);
 
     var stub: FireWithViewTickStub = .{
         .target_slot = 1,
@@ -3265,7 +2417,7 @@ test "lagcomp: view_tick = 0 (no rewind requested) → no counter bumps" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(10, 0, 1), std.math.pi);
+    peers.peerActivate(pp, 1, math.Vec3.init(10, 0, 1), std.math.pi);
 
     var stub: FireWithViewTickStub = .{
         .target_slot = 1,
@@ -3302,7 +2454,7 @@ test "lagcomp: in-window view_tick → rewound_fires_total bumps once per fire" 
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(10, 0, 1), std.math.pi);
+    peers.peerActivate(pp, 1, math.Vec3.init(10, 0, 1), std.math.pi);
 
     const h = try allocPlayerHistory(testing.allocator);
     defer testing.allocator.destroy(h);
@@ -3347,8 +2499,8 @@ test "lagcomp: capsule hit bumps capsule_hits_total" {
     // Place peer 2 along its line of fire so the capsule lies
     // between firer and the far wall. Yaw=0 with no pitch makes
     // the look direction +X; eye z = centre + EYE_HEIGHT_FROM_CENTER.
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-5, 0, 1), 0);
-    peer_players_mod.peerActivate(pp, 2, math.Vec3.init(5, 0, 1), 0);
+    peers.peerActivate(pp, 1, math.Vec3.init(-5, 0, 1), 0);
+    peers.peerActivate(pp, 2, math.Vec3.init(5, 0, 1), 0);
 
     const h = try allocPlayerHistory(testing.allocator);
     defer testing.allocator.destroy(h);
@@ -3393,7 +2545,7 @@ test "lagcomp: view_tick below window → out_of_window_drops_total bumps" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(10, 0, 1), std.math.pi);
+    peers.peerActivate(pp, 1, math.Vec3.init(10, 0, 1), std.math.pi);
 
     const h = try allocPlayerHistory(testing.allocator);
     defer testing.allocator.destroy(h);
@@ -3457,7 +2609,7 @@ test "lagcomp: firer's own slot is excluded from the capsule target list" {
     // intercept it. Only the peer's *own* row in the rewound
     // slot sits at (5, 0, ~0.9), inside the peer's eye position
     // — a failed self-exclusion would surface as a t=0 self-hit.
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(5, 0, 1), 0);
+    peers.peerActivate(pp, 1, math.Vec3.init(5, 0, 1), 0);
 
     const h = try allocPlayerHistory(testing.allocator);
     defer testing.allocator.destroy(h);
@@ -3543,8 +2695,6 @@ test "lagcomp: local player fire never bumps lag-comp counters" {
 // exception — it deliberately asserts on the wire-format byte
 // `PlayerSnapshot.health` to pin the producer contract.
 
-const health_test_mod = @import("health.zig");
-
 test "damage: peer 1 hits peer 2 once → hp[2] = MAX_HP - DAMAGE_PER_HIT" {
     var rig = try TestRig.init(testing.allocator);
     defer rig.deinit(testing.allocator);
@@ -3554,8 +2704,8 @@ test "damage: peer 1 hits peer 2 once → hp[2] = MAX_HP - DAMAGE_PER_HIT" {
 
     // Off-axis layout — see file-header note above. Host at
     // origin is NOT on peer 1's +X ray (y=5 is 5 m off-axis).
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
-    peer_players_mod.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
+    peers.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
+    peers.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
     // Aim into peer 2's torso — a level shot would clip the head
     // band (eye line 1.6 m) and one-tap, defeating the body-TTK
     // assertion below.
@@ -3584,11 +2734,11 @@ test "damage: peer 1 hits peer 2 once → hp[2] = MAX_HP - DAMAGE_PER_HIT" {
     tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
 
     try testing.expectEqual(@as(u32, 1), pp.weapons[1].shots_fired);
-    try testing.expectEqual(@as(u16, health_test_mod.MAX_HP - health_test_mod.DAMAGE_PER_HIT), rig.sim.health.hp[2]);
+    try testing.expectEqual(@as(u16, vitals.MAX_HP - vitals.DAMAGE_PER_HIT), rig.sim.health.hp[2]);
     try testing.expectEqual(@as(u64, 1), rig.sim.health.damage_applied_total);
     // Untouched slots stay at MAX_HP.
-    try testing.expectEqual(health_test_mod.MAX_HP, rig.sim.health.hp[1]);
-    try testing.expectEqual(health_test_mod.MAX_HP, rig.sim.health.hp[health_test_mod.HOST_INDEX]);
+    try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[1]);
+    try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[vitals.HOST_INDEX]);
     // No kills yet.
     try testing.expectEqual(@as(u64, 0), rig.sim.health.deaths_total);
 }
@@ -3606,8 +2756,8 @@ test "damage: a single headshot one-taps peer 2 (HEADSHOT_DAMAGE)" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
-    peer_players_mod.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
+    peers.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
+    peers.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
     // Deliberately do NOT re-aim: the spawn pose (pitch 0, yaw 0)
     // sends the ray level down the +X axis at eye height, straight
     // into peer 2's head.
@@ -3639,8 +2789,8 @@ test "damage: a single headshot one-taps peer 2 (HEADSHOT_DAMAGE)" {
     try testing.expectEqual(@as(u64, 1), rig.sim.health.damage_applied_total);
     try testing.expectEqual(@as(u64, 1), rig.sim.health.deaths_total);
     // Shooter + host untouched.
-    try testing.expectEqual(health_test_mod.MAX_HP, rig.sim.health.hp[1]);
-    try testing.expectEqual(health_test_mod.MAX_HP, rig.sim.health.hp[health_test_mod.HOST_INDEX]);
+    try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[1]);
+    try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[vitals.HOST_INDEX]);
 }
 
 test "damage: held fire kills peer 2 after 4 hits; death_tick stamped" {
@@ -3650,8 +2800,8 @@ test "damage: held fire kills peer 2 after 4 hits; death_tick stamped" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
-    peer_players_mod.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
+    peers.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
+    peers.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
     // Body shots only — aim at the torso so this exercises the
     // 4-hit body TTK rather than a one-tap headshot.
     aimLookAt(&pp.players[1], bodyCentreWorld(10, 5));
@@ -3708,8 +2858,8 @@ test "respawn: peer respawns at MAX_HP after RESPAWN_DELAY_TICKS" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
-    peer_players_mod.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
+    peers.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
+    peers.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
     // Aim at the torso so the kill takes the body's 4-hit TTK.
     aimLookAt(&pp.players[1], bodyCentreWorld(10, 5));
 
@@ -3744,7 +2894,7 @@ test "respawn: peer respawns at MAX_HP after RESPAWN_DELAY_TICKS" {
 
     // Tick until tick_index reaches death + delay (exclusive
     // loop — see comment below for the off-by-one rationale).
-    while (rig.sim.tick_index < death_tick_2 + health_test_mod.RESPAWN_DELAY_TICKS) {
+    while (rig.sim.tick_index < death_tick_2 + vitals.RESPAWN_DELAY_TICKS) {
         tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
     }
     // `applyRespawns` runs at the TOP of `tickOnce`, while
@@ -3755,12 +2905,12 @@ test "respawn: peer respawns at MAX_HP after RESPAWN_DELAY_TICKS" {
     // see a true predicate. CLAUDE rule 18: explicit
     // index/observation ordering.
     tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
-    try testing.expectEqual(health_test_mod.MAX_HP, rig.sim.health.hp[2]);
+    try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[2]);
     try testing.expectEqual(@as(u32, 0), rig.sim.health.death_tick[2]);
     try testing.expectEqual(@as(u32, 1), rig.sim.health.respawn_count[2]);
     try testing.expectEqual(@as(u64, 1), rig.sim.health.respawns_total);
     // Peer is back to active state with a fresh weapon.
-    try testing.expectEqual(peer_players_mod.PeerSlotState.active, pp.state[2]);
+    try testing.expectEqual(peers.PeerSlotState.active, pp.state[2]);
     try testing.expectEqual(@as(u32, 0), pp.weapons[2].shots_fired);
 }
 
@@ -3771,8 +2921,8 @@ test "damage: corpse absorbs further shots without bumping damage_applied_total"
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
-    peer_players_mod.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
+    peers.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
+    peers.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
     // Aim at the torso so the kill takes exactly 4 body hits.
     aimLookAt(&pp.players[1], bodyCentreWorld(10, 5));
 
@@ -3807,7 +2957,7 @@ test "damage: corpse absorbs further shots without bumping damage_applied_total"
     // *before* the respawn delay elapses so peer 2 stays dead.
     // 30 ticks * 13-cooldown = ~2 more cooldown-gated fires.
     i = 0;
-    while (i < 30 and rig.sim.tick_index < death_tick_2 + health_test_mod.RESPAWN_DELAY_TICKS - 1) : (i += 1) {
+    while (i < 30 and rig.sim.tick_index < death_tick_2 + vitals.RESPAWN_DELAY_TICKS - 1) : (i += 1) {
         if (h.latest_tick >= 2) stub.view_tick = h.latest_tick - 1;
         tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
     }
@@ -3835,7 +2985,7 @@ test "damage: host fires at peer and applies damage via live-capsule path" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 3, math.Vec3.init(5, 0, 1), 0);
+    peers.peerActivate(pp, 3, math.Vec3.init(5, 0, 1), 0);
     // Host aims into peer 3's torso (the eye-level shot would be a
     // headshot one-tap; this test pins the single body hit).
     aimLookAt(&rig.sim.player, bodyCentreWorld(5, 0));
@@ -3860,10 +3010,10 @@ test "damage: host fires at peer and applies damage via live-capsule path" {
     // hit; `damage_applied_total == 1`; `hp[3] == MAX_HP -
     // DAMAGE_PER_HIT`.
     try testing.expectEqual(@as(u32, 1), rig.sim.weapon.shots_fired);
-    try testing.expectEqual(@as(u16, health_test_mod.MAX_HP - health_test_mod.DAMAGE_PER_HIT), rig.sim.health.hp[3]);
+    try testing.expectEqual(@as(u16, vitals.MAX_HP - vitals.DAMAGE_PER_HIT), rig.sim.health.hp[3]);
     try testing.expectEqual(@as(u64, 1), rig.sim.health.damage_applied_total);
     // Host's own HP untouched.
-    try testing.expectEqual(health_test_mod.MAX_HP, rig.sim.health.hp[health_test_mod.HOST_INDEX]);
+    try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[vitals.HOST_INDEX]);
 }
 
 test "damage: peer fires at host → host HP decreases" {
@@ -3877,7 +3027,7 @@ test "damage: peer fires at host → host HP decreases" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-5, 0, 1), 0);
+    peers.peerActivate(pp, 1, math.Vec3.init(-5, 0, 1), 0);
     // Aim into the host's torso for a single body hit (a level
     // shot would clip the head band and one-tap).
     aimLookAt(&pp.players[1], bodyCentreWorld(0, 0));
@@ -3906,7 +3056,7 @@ test "damage: peer fires at host → host HP decreases" {
 
     try testing.expectEqual(@as(u32, 1), pp.weapons[1].shots_fired);
     // Host HP drops by exactly DAMAGE_PER_HIT.
-    try testing.expectEqual(@as(u16, health_test_mod.MAX_HP - health_test_mod.DAMAGE_PER_HIT), rig.sim.health.hp[health_test_mod.HOST_INDEX]);
+    try testing.expectEqual(@as(u16, vitals.MAX_HP - vitals.DAMAGE_PER_HIT), rig.sim.health.hp[vitals.HOST_INDEX]);
     try testing.expectEqual(@as(u64, 1), rig.sim.health.damage_applied_total);
     // Lag-comp counter on the player_history bumped too.
     try testing.expect(h.capsule_hits_total >= 1);
@@ -3923,8 +3073,8 @@ test "snapshot: PlayerSnapshot.health reflects the live HP table" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
-    peer_players_mod.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
+    peers.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
+    peers.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
     // Body shot — aim at the torso so the HP drops by one
     // `DAMAGE_PER_HIT`, not a one-tap headshot.
     aimLookAt(&pp.players[1], bodyCentreWorld(10, 5));
@@ -3968,11 +3118,11 @@ test "snapshot: PlayerSnapshot.health reflects the live HP table" {
         view.latest.players[peer2_snap_idx.?].health,
     );
     try testing.expectEqual(
-        @as(u16, health_test_mod.MAX_HP - health_test_mod.DAMAGE_PER_HIT),
+        @as(u16, vitals.MAX_HP - vitals.DAMAGE_PER_HIT),
         view.latest.players[peer2_snap_idx.?].health,
     );
     // Host slot 0 also reads from the table (still at MAX_HP).
-    try testing.expectEqual(health_test_mod.MAX_HP, view.latest.players[0].health);
+    try testing.expectEqual(vitals.MAX_HP, view.latest.players[0].health);
 }
 
 test "determinism: offline sim keeps every slot at MAX_HP for the run" {
@@ -3998,8 +3148,8 @@ test "determinism: offline sim keeps every slot at MAX_HP for the run" {
     try testing.expectEqual(@as(u64, 0), rig.sim.health.respawns_total);
     // Every slot still at MAX_HP.
     var slot: u32 = 0;
-    while (slot < health_test_mod.HEALTH_TABLE_SIZE) : (slot += 1) {
-        try testing.expectEqual(health_test_mod.MAX_HP, rig.sim.health.hp[slot]);
+    while (slot < vitals.HEALTH_TABLE_SIZE) : (slot += 1) {
+        try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[slot]);
     }
 }
 
@@ -4013,7 +3163,7 @@ test "respawn: host respawns after being killed by a peer" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-5, 0, 1), 0);
+    peers.peerActivate(pp, 1, math.Vec3.init(-5, 0, 1), 0);
     // Aim at the host's torso so the kill takes the body's 4-hit TTK.
     aimLookAt(&pp.players[1], bodyCentreWorld(0, 0));
 
@@ -4038,10 +3188,10 @@ test "respawn: host respawns after being killed by a peer" {
     while (i < 60) : (i += 1) {
         if (h.latest_tick >= 2) stub.view_tick = h.latest_tick - 1;
         tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
-        if (rig.sim.health.hp[health_test_mod.HOST_INDEX] == 0) break;
+        if (rig.sim.health.hp[vitals.HOST_INDEX] == 0) break;
     }
-    try testing.expectEqual(@as(u16, 0), rig.sim.health.hp[health_test_mod.HOST_INDEX]);
-    const host_death_tick = rig.sim.health.death_tick[health_test_mod.HOST_INDEX];
+    try testing.expectEqual(@as(u16, 0), rig.sim.health.hp[vitals.HOST_INDEX]);
+    const host_death_tick = rig.sim.health.death_tick[vitals.HOST_INDEX];
 
     // Stop the peer from firing, then tick until the respawn
     // delay elapses. Same off-by-one as the peer-respawn test:
@@ -4049,15 +3199,15 @@ test "respawn: host respawns after being killed by a peer" {
     // to observe `tick_index >= death + delay` at the top of
     // its run.
     stub.fire_value = 0;
-    while (rig.sim.tick_index < host_death_tick + health_test_mod.RESPAWN_DELAY_TICKS) {
+    while (rig.sim.tick_index < host_death_tick + vitals.RESPAWN_DELAY_TICKS) {
         tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
     }
     tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
 
     // Host is alive again with full HP and a fresh weapon.
-    try testing.expectEqual(health_test_mod.MAX_HP, rig.sim.health.hp[health_test_mod.HOST_INDEX]);
-    try testing.expectEqual(@as(u32, 0), rig.sim.health.death_tick[health_test_mod.HOST_INDEX]);
-    try testing.expectEqual(@as(u32, 1), rig.sim.health.respawn_count[health_test_mod.HOST_INDEX]);
+    try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[vitals.HOST_INDEX]);
+    try testing.expectEqual(@as(u32, 0), rig.sim.health.death_tick[vitals.HOST_INDEX]);
+    try testing.expectEqual(@as(u32, 1), rig.sim.health.respawn_count[vitals.HOST_INDEX]);
     try testing.expectEqual(@as(u32, 0), rig.sim.weapon.shots_fired);
     try testing.expect(rig.sim.player.on_ground);
 }
@@ -4076,8 +3226,8 @@ test "healthResetSlot via re-activate: peer's HP resets even mid-damage" {
     const pp = try allocPeerPlayers(testing.allocator);
     defer testing.allocator.destroy(pp);
 
-    peer_players_mod.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
-    peer_players_mod.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
+    peers.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
+    peers.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
 
     const h = try allocPlayerHistory(testing.allocator);
     defer testing.allocator.destroy(h);
@@ -4097,16 +3247,16 @@ test "healthResetSlot via re-activate: peer's HP resets even mid-damage" {
     stub.view_tick = 3;
     stub.fire_value = 1;
     tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
-    try testing.expect(rig.sim.health.hp[2] < health_test_mod.MAX_HP);
+    try testing.expect(rig.sim.health.hp[2] < vitals.MAX_HP);
 
     // Simulate disconnect + fresh connect: engine would call
     // `peerActivate` followed by `healthResetSlot`.
-    peer_players_mod.peerDeactivate(pp, 2);
-    peer_players_mod.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
-    health_test_mod.healthResetSlot(&rig.sim.health, 2);
+    peers.peerDeactivate(pp, 2);
+    peers.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
+    vitals.healthResetSlot(&rig.sim.health, 2);
 
     // Slot 2 is back at MAX_HP.
-    try testing.expectEqual(health_test_mod.MAX_HP, rig.sim.health.hp[2]);
+    try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[2]);
     try testing.expectEqual(@as(u32, 0), rig.sim.health.death_tick[2]);
     // respawn_count is preserved (still 0 here because no death
     // happened, but the contract is "reset preserves").

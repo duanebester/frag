@@ -11,6 +11,7 @@
 //! frameworks we already use.
 
 const std = @import("std");
+const assert = std.debug.assert;
 
 pub fn build(b: *std.Build) void {
     // Force aarch64-macos. We do not call `b.standardTargetOptions(...)`
@@ -137,6 +138,146 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_bot_soak.addArgs(args);
     const bot_soak_step = b.step("bot-soak", "Run the Pass 8.9 8-bot LAN deathmatch soak");
     bot_soak_step.dependOn(&run_bot_soak.step);
+
+    // `zig build stress` — the PERF.md Tier 3 render stress-scene sweep.
+    // Unlike the two CPU benches above, this one *does* link the Metal /
+    // Foundation frameworks: it drives the production render graph against
+    // an offscreen `MTLTexture` to find render-scaling cliffs (draw calls,
+    // instances, triangles). It stays headless — no Cocoa/AppKit window,
+    // no CoreVideo display link, no audio — so it runs in CI like
+    // `bot-soak`, just with a GPU. See `docs/PERF.md` Tier 3 / §9 item 3.
+    const stress_exe = b.addExecutable(.{
+        .name = "stress_bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/stress_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    stress_exe.root_module.link_libc = true;
+    addAppleSdkPaths(b, stress_exe.root_module) catch |err| {
+        std.debug.panic("failed to locate Xcode SDK: {s}", .{@errorName(err)});
+    };
+    // The transitive imports (gfx/rg, gfx/pipelines, platform/objc) need
+    // the ObjC runtime + Foundation (NSString) + Metal. CoreGraphics
+    // carries the CGSize/CGRect struct types. We deliberately omit Cocoa,
+    // AppKit, CoreVideo, and the audio frameworks: the offscreen harness
+    // creates no window and plays no sound.
+    stress_exe.root_module.linkSystemLibrary("objc", .{});
+    stress_exe.root_module.linkFramework("Foundation", .{});
+    stress_exe.root_module.linkFramework("QuartzCore", .{});
+    stress_exe.root_module.linkFramework("Metal", .{});
+    stress_exe.root_module.linkFramework("CoreGraphics", .{});
+    const run_stress = b.addRunArtifact(stress_exe);
+    run_stress.step.dependOn(b.getInstallStep());
+    if (b.args) |args| run_stress.addArgs(args);
+    const stress_step = b.step("stress", "Run the PERF.md Tier 3 render stress-scene sweep");
+    stress_step.dependOn(&run_stress.step);
+
+    // Fold the stress harness's pure-helper tests (grid geometry counts,
+    // `buildGrid`, `isCliff`) into `zig build test`. Reusing
+    // `stress_exe.root_module` inherits its framework/SDK link config, so
+    // the Metal-touching imports still compile even though the tests
+    // themselves exercise only the device-free helpers (CLAUDE rule 23:
+    // an unrun test is a latent bug report).
+    const stress_tests = b.addTest(.{ .root_module = stress_exe.root_module });
+    const run_stress_tests = b.addRunArtifact(stress_tests);
+    test_step.dependOn(&run_stress_tests.step);
+
+    // `zig build latency` — the PERF.md Tier 2 deterministic
+    // click-to-photon harness. CPU-only like `bench` / `bot-soak`: it
+    // models the input→present pipeline depth from `limits.zig` +
+    // `platform/clock.zig` and feeds a synthetic distribution through
+    // the production `telemetry/latency_stats.zig` correlation, gating
+    // the worst-case against PLAN §6's 50 ms NSEvent budget. No Metal,
+    // no window, no display — the live NSEvent measurement is the
+    // `zig build run` shutdown summary; this is its CI-runnable form.
+    const latency_exe = b.addExecutable(.{
+        .name = "latency_bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/latency_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    latency_exe.root_module.link_libc = true;
+    const run_latency = b.addRunArtifact(latency_exe);
+    run_latency.step.dependOn(b.getInstallStep());
+    if (b.args) |args| run_latency.addArgs(args);
+    const latency_step = b.step("latency", "Run the PERF.md Tier 2 deterministic click-to-photon harness");
+    latency_step.dependOn(&run_latency.step);
+
+    // Fold the latency harness's tests (the model bounds, the synthetic
+    // distribution, the end-to-end correlation) into `zig build test`.
+    const latency_tests = b.addTest(.{ .root_module = latency_exe.root_module });
+    const run_latency_tests = b.addRunArtifact(latency_tests);
+    test_step.dependOn(&run_latency_tests.step);
+
+    // `zig build perf-gate` — the PERF.md Tier 5 regression gate. Runs
+    // the three headless benches (`bench`, `bot-soak`, `stress`) and
+    // fails the build (non-zero exit) the moment any gated row regresses
+    // past its PLAN §6 target. Each bench folds its `printRow` verdicts
+    // into a `bench/util.zig` `Verdict` and calls `exitOnFailure`, so a
+    // FAIL row exits the process non-zero; `addRunArtifact` then treats
+    // that as a step failure and the whole gate goes red. This is the
+    // build-time enforcement of what `PROGRESS.md` records by hand —
+    // "verdict numbers are pasted in by hand; nothing fails a build on
+    // regression" (PERF.md §2) is exactly the blind spot this closes.
+    //
+    // Run it in CI with `-Doptimize=ReleaseFast`: the gates encode
+    // ReleaseFast budgets, and a Debug build is 5–10× slower (the
+    // benches print that warning themselves), so a Debug `perf-gate`
+    // will FAIL by design. Fresh run artifacts (not the `bench` /
+    // `bot-soak` / `stress` step instances) keep `perf-gate` from
+    // double-running when a dev invokes those steps directly.
+    //
+    // The Tier 5 hitch gate is deliberately *not* here: it instruments
+    // the live windowed engine (`zig build run`) and reports its
+    // PASS/FAIL at shutdown — it has no headless, CI-runnable form.
+    const perf_gate_step = b.step("perf-gate", "Run the PERF.md Tier 5 regression gate (bench + bot-soak + stress + latency; non-zero exit on any [FAIL])");
+
+    const pg_bench = b.addRunArtifact(bench_exe);
+    pg_bench.step.dependOn(b.getInstallStep());
+    perf_gate_step.dependOn(&pg_bench.step);
+
+    const pg_bot_soak = b.addRunArtifact(bot_soak_exe);
+    pg_bot_soak.step.dependOn(b.getInstallStep());
+    perf_gate_step.dependOn(&pg_bot_soak.step);
+
+    const pg_stress = b.addRunArtifact(stress_exe);
+    pg_stress.step.dependOn(b.getInstallStep());
+    perf_gate_step.dependOn(&pg_stress.step);
+
+    // The PERF.md Tier 2 deterministic click-to-photon gate joins the
+    // headless gate: it is CPU-only and needs no display, so unlike the
+    // live NSEvent witness (`zig build run` shutdown summary) it runs in
+    // CI. A constant deepening the modelled pipeline past the 50 ms
+    // budget turns this row red.
+    const pg_latency = b.addRunArtifact(latency_exe);
+    pg_latency.step.dependOn(b.getInstallStep());
+    perf_gate_step.dependOn(&pg_latency.step);
+
+    // `zig build check-layers` — architectural rot insurance. Scans every
+    // `@import` under `src/` and fails if a lower layer reaches up into a
+    // higher one (PLAN.md §4 / docs/ARCHITECTURE_CLEANUP.md item 8). This is
+    // the build-time analogue of `core/arena.zig`'s sentinel allocator: the
+    // allocator catches alloc-after-init rot at runtime; this catches
+    // architectural rot at build time. It runs a `makeFn` (not inline build
+    // logic) so the file walk only happens when this step is in the graph —
+    // i.e. on `zig build check-layers` and `zig build test`, never on `run`.
+    const check_layers = b.allocator.create(std.Build.Step) catch @panic("OOM");
+    check_layers.* = std.Build.Step.init(.{
+        .id = .custom,
+        .name = "check source-tree layer DAG",
+        .owner = b,
+        .makeFn = checkLayerDag,
+    });
+    const check_layers_step = b.step("check-layers", "Enforce the source-tree layer DAG (no lower layer imports a higher one)");
+    check_layers_step.dependOn(check_layers);
+
+    // Fold the check into `zig build test` so CI enforces it for free — the
+    // guardrail is worthless if nobody remembers to run it (CLAUDE rule 8).
+    test_step.dependOn(check_layers);
 }
 
 /// Resolve the active Xcode SDK via `xcrun` and add its framework /
@@ -154,4 +295,246 @@ fn addAppleSdkPaths(b: *std.Build, mod: *std.Build.Module) !void {
     mod.addLibraryPath(.{
         .cwd_relative = b.pathJoin(&.{ sdk, "/usr/lib" }),
     });
+}
+
+// =============================================================================
+// Layer-DAG checker (docs/ARCHITECTURE_CLEANUP.md item 8)
+// =============================================================================
+//
+// The engine has an implicit dependency layering. Lower layers are closer to
+// the kernel; a file may import its own layer or any *lower* layer, but never
+// a higher one. We assign each `src/` directory a numeric rank and reject any
+// import that climbs:
+//
+//   rank 0  core                                     (leaf kernel)
+//   rank 1  jobs, ecs                                 (depend only on core)
+//   rank 2  geom, maps, game, sim, audio, platform    (mutually recursive mid-tier)
+//   rank 3  gfx, net, ai, telemetry                    (consumers of the mid-tier)
+//   rank 4  engine, bench, main/bot_soak/bench mains  (top-level orchestration)
+//
+// Why the mid-tier is one rank and not the tidy `core ← geom ← sim ← …` chain
+// PLAN §4 sketches: that chain is aspirational. The live tree already contains
+// production cycles — `sim ↔ game`, `sim ↔ audio`, and `platform → audio → sim
+// → game → platform` — plus `geom → game` (bot_proxy reuses player constants).
+// Mutually-recursive directories cannot be totally ordered, so they share a
+// rank. The checker still enforces the load-bearing boundaries that *do* hold:
+// the `core` kernel imports nothing upward, and nothing below `gfx`/`net`/`ai`/
+// `engine` reaches up into them. Breaking the mid-tier cycles (so geom/sim can
+// be split into finer ranks) is future work tracked by items 3, 4, and 7.
+
+/// Layer rank for a directory directly under `src/`. Returns null for an
+/// unrecognised directory so the checker fails loudly — a new top-level module
+/// must be classified here before it can build, which is the point: the
+/// failure forces a deliberate layering decision (CLAUDE rule 4 / 11).
+fn rankForDir(dir: []const u8) ?u8 {
+    const table = [_]struct { name: []const u8, rank: u8 }{
+        .{ .name = "core", .rank = 0 },
+        .{ .name = "jobs", .rank = 1 },
+        .{ .name = "ecs", .rank = 1 },
+        .{ .name = "geom", .rank = 2 },
+        .{ .name = "maps", .rank = 2 },
+        .{ .name = "game", .rank = 2 },
+        .{ .name = "sim", .rank = 2 },
+        .{ .name = "audio", .rank = 2 },
+        .{ .name = "platform", .rank = 2 },
+        .{ .name = "gfx", .rank = 3 },
+        .{ .name = "net", .rank = 3 },
+        .{ .name = "ai", .rank = 3 },
+        // Instrumentation layer (frame_stats today; GpuStats / click-to-photon
+        // / hitch-counter from PERF.md land here). Consumes platform/clock, so
+        // it sits above the mid-tier with gfx/net/ai.
+        .{ .name = "telemetry", .rank = 3 },
+        // `engine/` does not exist yet; pre-classified for item 4's split so
+        // the extracted frame_loop / diagnostics land at the right rank.
+        .{ .name = "engine", .rank = 4 },
+        .{ .name = "bench", .rank = 4 },
+    };
+    for (table) |row| {
+        if (std.mem.eql(u8, dir, row.name)) return row.rank;
+    }
+    return null;
+}
+
+/// Layer rank for a file living directly in `src/` (no sub-directory). The
+/// three load-bearing files plus the two bench mains. `frame_stats.zig` moved
+/// to `telemetry/` in item 5; the bench mains stay at root because they are
+/// executable module roots — a Zig module's `@import` sandbox is the directory
+/// of its root source file, so a bench main in `src/bench/` could not reach up
+/// into `sim/`, `core/`, `net/`, … the way its helpers already do (item 5).
+fn rankForRootFile(name: []const u8) ?u8 {
+    const table = [_]struct { name: []const u8, rank: u8 }{
+        .{ .name = "limits.zig", .rank = 0 }, // pure caps, imported everywhere
+        .{ .name = "engine.zig", .rank = 4 },
+        .{ .name = "main.zig", .rank = 4 },
+        .{ .name = "bot_soak.zig", .rank = 4 },
+        .{ .name = "parallel_for_bench.zig", .rank = 4 },
+        .{ .name = "stress_bench.zig", .rank = 4 },
+        .{ .name = "latency_bench.zig", .rank = 4 },
+    };
+    for (table) |row| {
+        if (std.mem.eql(u8, name, row.name)) return row.rank;
+    }
+    return null;
+}
+
+/// Rank for a `src/`-relative path. A path with a slash is keyed on its first
+/// component (the layer directory); a bare filename is a root file. This keys
+/// on the *first* component so a future `sim/systems/movement.zig` (item 3)
+/// inherits `sim`'s rank automatically.
+fn rankForPath(src_rel: []const u8) ?u8 {
+    assert(src_rel.len > 0);
+    if (std.mem.indexOfScalar(u8, src_rel, '/')) |slash| {
+        assert(slash > 0);
+        return rankForDir(src_rel[0..slash]);
+    } else {
+        return rankForRootFile(src_rel);
+    }
+}
+
+/// The `src/`-relative directory containing `src_rel`, or "" for a root file.
+fn dirOf(src_rel: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, src_rel, '/')) |slash| return src_rel[0..slash];
+    return "";
+}
+
+/// Known, deliberate upward edges that are *not* rot. Each entry is
+/// `.{ importer, target }` in `src/`-relative form and must carry a reason in a
+/// comment (CLAUDE rule 16: always say why).
+fn isAllowedException(importer_rel: []const u8, target_rel: []const u8) bool {
+    const exceptions = [_][2][]const u8{
+        // core/bvh.zig's *tests* bake fixture meshes via geom.bake(). This is a
+        // test-only edge: production bvh never imports geom, so the kernel stays
+        // pure at runtime (see core/mesh.zig's header, which states the rule).
+        .{ "core/bvh.zig", "geom/comptime.zig" },
+    };
+    for (exceptions) |pair| {
+        const importer_match = std.mem.eql(u8, importer_rel, pair[0]);
+        const target_match = std.mem.eql(u8, target_rel, pair[1]);
+        if (importer_match and target_match) return true;
+    }
+    return false;
+}
+
+/// Resolve an `@import` path string against the importer's directory, folding
+/// `.` and `..` segments, into a `src/`-relative path. Pure string work — no
+/// filesystem touch, so it cannot depend on cwd.
+fn resolveImport(
+    gpa: std.mem.Allocator,
+    importer_dir: []const u8,
+    import_path: []const u8,
+) ![]u8 {
+    assert(import_path.len > 0);
+    var comps: [32][]const u8 = undefined;
+    var count: u32 = 0;
+
+    var base_it = std.mem.tokenizeScalar(u8, importer_dir, '/');
+    while (base_it.next()) |segment| {
+        assert(count < comps.len);
+        comps[count] = segment;
+        count += 1;
+    }
+    var import_it = std.mem.tokenizeScalar(u8, import_path, '/');
+    while (import_it.next()) |segment| {
+        if (std.mem.eql(u8, segment, ".")) continue;
+        if (std.mem.eql(u8, segment, "..")) {
+            if (count > 0) count -= 1;
+            continue;
+        }
+        assert(count < comps.len);
+        comps[count] = segment;
+        count += 1;
+    }
+    return std.mem.join(gpa, "/", comps[0..count]);
+}
+
+/// True if the `@import` token at `hit` sits behind a `//` line comment. Cheap
+/// guard so a path mentioned in a comment cannot trip a false violation.
+fn isCommented(content: []const u8, hit: usize) bool {
+    assert(hit <= content.len);
+    var line_start = hit;
+    while (line_start > 0 and content[line_start - 1] != '\n') line_start -= 1;
+    assert(line_start <= hit);
+    return std.mem.indexOf(u8, content[line_start..hit], "//") != null;
+}
+
+/// Scan one file's source for `@import("….zig")` edges and report any that
+/// climb to a higher rank. Returns the violation count; pushes a precise
+/// message per violation onto the step. Pure leaf over primitives so the loop
+/// reads cleanly (CLAUDE rule 20).
+fn scanImports(
+    step: *std.Build.Step,
+    gpa: std.mem.Allocator,
+    importer_rel: []const u8,
+    importer_dir: []const u8,
+    importer_rank: u8,
+    content: []const u8,
+) !u32 {
+    assert(importer_rel.len > 0);
+    assert(importer_rank <= 4);
+    const needle = "@import(\"";
+    var violations: u32 = 0;
+    var search_from: usize = 0;
+    while (std.mem.indexOfPos(u8, content, search_from, needle)) |hit| {
+        const path_start = hit + needle.len;
+        const close = std.mem.indexOfScalarPos(u8, content, path_start, '"') orelse break;
+        const import_str = content[path_start..close];
+        search_from = close + 1;
+
+        if (!std.mem.endsWith(u8, import_str, ".zig")) continue; // std / builtin
+        if (isCommented(content, hit)) continue;
+
+        const target_rel = try resolveImport(gpa, importer_dir, import_str);
+        const target_rank = rankForPath(target_rel) orelse continue; // out of tree
+        if (target_rank <= importer_rank) continue; // same or lower layer: fine
+        if (isAllowedException(importer_rel, target_rel)) continue;
+
+        try step.addError(
+            "layer violation: {s} (rank {d}) imports {s} (rank {d}) — a lower layer must not import a higher one",
+            .{ importer_rel, importer_rank, target_rel, target_rank },
+        );
+        violations += 1;
+    }
+    return violations;
+}
+
+/// `makeFn` for the `check-layers` step. Walks `src/`, classifies each `.zig`
+/// file's rank, and scans its imports. Fails the build on the first
+/// unclassified file or any upward import. Uses `b.graph.io` + the build-root
+/// handle so it is independent of the invoking cwd.
+fn checkLayerDag(step: *std.Build.Step, options: std.Build.Step.MakeOptions) anyerror!void {
+    _ = options;
+    const b = step.owner;
+    const io = b.graph.io;
+    const gpa = b.allocator;
+
+    var src_dir = b.build_root.handle.openDir(io, "src", .{ .iterate = true }) catch |err|
+        return step.fail("cannot open src/: {s}", .{@errorName(err)});
+    defer src_dir.close(io);
+
+    var walker = try src_dir.walk(gpa);
+    defer walker.deinit();
+
+    var violations: u32 = 0;
+    var files_scanned: u32 = 0;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
+
+        // `entry.path` is `src/`-relative and valid only until the next
+        // `walker.next`; everything below consumes it synchronously.
+        const importer_rel = entry.path;
+        const importer_rank = rankForPath(importer_rel) orelse return step.fail(
+            "unclassified source '{s}' — add its directory to rankForDir/rankForRootFile in build.zig (ARCHITECTURE_CLEANUP item 8)",
+            .{importer_rel},
+        );
+
+        const content = try src_dir.readFileAlloc(io, importer_rel, gpa, .limited(8 << 20));
+        violations += try scanImports(step, gpa, importer_rel, dirOf(importer_rel), importer_rank, content);
+        files_scanned += 1;
+    }
+
+    assert(files_scanned > 0); // src/ is never empty
+    if (violations > 0) {
+        return step.fail("layer DAG: {d} upward import(s) found (see errors above)", .{violations});
+    }
 }

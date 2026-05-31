@@ -94,6 +94,26 @@ appear. CLAUDE rule 10 (shrink scope) at the file level.
 
 ## 3. `sim/tick.zig` is a god-file — split into `sim/systems/` _(M effort, high value)_
 
+> ✅ **Done.** `tick.zig`'s ~1750 production lines were split into six
+> `sim/systems/*.zig` leaves; the driver is now a ~815-line orchestrator
+> (header, `SimState`, init/attach, `hostCommandForLiveness`, `tickOnce`,
+> `tickAdvance`, and the shared `pushAudioEvents` drain). Function bodies
+> moved byte-for-byte — `zig build test` stays **803/803**, `bot-soak`
+> verdicts (handshake tick, `damage_events`, `respawns`, connected counts,
+> 3.70× scaling) are unchanged, and ReleaseFast is warning-clean.
+>
+> **Notes from implementing:** the systems take `*SimState` (defined in
+> `tick.zig`) and import the driver back for the type — a file-level import
+> cycle Zig resolves lazily (systems only name `tick.SimState` inside fn
+> bodies, never at container scope). `pushAudioEvents` stayed in the driver
+> rather than a leaf: both fire paths (`tickOnce` host fire and
+> `peer_input` peer fire) drain through it and it carries no `SimState`, so
+> a `systems/` home would only add a cross-edge. `movement.zig` is a true
+> leaf (primitive args, no `tick` import). The determinism-critical call
+> ordering is documented at the import block and preserved exactly. Tests
+> were left inline (the driver is now under the rule-24 ~1000-line
+> threshold); splitting them into `tick_test.zig` is an optional follow-up.
+
 Its docstring says "fixed-timestep tick driver," but the ~1750 production
 lines span **seven responsibilities** (function evidence from the current
 file):
@@ -136,6 +156,33 @@ comment at the call site stating the order is determinism-critical
 
 ## 4. `engine.zig` is a god-object — extract procedures, keep the owner _(S effort, med-high value)_
 
+> ✅ **Done.** `engine.zig` shrank from 2221 → ~1046 lines and is now just
+> the owner: the `Engine` struct, `initInPlace`, `deinit`, the two bot-init
+> helpers, and `run`. The procedures moved into two `engine/` sub-modules —
+> `frame_loop.zig` (the per-frame driver + render helpers) and
+> `diagnostics.zig` (the banner + once-per-second printers). `runOneFrame`
+> is now a thin orchestrator that calls `runInputPhase` / `runSimPhase` /
+> `runRenderPhase`, closing the rule-5 violation. Every moved function body
+> was lifted byte-for-byte (verified by `diff` against the pre-split file);
+> `zig build test` holds at **803/803**, the layer-DAG check passes
+> unchanged, ReleaseFast is warning-clean, and `bot-soak` verdicts are
+> identical (handshake @ tick 257, `connected=7/7`, `damage_events=1`,
+> `respawns=1`).
+>
+> **Notes from implementing:** the two sub-modules import `Engine` back from
+> `../engine.zig`, the same lazy file-level cycle `sim/systems/*` use against
+> `tick.SimState` (item 3). The phase split preserves behaviour by reading
+> the monotonic clock **once** — `runSimPhase` captures `now_ns` just before
+> `tickAdvance` and returns it, and `runOneFrame` threads that same value
+> into `runRenderPhase` so the camera interp alpha still matches the tick the
+> snapshot was published at; re-reading the clock per phase would have
+> desynced it. `BOT_SEED_V1` became `pub` (the startup banner prints it, the
+> bot init in `engine.zig` consumes it — single source of truth, no
+> duplicate). Four imports (`audio_sounds`, `gfx_shaders`, `socket_mod`,
+> `transport_mod`) went dead once their only users moved and were pruned.
+> `build.zig`'s layer checker had already pre-classified `engine/` at rank 4,
+> so the new files landed correctly with no checker change.
+
 2221 lines, **zero tests, all production.** The `Engine` struct rightly
 owns every handle (NSApp, renderer, world, jobs, snapshots, net, audio),
 but it also carries the frame loop _and_ the diagnostics/banner printers:
@@ -161,6 +208,29 @@ violation flagged in the deep-dive.
 
 ## 5. Root-level clutter + a home for telemetry _(S effort, med value; unblocks PERF.md)_
 
+> ✅ **Partially done — telemetry home created; bench mains intentionally
+> left at root.** `frame_stats.zig` moved to `telemetry/frame_stats.zig`
+> (the PERF.md landing zone), with its importers (`engine.zig`,
+> `engine/frame_loop.zig`, `gfx/hud.zig`, `main.zig`) and the
+> `check-layers` rank table updated; `telemetry/` is a fresh rank-3
+> directory. `zig build test` and `check-layers` pass clean.
+>
+> **Finding while implementing:** the two bench mains (`bot_soak.zig`,
+> `parallel_for_bench.zig`) **cannot** move into `src/bench/` (or a
+> `tools/` dir) without a much larger refactor. A Zig module's `@import`
+> sandbox is the directory of its _root source file_, and these files are
+> executable module roots that reach up into `sim/`, `core/`, `net/`,
+> `jobs/`, `maps/`, `platform/`. Rooting them in `src/bench/` shrinks the
+> sandbox to `src/bench/`, so every `../sim/…` import (and the existing
+> `../`-imports in `bench/soak_peer.zig` + `bench/bot_driver.zig`, which
+> only compile because the module is rooted at `src/`) fails with
+> "import of file outside module path". The `bench/` helpers were
+> deliberately designed around a `src/`-rooted module. Relocating the
+> mains would require exposing the engine tree as a named module and
+> rewriting those imports — out of scope for an S-effort mechanical move,
+> so the two mains stay at root. The rationale is pinned in
+> `build.zig`'s `rankForRootFile`.
+
 `src/` root holds the three load-bearing files (`main.zig`, `engine.zig`,
 `limits.zig`) **plus drift**: `bot_soak.zig`, `parallel_for_bench.zig`,
 `frame_stats.zig`.
@@ -178,7 +248,7 @@ violation flagged in the deep-dive.
 
 ---
 
-## 6. `net/` is a god-module — split `net.zig`, optionally sub-folder _(M effort, med value)_
+## 6. `net/` is a god-module — split `net.zig`, optionally sub-folder _(M effort, med value)_ — ✅ **Done** (primary action)
 
 Four of the twelve >1000-line files live flat in `net/`, mixing three
 layers: `net.zig` (2848), `snapshot_delta.zig` (1721), `transport.zig`
@@ -187,6 +257,29 @@ layers: `net.zig` (2848), `snapshot_delta.zig` (1721), `transport.zig`
 **Primary action (the real win):** split `net.zig`'s ~1220 production
 lines — it currently holds both server and client orchestration in one
 file.
+
+**Status:** the `net.zig` split is **done**. `net.zig` dropped 2848 →
+610 lines (~470 production) and is now a pure owner/dispatcher:
+`NetState`, `Counters`, `InitError`, `initInPlace`/`deinit`, `netTick`,
+and the shared peer-count diagnostics. The two roles moved to siblings:
+
+```
+net/
+  net.zig        ← owns NetState + netTick dispatch; re-exports the
+                   public entry points so external callers are unchanged
+  server.zig     serverHandler, serverRecordInput, serverPublishToPeers,
+                   serverLookupInput, netLookupInputForSim   (288 lines)
+  client.zig     clientHandler, clientDecodeSnapshot, clientSendInput,
+                   netReconcileLocal, findMySlotByClientId    (366 lines)
+  net_test.zig   the full suite, moved verbatim (CLAUDE rule 24)  (1745)
+```
+
+`server.zig`/`client.zig` import `net.zig` for the `NetState` type;
+`net.zig` imports them for dispatch — a mutual import that compiles
+cleanly in Zig (lazy decl resolution, no real cycle). No behaviour
+change: 804/804 tests pass, the layer-DAG check holds, and `bot-soak`
+stays green. The **optional** sub-foldering below was **not** done, per
+the caveat — flat `net/` is fine.
 
 **Secondary (optional) action:** sub-folder to make the layering legible:
 
@@ -206,12 +299,49 @@ confusing readers.
 
 ---
 
-## 7. Kill the `_mod` import suffix _(S effort, low-med value)_
+## 7. Kill the `_mod` import suffix _(S effort, low-med value)_ — ✅ **Done**
 
-`engine.zig` and others alias imports as `decal_ring_mod`,
+> ✅ **Done.** Swept every `_mod` alias to a bare/domain-noun binding and
+> pinned the rule in `CLAUDE.md` (rule 9 addendum). The doc's "81
+> occurrences" counted import lines; the real rename surface was **~900
+> identifier usages across 34 files** (`player_mod` alone was 195,
+> `bvh_mod` 125, `peer_players_mod` 106). 804/804 tests pass, the
+> layer-DAG check holds, and `ReleaseFast` builds clean.
+>
+> **Finding that shaped the fix:** the established convention is already
+> the **bare module noun** — where there's no collision these modules are
+> imported plainly (`net`, `input_state`, `weapons`, …). `_mod` was only
+> ever a shadow-dodge for a same-named struct field or parameter
+> (`bvh: *bvh.Bvh`). So "killing `_mod`" meant resolving each collision
+> site with a non-colliding noun rather than picking a global scheme.
+>
+> **Convention applied** (CLAUDE rule 9 addendum documents it):
+>
+> - **Singular-concept modules → synonym:** `player→pawn`, `bvh→accel`,
+>   `rng→random`, `net→network`, `health→vitals`, `ao→occlusion`,
+>   `input_state→commands`, `tick→simtick`, `mixer→audio_mixer`,
+>   `workers→worker_set`, `deque→work_deque`, `client→net_client`.
+> - **Collection modules → singular module / plural instance:**
+>   `decal_ring→decal` (builds `decals`), `tracer_ring→tracer`,
+>   `audio_event_ring→audio_event`, `peer_players→peers`,
+>   `player_history→pose_history`, `input_history→input_log`,
+>   `counter→counters`, `fiber→fibers`, `weapons→guns`. The split is
+>   load-bearing: a module that exports free functions needs its
+>   namespace _and_ the instance in the same scope
+>   (`decal.push(decals, …)`), so they cannot share a name.
+> - **No-collision modules → bare noun:** `reconcile`, `transport`,
+>   `socket`, `hud`, `box_map`, `arena`.
+>
+> Two gotchas worth recording: `health→hp` was rejected because
+> `snapshot_write.zig` has a param `hp` and Zig errors when a file-scope
+> decl is shadowed by a parameter (hence `vitals`); and three redundant
+> double-imports (two in `tick.zig`, the `player_mod_local` test alias)
+> were deleted rather than renamed.
+
+`engine.zig` and others aliased imports as `decal_ring_mod`,
 `tracer_ring_mod`, `net_mod`, `audio_event_ring_mod`, … to dodge
 shadowing same-named struct _fields_. **81 occurrences** across the tree —
-systemic, and it rubs against CLAUDE rule 9 (don't overload names).
+systemic, and it rubbed against CLAUDE rule 9 (don't overload names).
 
 Root cause: a file `foo.zig` exports type `Foo`, and the engine has a
 field `foo: Foo`, so `const foo = @import("foo.zig")` collides.
@@ -227,6 +357,26 @@ Low urgency, but 81 papercuts; pin the rule so new code stops adding to it.
 ---
 
 ## 8. Enforce the layer DAG in CI _(S effort, med value — rot insurance)_
+
+> ✅ **Done.** Implemented as a `build.zig` `check-layers` step (a custom
+> `makeFn` that walks `src/`, ranks each directory, and rejects any
+> upward `@import`). It is folded into `zig build test`, so CI enforces it
+> for free. The walk uses `b.graph.io` + the build-root handle, so it is
+> cwd-independent. Verified by probe: a deliberate `core → gfx` import
+> fails with a precise message; the current tree passes clean.
+>
+> **Finding while implementing:** the DAG below is _aspirational_, not
+> what the tree currently is. The live graph has production cycles —
+> `sim ↔ game`, `sim ↔ audio`, and `platform → audio → sim → game →
+platform` — plus `geom → game` (`bot_proxy.zig` reuses `player.zig`
+> constants). Mutually-recursive directories can't be totally ordered, so
+> the checker groups the mid-tier (`geom`/`maps`/`game`/`sim`/`audio`/
+> `platform`) into one rank and enforces the boundaries that _do_ hold:
+> the `core` kernel imports nothing upward, and nothing below
+> `gfx`/`net`/`ai`/`engine` reaches up into them. Splitting that mid-tier
+> into finer ranks needs the cycles broken first (items 3, 4, 7). One
+> test-only edge (`core/bvh.zig` → `geom/comptime.zig`, fixture meshes) is
+> allow-listed in `build.zig` with a rationale.
 
 There is an implicit dependency layering —
 `core ← {jobs, ecs, geom} ← sim ← {gfx, net, ai} ← engine` — but nothing
@@ -244,16 +394,16 @@ disciplined everywhere else.
 
 ## 9. Priority / sequencing
 
-| #   | Item                                          | Effort | Value    | Notes                                                |
-| --- | --------------------------------------------- | ------ | -------- | ---------------------------------------------------- |
-| 1   | Refresh stale PLAN §4 tree                    | XS     | High     | trust / navigation                                   |
-| 2   | Pin the inline-vs-split test convention       | XS     | High     | sets the rule before more drift                      |
-| 3   | Split `tick.zig` → `sim/systems/`             | M      | High     | the core god-file; preserve tick order (determinism) |
-| 4   | Extract `engine.zig` diagnostics + frame loop | S      | Med-High | also closes the rule-5 `runOneFrame` violation       |
-| 5   | `telemetry/` home + move bench mains          | S      | Med      | unblocks PERF.md cleanly                             |
-| 6   | Split `net.zig`; optional `net/` subfolders   | M      | Med      | split first, folder only if needed                   |
-| 7   | Kill `_mod` suffix convention                 | S      | Low-Med  | 81 sites; pin the rule                               |
-| 8   | Layer-DAG import test                         | S      | Med      | rot insurance                                        |
+| #   | Item                                          | Effort | Value    | Notes                                                          |
+| --- | --------------------------------------------- | ------ | -------- | -------------------------------------------------------------- |
+| 1   | Refresh stale PLAN §4 tree                    | XS     | High     | trust / navigation                                             |
+| 2   | Pin the inline-vs-split test convention       | XS     | High     | sets the rule before more drift                                |
+| 3   | Split `tick.zig` → `sim/systems/`             | M      | High     | the core god-file; preserve tick order (determinism)           |
+| 4   | Extract `engine.zig` diagnostics + frame loop | S      | Med-High | also closes the rule-5 `runOneFrame` violation                 |
+| 5   | `telemetry/` home + move bench mains          | S      | Med      | unblocks PERF.md cleanly                                       |
+| 6   | Split `net.zig`; optional `net/` subfolders   | M      | Med      | ✅ done — split into `server.zig`/`client.zig`; folder skipped |
+| 7   | Kill `_mod` suffix convention                 | S      | Low-Med  | ✅ done — ~900 sites renamed; rule pinned in CLAUDE.md         |
+| 8   | Layer-DAG import test                         | S      | Med      | rot insurance                                                  |
 
 **Recommended order:** 1 → 2 first (they cost minutes and set the rules of
 the road), then 3 and 4 (the highest-value refactors), then 5–8 as

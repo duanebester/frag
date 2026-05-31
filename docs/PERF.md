@@ -7,10 +7,20 @@
 
 Companion docs: [`PLAN.md`](./PLAN.md) (design + budget §6),
 [`PROGRESS.md`](./PROGRESS.md) (per-pass verdict numbers),
+[`ARCHITECTURE_CLEANUP.md`](./ARCHITECTURE_CLEANUP.md) (item 5 created the
+`src/telemetry/` home this doc's new modules land in),
 [`../CLAUDE.md`](../CLAUDE.md) (the 24 rules). Benchmarks here follow the
 same harness conventions as `src/bench/util.zig` (`medianAndP99`,
-`printRow` PASS/FAIL) and `src/frame_stats.zig` (statically-allocated
-windowed rings).
+`printRow` PASS/FAIL) and `src/telemetry/frame_stats.zig`
+(statically-allocated windowed rings).
+
+> **Note (post-cleanup):** `frame_stats.zig` moved from `src/` to
+> `src/telemetry/` per [`ARCHITECTURE_CLEANUP.md`](./ARCHITECTURE_CLEANUP.md)
+> item 5, which exists precisely to host the instrumentation below — every
+> new module here (`GpuStats`, click-to-photon, hitch counter) lands in
+> `src/telemetry/`. The two bench mains (`src/bot_soak.zig`,
+> `src/parallel_for_bench.zig`) stayed at root (the module-sandbox
+> constraint documented in that item), so their paths below are unchanged.
 
 ---
 
@@ -44,25 +54,58 @@ Everything below builds the instruments to see these three.
 - `src/bot_soak.zig` (`zig build bot-soak`) — headless 1/8-bot LAN
   deathmatch: sim, net_tick, snapshot_encode, reconcile, under 0% and 5%
   packet loss, with median/p99 gates and CSV output.
-- `src/frame_stats.zig` — live per-frame windowed min/avg/max of CPU work
-  and vsync cadence, flushed to stderr once/second.
+- `src/telemetry/frame_stats.zig` — live per-frame windowed min/avg/max of
+  CPU work and vsync cadence, flushed to stderr once/second.
 
 **The blind spots (this plan's targets):**
 
-- **GPU frame time is entirely unmeasured.** `gfx/frame.zig`'s `drawFrame`
-  commits the command buffer fire-and-forget — no `addCompletedHandler:`,
-  no `GPUStartTime`/`GPUEndTime`, no `MTLCounterSampleBuffer`. PLAN §6's
-  "GPU per frame < 2 ms" is unverified.
+- **Whole-frame GPU time — now measured (Tier 1a, done).** `drawFrame`
+  attaches an `addCompletedHandler:` block that reads
+  `GPUEndTime - GPUStartTime` into the `GpuStats` ring, logged as a
+  `[gpu]` line once/second. PLAN §6's "GPU per frame < 2 ms" can now be
+  observed live (the gated p99 bench still pends Tier 3/5).
+  **Per-pass** GPU time (`MTLCounterSampleBuffer`, Tier 1b) is **now
+  measured too (done)** — `gfx/gpu_counters.zig` decorates each render-
+  graph pass with stage-boundary timestamps and resolves them into a
+  `[pass]` breakdown beside the `[gpu]` line, so we can see _which pass_
+  owns the total. (Both lines still need real-hardware verification —
+  the test harness is headless.)
 - **Cadence is vsync-pinned and tells us nothing about headroom.**
   `setDisplaySyncEnabled:true` means `nextDrawable` blocks; every frame
-  reads ~8.33 ms regardless of load (`frame_stats.zig` already documents
+  reads ~8.33 ms regardless of load (`telemetry/frame_stats.zig` already
+  documents
   this). We cannot tell 0.3 ms of GPU work from 1.9 ms.
-- **Click-to-photon latency is unmeasured.** No input→present timestamp
-  path.
-- **Render workloads are tiny.** Draw-call / instance / triangle / overdraw
-  scaling is never exercised toward the `limits.zig` caps.
-- **No automated regression gate.** Verdict numbers are pasted into
-  `PROGRESS.md` by hand; nothing fails a build on regression.
+- **Click-to-photon latency — now measured (Tier 2, done).** Input
+  events are stamped with `NSEvent.timestamp` on the way into the ring
+  (`platform/input.zig`); `gfx/present_timer.zig` reads the drawable's
+  `presentedTime` from an `addPresentedHandler:` block;
+  `telemetry/latency_stats.zig` pairs them 1:1 and reports a
+  `[latency]` line + a median/p99/worst summary. `zig build latency`
+  is the headless, `perf-gate`-wired deterministic gate (< 50 ms
+  NSEvent worst-case). The live NSEvent numbers still need real-device
+  verification (headless can't present).
+- **Render workloads — now swept (Tier 3, done).** `zig build stress`
+  (`src/stress_bench.zig`) drives the production render graph against an
+  offscreen `MTLTexture` and sweeps draw calls (1 → `MAX_DRAW_CALLS`),
+  instances/draw (1 → `MAX_INSTANCES_PER_DRAW`), triangles (2k → 96k),
+  and overdraw (1 → `OVERDRAW_MAX_LAYERS` fullscreen translucent layers,
+  via the production blend HUD PSO) toward the `limits.zig` caps,
+  reporting per-step CPU-encode and GPU time with cliff detection. Only
+  the **entity** sweep is deferred (CPU/ECS-bound, overlaps the Phase-4
+  sim gate + `parallel_for_bench`'s 4096-entity gate — not a render-path
+  axis).
+- **Automated regression gate — now wired (Tier 5, done).**
+  `zig build perf-gate` runs `latency` + `bench` + `bot-soak` + `stress`
+  and exits non-zero the moment any gated row regresses past its PLAN
+  §6 target:
+  `bench/util.zig`'s `printRow` now returns its PASS/FAIL verdict, each
+  bench folds those into a `Verdict` accumulator, and `exitOnFailure`
+  threads the result to the process exit code (which `addRunArtifact`
+  surfaces as a build failure). Frame-time stability is gated live by
+  `telemetry/hitch_counter.zig`: it counts frames whose CPU work
+  overran the present budget and prints a `[hitch]` PASS/FAIL summary
+  at engine shutdown. Still by hand: the per-commit verdict snapshots
+  in `PROGRESS.md`.
 
 ---
 
@@ -91,13 +134,40 @@ doc never invents a number the design didn't already commit to.
 The single most valuable instrument to build. Fills PLAN §6's biggest
 unverified target and is fully isolated.
 
-### 1a. Whole-frame GPU time
+### 1a. Whole-frame GPU time ✅ _(done)_
+
+> **Notes from implementing:** landed as `src/telemetry/gpu_stats.zig`
+> (the ring + windowed reporter) plus `src/gfx/gpu_timer.zig` (the
+> completion-handler glue). Two patterns merged rather than "mirror
+> frame_stats" alone: the cross-thread sample handoff is the
+> `audio/event_ring.zig` SPSC ring (producer = Metal completion thread,
+> consumer = main thread), while all windowing/min/avg/max/report logic
+> is consumer-side, mirroring `frame_stats.zig`. The live `[gpu]` line
+> reports **min/avg/max** (matching `frame_stats`'s actual output);
+> **p99 stays a gate metric** for the offscreen GPU bench (Tier 3/5)
+> because `bench/util.zig`'s `medianAndP99` is a higher layer this
+> telemetry module must not import.
+>
+> The completion handler needs an Objective-C block, and there is no
+> block runtime (rule 12). `gpu_timer.zig` hand-builds a **global**
+> block (`BLOCK_IS_GLOBAL`) per the clang Block ABI: global blocks are
+> never `Block_copy`'d, so the one static literal is reused every frame
+> with zero allocation (rule 2) — a capturing block would heap-copy per
+> frame. The target ring therefore can't be captured; it lives in an
+> atomic module global set once by `bind()`, sound because
+> `MAX_WINDOWS == 1`. `bind()` resolves the off-thread selectors on the
+> main thread (the `objc.sel` cache is not thread-safe); `deinit` calls
+> `unbind()` first to close the cross-thread teardown window. A
+> `@sizeOf`/`@offsetOf` test pins the block layout so a field reorder is
+> a build failure. **Still to verify on real hardware:** the `[gpu]`
+> output itself — the test harness is headless, so the block-invoke
+> path can't run without a display.
 
 In `gfx/frame.zig` `drawFrame` step 7, before/around `commit`, attach a
 completion handler and read `GPUEndTime - GPUStartTime` off the
-`MTLCommandBuffer`. Feed it into a new `GpuStats` ring that **mirrors
-`frame_stats.zig`** (same windowed min/avg/max/p99, statically allocated,
-power-of-two ring).
+`MTLCommandBuffer`. Feed it into a new `src/telemetry/gpu_stats.zig` ring
+that **mirrors `telemetry/frame_stats.zig`** (same windowed
+min/avg/max/p99, statically allocated, power-of-two ring).
 
 ```zig
 // The completion block runs on a Metal-owned thread, so GpuStats must be
@@ -114,54 +184,157 @@ const gpu_end   = objc.msg0(f64, command_buffer, objc.sel("GPUEndTime"));
 - **CLAUDE notes:** rule 2 (static ring), rule 13/14 (`initInPlace`),
   rule 8 (the handler batches one sample onto a ring; no per-pass syscalls).
 
-### 1b. Per-pass GPU time
+### 1b. Per-pass GPU time ✅ _(done)_
 
-Add an `MTLCounterSampleBuffer` (`.timestamp` counter set) and call
-`sampleCountersInBuffer:atSampleIndex:` at the boundaries of each pass in
-`rg.execute` (`gfx/rg.zig`). The render graph already enumerates passes
-(`opaque`, `peers`, `fx`, `hud`), so this is a natural hook.
+Add an `MTLCounterSampleBuffer` (`.timestamp` counter set) and sample
+timestamps at the boundaries of each pass in `rg.execute` (`gfx/rg.zig`).
+The render graph already enumerates passes (`opaque`, `peers`, `fx`,
+`hud`), so this is a natural hook.
 
 - **Deliverable:** per-pass breakdown ("GPU 1.2 ms = opaque 0.3 + fx 0.8 +
   hud 0.1").
 - **Bottleneck exposed:** _which_ pass costs — turns "the GPU is slow" into
   an address.
 
+> **Notes from implementing:** landed as `src/gfx/gpu_counters.zig` (the
+> `MTLCounterSampleBuffer` machinery + the resolve completion handler)
+> plus `src/telemetry/pass_stats.zig` (the per-pass windowed `[pass]`
+> reporter, the consumer-side twin of `gpu_stats.zig`). The render graph
+> grew a `PassDesc.timing_id`; `gfx/frame.zig` stamps the four named
+> passes (`PASS_OPAQUE`…`PASS_HUD`) and `rg.executeOne` decorates each
+> timed pass's descriptor.
+>
+> **Stage-boundary, not draw-boundary sampling.** The plan sketched
+> `sampleCountersInBuffer:atSampleIndex:` on the encoder, but Apple
+> Silicon render encoders sample at **stage boundaries** (it does not
+> advertise `MTLCounterSamplingPointAtDrawBoundary`). So instead of
+> calling the encoder, we set `startOfVertexSampleIndex` /
+> `endOfFragmentSampleIndex` on the render-pass descriptor's
+> `sampleBufferAttachments[0]` and leave the two interior boundaries at
+> `MTLCounterDontSample`. `init` gates the whole feature behind
+> `supportsCounterSampling:atStageBoundary` + the presence of the
+> `timestamp` counter set, answering §12's open question: where counter
+> sampling is absent the module is a no-op and Tier 1a still works.
+>
+> **Ticks → ns by self-calibration.** Rather than chase an absolute
+> GPU-tick→ns constant (needs a `sampleTimestamps:` correlation, itself
+> approximate and Apple-GPU-generation-specific), the handler reads the
+> same trusted `GPUEndTime - GPUStartTime` Tier 1a uses and splits it
+> across passes _in proportion to their tick spans_. Per-pass ns sum to
+> the whole-frame GPU time by construction — exactly the deliverable's
+> "1.2 ms = 0.3 + 0.8 + 0.1" shape — attributing inter-pass gaps
+> proportionally. Unit-agnostic, so it can't drift across GPU families.
+>
+> **Threading reuses the 1a global-block trick, per region.** The
+> resolve runs in an `addCompletedHandler:` block on a Metal-owned
+> thread, so samples cross back via the `pass_stats` SPSC ring
+> (`audio/event_ring.zig` pattern) and all windowing is consumer-side
+> (`frame_stats.zig` pattern). A global block can't capture the
+> per-frame pass count, and multiple frames are in flight — so we keep a
+> ring of `MAX_DRAWABLES + 1` sample-buffer **regions** and one global
+> block **per region** with its index baked into a trailing block field
+> (read back from the block pointer in `invoke`). The +1 spacing
+> guarantees a region's metadata is never overwritten while an older
+> frame's handler is still reading it, so the publish is a plain
+> `release`/`acquire` on the region's pass count. CPU-only unit tests
+> pin the block ABI offsets, the region/sample-index math, the
+> span-validity filter, and the proportional-split conversion.
+> **Still to verify on real hardware:** the `[pass]` output and the
+> resolved-timestamp path — headless tests can't invoke the block.
+
 ---
 
-## 5. Tier 2 — Click-to-photon latency
+## 5. Tier 2 — Click-to-photon latency ✅ _(done)_
 
 Measure what players feel, not just throughput.
 
-- **Photon side:** register `MTLDrawable.addPresentedHandler:` (or read
-  `presentedTime`) for the _actual scanout_ timestamp, not commit time.
-- **Input side:** stamp `NSEvent.timestamp` (mach time) when a fire / look
-  event enters the input ring (`platform/input.zig` →
-  `game/input_state.zig`).
-- **Metric:** `presentedTime − input_timestamp` for the frame that first
-  reflects the input. Report median, p99, and **worst-case** over 30 s.
-- **Deterministic variant:** a synthetic harness that injects an input at a
-  known tick and counts `ticks_to_present`, so latency is regression-gated
-  without a human clicking.
-- **Gate:** < 50 ms (NSEvent) worst-case; < 30 ms once raw HID lands.
-- **Bottleneck exposed:** pipeline depth — how many frames of latency the
-  triple-buffer + vsync + sim-offset actually add.
+> **Done.** Two correlated mach-clock timestamps, paired into a
+> click-to-photon number for the frame that first reflects an input:
+>
+> - **Photon side ✅** — `gfx/present_timer.zig` attaches an
+>   `addPresentedHandler:` block (the same hand-rolled global Block ABI
+>   as `gfx/gpu_timer.zig`, Tier 1a) to each frame's drawable and reads
+>   `presentedTime` — the _actual scanout_ instant — off it on the
+>   Metal-owned handler thread.
+> - **Input side ✅** — `platform/input.zig` stamps `NSEvent.timestamp`
+>   (× 1e9 → the same ns scale as `platform/clock.zig`) into every
+>   event as it enters the ring; the frame loop
+>   (`engine/frame_loop.zig`) tracks the _oldest_ fresh fire/look
+>   (`mouse_move` / `mouse_button_down`) timestamp it drains and threads
+>   it through `drawFrame` to the present.
+> - **Metric ✅** — `presentedTime − input_timestamp`, correlated in
+>   `src/telemetry/latency_stats.zig` (alongside `frame_stats.zig` /
+>   `gpu_stats.zig`). One cross-thread SPSC ring carries photon
+>   timestamps (mirroring `gpu_stats`); the input timestamps ride a
+>   main-thread FIFO and are paired **1:1** with photons at drain time
+>   (presents complete in submission order), so all the arithmetic stays
+>   single-threaded. The live engine logs a `[latency]` line once/second
+>   and a median / p99 / **worst** summary at shutdown (`zig build run`).
+> - **Deterministic variant ✅** — `zig build latency`
+>   (`src/latency_bench.zig`) is headless and CI-runnable: it derives the
+>   pipeline depth from the engine's own constants (`SIM_HZ`,
+>   `MAX_DRAWABLES`, the 120 Hz design-target refresh), feeds the
+>   resulting distribution through the _production_ `latency_stats`
+>   correlation, and gates the worst-case. Folded into `perf-gate`.
+> - **Gate ✅** — < 50 ms (NSEvent) worst-case (`latency_stats`
+>   `GATE_NS_NSEVENT`); the modelled worst sits at ~41 ms. The < 30 ms
+>   raw-HID tightening moves the constant when that path lands.
+> - **Bottleneck exposed:** pipeline depth — the deterministic model
+>   makes the triple-buffer (`MAX_DRAWABLES`) + vsync + sim-offset terms
+>   explicit, so deepening any of them past budget turns the gate red.
+>
+> **Trade-offs / still pending.** The live NSEvent path is a _witness_,
+> not a CI gate — it needs a display and a human moving the mouse, so
+> (like the Tier 5 hitch counter) it logs PASS/FAIL at shutdown rather
+> than failing a build; the headless deterministic harness is the gated
+> form. The deterministic worst-case is a constant-derived _model_, not
+> a real present (headless can't scan out) — it gates the pipeline-depth
+> constants + the correlation code, and the real numbers come from the
+> live `[latency]` line on hardware (still needs real-device
+> verification, like Tier 1's GPU timers).
 
 ---
 
-## 6. Tier 3 — Render scaling / stress benches _(how we find cliffs)_
+## 6. Tier 3 — Render scaling / stress benches _(how we find cliffs)_ ✅ _(done)_
 
 The current scene is one box-map + a few capsules. Bottlenecks hide at
-scale. Build a **stress-scene generator** that sweeps one axis at a time
-and reports CPU-encode + GPU time per step, so the knee in the curve is
+scale. The **stress-scene generator** sweeps one axis at a time and
+reports CPU-encode + GPU time per step, so the knee in the curve is
 visible.
 
-| Sweep            | Range (tie to `limits.zig`)         | Bottleneck exposed                         |
-| ---------------- | ----------------------------------- | ------------------------------------------ |
-| Draw calls       | 1 → `MAX_DRAW_CALLS` (256)          | Metal encoder / PSO-bind cost per call     |
-| Instances / draw | 1 → `MAX_INSTANCES_PER_DRAW` (4096) | instancing path, vertex fetch              |
-| Triangles        | up to 80k+ (PLAN §6)                | vertex throughput                          |
-| Overdraw         | N fullscreen translucent layers     | fill rate + TBDR tile behaviour            |
-| Entities         | up to `MAX_ENTITIES` (4096)         | ECS iteration, broadphase, snapshot encode |
+> **Done (`zig build stress`, `src/stress_bench.zig`).** Headless and
+> offscreen — it builds an `MTLTexture` color+depth pair (no
+> `CAMetalLayer`, no window) and runs the _production_ render graph
+> (`gfx/rg.zig`) over synthetic geometry, so the numbers reflect the
+> real encode path. The opaque-pipeline axes draw a camera-facing grid;
+> the overdraw axis composites fullscreen translucent layers through the
+> _production_ HUD PSO (`gfx/pipelines.zig` `HudPso` — blend on, no
+> depth) in one instanced draw, isolating fill rate from submission. GPU
+> time is read synchronously (`commit` → `waitUntilCompleted`, then the
+> `GPUEndTime − GPUStartTime` delta); CPU-encode is wall-clock around
+> graph build + execute; both reduce through `bench/util.zig`'s
+> `medianAndP99`. Four of the
+> five axes below are implemented (draw calls, instances, triangles,
+> overdraw); a superlinear-jump heuristic flags the first cliff per axis
+> (shared `CliffTracker`), and the in-budget step of each opaque sweep
+> emits a PLAN §6 `printRow` gate (CPU render submission @128 draws, GPU
+> per frame @80k tris). The overdraw sweep is intentionally ungated —
+> there is no published per-layer fill budget and the whole-frame GPU
+> budget is already gated by the triangle sweep — so it is exploratory,
+> like the instance sweep. The remaining **entity** axis is CPU/ECS-
+> bound, not a render-path axis (it overlaps the Phase-4 sim gate +
+> `parallel_for_bench`'s 4096-entity gate), so it stays out of this
+> offscreen _render_ harness. The trade-off (PERF §12): offscreen means
+> `nextDrawable` / present cost is **not** captured — that is Tier 2's
+> job.
+
+| Sweep            | Range (tie to `limits.zig`)                      | Bottleneck exposed                         | Status                         |
+| ---------------- | ------------------------------------------------ | ------------------------------------------ | ------------------------------ |
+| Draw calls       | 1 → `MAX_DRAW_CALLS` (256)                       | Metal encoder / PSO-bind cost per call     | ✅                             |
+| Instances / draw | 1 → `MAX_INSTANCES_PER_DRAW` (4096)              | instancing path, vertex fetch              | ✅                             |
+| Triangles        | up to 80k+ (PLAN §6)                             | vertex throughput                          | ✅                             |
+| Overdraw         | 1 → `OVERDRAW_MAX_LAYERS` (64) fullscreen layers | fill rate + TBDR tile behaviour            | ✅                             |
+| Entities         | up to `MAX_ENTITIES` (4096)                      | ECS iteration, broadphase, snapshot encode | deferred (CPU/ECS, not render) |
 
 - **Deliverable:** a table per axis, e.g. `draw calls: 32→0.2 ms,
 64→0.4 ms, 128→0.9 ms, 256→2.8 ms ← cliff`.
@@ -191,37 +364,60 @@ already have oracle tests to validate correctness alongside speed.
 
 ---
 
-## 8. Tier 5 — Regression gates + frame-time stability _(the most "AAA" step)_
+## 8. Tier 5 — Regression gates + frame-time stability _(the most "AAA" step)_ ✅ _(perf-gate + hitch counter done)_
 
 What separates a fast engine from a _shippable_ one is that perf cannot
 silently regress.
 
-- **`zig build perf-gate`:** run `bench` + `bot-soak` + the new GPU bench
-  and **exit non-zero on any `[FAIL]`**. `printRow` already computes the
-  verdict; thread it to the process exit code. Run in CI on every commit.
-- **Per-commit verdict snapshots:** automate what `PROGRESS.md` does by
-  hand today.
-- **Hitch counter:** over a long run, count frames exceeding budget
-  (`> 8.33 ms`) and report **max frame** + **frames-over-budget**. AAA
-  cares about the 1% / 0.1% low far more than the average — and
-  `frame_stats.zig` already argues a single 16 ms hitch is "the only thing
-  we care about." Make that a gate, not a comment.
+- **`zig build perf-gate` ✅ _(done)_.** Runs `latency` + `bench` +
+  `bot-soak` + `stress` and **exits non-zero on any `[FAIL]`**.
+  `bench/util.zig`'s
+  `printRow` now returns its verdict; each bench folds the rows into a
+  `Verdict` accumulator and calls `exitOnFailure`, which threads the
+  result to the process exit code. `addRunArtifact` surfaces that as a
+  build failure, so a single regressed row turns the whole gate red.
+  Run it in CI with `-Doptimize=ReleaseFast` (the gates encode
+  ReleaseFast budgets — a Debug `perf-gate` FAILs by design, which is
+  also the no-edit way the exit-code path was verified). Note this
+  also means the standalone `bench` / `bot-soak` / `stress` steps now
+  exit non-zero on a FAIL, not just `perf-gate`.
+- **Per-commit verdict snapshots:** _still_ automate what `PROGRESS.md`
+  does by hand today (the one remaining Tier 5 to-do).
+- **Hitch counter ✅ _(done)_.** `telemetry/hitch_counter.zig` counts,
+  over the whole run, frames whose per-frame CPU work overran the
+  present budget (`1 / display_refresh_hz`, e.g. 8.33 ms at 120 Hz) and
+  tracks the **worst frame** + **frames-over-budget**. It gates CPU
+  _work_, not wall-clock cadence: with `setDisplaySyncEnabled:YES`
+  cadence is vsync-pinned (§2), so a `> budget` test on cadence flags
+  half the frames on jitter — whereas work-over-budget is exactly the
+  condition that forces a dropped frame, and sits ~100× under budget in
+  steady state. `engine.run` prints a `[hitch] summary: … [PASS/FAIL]`
+  line at shutdown (and a windowed `[hitch]` line once/second beside
+  `[fps]`/`[gpu]`), turning `frame_stats.zig`'s "a single 16 ms hitch is
+  the only thing we care about" into a gate, not a comment.
 - **Gate:** 0 frames over budget across a 30 s run; allocations-after-init
-  stays 0 (the sentinel allocator already aborts otherwise — wire its
-  `trap_count` into the gate as a belt-and-suspenders check).
+  stays 0 (the sentinel allocator already aborts otherwise — wiring its
+  `trap_count` into the gate as a belt-and-suspenders check is still
+  open).
+
+> **Live vs. headless.** The hitch gate instruments the windowed engine
+> (`zig build run`) and has no headless form, so it is _not_ part of
+> `perf-gate` (which must run in CI without a display). The two gates
+> are complementary: `perf-gate` locks the offscreen CPU/GPU benches,
+> the hitch counter witnesses the live frame loop.
 
 ---
 
 ## 9. Suggested implementation order
 
-| #   | Item                                        | Tier | Why this order                                  |
-| --- | ------------------------------------------- | ---- | ----------------------------------------------- |
-| 1   | GPU frame timer + `GpuStats` ring           | 1a   | small, isolated, fills the biggest blind spot   |
-| 2   | Per-pass GPU counters                       | 1b   | turns "GPU is 1.2 ms" into "FX is 0.8 ms of it" |
-| 3   | Stress-scene sweep harness                  | 3    | finds the actual render cliffs                  |
-| 4   | `perf-gate` exit code + hitch counter       | 5    | locks the gains in against regression           |
-| 5   | Click-to-photon (NSEvent + deterministic)   | 2    | the latency story                               |
-| 6   | CPU micro-bench rows (BVH, capsule, encode) | 4    | rounds out per-system coverage                  |
+| #   | Item                                         | Tier | Why this order                                  |
+| --- | -------------------------------------------- | ---- | ----------------------------------------------- |
+| 1   | GPU frame timer + `GpuStats` ring ✅         | 1a   | small, isolated, fills the biggest blind spot   |
+| 2   | Per-pass GPU counters ✅                     | 1b   | turns "GPU is 1.2 ms" into "FX is 0.8 ms of it" |
+| 3   | Stress-scene sweep harness ✅                | 3    | finds the actual render cliffs                  |
+| 4   | `perf-gate` exit code + hitch counter ✅     | 5    | locks the gains in against regression           |
+| 5   | Click-to-photon (NSEvent + deterministic) ✅ | 2    | the latency story                               |
+| 6   | CPU micro-bench rows (BVH, capsule, encode)  | 4    | rounds out per-system coverage                  |
 
 ---
 
@@ -259,10 +455,16 @@ axis**; Instruments tells us **why** on the GPU. Use both, not either.
 - **GPU timer thread-safety:** confirm the double-buffer vs. SPSC-ring
   choice for `GpuStats` (the completion block runs off-thread). Mirror
   `audio/event_ring.zig`.
-- **Stress harness placement:** windowed (real Metal frames) vs. an
-  offscreen `MTLTexture` target so it can run headless in CI like
-  `bot-soak`. Offscreen is more CI-friendly but won't capture `nextDrawable`
-  / present cost — possibly build both.
-- **Counter-set availability:** verify `.timestamp` counter sampling is
-  supported on the target Apple GPU families; fall back to whole-frame
-  `GPUStartTime/GPUEndTime` (Tier 1a) where per-pass counters are absent.
+- **Stress harness placement:** _addressed (Tier 3)._ Built **offscreen**
+  (`src/stress_bench.zig` renders to an `MTLTexture`, not a drawable) so
+  it runs headless in CI like `bot-soak`. The accepted cost is that
+  `nextDrawable` / present time is not measured here — deferred to Tier 2
+  (click-to-photon), which owns the present path. A windowed variant
+  remains possible if present-cost scaling ever needs its own sweep.
+- **Counter-set availability:** _addressed (Tier 1b)._ `gfx/gpu_counters.zig`
+  gates per-pass timing behind `supportsCounterSampling:atStageBoundary`
+  plus the presence of the `timestamp` counter set, and no-ops when
+  either is absent — Tier 1a's whole-frame `GPUStartTime/GPUEndTime`
+  remains the fallback. Still pending: confirm on real hardware that the
+  target Apple GPU families actually report the `timestamp` set (the
+  headless test harness can't probe a device).

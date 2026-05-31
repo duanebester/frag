@@ -46,10 +46,14 @@ const assert = std.debug.assert;
 
 const buffers = @import("buffers.zig");
 const clock = @import("../platform/clock.zig");
-const hud_mod = @import("hud.zig");
+const gpu_counters = @import("gpu_counters.zig");
+const gpu_timer = @import("gpu_timer.zig");
+const hud = @import("hud.zig");
 const metal = @import("../platform/metal.zig");
 const metal_api = @import("../platform/metal_api.zig");
 const objc = @import("../platform/objc.zig");
+const pass_stats = @import("../telemetry/pass_stats.zig");
+const present_timer = @import("present_timer.zig");
 const pipelines = @import("pipelines.zig");
 const rg = @import("rg.zig");
 const shaders = @import("shaders.zig");
@@ -72,7 +76,7 @@ pub const OpaqueContext = struct {
 /// it implicitly via the color attachment's `load = .load` action.
 pub const HudContext = struct {
     pso: *const pipelines.HudPso,
-    frame: *const hud_mod.HudFrame,
+    frame: *const hud.HudFrame,
 };
 
 /// Inputs to the peer pass's encode callback (Pass 7.7). Holds the
@@ -126,6 +130,15 @@ pub const FxContext = struct {
 /// On a dropped frame we still write a value (zero), so the caller
 /// can rely on the out-pointer being initialised after the call.
 ///
+/// `latency_input_ns` is the newest (freshest) fresh fire/look input
+/// timestamp the frame acted on (ns, mach scale; 0 if none) for the
+/// PERF.md Tier 2 click-to-photon measurement — the input the frame's
+/// render actually reflects, so it's the cause the player perceives
+/// (PERF_FINDINGS §7 lever 1). On the present path it is enqueued and
+/// the drawable's present handler is attached together (`present_timer`)
+/// so the photon stays paired 1:1 with this input; a dropped
+/// `nextDrawable` does neither, keeping the pairing aligned.
+///
 /// `noinline` per CLAUDE rule 14 -- the function pulls in selectors
 /// + autoreleased intermediates; inlining would bloat
 /// `engine.runOneFrame`.
@@ -137,6 +150,7 @@ pub noinline fn drawFrame(
     fx_ctx: *const FxContext,
     hud_ctx: *const HudContext,
     vsync_wait_ns_out: *u64,
+    latency_input_ns: u64,
 ) bool {
     assert(renderer.device != null);
     assert(renderer.command_queue != null);
@@ -176,6 +190,11 @@ pub noinline fn drawFrame(
     // so we can't keep a graph between frames.
     rg.reset(graph);
 
+    // 3z. Begin per-pass GPU timing for this frame (PERF.md Tier 1b):
+    // advance to the next sample-buffer region before any pass is
+    // configured. No-op when GPU counters are unsupported.
+    gpu_counters.beginFrame();
+
     // 3a. Opaque pass: clear color + depth, draw the box-map mesh.
     // Pass 7.4: depth `store=store` so the FX pass that runs next
     // can read the depth buffer for occlusion (a tracer behind a
@@ -199,6 +218,7 @@ pub noinline fn drawFrame(
         .viewport = viewport,
         .cull_mode = metal_api.MTLCullMode.back,
         .front_facing = metal_api.MTLWinding.counter_clockwise,
+        .timing_id = pass_stats.PASS_OPAQUE,
         .encode = encodeOpaque,
         .ctx = @ptrCast(opaque_ctx),
     });
@@ -229,6 +249,7 @@ pub noinline fn drawFrame(
             .viewport = viewport,
             .cull_mode = metal_api.MTLCullMode.back,
             .front_facing = metal_api.MTLWinding.counter_clockwise,
+            .timing_id = pass_stats.PASS_PEERS,
             .encode = encodePeers,
             .ctx = @ptrCast(peer_ctx),
         });
@@ -263,6 +284,7 @@ pub noinline fn drawFrame(
             // render).
             .cull_mode = metal_api.MTLCullMode.none,
             .front_facing = metal_api.MTLWinding.counter_clockwise,
+            .timing_id = pass_stats.PASS_FX,
             .encode = encodeFx,
             .ctx = @ptrCast(fx_ctx),
         });
@@ -293,6 +315,7 @@ pub noinline fn drawFrame(
         // we don't have to think about it.
         .cull_mode = metal_api.MTLCullMode.none,
         .front_facing = metal_api.MTLWinding.counter_clockwise,
+        .timing_id = pass_stats.PASS_HUD,
         .encode = encodeHud,
         .ctx = @ptrCast(hud_ctx),
     });
@@ -313,6 +336,36 @@ pub noinline fn drawFrame(
 
     // 6. Execute every pass.
     rg.execute(graph, command_buffer);
+
+    // 6b. Attach the whole-frame GPU timer (PERF.md Tier 1a). The
+    // completion handler reads `GPUEndTime - GPUStartTime` off this
+    // command buffer once it finishes on the device and pushes one
+    // sample onto the `GpuStats` ring `gpu_timer.bind` was wired to
+    // at engine init. No-op when unbound (headless paths). Attached
+    // before `commit` so the handler is registered before the buffer
+    // can possibly complete.
+    gpu_timer.attach(command_buffer);
+
+    // 6c. Attach the per-pass GPU counter resolver (PERF.md Tier 1b).
+    // Publishes this frame's staged pass count/ids and registers a
+    // second completion handler that resolves the stage-boundary
+    // timestamps into per-pass durations. No-op when unsupported or
+    // when no pass was timed this frame. Attached before `commit`, like
+    // the whole-frame timer, so the handler is registered before the
+    // buffer can complete.
+    gpu_counters.attach(command_buffer);
+
+    // 6d. Attach the click-to-photon present handler (PERF.md Tier 2)
+    // and enqueue this frame's pending input timestamp together. The
+    // handler reads the drawable's `presentedTime` once it scans out and
+    // pushes it onto the `LatencyStats` ring `present_timer.bind` was
+    // wired to at engine init; the engine pairs it with the enqueued
+    // input. No-op when unbound (headless paths). Done here, on the
+    // present path only, so a dropped `nextDrawable` (returned above)
+    // neither attaches a handler nor enqueues an input — keeping the
+    // photon↔input pairing 1:1. Attached before `presentDrawable:` so
+    // the handler is registered before the present is scheduled.
+    present_timer.attach(drawable, latency_input_ns);
 
     // 7. Present + commit. Order matters -- Metal validation rejects
     // a present scheduled after commit.
@@ -551,7 +604,7 @@ fn encodeHud(encoder: objc.Id, ctx: ?*const anyopaque) void {
     assert(ctx != null);
     const hd: *const HudContext = @ptrCast(@alignCast(ctx.?));
 
-    const instances = hud_mod.instanceBytes(hd.frame);
+    const instances = hud.instanceBytes(hd.frame);
     if (instances.len == 0) return;
 
     assert(hd.pso.pipeline_state != null);
@@ -581,7 +634,7 @@ fn encodeHud(encoder: objc.Id, ctx: ?*const anyopaque) void {
         @as(c_ulong, 0),
     });
 
-    const uniforms = hud_mod.uniforms(hd.frame);
+    const uniforms = hud.uniforms(hd.frame);
     objc.msg(void, encoder, set_vertex_bytes, .{
         @as(?*const anyopaque, @ptrCast(&uniforms)),
         @as(c_ulong, @sizeOf(shaders.HudUniforms)),

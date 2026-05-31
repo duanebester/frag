@@ -68,7 +68,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const frame_stats = @import("../frame_stats.zig");
+const frame_stats = @import("../telemetry/frame_stats.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const shaders = @import("shaders.zig");

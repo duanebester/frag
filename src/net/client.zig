@@ -1,0 +1,366 @@
+//! Client-side network orchestration — split out of `net.zig`.
+//!
+//! Holds the client half of the per-tick pipeline: the inbound
+//! `PacketHandler` (`clientHandler`), the snapshot decoder
+//! (`clientDecodeSnapshot`), the predicted-input sender
+//! (`clientSendInput`), and the prediction-reconciliation entry
+//! point (`netReconcileLocal`) plus its slot-resolution helper
+//! (`findMySlotByClientId`).
+//!
+//! Why a separate file
+//! -------------------
+//! `net.zig` used to carry both server and client orchestration in
+//! one ~1220-line module. The two roles share only the `NetState`
+//! struct and a `mode` discriminator; their bodies never call each
+//! other. Splitting along the role boundary keeps each file under
+//! the CLAUDE rule 24 production-line threshold and makes the
+//! layering legible. `net.zig` remains the owner — it defines
+//! `NetState`, drives `netTick`, and re-exports the public entry
+//! points here so external call sites (`engine`, the bot-soak
+//! harness) keep importing a single `net` module.
+//!
+//! All functions take `*NetState` (or `*const`) explicitly; there
+//! is no back-pointer from `NetState` into this module. CLAUDE
+//! rule 10: each call carries its dependencies, so a test rig can
+//! drive any subset without instantiating the whole engine.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const limits = @import("../limits.zig");
+const snapshot = @import("../sim/snapshot.zig");
+const socket = @import("../platform/socket.zig");
+
+const handshake = @import("handshake.zig");
+const input_packet = @import("input_packet.zig");
+const input_state = @import("../game/input_state.zig");
+const packet = @import("packet.zig");
+const snapshot_delta = @import("snapshot_delta.zig");
+const snapshot_history = @import("snapshot_history.zig");
+const transport = @import("transport.zig");
+
+const reconcile = @import("reconcile.zig");
+const input_log = @import("../sim/input_history.zig");
+const pawn = @import("../game/player.zig");
+const accel = @import("../core/bvh.zig");
+
+const net = @import("net.zig");
+const NetState = net.NetState;
+
+// =============================================================================
+// Client — packet handler
+// =============================================================================
+
+/// `PacketHandler`-shape callback for client mode. Multiplexes
+/// the handshake layer with the snapshot decoder. Strangers are
+/// dropped silently — the client only talks to its one server.
+pub fn clientHandler(
+    ctx: ?*anyopaque,
+    source: socket.Endpoint,
+    conn_index: ?u32,
+    header: packet.Header,
+    payload: []const u8,
+) void {
+    const self: *NetState = @ptrCast(@alignCast(ctx.?));
+    if (conn_index == null) return; // Strangers; not a v1 case.
+    const ptype = packet.typeOf(header);
+
+    switch (ptype) {
+        .handshake_response => {
+            handshake.clientHandlePacket(
+                @ptrCast(&self.client_handshake),
+                source,
+                conn_index,
+                header,
+                payload,
+            );
+        },
+        .snapshot => {
+            clientDecodeSnapshot(self, payload);
+        },
+        .ping, .pong => {
+            // Same as server: transport already updated peer
+            // state; nothing more to do.
+        },
+        else => {
+            // handshake_request / input / invalid: server → client
+            // would never send these in v1.
+        },
+    }
+}
+
+/// Decode a snapshot delta payload from the server. Picks the
+/// baseline by tick (the header's `baseline_tick` field; 0 ==
+/// full snapshot) from our own history, decodes into
+/// `latest_decoded`, then records the freshly-decoded snapshot
+/// into the history so subsequent deltas can use it.
+///
+/// CLAUDE rule 5: 30 lines.
+fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
+    assert(self.mode == .client);
+    const dst = self.latest_decoded orelse return;
+
+    // Peek the baseline_tick from the header to look up our own
+    // history. CLAUDE rule 18: this exact field offset is pinned
+    // in `snapshot_delta.zig`'s wire format doc.
+    if (payload.len < snapshot_delta.HEADER_BYTES) {
+        self.counters.delta_decode_errors_total += 1;
+        return;
+    }
+    const baseline_tick = std.mem.readInt(u32, payload[4..8], .little);
+    const baseline_opt: ?*const snapshot.WorldSnapshot = if (baseline_tick == 0)
+        null
+    else
+        snapshot_history.snapshotHistoryLookup(self.history, baseline_tick);
+
+    // `decodeDelta` validates baseline_tick against baseline_opt;
+    // on mismatch we'd get `BaselineTickMismatch`. Mismatch
+    // means the server is delta-encoding against a baseline we
+    // don't have — counter it and drop, the next snapshot's
+    // larger delta will recover us.
+    snapshot_delta.decodeDelta(payload, baseline_opt, dst) catch {
+        self.counters.delta_decode_errors_total += 1;
+        return;
+    };
+
+    self.counters.deltas_decoded_total += 1;
+    self.counters.latest_decoded_tick = @intCast(dst.tick);
+
+    // Cache the decoded snapshot in the history so the *next*
+    // delta from the server can baseline against it. Skip
+    // tick==0 (the empty-slot sentinel) — should never happen
+    // because the server gates on the same rule, but defensive.
+    if (dst.tick != 0) {
+        snapshot_history.snapshotHistoryRecord(self.history, dst);
+    }
+}
+
+// =============================================================================
+// Client — input send path (Pass 8.7.1)
+// =============================================================================
+
+/// Encode `cmd` and send it to the server as a `PacketType.input`
+/// packet whose header `tick` field carries `predicted_tick`. The
+/// engine calls this once per sim tick from the client; offline
+/// and server modes are no-ops.
+///
+/// Behaviour:
+///   * Returns immediately on offline / server modes (the engine
+///     trusts us to filter, but the asserts catch a misuse).
+///   * Returns immediately if the client isn't connected yet —
+///     handshake response hasn't landed. Counts: nothing.
+///   * Returns immediately if `predicted_tick == 0` — the
+///     server-side ring sentinel.
+///   * Returns immediately if we already sent for this tick (the
+///     engine may invoke `runOneFrame` faster than `tickAdvance`
+///     produces ticks; we want exactly one input packet per sim
+///     tick).
+///
+/// Encode failure (caller-bug: buffer too small) and send failure
+/// (kernel buffer full) both bump `input_send_errors_total`.
+/// CLAUDE rule 17: every error path is explicit.
+///
+/// CLAUDE rule 5: 40 lines.
+pub fn clientSendInput(
+    self: *NetState,
+    predicted_tick: u32,
+    cmd: input_state.FrameCommand,
+) void {
+    // Pre: only the client mode calls in here. Two assertions
+    // per CLAUDE rule 3, one per invariant.
+    assert(self.mode != .offline);
+    if (self.mode != .client) return;
+
+    // Sentinel guard — the server's ring would refuse this with
+    // a `tick_zero` outcome anyway, but skipping at the source
+    // saves a wire round-trip and a syscall.
+    if (predicted_tick == 0) return;
+
+    // Same-tick dedup. The engine may call this once per frame,
+    // not once per sim tick — with multi-substep frames
+    // (`MAX_SUBSTEPS_PER_FRAME = 4`) it can produce up to 4
+    // distinct ticks per frame, but most frames produce exactly
+    // one tick. Skipping when nothing has changed keeps the wire
+    // load at the sim cadence regardless of render speed.
+    if (predicted_tick == self.last_input_send_tick) return;
+
+    // Gate on `connected` state. Pending peers don't carry
+    // application payload — the handshake module owns those
+    // bytes.
+    const conn_index = self.client_handshake.server_conn_index;
+    assert(conn_index < self.transport.connection_high_water);
+    const c = &self.transport.connections[conn_index];
+    if (c.state != .connected) return;
+
+    // Encode + send. `wire_buf` is the same scratch buffer the
+    // snapshot encoder uses; safe because client never publishes
+    // snapshots and server never sends inputs. CLAUDE rule 10:
+    // one buffer, two roles, mutually exclusive in time.
+    const written = input_packet.encodeInput(cmd, &self.wire_buf) catch {
+        self.counters.input_send_errors_total += 1;
+        return;
+    };
+    transport.transportSendTo(
+        &self.transport,
+        conn_index,
+        .input,
+        self.wire_buf[0..written],
+        predicted_tick,
+    ) catch {
+        self.counters.input_send_errors_total += 1;
+        return;
+    };
+
+    self.counters.inputs_sent_total += 1;
+    self.last_input_send_tick = predicted_tick;
+}
+
+// =============================================================================
+// Client — reconciliation entry point (Pass 8.7.3)
+// =============================================================================
+
+/// Drive the client-side prediction reconciliation. The engine
+/// calls this once per frame, after `netTick`, in client mode
+/// only. No-op in server / offline modes, or when no fresh
+/// snapshot has landed since the last reconcile call, or when
+/// the client's `client_id` doesn't appear in the latest snapshot's
+/// `player_ids[]` (handshake hasn't completed or the server
+/// hasn't yet published with this client included).
+///
+/// `sim_player` is sim's local player capsule — reconcile may
+/// snap it to authoritative on a divergence. `sim_tick_index`
+/// is sim's *next* tick to produce (i.e. one past the last
+/// recorded prediction). `bvh` is the static-level BVH so the
+/// replay's capsule sweep matches sim's behaviour exactly.
+///
+/// `history` is sim's `?*InputHistory` — the caller dereferences
+/// `sim.input_history` and passes the inner pointer; we don't
+/// keep a back-pointer from net to sim. CLAUDE rule 10 (shrink
+/// scope): each call carries the deps explicitly so a future
+/// test rig can wire any combination without modifying NetState.
+///
+/// Pass 8.7.4 changes from 8.7.3:
+///   * `client_my_slot` is no longer cached / lazily-pinned. The
+///     slot is recomputed every successful reconcile by scanning
+///     the snapshot's `player_ids[]` for the client's
+///     handshake-assigned id. This is essential for multi-peer
+///     correctness: a peer disconnecting from a lower slot index
+///     shifts every later peer down by one in the snapshot, so a
+///     cached slot would silently point at the wrong peer's state.
+///   * The field `client_my_slot` is preserved as a diagnostic
+///     mirror of the most recent successful lookup — it surfaces
+///     in the `[net]` line so a hung handshake or a slot-mismatch
+///     bug is visible at a glance.
+///
+/// CLAUDE rule 5: 52 lines.
+pub fn netReconcileLocal(
+    self: *NetState,
+    history: *const input_log.InputHistory,
+    sim_player: *pawn.Player,
+    sim_tick_index: u64,
+    bvh: *const accel.Bvh,
+) reconcile.Outcome {
+    // Pre: only client mode reconciles. Server / offline are
+    // no-ops; surfaced as `slot_absent` so a tested caller can
+    // verify the gate without inspecting `mode` directly.
+    assert(self.mode != .offline);
+    if (self.mode != .client) return reconcile.Outcome.slot_absent;
+
+    // Pre: handshake has landed. Without it, we don't know our
+    // own `client_id` and can't search the snapshot for our slot.
+    // CLAUDE rule 11: positive form — "have id iff response_received".
+    if (!self.client_handshake.response_received) {
+        return reconcile.Outcome.slot_absent;
+    }
+
+    const decoded = self.latest_decoded orelse
+        return reconcile.Outcome.no_history;
+    const snap_tick: u32 = @intCast(decoded.tick);
+
+    // Dedup: skip if we've already reconciled this snapshot. The
+    // `decoded` buffer is overwritten when a new snapshot lands,
+    // so the check is one comparison.
+    if (snap_tick == 0) return reconcile.Outcome.no_history;
+    if (snap_tick <= self.client_last_reconciled_tick) {
+        return reconcile.Outcome.in_sync; // Treated as no-op.
+    }
+
+    // Locate the client's slot in this snapshot by matching its
+    // handshake-assigned connection-slot id against
+    // `player_ids[]`. Pass 8.7.4: the slot index is no longer
+    // stable across snapshots (peer composition changes shift
+    // slot indices), so the scan runs per-snapshot.
+    const my_slot = findMySlotByClientId(
+        decoded,
+        self.client_handshake.response.client_id,
+    ) orelse {
+        // Our id isn't in this snapshot yet — typically the one-
+        // tick window between handshake completion and the
+        // server's next `writePlayers`. The next snapshot's
+        // reconcile will recover. Surfaced as `slot_absent` so
+        // the counter attribution matches pre-8.7.4 semantics.
+        // We do NOT advance `client_last_reconciled_tick` here
+        // — the snapshot is treated as not-yet-reconcilable so
+        // a subsequent snapshot of the same tick (impossible in
+        // practice) would retry.
+        return reconcile.Outcome.slot_absent;
+    };
+
+    // Mirror the located slot into the diagnostic field. CLAUDE
+    // rule 16: this is documentation about the most recent
+    // successful lookup, not a cache that the next call reads.
+    self.client_my_slot = my_slot;
+
+    const outcome = reconcile.reconcile(
+        history,
+        decoded,
+        my_slot,
+        sim_player,
+        sim_tick_index,
+        bvh,
+        &self.reconcile_counters,
+    );
+
+    self.client_last_reconciled_tick = snap_tick;
+    return outcome;
+}
+
+/// Scan `decoded.player_ids[0..decoded.player_count]` for the
+/// entry whose value equals `client_id` (the handshake-assigned
+/// connection-slot index). Returns the matching snapshot slot
+/// index, or `null` if absent.
+///
+/// Pass 8.7.4: this is the multi-peer slot-resolution primitive.
+/// Pre-8.7.4 the client used a hardcoded `my_slot = 1` heuristic
+/// that broke as soon as a second peer joined.
+///
+/// `client_id` is a `u32` on the handshake wire (`HandshakeResponse.client_id`)
+/// but only ever holds values < `MAX_NET_PLAYERS = 32`. The cast
+/// to u8 is asserted safe.
+///
+/// Exposed `pub` for the direct unit tests in `net_test.zig`;
+/// the only production caller is `netReconcileLocal` above.
+///
+/// CLAUDE rule 20 (hot-loop extraction): primitives only, no
+/// `self`. CLAUDE rule 5: 22 lines.
+pub fn findMySlotByClientId(
+    decoded: *const snapshot.WorldSnapshot,
+    client_id: u32,
+) ?u32 {
+    // Pre: handshake's `client_id` is a connection slot index.
+    // The transport caps these at `MAX_NET_PLAYERS - 1`, which
+    // fits in u8. CLAUDE rule 18: explicit cast guard.
+    assert(client_id < limits.MAX_NET_PLAYERS);
+    assert(decoded.player_count <= limits.MAX_PLAYERS);
+
+    const id_u8: u8 = @intCast(client_id);
+    // Sanity check: a peer's id can never collide with the host
+    // sentinel. If it does, the producer (sim) has a bug.
+    assert(id_u8 < snapshot.PLAYER_ID_HOST);
+
+    var i: u32 = 0;
+    while (i < decoded.player_count) : (i += 1) {
+        if (decoded.player_ids[i] == id_u8) return i;
+    }
+    return null;
+}

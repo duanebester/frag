@@ -44,7 +44,7 @@ const assert = std.debug.assert;
 const builtin = @import("builtin");
 
 const limits = @import("../limits.zig");
-const mixer_mod = @import("../audio/mixer.zig");
+const audio_mixer = @import("../audio/mixer.zig");
 
 comptime {
     assert(builtin.target.os.tag == .macos);
@@ -255,7 +255,7 @@ pub const AudioBackend = struct {
     /// callback writes to mixer state; the main thread reads
     /// diagnostic counters with no synchronisation (single-writer
     /// monotonic counters).
-    mixer: *mixer_mod.Mixer,
+    mixer: *audio_mixer.Mixer,
     /// Diagnostic — number of OSStatus errors seen at init. The
     /// engine's banner reports this so a "no audio on this device"
     /// regression doesn't disappear silently.
@@ -279,7 +279,7 @@ pub const AudioBackend = struct {
 /// sound. CLAUDE rule 17 (handle every error) is honoured by
 /// recording the failing OSStatus into `init_errors` rather than
 /// silently dropping it.
-pub fn initInPlace(self: *AudioBackend, mixer: *mixer_mod.Mixer) void {
+pub fn initInPlace(self: *AudioBackend, mixer: *audio_mixer.Mixer) void {
     self.* = .{
         .audio_unit = null,
         .armed = false,
@@ -536,7 +536,7 @@ fn renderCallback(
     const samples_ptr: [*]f32 = @ptrCast(@alignCast(data_ptr));
     const samples = samples_ptr[0 .. inNumberFrames * 2];
 
-    mixer_mod.process(backend.mixer, samples, inNumberFrames);
+    audio_mixer.process(backend.mixer, samples, inNumberFrames);
     return noErr;
 }
 

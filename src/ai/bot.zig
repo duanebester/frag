@@ -75,13 +75,13 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const box_map = @import("../maps/box_map.zig");
-const bvh_mod = @import("../core/bvh.zig");
+const accel = @import("../core/bvh.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
-const peer_players_mod = @import("../sim/peer_players.zig");
-const player_mod = @import("../game/player.zig");
-const rng_mod = @import("../core/rng.zig");
+const peers = @import("../sim/peer_players.zig");
+const pawn = @import("../game/player.zig");
+const random = @import("../core/rng.zig");
 
 // =============================================================================
 // BotDriver tunables (was bench/bot_driver.zig, lifted in Pass 7.6)
@@ -145,7 +145,7 @@ pub const MOVE_CHANGE_PERIOD_TICKS: u32 = 64;
 /// pseudo-randomness for patrol waypoint choice, so the
 /// determinism property survives into AI mode for free.
 pub const BotDriver = struct {
-    rng: rng_mod.Rng,
+    rng: random.Rng,
     slot: u32,
     last_mouse_delta_x: f32,
     last_mouse_delta_y: f32,
@@ -172,8 +172,8 @@ pub fn botDriverInitInPlace(
     assert(slot < 64);
 
     var s = global_seed ^ (@as(u64, slot) *% 0x9E3779B97F4A7C15);
-    s = rng_mod.splitMix64(&s);
-    rng_mod.initInPlace(&self.rng, s);
+    s = random.splitMix64(&s);
+    random.initInPlace(&self.rng, s);
 
     self.slot = slot;
     self.last_mouse_delta_x = 0;
@@ -206,12 +206,12 @@ pub fn next(self: *BotDriver, tick: u32) input_state.FrameCommand {
 
     // 2. Mouse delta — random raw value in [-MAX, +MAX] passed
     //    through a one-pole IIR low-pass.
-    const raw_x = rng_mod.next_range_f32(
+    const raw_x = random.next_range_f32(
         &self.rng,
         -MAX_MOUSE_DELTA_POINTS,
         MAX_MOUSE_DELTA_POINTS,
     );
-    const raw_y = rng_mod.next_range_f32(
+    const raw_y = random.next_range_f32(
         &self.rng,
         -MAX_MOUSE_DELTA_POINTS,
         MAX_MOUSE_DELTA_POINTS,
@@ -431,9 +431,9 @@ fn botFirstFireOffset(slot: u32) u32 {
 /// CLAUDE rule 5: 22 lines.
 pub fn botUpdate(
     self: *Bot,
-    me: *const player_mod.Player,
-    observer: *const player_mod.Player,
-    bvh: *const bvh_mod.Bvh,
+    me: *const pawn.Player,
+    observer: *const pawn.Player,
+    bvh: *const accel.Bvh,
     tick_index: u32,
 ) input_state.FrameCommand {
     // Two preconditions per CLAUDE rule 3 — finite pose, finite
@@ -512,15 +512,15 @@ pub const BotContext = struct {
     /// `peer_players.players[slot]`; the engine reads its
     /// output and applies the command via the same per-peer
     /// apply path the network server uses.
-    peer_players: *const peer_players_mod.PeerPlayers,
+    peer_players: *const peers.PeerPlayers,
 
     /// The local player — the bot's perception target. v1 has
     /// exactly one observer (the host); a future cooperative
     /// mode would extend the AI to scan multiple targets.
-    observer: *const player_mod.Player,
+    observer: *const pawn.Player,
 
     /// Static-level BVH for line-of-sight ray tests.
-    bvh: *const bvh_mod.Bvh,
+    bvh: *const accel.Bvh,
 
     /// Number of active bots. Slot indices `[0, bot_count)` are
     /// AI-driven; anything ≥ is unused and the adapter returns
@@ -589,12 +589,12 @@ pub fn botContextLookup(
 ///
 /// CLAUDE rule 5: 22 lines.
 fn checkLineOfSight(
-    me: *const player_mod.Player,
-    target: *const player_mod.Player,
-    bvh: *const bvh_mod.Bvh,
+    me: *const pawn.Player,
+    target: *const pawn.Player,
+    bvh: *const accel.Bvh,
 ) bool {
-    const eye = player_mod.eyePosition(me);
-    const target_eye = player_mod.eyePosition(target);
+    const eye = pawn.eyePosition(me);
+    const target_eye = pawn.eyePosition(target);
     const delta = target_eye.sub(eye);
     const dist_sq = delta.lengthSquared();
 
@@ -610,7 +610,7 @@ fn checkLineOfSight(
     // explicit normalise above guarantees it within float
     // round-off.
     const ray = math.Ray.init(eye, dir);
-    const hit = bvh_mod.traceRay(bvh, ray, dist);
+    const hit = accel.traceRay(bvh, ray, dist);
     if (!hit.hit) return true;
     // Hit at a smaller `t` means a wall blocks the shot.
     return hit.t >= dist - 0.1;
@@ -622,21 +622,21 @@ fn checkLineOfSight(
 ///
 /// `me` is read but never mutated — the caller (sim's
 /// per-peer apply path) integrates the resulting command
-/// through `player_mod.update`.
+/// through `pawn.update`.
 ///
 /// CLAUDE rule 5: 38 lines.
 fn chaseAndShoot(
-    me: *const player_mod.Player,
-    target: *const player_mod.Player,
+    me: *const pawn.Player,
+    target: *const pawn.Player,
 ) input_state.FrameCommand {
-    const eye = player_mod.eyePosition(me);
+    const eye = pawn.eyePosition(me);
     // Aim at the target's body centre, not its eye. The eye line sits
     // in the head band of the two-cylinder model, so aiming there
     // would make the bot land one-tap headshots; the torso aim gives
     // the intended 4-shot body TTK. Perception (`checkLineOfSight`)
     // still probes the eye — that's a visibility question, not where
     // the shot lands.
-    const target_aim = player_mod.bodyCenterPosition(target);
+    const target_aim = pawn.bodyCenterPosition(target);
     const delta = target_aim.sub(eye);
     const dx = delta.x();
     const dy = delta.y();
@@ -714,7 +714,7 @@ fn chaseAndShoot(
 /// CLAUDE rule 5: 38 lines.
 fn patrol(
     self: *Bot,
-    me: *const player_mod.Player,
+    me: *const pawn.Player,
 ) input_state.FrameCommand {
     const my_pos = me.position;
     const dx_t = self.patrol_target.x() - my_pos.x();
@@ -780,8 +780,8 @@ fn patrol(
 fn pickPatrolTarget(self: *Bot, my_pos: math.Vec3) void {
     const max_xy = box_map.ARENA_HALF - PATROL_MARGIN_M;
     assert(max_xy > 0.0);
-    const x = rng_mod.next_range_f32(&self.driver.rng, -max_xy, max_xy);
-    const y = rng_mod.next_range_f32(&self.driver.rng, -max_xy, max_xy);
+    const x = random.next_range_f32(&self.driver.rng, -max_xy, max_xy);
+    const y = random.next_range_f32(&self.driver.rng, -max_xy, max_xy);
     self.patrol_target = math.Vec3.init(x, y, my_pos.z());
     self.has_target = true;
     // Post: the new target is inside the playable rectangle.
@@ -813,8 +813,8 @@ fn computeAimDeltas(
     const pitch_diff = desired_pitch - current_pitch;
 
     // `player.update`: yaw -= dx * SENS → dx = (current - desired) / SENS = -diff / SENS.
-    const dx = -yaw_diff / player_mod.MOUSE_SENSITIVITY_RAD_PER_POINT;
-    const dy = -pitch_diff / player_mod.MOUSE_SENSITIVITY_RAD_PER_POINT;
+    const dx = -yaw_diff / pawn.MOUSE_SENSITIVITY_RAD_PER_POINT;
+    const dy = -pitch_diff / pawn.MOUSE_SENSITIVITY_RAD_PER_POINT;
     return .{
         .dx = std.math.clamp(dx, -max_points, max_points),
         .dy = std.math.clamp(dy, -max_points, max_points),
@@ -837,8 +837,8 @@ fn wrapToPi(a: f32) f32 {
 // =============================================================================
 
 /// Pick one of {-1.0, 0.0, +1.0} uniformly at random.
-fn nextAxis(r: *rng_mod.Rng) f32 {
-    const v = rng_mod.next_u32_below(r, 3);
+fn nextAxis(r: *random.Rng) f32 {
+    const v = random.next_u32_below(r, 3);
     return switch (v) {
         0 => -1.0,
         1 => 0.0,
@@ -948,18 +948,18 @@ test "BotDriver: movement axes change at most once per MOVE_CHANGE_PERIOD ticks"
 /// Build a BVH from the box map for tests that need real
 /// line-of-sight occlusion. Test allocator is fine — the BVH
 /// is heap-allocated and freed in the same scope.
-fn boxMapBvhForTest() !*bvh_mod.Bvh {
-    const bvh = try testing.allocator.create(bvh_mod.Bvh);
-    bvh_mod.initInPlace(bvh);
-    bvh_mod.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
+fn boxMapBvhForTest() !*accel.Bvh {
+    const bvh = try testing.allocator.create(accel.Bvh);
+    accel.initInPlace(bvh);
+    accel.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
     return bvh;
 }
 
 /// Build an empty BVH for tests that don't need wall occlusion.
 /// Sweep / ray APIs short-circuit on `tri_count == 0`.
-fn emptyBvhForTest() !*bvh_mod.Bvh {
-    const bvh = try testing.allocator.create(bvh_mod.Bvh);
-    bvh_mod.initInPlace(bvh);
+fn emptyBvhForTest() !*accel.Bvh {
+    const bvh = try testing.allocator.create(accel.Bvh);
+    accel.initInPlace(bvh);
     return bvh;
 }
 
@@ -976,10 +976,10 @@ test "checkLineOfSight: clear line on empty BVH returns true" {
     const bvh = try emptyBvhForTest();
     defer testing.allocator.destroy(bvh);
 
-    var me: player_mod.Player = undefined;
-    var them: player_mod.Player = undefined;
-    player_mod.initInPlace(&me, math.Vec3.init(-5, 0, 1), 0);
-    player_mod.initInPlace(&them, math.Vec3.init(5, 0, 1), std.math.pi);
+    var me: pawn.Player = undefined;
+    var them: pawn.Player = undefined;
+    pawn.initInPlace(&me, math.Vec3.init(-5, 0, 1), 0);
+    pawn.initInPlace(&them, math.Vec3.init(5, 0, 1), std.math.pi);
 
     try testing.expect(checkLineOfSight(&me, &them, bvh));
 }
@@ -988,11 +988,11 @@ test "checkLineOfSight: out-of-range targets are not visible" {
     const bvh = try emptyBvhForTest();
     defer testing.allocator.destroy(bvh);
 
-    var me: player_mod.Player = undefined;
-    var them: player_mod.Player = undefined;
-    player_mod.initInPlace(&me, math.Vec3.init(0, 0, 1), 0);
+    var me: pawn.Player = undefined;
+    var them: pawn.Player = undefined;
+    pawn.initInPlace(&me, math.Vec3.init(0, 0, 1), 0);
     // Place target well past SIGHT_RANGE_M.
-    player_mod.initInPlace(&them, math.Vec3.init(SIGHT_RANGE_M + 10, 0, 1), 0);
+    pawn.initInPlace(&them, math.Vec3.init(SIGHT_RANGE_M + 10, 0, 1), 0);
 
     try testing.expect(!checkLineOfSight(&me, &them, bvh));
 }
@@ -1004,10 +1004,10 @@ test "checkLineOfSight: coincident eye positions are not visible" {
     const bvh = try emptyBvhForTest();
     defer testing.allocator.destroy(bvh);
 
-    var me: player_mod.Player = undefined;
-    var them: player_mod.Player = undefined;
-    player_mod.initInPlace(&me, math.Vec3.init(0, 0, 1), 0);
-    player_mod.initInPlace(&them, math.Vec3.init(0, 0, 1), 0);
+    var me: pawn.Player = undefined;
+    var them: pawn.Player = undefined;
+    pawn.initInPlace(&me, math.Vec3.init(0, 0, 1), 0);
+    pawn.initInPlace(&them, math.Vec3.init(0, 0, 1), 0);
 
     try testing.expect(!checkLineOfSight(&me, &them, bvh));
 }
@@ -1021,7 +1021,7 @@ test "computeAimDeltas: zero error produces zero delta" {
 test "computeAimDeltas: positive yaw error produces negative dx (player.update sign)" {
     // `player.update` does `yaw -= dx * SENS`. To increase yaw
     // (current → larger), dx must be negative.
-    const sens = player_mod.MOUSE_SENSITIVITY_RAD_PER_POINT;
+    const sens = pawn.MOUSE_SENSITIVITY_RAD_PER_POINT;
     const aim = computeAimDeltas(0.0, 0.0, 0.1, 0.0, 1000.0);
     try testing.expect(aim.dx < 0.0);
     // Magnitude check: |dx * SENS| ≈ 0.1
@@ -1058,9 +1058,9 @@ test "wrapToPi: maps +3π/2 to -π/2" {
 /// error against this aim point is inside `FIRE_ANGLE_THRESHOLD_RAD`,
 /// so the fire-gate tests pre-set `me.pitch` to this value to put the
 /// bot on-target for a torso shot.
-fn pitchOntoBody(me: *const player_mod.Player, target: *const player_mod.Player) f32 {
-    const eye = player_mod.eyePosition(me);
-    const body = player_mod.bodyCenterPosition(target);
+fn pitchOntoBody(me: *const pawn.Player, target: *const pawn.Player) f32 {
+    const eye = pawn.eyePosition(me);
+    const body = pawn.bodyCenterPosition(target);
     const d = body.sub(eye);
     return std.math.atan2(d.z(), std.math.sqrt(d.x() * d.x() + d.y() * d.y()));
 }
@@ -1072,10 +1072,10 @@ test "botUpdate: when LOS clear, sets fire bit when aim is nearly on-target" {
     // Bot at origin facing +X (yaw = 0). Target at +X, 5 m away.
     // The bot aims at the torso (below the eye line), so pre-pitch
     // it onto the body centre; with yaw error ~0 the fire bit sets.
-    var me: player_mod.Player = undefined;
-    var them: player_mod.Player = undefined;
-    player_mod.initInPlace(&me, math.Vec3.zero, 0); // yaw = 0 = +X
-    player_mod.initInPlace(&them, math.Vec3.init(5, 0, 0), std.math.pi);
+    var me: pawn.Player = undefined;
+    var them: pawn.Player = undefined;
+    pawn.initInPlace(&me, math.Vec3.zero, 0); // yaw = 0 = +X
+    pawn.initInPlace(&them, math.Vec3.init(5, 0, 0), std.math.pi);
     me.pitch = pitchOntoBody(&me, &them);
 
     var bot: Bot = undefined;
@@ -1093,10 +1093,10 @@ test "botUpdate: when LOS clear but aim off, fire bit is zero" {
 
     // Bot at origin facing +X. Target at +Y (perpendicular). Aim
     // error is ~π/2, well past the fire threshold → fire = 0.
-    var me: player_mod.Player = undefined;
-    var them: player_mod.Player = undefined;
-    player_mod.initInPlace(&me, math.Vec3.zero, 0);
-    player_mod.initInPlace(&them, math.Vec3.init(0, 5, 0), 0);
+    var me: pawn.Player = undefined;
+    var them: pawn.Player = undefined;
+    pawn.initInPlace(&me, math.Vec3.zero, 0);
+    pawn.initInPlace(&them, math.Vec3.init(0, 5, 0), 0);
 
     var bot: Bot = undefined;
     botInitInPlace(&bot, 1, 0);
@@ -1123,14 +1123,14 @@ test "botUpdate: when LOS blocked, falls into patrol mode" {
     // ceiling — impossible in v1. So we use sight-range falloff
     // (a target beyond SIGHT_RANGE_M is "not visible" and the
     // bot falls into patrol).
-    var me: player_mod.Player = undefined;
-    var them: player_mod.Player = undefined;
-    player_mod.initInPlace(&me, math.Vec3.init(-10, 0, 1), 0);
+    var me: pawn.Player = undefined;
+    var them: pawn.Player = undefined;
+    pawn.initInPlace(&me, math.Vec3.init(-10, 0, 1), 0);
     // Place them at the far corner — sight range = 60 m, the
     // arena diagonal is √(64² + 64²) ≈ 90 m. Past 60 m → patrol.
     // But spawn 1 is at (+10, 0, 1) which is only 20 m away.
     // For this test we synthesise an out-of-range target.
-    player_mod.initInPlace(&them, math.Vec3.init(SIGHT_RANGE_M + 10, 0, 1), 0);
+    pawn.initInPlace(&them, math.Vec3.init(SIGHT_RANGE_M + 10, 0, 1), 0);
 
     var bot: Bot = undefined;
     botInitInPlace(&bot, 42, 0);
@@ -1155,10 +1155,10 @@ test "botUpdate: throttles fire to one shot per BOT_FIRE_INTERVAL_TICKS" {
     const bvh = try emptyBvhForTest();
     defer testing.allocator.destroy(bvh);
 
-    var me: player_mod.Player = undefined;
-    var them: player_mod.Player = undefined;
-    player_mod.initInPlace(&me, math.Vec3.zero, 0); // yaw = 0 = +X
-    player_mod.initInPlace(&them, math.Vec3.init(5, 0, 0), std.math.pi);
+    var me: pawn.Player = undefined;
+    var them: pawn.Player = undefined;
+    pawn.initInPlace(&me, math.Vec3.zero, 0); // yaw = 0 = +X
+    pawn.initInPlace(&them, math.Vec3.init(5, 0, 0), std.math.pi);
     me.pitch = pitchOntoBody(&me, &them);
 
     var bot: Bot = undefined;
@@ -1205,11 +1205,11 @@ test "botUpdate: patrol target stays inside the arena" {
     const bvh = try emptyBvhForTest();
     defer testing.allocator.destroy(bvh);
 
-    var me: player_mod.Player = undefined;
-    var them: player_mod.Player = undefined;
-    player_mod.initInPlace(&me, math.Vec3.zero, 0);
+    var me: pawn.Player = undefined;
+    var them: pawn.Player = undefined;
+    pawn.initInPlace(&me, math.Vec3.zero, 0);
     // Force patrol via out-of-range target.
-    player_mod.initInPlace(&them, math.Vec3.init(1000, 0, 1), 0);
+    pawn.initInPlace(&them, math.Vec3.init(1000, 0, 1), 0);
 
     var bot: Bot = undefined;
     botInitInPlace(&bot, 123, 0);
@@ -1229,12 +1229,12 @@ test "botContextLookup: returns command for in-range bot slot" {
     const bvh = try emptyBvhForTest();
     defer testing.allocator.destroy(bvh);
 
-    var pp: peer_players_mod.PeerPlayers = undefined;
-    peer_players_mod.peerPlayersInitInPlace(&pp);
-    peer_players_mod.peerActivate(&pp, 0, math.Vec3.init(-5, 0, 1), 0);
+    var pp: peers.PeerPlayers = undefined;
+    peers.peerPlayersInitInPlace(&pp);
+    peers.peerActivate(&pp, 0, math.Vec3.init(-5, 0, 1), 0);
 
-    var observer: player_mod.Player = undefined;
-    player_mod.initInPlace(&observer, math.Vec3.init(5, 0, 1), std.math.pi);
+    var observer: pawn.Player = undefined;
+    pawn.initInPlace(&observer, math.Vec3.init(5, 0, 1), std.math.pi);
 
     var bots: [MAX_BOTS]Bot = undefined;
     botInitInPlace(&bots[0], 0xDEAD, 0);
@@ -1257,11 +1257,11 @@ test "botContextLookup: returns null for slot beyond bot_count" {
     const bvh = try emptyBvhForTest();
     defer testing.allocator.destroy(bvh);
 
-    var pp: peer_players_mod.PeerPlayers = undefined;
-    peer_players_mod.peerPlayersInitInPlace(&pp);
+    var pp: peers.PeerPlayers = undefined;
+    peers.peerPlayersInitInPlace(&pp);
 
-    var observer: player_mod.Player = undefined;
-    player_mod.initInPlace(&observer, math.Vec3.zero, 0);
+    var observer: pawn.Player = undefined;
+    pawn.initInPlace(&observer, math.Vec3.zero, 0);
 
     var bots: [MAX_BOTS]Bot = undefined;
     botInitInPlace(&bots[0], 1, 0);
@@ -1283,11 +1283,11 @@ test "Bot determinism: same seed + slot produces identical patrol target sequenc
     const bvh = try emptyBvhForTest();
     defer testing.allocator.destroy(bvh);
 
-    var me: player_mod.Player = undefined;
-    var them: player_mod.Player = undefined;
-    player_mod.initInPlace(&me, math.Vec3.zero, 0);
+    var me: pawn.Player = undefined;
+    var them: pawn.Player = undefined;
+    pawn.initInPlace(&me, math.Vec3.zero, 0);
     // Force patrol mode with out-of-range observer.
-    player_mod.initInPlace(&them, math.Vec3.init(1000, 0, 1), 0);
+    pawn.initInPlace(&them, math.Vec3.init(1000, 0, 1), 0);
 
     var bot_a: Bot = undefined;
     var bot_b: Bot = undefined;

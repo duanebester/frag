@@ -1,0 +1,277 @@
+//! Sim system — lag-compensation capsule packing (Pass 8.7.6–8.7.10).
+//!
+//! Extracted from `sim/tick.zig` (Architecture Cleanup item 3): the
+//! functions that build the `CapsuleTarget` arrays a fire is hit-
+//! tested against. Two public entry points:
+//!
+//!   * `buildLagcompCapsules` — a *peer's* rewound fire. Resolves a
+//!     `player_history` slot from the firer's reported `view_tick`,
+//!     falling back to live capsules when no history is attached
+//!     (offline + bots). Called from `peer_input.applyOnePeerInput`.
+//!   * `packLivePeerCapsules` — the *host's* live fire. No rewind —
+//!     the host's view IS the authoritative state. Called from
+//!     `tickOnce`.
+//!
+//! `appendPlayerHitboxes` is the single place that knows the two-
+//! cylinder (body + head) split; the three pack functions route
+//! through it so a future pose change lands in one spot (CLAUDE
+//! rule 10: don't duplicate state derivation).
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const limits = @import("../../limits.zig");
+const math = @import("../../core/math.zig");
+const peers = @import("../peer_players.zig");
+const pose_history = @import("../player_history.zig");
+const pawn = @import("../../game/player.zig");
+const snapshot = @import("../snapshot.zig");
+const tick = @import("../tick.zig");
+const weapons = @import("../weapons.zig");
+
+const SimState = tick.SimState;
+
+/// Build the capsule target array for one peer's rewound
+/// hitscan. Returns the populated entry count; the caller passes
+/// `out[0..count]` to `weapons.update` via `UpdateInputs.capsules`.
+///
+/// Resolution policy:
+///   * No `player_history` attached → 0 targets (Pass 7.3
+///     fall-back, world-only hit-test).
+///   * `last_input_view_tick == 0` → 0 targets (peer hasn't yet
+///     received its first snapshot; no rewind requested).
+///   * `view_tick` outside the ring window → 0 targets, bump
+///     `out_of_window_drops_total`.
+///   * `view_tick` ahead of `latest_tick` → clamp to most-recent
+///     recorded slot (steady-state case on sub-RTT-tick latency).
+///   * Otherwise → build targets from the matched slot, skipping
+///     the firer's own row (identified by `player_ids[i] == slot`).
+///
+/// CLAUDE rule 5: 38 lines.
+pub fn buildLagcompCapsules(
+    self: *SimState,
+    pp: *peers.PeerPlayers,
+    firer_slot: u32,
+    out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
+) u32 {
+    assert(firer_slot < limits.MAX_NET_PLAYERS);
+    assert(pp.state[firer_slot] == .active);
+
+    // No-history path: server hasn't attached the ring (offline
+    // + bots mode — Pass 7.6) or a test rig is running peer-
+    // players without lag-comp. We do **not** fall through to
+    // "world only" here because that would prevent a bot from
+    // ever damaging the host. Instead, pack the live host +
+    // peer capsules (excluding firer) so the bot's fire goes
+    // against the current authoritative pose. This is the
+    // analogue of `packLivePeerCapsules` for the host's fire,
+    // adapted to include the host as a *target* and exclude
+    // the firer. CLAUDE rule 11: positive form — "no history
+    // means live targets", not "no history means no targets".
+    const hist = self.player_history orelse return packLiveCapsulesForPeerFirer(self, pp, firer_slot, out);
+
+    const view_tick = pp.last_input_view_tick[firer_slot];
+    const outcome = pose_history.playerHistoryRewind(hist, view_tick);
+    const rewind_slot: *const pose_history.PlayerHistorySlot = switch (outcome) {
+        .slot => |s| s,
+        .clamped => |s| s,
+        .no_request => return 0,
+        .out_of_window => {
+            hist.out_of_window_drops_total += 1;
+            return 0;
+        },
+    };
+
+    // Made it to a valid slot — this fire goes through the rewind
+    // path. Bump the counter once per fire regardless of the
+    // capsule resolution outcome (a fire against world-only
+    // geometry within the rewind window still consulted the
+    // ring).
+    hist.rewound_fires_total += 1;
+
+    // The firer's connection-slot index fits in `u8` (cap = 32)
+    // and never collides with `PLAYER_ID_HOST = 0xFE` because
+    // peers can't be the host. CLAUDE rule 18: explicit cast guard.
+    assert(firer_slot < snapshot.PLAYER_ID_HOST);
+    const firer_id_u8: u8 = @intCast(firer_slot);
+
+    return packCapsulesFromSlot(rewind_slot, firer_id_u8, out);
+}
+
+/// Append one player's two hit volumes — a wide body capsule and a
+/// narrow head capsule — to `out` at `count.*`, both tagged with the
+/// same stable `id` but differing `region`. This is the single place
+/// that knows the two-cylinder split; the three pack functions below
+/// all route through it so a future pose change (crouch, prone) lands
+/// in one spot (CLAUDE rule 10: don't duplicate state derivation).
+///
+/// `centre` is the player's capsule centre (= `position`); the body
+/// and head sub-volumes are offset from it by the model constants in
+/// `game/player.zig`, so render and hitbox stay in lockstep.
+///
+/// CLAUDE rule 20: primitive args (a `Vec3` by value is 16 B, under
+/// the `*const` threshold) — no `*self`.
+fn appendPlayerHitboxes(
+    out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
+    count: *u32,
+    centre: math.Vec3,
+    id: u32,
+) void {
+    // Room for both volumes. CLAUDE rule 4 — the array is sized at
+    // `MAX_HIT_CAPSULES = 2 * MAX_NET_PLAYERS`, so the worst-case
+    // packing (every slot occupied) lands exactly at the cap.
+    assert(count.* + 2 <= limits.MAX_HIT_CAPSULES);
+    // CLAUDE rule 21 — ids never collide with the no-id sentinel.
+    assert(id != @as(u32, snapshot.PLAYER_ID_NONE));
+
+    // Body — wide lower cylinder, 4 shots to kill.
+    out[count.*] = .{
+        .centre = math.Vec3.init(
+            centre.x(),
+            centre.y(),
+            centre.z() + pawn.BODY_CENTER_Z_OFFSET_M,
+        ),
+        .height = pawn.BODY_HEIGHT_M,
+        .radius = pawn.BODY_RADIUS_M,
+        .id = id,
+        .region = .body,
+    };
+    count.* += 1;
+
+    // Head — narrow top cylinder, one-tap.
+    out[count.*] = .{
+        .centre = math.Vec3.init(
+            centre.x(),
+            centre.y(),
+            centre.z() + pawn.HEAD_CENTER_Z_OFFSET_M,
+        ),
+        .height = pawn.HEAD_HEIGHT_M,
+        .radius = pawn.HEAD_RADIUS_M,
+        .id = id,
+        .region = .head,
+    };
+    count.* += 1;
+}
+
+/// Pass 7.6 — the no-history sister of `packCapsulesFromSlot`.
+/// Packs the *live* host capsule plus every active peer
+/// (excluding the firer) into `out`. Used when sim has
+/// `peer_players` attached but no `player_history` ring — the
+/// offline + bots configuration. The host's id is
+/// `PLAYER_ID_HOST`; peer ids are their connection-slot index.
+///
+/// Why not collapse with `packLivePeerCapsules`: that function
+/// is called from the host's fire and excludes the host
+/// implicitly (the host isn't in `pp`). This function is
+/// called from a peer's fire and needs the host *as a target*
+/// plus the firer-exclusion. The two have opposite
+/// inclusion/exclusion rules, so a shared helper would have to
+/// take a discriminating flag — not worth the consolidation
+/// when the two leaves are 20 lines each.
+///
+/// CLAUDE rule 5: 26 lines.
+fn packLiveCapsulesForPeerFirer(
+    self: *const SimState,
+    pp: *const peers.PeerPlayers,
+    firer_slot: u32,
+    out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
+) u32 {
+    assert(firer_slot < limits.MAX_NET_PLAYERS);
+    assert(pp.state[firer_slot] == .active);
+
+    var count: u32 = 0;
+    // Host first. `PLAYER_ID_HOST = 0xFE` never collides with
+    // any peer slot index (< 32) — asserted at the snapshot
+    // module's comptime block. CLAUDE rule 3. Two volumes
+    // (body + head) are appended per call.
+    appendPlayerHitboxes(out, &count, self.player.position, @as(u32, snapshot.PLAYER_ID_HOST));
+
+    // Active peers, firer excluded.
+    var slot: u32 = 0;
+    while (slot < limits.MAX_NET_PLAYERS) : (slot += 1) {
+        if (pp.state[slot] != .active) continue;
+        if (slot == firer_slot) continue;
+        assert(slot < snapshot.PLAYER_ID_HOST);
+        appendPlayerHitboxes(out, &count, pp.players[slot].position, @as(u32, slot));
+    }
+    return count;
+}
+
+/// Walk the matched history slot and emit a body + head
+/// `CapsuleTarget` pair per active player whose stable id is *not*
+/// the firer's. Pure function; primitive args (CLAUDE rule 20).
+/// Returns the populated entry count (≤ `2 * (MAX_PLAYERS - 1)`
+/// because the firer is excluded and each player contributes two
+/// volumes). The volumes' geometry comes from the two-cylinder
+/// model constants in `game/player.zig` via `appendPlayerHitboxes`
+/// — v1 has only the stand pose, so they're constants. A future
+/// crouch pose would carry per-slot height in `PlayerHistorySlot`
+/// and be read there.
+///
+/// CLAUDE rule 5: 22 lines.
+fn packCapsulesFromSlot(
+    rewind_slot: *const pose_history.PlayerHistorySlot,
+    firer_id: u8,
+    out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
+) u32 {
+    assert(rewind_slot.player_count >= 1);
+    assert(rewind_slot.player_count <= limits.MAX_PLAYERS);
+
+    var count: u32 = 0;
+    var i: u32 = 0;
+    while (i < rewind_slot.player_count) : (i += 1) {
+        const id = rewind_slot.player_ids[i];
+        // Skip the firer's own row — a peer can't shoot itself.
+        // (We also defensively skip `PLAYER_ID_NONE`, which
+        // should never appear inside [0..player_count) given
+        // the writer's contract; the equality test makes that
+        // an assertion-equivalent invariant for free.)
+        if (id == firer_id) continue;
+        if (id == snapshot.PLAYER_ID_NONE) continue;
+
+        const p = &rewind_slot.players[i];
+        // Cast `id` (a u8 with `PLAYER_ID_HOST = 0xFE` sentinel)
+        // up to `u32` for the `CapsuleTarget.id` field. The value
+        // round-trips through the hitscan's `ShotHit.capsule_id`
+        // back to sim's diagnostic and the damage application path.
+        // `appendPlayerHitboxes` asserts the output cap internally.
+        appendPlayerHitboxes(out, &count, p.position, @as(u32, id));
+    }
+    return count;
+}
+
+/// Build the capsule target array for the host's *live* fire. No
+/// rewind — the host's view IS the authoritative state, so we
+/// pack each active peer's current pose. The host's own row is
+/// implicitly excluded because `PeerPlayers` only carries peers
+/// (the host is `SimState.player`, separate state).
+///
+/// Returns the populated entry count. The output slice handed to
+/// `weapons.update` is `out[0..count]`; empty when no peers are
+/// active (single-player / no connections).
+///
+/// CLAUDE rule 5: 22 lines.
+/// CLAUDE rule 20: primitive args bar `*SimState`, which is the
+/// least-bad option here because the function reads from
+/// `peer_players.{state, players}` and adding two pointer args
+/// for `pp.state` / `pp.players` would only push the indirection
+/// to the call site.
+pub fn packLivePeerCapsules(
+    self: *const SimState,
+    out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
+) u32 {
+    const pp = self.peer_players orelse return 0;
+
+    var count: u32 = 0;
+    var slot: u32 = 0;
+    while (slot < limits.MAX_NET_PLAYERS) : (slot += 1) {
+        if (pp.state[slot] != .active) continue;
+        // CLAUDE rule 18: explicit cast guard — slot < 32 fits
+        // in u8 without alias against `PLAYER_ID_HOST = 0xFE`.
+        // `appendPlayerHitboxes` asserts the output cap internally;
+        // each active peer contributes a body + head pair.
+        assert(slot < snapshot.PLAYER_ID_HOST);
+        appendPlayerHitboxes(out, &count, pp.players[slot].position, @as(u32, slot));
+    }
+    return count;
+}

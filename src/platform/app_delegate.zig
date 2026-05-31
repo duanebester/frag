@@ -64,6 +64,20 @@ pub const Owner = struct {
     /// Pointed at `Engine.running`. Set to `false` by either
     /// `applicationShouldTerminate:` or `windowShouldClose:`.
     running: *bool,
+
+    /// Optional hook fired from `windowDidEnterFullScreen:` (PERF.md
+    /// lever 3). Native fullscreen reparents the content view onto its
+    /// own Space, breaking the tracking area / first responder and the
+    /// drawable size; the engine wires this to re-establish all three
+    /// after the transition completes. Null until the engine sets it,
+    /// and only ever invoked on thread 0 (AppKit delegate callbacks
+    /// fire there), so the `context` deref needs no synchronisation.
+    entered_fullscreen_fn: ?*const fn (context: *anyopaque) void = null,
+
+    /// Opaque pointer forwarded to `entered_fullscreen_fn` — the
+    /// `*Engine` in practice. Decoupled to avoid an `engine.zig` import
+    /// cycle, the same pattern as `display_link.Owner`.
+    entered_fullscreen_context: ?*anyopaque = null,
 };
 
 // =============================================================================
@@ -94,6 +108,11 @@ pub fn registerDelegateClass() void {
     // NSWindowDelegate. Returns BOOL — `B` for `_Bool` is the
     // encoding the rest of gooey3 (see `input.zig`) uses.
     addMethod(cls, "windowShouldClose:", @ptrCast(&windowShouldClose), "B@:@");
+
+    // NSWindowDelegate fullscreen notification (PERF.md lever 3). Void
+    // return; the lone argument is the `NSNotification *` — encoding
+    // "v@:@", the same shape as `display_link`'s `step:`.
+    addMethod(cls, "windowDidEnterFullScreen:", @ptrCast(&windowDidEnterFullScreen), "v@:@");
 
     objc.objc_registerClassPair(cls);
     delegate_class = cls;
@@ -189,4 +208,26 @@ fn windowShouldClose(
     const owner = getOwner(self) orelse return true;
     owner.running.* = false;
     return false;
+}
+
+/// `windowDidEnterFullScreen:` — AppKit fires this once the native
+/// fullscreen transition (and its Space-switch animation) has fully
+/// settled (PERF.md lever 3). The transition reparents the content view,
+/// which silently breaks the `GooeyInputView` tracking area + first
+/// responder (so mouse-look stops) and leaves the Metal drawable at the
+/// old windowed size. We forward to the engine's hook so it can
+/// re-establish all three; doing it here — *after* the transition, not
+/// mid-`initInPlace` — is what makes the second attempt correct.
+///
+/// The notification argument is ignored: it only carries the window we
+/// already reach through the owner's engine context.
+fn windowDidEnterFullScreen(
+    self: objc.Id,
+    _: objc.Sel,
+    _: objc.Id,
+) callconv(.c) void {
+    const owner = getOwner(self) orelse return;
+    const callback = owner.entered_fullscreen_fn orelse return;
+    const context = owner.entered_fullscreen_context orelse return;
+    callback(context);
 }

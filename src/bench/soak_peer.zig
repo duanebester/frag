@@ -63,23 +63,23 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const archetype = @import("../ecs/archetype.zig");
-const audio_event_ring_mod = @import("../audio/event_ring.zig");
+const audio_event = @import("../audio/event_ring.zig");
 const box_map = @import("../maps/box_map.zig");
-const bvh_mod = @import("../core/bvh.zig");
+const accel = @import("../core/bvh.zig");
 const clock = @import("../platform/clock.zig");
 const components = @import("../sim/components.zig");
-const decal_ring_mod = @import("../sim/decal_ring.zig");
-const health_mod = @import("../sim/health.zig");
-const input_history_mod = @import("../sim/input_history.zig");
+const decal = @import("../sim/decal_ring.zig");
+const vitals = @import("../sim/health.zig");
+const input_log = @import("../sim/input_history.zig");
 const limits = @import("../limits.zig");
 const net_cli = @import("../net/cli.zig");
-const net_mod = @import("../net/net.zig");
-const peer_players_mod = @import("../sim/peer_players.zig");
-const player_history_mod = @import("../sim/player_history.zig");
+const network = @import("../net/net.zig");
+const peers = @import("../sim/peer_players.zig");
+const pose_history = @import("../sim/player_history.zig");
 const snapshot = @import("../sim/snapshot.zig");
 const socket = @import("../platform/socket.zig");
 const tick = @import("../sim/tick.zig");
-const tracer_ring_mod = @import("../sim/tracer_ring.zig");
+const tracer = @import("../sim/tracer_ring.zig");
 const transport = @import("../net/transport.zig");
 
 const bot_driver = @import("bot_driver.zig");
@@ -129,31 +129,31 @@ pub const SoakPeer = struct {
     /// Shared `*const Bvh` — the harness builds the box-map BVH
     /// once and hands the same pointer to every peer. ~150 ms
     /// build cost amortised across N+1 peers.
-    bvh: *const bvh_mod.Bvh,
+    bvh: *const accel.Bvh,
 
     // -- Per-peer rings -------------------------------------------------
-    decal_ring: *decal_ring_mod.DecalRing,
-    tracer_ring: *tracer_ring_mod.TracerRing,
-    audio_event_ring: *audio_event_ring_mod.AudioEventRing,
+    decal_ring: *decal.DecalRing,
+    tracer_ring: *tracer.TracerRing,
+    audio_event_ring: *audio_event.AudioEventRing,
 
     // -- Server-only state (allocated on every peer, used on host only) -
     /// Per-net-connection `Player` table. Allocated unconditionally
     /// (same shape as `Engine.peer_players`) so the per-peer field
     /// layout matches across roles; only the host's wires it into
     /// `sim` via `simAttachPeerPlayers`.
-    peer_players: *peer_players_mod.PeerPlayers,
+    peer_players: *peers.PeerPlayers,
 
     /// Server-only capsule history ring for lag-comp rewind. Null
     /// on clients; ~262 KiB per server allocation.
-    player_history: ?*player_history_mod.PlayerHistory,
+    player_history: ?*pose_history.PlayerHistory,
 
     // -- Client-only state ---------------------------------------------
     /// Client-only input + predicted-state ring for reconciliation.
     /// Null on the server; ~7 KiB per client allocation.
-    input_history: ?*input_history_mod.InputHistory,
+    input_history: ?*input_log.InputHistory,
 
     // -- Networking -----------------------------------------------------
-    net: *net_mod.NetState,
+    net: *network.NetState,
 
     // -- Bot input ------------------------------------------------------
     driver: bot_driver.BotDriver,
@@ -177,7 +177,7 @@ pub const SoakPeer = struct {
 pub noinline fn soakPeerInitInPlace(
     self: *SoakPeer,
     gpa: std.mem.Allocator,
-    bvh: *const bvh_mod.Bvh,
+    bvh: *const accel.Bvh,
     cfg: net_cli.Config,
     slot: u32,
     bot_seed: u64,
@@ -204,23 +204,23 @@ pub noinline fn soakPeerInitInPlace(
     snapshot.snapshotsInitInPlace(self.snapshots);
 
     // 2. Per-peer rings.
-    self.decal_ring = try gpa.create(decal_ring_mod.DecalRing);
+    self.decal_ring = try gpa.create(decal.DecalRing);
     errdefer gpa.destroy(self.decal_ring);
-    decal_ring_mod.initInPlace(self.decal_ring);
+    decal.initInPlace(self.decal_ring);
 
-    self.tracer_ring = try gpa.create(tracer_ring_mod.TracerRing);
+    self.tracer_ring = try gpa.create(tracer.TracerRing);
     errdefer gpa.destroy(self.tracer_ring);
-    tracer_ring_mod.initInPlace(self.tracer_ring);
+    tracer.initInPlace(self.tracer_ring);
 
-    self.audio_event_ring = try gpa.create(audio_event_ring_mod.AudioEventRing);
+    self.audio_event_ring = try gpa.create(audio_event.AudioEventRing);
     errdefer gpa.destroy(self.audio_event_ring);
-    audio_event_ring_mod.initInPlace(self.audio_event_ring);
+    audio_event.initInPlace(self.audio_event_ring);
 
     // 3. peer_players (allocated on every peer). Only the host
     // attaches it to sim — see step 6 below.
-    self.peer_players = try gpa.create(peer_players_mod.PeerPlayers);
+    self.peer_players = try gpa.create(peers.PeerPlayers);
     errdefer gpa.destroy(self.peer_players);
-    peer_players_mod.peerPlayersInitInPlace(self.peer_players);
+    peers.peerPlayersInitInPlace(self.peer_players);
 
     // 4. Role-specific history allocations. The client gets
     // `input_history`; the server gets `player_history`. Each
@@ -250,7 +250,7 @@ pub noinline fn soakPeerInitInPlace(
     // so each peer in the run produces an independent command
     // stream from the same global seed (see `bot_driver.zig`).
     try soakPeerInitNet(self, gpa, cfg);
-    errdefer net_mod.deinit(self.net);
+    errdefer network.deinit(self.net);
 
     // 7. Wire sim's peer-apply / history attaches based on role.
     // The host attaches `peer_players` + the input-lookup adapter;
@@ -270,15 +270,15 @@ fn soakPeerAllocHistories(
 ) !void {
     switch (mode) {
         .client => {
-            const h = try gpa.create(input_history_mod.InputHistory);
+            const h = try gpa.create(input_log.InputHistory);
             errdefer gpa.destroy(h);
-            input_history_mod.inputHistoryInitInPlace(h);
+            input_log.inputHistoryInitInPlace(h);
             self.input_history = h;
         },
         .server => {
-            const h = try gpa.create(player_history_mod.PlayerHistory);
+            const h = try gpa.create(pose_history.PlayerHistory);
             errdefer gpa.destroy(h);
-            player_history_mod.playerHistoryInitInPlace(h);
+            pose_history.playerHistoryInitInPlace(h);
             self.player_history = h;
         },
         .offline => unreachable,
@@ -293,9 +293,9 @@ fn soakPeerInitNet(
     gpa: std.mem.Allocator,
     cfg: net_cli.Config,
 ) !void {
-    self.net = try gpa.create(net_mod.NetState);
+    self.net = try gpa.create(network.NetState);
     errdefer gpa.destroy(self.net);
-    try net_mod.initInPlace(self.net, gpa, cfg, 0);
+    try network.initInPlace(self.net, gpa, cfg, 0);
 }
 
 /// Wire sim's optional surfaces onto net + role-specific
@@ -310,7 +310,7 @@ fn soakPeerAttachSimSurfaces(self: *SoakPeer, mode: net_cli.Mode) void {
                 &self.sim,
                 self.peer_players,
                 @ptrCast(self.net),
-                net_mod.netLookupInputForSim,
+                network.netLookupInputForSim,
             );
             tick.simAttachPlayerHistory(&self.sim, self.player_history);
             tick.simAttachInputHistory(&self.sim, null);
@@ -328,7 +328,7 @@ fn soakPeerAttachSimSurfaces(self: *SoakPeer, mode: net_cli.Mode) void {
 /// pointer is *not* freed here; the harness owns it.
 pub fn soakPeerDeinit(self: *SoakPeer) void {
     const gpa = self.gpa;
-    net_mod.deinit(self.net);
+    network.deinit(self.net);
     gpa.destroy(self.net);
 
     if (self.input_history) |h| {
@@ -376,8 +376,8 @@ pub fn soakPeerLatestPublished(self: *const SoakPeer) ?*const snapshot.WorldSnap
 /// producer can't spin us forever. CLAUDE rule 4.
 pub fn soakPeerDrainAudio(self: *SoakPeer) u32 {
     var drained: u32 = 0;
-    while (drained < audio_event_ring_mod.Capacity) : (drained += 1) {
-        if (audio_event_ring_mod.tryConsume(self.audio_event_ring) == null) break;
+    while (drained < audio_event.Capacity) : (drained += 1) {
+        if (audio_event.tryConsume(self.audio_event_ring) == null) break;
     }
     return drained;
 }
@@ -401,11 +401,11 @@ pub fn reconcilePeerPlayersHarness(self: *SoakPeer) void {
         const conn_connected = ns.transport.connections[slot].state == .connected;
         const peer_active = pp.state[slot] == .active;
         if (conn_connected and !peer_active) {
-            const spawn = peer_players_mod.peerSpawnForSlot(slot);
-            peer_players_mod.peerActivate(pp, slot, spawn.xy, spawn.yaw);
-            health_mod.healthResetSlot(&self.sim.health, slot);
+            const spawn = peers.peerSpawnForSlot(slot);
+            peers.peerActivate(pp, slot, spawn.xy, spawn.yaw);
+            vitals.healthResetSlot(&self.sim.health, slot);
         } else if (!conn_connected and peer_active) {
-            peer_players_mod.peerDeactivate(pp, slot);
+            peers.peerDeactivate(pp, slot);
         }
         // else: stable; no-op.
     }
@@ -452,8 +452,8 @@ pub fn driveHandshakeMultiPeer(
     while (step < HANDSHAKE_STEP_CAP) : (step += 1) {
         const now_tick = start_tick + step;
 
-        net_mod.netTick(server.net, now_tick, null);
-        for (clients) |c| net_mod.netTick(c.net, now_tick, null);
+        network.netTick(server.net, now_tick, null);
+        for (clients) |c| network.netTick(c.net, now_tick, null);
 
         if (allConnected(server, clients)) {
             return .{ .ok = true, .final_tick = now_tick };
@@ -476,7 +476,7 @@ pub const MultiPeerDriveResult = struct {
 /// primitive args, no hot-loop `self.field` reads in the inner
 /// per-client check.
 fn allConnected(server: *SoakPeer, clients: []*SoakPeer) bool {
-    if (net_mod.connectedPeerCount(server.net) < clients.len) return false;
+    if (network.connectedPeerCount(server.net) < clients.len) return false;
     for (clients) |c| {
         const conn_index = c.net.client_handshake.server_conn_index;
         // Tabular bound: `transportCreateConnection` always assigns
@@ -495,10 +495,10 @@ fn allConnected(server: *SoakPeer, clients: []*SoakPeer) bool {
 
 const testing = std.testing;
 
-fn freshBvh(gpa: std.mem.Allocator) !*bvh_mod.Bvh {
-    const b = try gpa.create(bvh_mod.Bvh);
-    bvh_mod.initInPlace(b);
-    bvh_mod.buildFromMesh(b, box_map.map.vertices, box_map.map.indices);
+fn freshBvh(gpa: std.mem.Allocator) !*accel.Bvh {
+    const b = try gpa.create(accel.Bvh);
+    accel.initInPlace(b);
+    accel.buildFromMesh(b, box_map.map.vertices, box_map.map.indices);
     return b;
 }
 
@@ -629,7 +629,7 @@ test "driveHandshakeMultiPeer: 1 server + 1 client connects inside the cap" {
     var clients = [_]*SoakPeer{client};
     const result = driveHandshakeMultiPeer(server, clients[0..], 1);
     try testing.expect(result.ok);
-    try testing.expectEqual(@as(u32, 1), net_mod.connectedPeerCount(server.net));
+    try testing.expectEqual(@as(u32, 1), network.connectedPeerCount(server.net));
 }
 
 test "soakPeerDrainAudio: empties the ring even when nothing is pushed" {
@@ -728,20 +728,20 @@ test "SoakPeer: 1 server + 1 client run 256 ticks of sim+net without crashing" {
         const c_cmd = bot_driver.next(&client.driver, t);
         tick.tickOnce(&client.sim, tick.TICK_PERIOD_S, &c_cmd);
         const c_latest = soakPeerLatestPublished(client);
-        net_mod.netTick(client.net, t, c_latest);
+        network.netTick(client.net, t, c_latest);
         var stamped = c_cmd;
         stamped.view_tick = client.net.counters.latest_decoded_tick;
-        net_mod.clientSendInput(client.net, t, stamped);
+        network.clientSendInput(client.net, t, stamped);
         _ = soakPeerDrainAudio(client);
 
         // Server side.
         const s_cmd = bot_driver.next(&server.driver, t);
         tick.tickOnce(&server.sim, tick.TICK_PERIOD_S, &s_cmd);
         const s_latest = soakPeerLatestPublished(server);
-        net_mod.netTick(server.net, t, s_latest);
+        network.netTick(server.net, t, s_latest);
         reconcilePeerPlayersHarness(server);
         _ = soakPeerDrainAudio(server);
     }
 
-    try testing.expectEqual(@as(u32, 1), net_mod.connectedPeerCount(server.net));
+    try testing.expectEqual(@as(u32, 1), network.connectedPeerCount(server.net));
 }

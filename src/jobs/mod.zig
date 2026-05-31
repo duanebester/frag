@@ -64,27 +64,27 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const counter_mod = @import("counter.zig");
-const fiber_mod = @import("fiber.zig");
-const workers_mod = @import("workers.zig");
+const counters = @import("counter.zig");
+const fibers = @import("fiber.zig");
+const worker_set = @import("workers.zig");
 
 // =============================================================================
 // Locked re-exports
 // =============================================================================
 
 /// Atomic counter + waiter list. See `counter.zig` for the algorithm.
-pub const Counter = counter_mod.Counter;
+pub const Counter = counters.Counter;
 
 /// One job: a function pointer + opaque payload + optional counter.
 /// See `workers.zig` for layout.
-pub const Job = workers_mod.Job;
+pub const Job = worker_set.Job;
 
 /// Kick N jobs onto the calling worker's deque. Lock-free.
-pub const kick = workers_mod.kick;
+pub const kick = worker_set.kick;
 
 /// Park until counter reaches `target` (must be 0 in v1). The
 /// calling thread keeps draining work while waiting.
-pub const waitForCounter = workers_mod.waitForCounter;
+pub const waitForCounter = worker_set.waitForCounter;
 
 // =============================================================================
 // JobSystem — engine-side handle
@@ -109,8 +109,8 @@ pub const Config = struct {
 /// > 50 KiB"). Call `initInPlace` from the engine's one-shot setup
 /// pass while the gpa is still allowed.
 pub const JobSystem = struct {
-    pools: *fiber_mod.Pools,
-    workers: *workers_mod.WorkerSet,
+    pools: *fibers.Pools,
+    workers: *worker_set.WorkerSet,
     /// Stored so `deinit` can free its own state. Engine-owned;
     /// JobSystem doesn't reach for it after init.
     gpa: std.mem.Allocator,
@@ -131,11 +131,11 @@ pub const JobSystem = struct {
     ) !void {
         assert(cfg.workers > 0);
 
-        const pools = try gpa.create(fiber_mod.Pools);
+        const pools = try gpa.create(fibers.Pools);
         errdefer gpa.destroy(pools);
         pools.initInPlace();
 
-        const ws = try gpa.create(workers_mod.WorkerSet);
+        const ws = try gpa.create(worker_set.WorkerSet);
         errdefer gpa.destroy(ws);
         ws.initInPlace(pools, cfg.workers);
 

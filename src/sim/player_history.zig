@@ -119,7 +119,7 @@ const assert = std.debug.assert;
 
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
-const player_mod = @import("../game/player.zig");
+const pawn = @import("../game/player.zig");
 const snapshot = @import("snapshot.zig");
 
 // =============================================================================
@@ -184,7 +184,7 @@ pub const PlayerHistorySlot = extern struct {
     /// order. The future lag-comp rewind matches by stable id
     /// (next field), so a peer that reconnects into a different
     /// slot mid-session is still identifiable.
-    players: [limits.MAX_PLAYERS]player_mod.Player,
+    players: [limits.MAX_PLAYERS]pawn.Player,
 
     /// Parallel stable identity, exactly mirroring
     /// `WorldSnapshot.player_ids[]`: `PLAYER_ID_HOST` for slot 0,
@@ -322,7 +322,7 @@ pub noinline fn playerHistoryInitInPlace(self: *PlayerHistory) void {
         // is non-identity would silently regress. CLAUDE rule 21.
         var pi: u32 = 0;
         while (pi < limits.MAX_PLAYERS) : (pi += 1) {
-            player_mod.initInPlace(&self.slots[i].players[pi], math.Vec3.zero, 0);
+            pawn.initInPlace(&self.slots[i].players[pi], math.Vec3.zero, 0);
             self.slots[i].player_ids[pi] = snapshot.PLAYER_ID_NONE;
         }
     }
@@ -449,7 +449,7 @@ pub fn playerHistoryRecord(
 /// CLAUDE rule 5: 16 lines.
 fn playerFromSnapshot(
     src: *const snapshot.PlayerSnapshot,
-    out: *player_mod.Player,
+    out: *pawn.Player,
 ) void {
     out.position = src.transform.position;
     out.velocity = src.velocity.linear;

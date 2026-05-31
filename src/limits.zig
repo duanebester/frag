@@ -90,6 +90,26 @@ pub const MAX_MUZZLE_FLASHES: u32 = 64;
 
 pub const MAX_PASSES_PER_FRAME: u32 = 32;
 pub const MAX_RG_RESOURCES: u32 = 64;
+
+/// Cap on render-graph passes that carry a *GPU timing slot* (PERF.md
+/// Tier 1b — per-pass GPU time via `MTLCounterSampleBuffer`). v1 times
+/// the four named passes (`opaque`, `peers`, `fx`, `hud`); 8 leaves
+/// headroom for a Phase 6.3 shadow pass and a Phase 7 viewmodel pass
+/// without another bump. Distinct from `MAX_PASSES_PER_FRAME` because
+/// not every declared pass is worth a counter-sample pair: the cap
+/// sizes the timestamp sample buffer and the per-pass windowed
+/// aggregates in `telemetry/pass_stats.zig`, and timing every one of
+/// 32 passes would quadruple the resolve cost for slots that never
+/// run. Must stay `<= MAX_PASSES_PER_FRAME` (a timed pass is a pass).
+/// Hitting it is a code-review event (CLAUDE rule 4).
+pub const MAX_TIMED_PASSES: u32 = 8;
+
+comptime {
+    // A timed pass is a pass — the timing-slot cap can never exceed the
+    // per-frame pass cap. Asserted positively (CLAUDE rule 11) so a
+    // future bump that inverts the relationship lights up here.
+    assert(MAX_TIMED_PASSES <= MAX_PASSES_PER_FRAME);
+}
 pub const MAX_DRAW_CALLS: u32 = 256;
 pub const MAX_INSTANCES_PER_DRAW: u32 = 4096;
 pub const MAX_VERTICES_TOTAL: u32 = 1 << 18; // 256k vertices resident
@@ -99,9 +119,32 @@ pub const MAX_INDICES_TOTAL: u32 = 1 << 19; // 512k indices
 /// 512k indices that's at most ~170k tris, so ~340k nodes. Round up.
 pub const MAX_BVH_NODES: u32 = 1 << 19;
 
-/// Triple-buffered drawables — the CAMetalLayer default. We use this in
-/// Phase 1 when configuring the Metal layer.
-pub const MAX_DRAWABLES: u32 = 3;
+/// Drawable pool depth — the single bound on how many frames the swap
+/// chain can have in flight at once. Under `setDisplaySyncEnabled:YES`
+/// each in-flight frame holds a drawable, so this *one* number governs
+/// three coupled quantities: the present-queue depth (the latency the
+/// player feels), the GPU per-frame buffer-ring slot count
+/// (`gfx/fx.zig`, `gfx/peers.zig`), and the GPU-counter region count
+/// (`gfx/gpu_counters.zig`). They track it precisely because they are
+/// the same quantity (CLAUDE rule 10: one source of truth, no aliases).
+///
+/// Why 2 and not the CAMetalLayer default of 3: PERF_FINDINGS measured
+/// live click-to-photon at ~62 ms median against a 50 ms budget, and a
+/// triple-deep present queue is ~8.33 ms (one 120 Hz frame) of that —
+/// the CPU may run two frames ahead of scanout. We have that throughput
+/// headroom in abundance (GPU ~1 ms of the 8.33 ms budget, ~8×), so the
+/// queue never fills for *throughput*; it only adds *latency*. Dropping
+/// to a double-deep queue trades headroom we never use for one frame
+/// less latency. Two is also the floor for any CPU/GPU overlap at all
+/// (one frame on screen, one being produced), asserted below.
+pub const MAX_DRAWABLES: u32 = 2;
+
+comptime {
+    // Two is the minimum that still overlaps CPU production with GPU
+    // scanout; one would serialize them and stall every frame. Asserted
+    // positively (CLAUDE rule 11) so a future drop to 1 lights up here.
+    assert(MAX_DRAWABLES >= 2);
+}
 
 // =============================================================================
 // Simulation (Phase 4)
@@ -276,6 +319,24 @@ pub const MAX_CACHED_SELECTORS: u32 = 256;
 /// Cap on how many ObjC classes we cache. 64 is generous for our use.
 pub const MAX_CACHED_CLASSES: u32 = 64;
 
+/// PERF.md lever 3 — compositor-frame removal. When `true`, the engine
+/// enters native fullscreen (`-toggleFullScreen:`) once `[NSApp run]` is
+/// pumping (from the first display-link tick, never mid-`initInPlace` —
+/// see PERF_FINDINGS §11's "correct recipe"). A windowed `CAMetalLayer`
+/// is composited by the WindowServer (+1 vsync, which `presentedTime`
+/// reflects); fullscreen direct-to-display scanout removes that frame
+/// (~25 → ~16.7 ms at 120 Hz, the Target tier).
+///
+/// Verified on device (PERF_FINDINGS §11): a `[gfx] resize` to the
+/// panel's native pixels appears and continuous-aim click-to-photon
+/// dropped ~one frame to median ~19.7 ms / worst ~24.4 ms (windowed was
+/// ~24.8 ms), so `latency_bench.COMPOSITOR_FRAMES` is now 0 — a value
+/// that only holds while this stays `true`. Remains a compile-time A/B
+/// knob: flip it `false` to fall back to windowed pacing (the first,
+/// naive attempt that fired the toggle mid-`initInPlace` regressed to
+/// ~500 ms; this path fires it from the first display-link tick instead).
+pub const FULLSCREEN_ON_LAUNCH: bool = true;
+
 /// Default window size on launch (logical points, not pixels). Phase 1
 /// shipped a 1280×720 window; we now ship 2560×1440 (QHD) so the
 /// default fills more of a typical 14"/16" MacBook display. On Retina
@@ -289,26 +350,16 @@ pub const MAX_CACHED_CLASSES: u32 = 64;
 pub const DEFAULT_WINDOW_WIDTH: u32 = 2560;
 pub const DEFAULT_WINDOW_HEIGHT: u32 = 1440;
 
-/// Hard cap on the per-frame Cocoa event pump. Real input streams
-/// rarely exceed a couple of dozen events per frame; 1024 is a
-/// generous DoS-style cap so a runaway producer (e.g. tablet pressure
-/// stream) trips an assertion instead of stalling render forever.
-///
-/// Conceptually distinct from `INPUT_RING_CAPACITY` below:
-///   - `MAX_EVENTS_PER_PUMP` bounds AppKit→us throughput per pump call
-///     (DoS guard against a runaway producer).
-///   - `INPUT_RING_CAPACITY` bounds how far the consumer can fall
-///     behind the producer in the SPSC ring.
-/// They share a value today; once Phase 4 runs sim on a worker the
-/// consumer can lag by more than one pump's worth of events and the
-/// ring will be sized larger than the per-pump cap.
-pub const MAX_EVENTS_PER_PUMP: u32 = 1024;
-
-/// Capacity of the SPSC `EventRing` between the AppKit pump (producer,
-/// thread 0) and the engine drain (consumer, thread 0 today; Phase 4
-/// keeps the consumer on thread 0 ahead of sim). Must be a power of
-/// two — `EventRing` uses `& mask` for the wrap, so the assertions
-/// below are load-bearing, not cosmetic.
+/// Capacity of the SPSC `EventRing` between AppKit's native event
+/// dispatch (producer, thread 0) and the per-vsync engine drain
+/// (consumer, thread 0). Bounds how far the consumer can fall behind
+/// the producer: AppKit may dispatch many events into the ring before
+/// the `CADisplayLink` `step:` callback drains it once per frame
+/// (PERF.md lever 2 / §9). Must be a power of two — `EventRing` uses
+/// `& mask` for the wrap, so the assertions below are load-bearing,
+/// not cosmetic. 1024 is a generous DoS-style cap: real input rarely
+/// exceeds a couple dozen events per frame, so a producer that fills
+/// this trips the drain's assertion instead of stalling forever.
 pub const INPUT_RING_CAPACITY: u32 = 1024;
 
 comptime {

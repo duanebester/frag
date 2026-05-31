@@ -3,7 +3,7 @@
 //! What's in here
 //! --------------
 //!   * `FxFrame`     — per-frame instance list (CPU-side staging).
-//!   * `FxBuffers`   — triple-buffered ring of `MTLBuffer`s used to
+//!   * `FxBuffers`   — one-`MTLBuffer`-per-in-flight-frame ring used to
 //!                     hand the instance list to the GPU.
 //!   * `produce`     — read the published `WorldSnapshot` + camera
 //!                     state, build the instance list (decals +
@@ -11,16 +11,20 @@
 //!   * `uploadFrame` — copy the staged instances into the active
 //!                     GPU buffer slot.
 //!
-//! Why three GPU slots
-//! -------------------
-//! Apple's CAMetalLayer triple-buffers drawables (`MAX_DRAWABLES =
-//! 3`). The CPU may write to slot N+1 while the GPU is still
-//! reading slot N. With three slots and `frame_index % 3` indexing,
-//! the slot the CPU is writing into is always one the GPU is
-//! provably no longer using \u2014 N is on screen, N-1 is in flight,
-//! and N+1 (CPU) is N-2 from the GPU's perspective, three frames
-//! prior. CLAUDE rule 22: allocation/deallocation pairs are
-//! visually grouped at the call site (`engine.zig`).
+//! Why one GPU slot per in-flight frame
+//! ------------------------------------
+//! The swap chain can have at most `MAX_DRAWABLES` frames in flight
+//! (each holds a drawable under display sync), so we keep exactly that
+//! many instance-buffer slots and index them `frame_index %
+//! MAX_DRAWABLES`. That makes the slot the CPU writes provably one the
+//! GPU is no longer using: to acquire frame N+1's drawable, frame
+//! N+1-MAX_DRAWABLES's drawable must already have scanned out and freed
+//! (only `MAX_DRAWABLES` exist), and its GPU reads completed with it —
+//! and that is the only older frame sharing N+1's slot. At
+//! `MAX_DRAWABLES = 2`: frame N is in flight, frame N+1 (CPU) takes the
+//! other slot, and frame N-1 — which shares N+1's slot — has already
+//! retired. CLAUDE rule 22: allocation/deallocation pairs are visually
+//! grouped at the call site (`engine.zig`).
 //!
 //! Why CPU staging instead of writing straight into the GPU buffer
 //! ---------------------------------------------------------------
@@ -74,9 +78,10 @@ const snapshot = @import("../sim/snapshot.zig");
 ///   * up to `MAX_TRACERS` tracer quads
 pub const MAX_FX_INSTANCES: u32 = limits.MAX_DECALS + limits.MAX_TRACERS;
 
-/// Number of triple-buffered GPU slots. Matches `MAX_DRAWABLES` so
-/// the CPU can write slot N+1 while the GPU drains slots N and
-/// N-1.
+/// One GPU buffer slot per in-flight frame. Matches `MAX_DRAWABLES`
+/// (the max frames the swap chain has in flight) so the slot the CPU
+/// writes for frame N+1 is never one the GPU is still draining — see
+/// the "Why one GPU slot per in-flight frame" note in the file header.
 pub const FX_INFLIGHT_SLOTS: u32 = limits.MAX_DRAWABLES;
 
 /// Decal fade duration in ticks. At 128 Hz, 3840 ticks = 30 seconds
@@ -130,11 +135,11 @@ pub fn fxFrameInitInPlace(self: *FxFrame) void {
 }
 
 // =============================================================================
-// FxBuffers (triple-buffered MTLBuffer ring)
+// FxBuffers (one-MTLBuffer-per-in-flight-frame ring)
 // =============================================================================
 
-/// Three `MTLBuffer` handles + per-buffer capacity. Each buffer is
-/// sized at `MAX_FX_INSTANCES * sizeof(FxInstance)` bytes; we
+/// `FX_INFLIGHT_SLOTS` `MTLBuffer` handles + per-buffer capacity. Each
+/// buffer is sized at `MAX_FX_INSTANCES * sizeof(FxInstance)` bytes; we
 /// pick one slot per frame via `frame_index % FX_INFLIGHT_SLOTS`.
 pub const FxBuffers = struct {
     /// Shared-storage `MTLBuffer`s, one per inflight frame.
@@ -143,7 +148,7 @@ pub const FxBuffers = struct {
     capacity_bytes: u32,
 };
 
-/// Allocate the triple-buffered MTLBuffer ring. Each buffer is
+/// Allocate the per-in-flight-frame MTLBuffer ring. Each buffer is
 /// allocated empty; per-frame the CPU writes the staged instances
 /// in via the buffer's `contents` pointer.
 ///

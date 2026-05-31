@@ -62,9 +62,9 @@ const snapshot = @import("../sim/snapshot.zig");
 /// the bottom of `produce`.
 pub const MAX_PEER_INSTANCES: u32 = limits.MAX_PLAYERS - 1;
 
-/// Triple-buffered MTLBuffer ring depth. One slot per inflight
-/// drawable so the GPU read of slot N can overlap with the CPU
-/// write of slot N+1. Same value `gfx/fx.zig` uses for its own
+/// MTLBuffer ring depth: one slot per inflight drawable so the GPU
+/// read of slot N can overlap with the CPU write of slot N+1. Same
+/// value `gfx/fx.zig` uses for its own
 /// ring; pinned here rather than reaching into `gfx/fx.zig` so a
 /// future divergence (e.g. higher inflight count just for peers)
 /// is a local edit.

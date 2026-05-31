@@ -221,8 +221,15 @@ gooey3/
     ├── ecs/
     │   └── archetype.zig            SoA chunk storage, queries
     │
-    ├── sim/                         (fixed 128 Hz simulation — 14 files)
-    │   ├── tick.zig                 fixed-timestep tick driver
+    ├── sim/                         (fixed 128 Hz simulation — 14 files + systems/)
+    │   ├── tick.zig                 fixed-timestep tick orchestrator
+    │   ├── systems/                 per-tick systems called by tick.zig
+    │   │   ├── movement.zig         moving-collidable integration
+    │   │   ├── peer_input.zig       per-peer input apply + fire
+    │   │   ├── lagcomp.zig          lag-comp capsule packing
+    │   │   ├── damage.zig           capsule-hit damage application
+    │   │   ├── respawn.zig          top-of-tick respawn loop
+    │   │   └── snapshot_write.zig   snapshot writeback (players/decals/tracers)
     │   ├── snapshot.zig             triple-buffered render snapshot
     │   ├── components.zig           v1 ECS components
     │   ├── physics.zig              physics hot loops

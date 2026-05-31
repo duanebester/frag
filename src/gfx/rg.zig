@@ -51,6 +51,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const limits = @import("../limits.zig");
+const gpu_counters = @import("gpu_counters.zig");
 const metal_api = @import("../platform/metal_api.zig");
 const objc = @import("../platform/objc.zig");
 
@@ -114,6 +115,15 @@ pub const PassDesc = struct {
     cull_mode: metal_api.MTLCullMode,
     /// Winding order interpretation. The geom generators emit CCW.
     front_facing: metal_api.MTLWinding,
+    /// Optional GPU-timing id (PERF.md Tier 1b). When non-null,
+    /// `executeOne` decorates this pass's render-pass descriptor with
+    /// stage-boundary timestamp samples (`gfx/gpu_counters.zig`) tagged
+    /// with this id, and `telemetry/pass_stats.zig` folds the resolved
+    /// duration into the matching per-pass window. `null` means "don't
+    /// time this pass" — spelled out at every call site, like `depth`,
+    /// rather than defaulted (CLAUDE rule 19). Must be
+    /// `< limits.MAX_TIMED_PASSES` when set.
+    timing_id: ?u32,
     /// Encode callback + user pointer. Both must be non-null.
     encode: EncodeFn,
     ctx: ?*const anyopaque,
@@ -160,6 +170,10 @@ pub fn addPass(self: *Graph, desc: PassDesc) void {
     // already proves non-null. We can't assert against `undefined`
     // -- it's UB by definition.
     if (desc.depth) |d| assert(d.texture != null);
+    // A timing id is an index into the per-pass window arrays; reject an
+    // out-of-range id at insert time (CLAUDE rule 4 / 11) rather than
+    // letting it smash `pass_stats.windows` off-thread later.
+    if (desc.timing_id) |id| assert(id < limits.MAX_TIMED_PASSES);
 
     self.passes[self.pass_count] = desc;
     self.pass_count += 1;
@@ -224,6 +238,12 @@ fn executeOne(pass: *const PassDesc, command_buffer: objc.Id) void {
     //    the per-frame pool in `engine.runOneFrame`.
     const desc = makeRenderPassDescriptor(pass);
     assert(desc != null);
+
+    // 1b. PERF.md Tier 1b: if this pass is timed, decorate the descriptor
+    //    with stage-boundary timestamp samples *before* the encoder is
+    //    created -- the sample-buffer attachment lives on the descriptor,
+    //    not the encoder. No-op when GPU counters are unsupported.
+    if (pass.timing_id) |id| gpu_counters.configureDescriptor(desc, id);
 
     // 2. Create the encoder.
     const encoder: objc.Id = objc.msg(
@@ -365,6 +385,7 @@ test "addPass bumps the count and stores the description" {
         .viewport = .{ .x = 0, .y = 0, .width = 100, .height = 100, .znear = 0.0, .zfar = 1.0 },
         .cull_mode = .back,
         .front_facing = .counter_clockwise,
+        .timing_id = null,
         .encode = fakeEncode,
         .ctx = null,
     });
@@ -399,6 +420,7 @@ test "compile accepts a single well-formed pass" {
         .viewport = .{ .x = 0, .y = 0, .width = 100, .height = 100, .znear = 0.0, .zfar = 1.0 },
         .cull_mode = .back,
         .front_facing = .counter_clockwise,
+        .timing_id = null,
         .encode = fakeEncode,
         .ctx = null,
     });
@@ -433,6 +455,7 @@ test "compile rejects a depth attachment that aliases the color attachment" {
         .viewport = .{ .x = 0, .y = 0, .width = 100, .height = 100, .znear = 0.0, .zfar = 1.0 },
         .cull_mode = .back,
         .front_facing = .counter_clockwise,
+        .timing_id = null,
         .encode = fakeEncode,
         .ctx = null,
     });
@@ -457,6 +480,7 @@ test "reset zeroes the count without touching the slots" {
         .viewport = .{ .x = 0, .y = 0, .width = 100, .height = 100, .znear = 0.0, .zfar = 1.0 },
         .cull_mode = .back,
         .front_facing = .counter_clockwise,
+        .timing_id = null,
         .encode = fakeEncode,
         .ctx = null,
     });

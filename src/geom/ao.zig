@@ -62,7 +62,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const bvh_mod = @import("../core/bvh.zig");
+const accel = @import("../core/bvh.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const mesh = @import("../core/mesh.zig");
@@ -153,7 +153,7 @@ pub noinline fn initInPlace(self: *AoPool) void {
 /// Out-pointer per CLAUDE rule 13. `noinline` per CLAUDE rule 14.
 pub noinline fn bakeFromMesh(
     self: *AoPool,
-    bvh: *const bvh_mod.Bvh,
+    bvh: *const accel.Bvh,
     vertices: []const mesh.Vertex,
 ) void {
     assert(vertices.len <= limits.MAX_VERTICES_TOTAL);
@@ -175,7 +175,7 @@ pub noinline fn bakeFromMesh(
 /// Cast `RAYS_PER_VERTEX` cosine-weighted rays from `vertex` and
 /// return `1 - occluded_fraction`. Hot loop for a single vertex.
 fn bakeOneVertex(
-    bvh: *const bvh_mod.Bvh,
+    bvh: *const accel.Bvh,
     vertex: mesh.Vertex,
     rng_state: *rng.Rng,
 ) f32 {
@@ -200,7 +200,7 @@ fn bakeOneVertex(
         const dir_local = cosineHemisphereSample(xi1, xi2);
         const dir_world = frame.localToWorld(dir_local);
         const ray = math.Ray.init(origin, dir_world);
-        const hit = bvh_mod.traceRay(bvh, ray, MAX_RAY_DISTANCE);
+        const hit = accel.traceRay(bvh, ray, MAX_RAY_DISTANCE);
         if (hit.hit) occluded += 1;
     }
 
@@ -289,9 +289,9 @@ test "AoPool: an outward-facing vertex outside any geometry has AO ≈ 1" {
     // A single triangle with the normal pointing up — every ray
     // launched into the upper hemisphere from its vertex's position
     // (offset along the normal) misses everything in an empty world.
-    const bvh = try testing.allocator.create(bvh_mod.Bvh);
+    const bvh = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh);
-    bvh_mod.initInPlace(bvh);
+    accel.initInPlace(bvh);
 
     const verts = [_]mesh.Vertex{
         .{ .position = math.Vec3.init(0, 0, 0), .normal = math.Vec3.init(0, 0, 1) },
@@ -299,7 +299,7 @@ test "AoPool: an outward-facing vertex outside any geometry has AO ≈ 1" {
         .{ .position = math.Vec3.init(0, 1, 0), .normal = math.Vec3.init(0, 0, 1) },
     };
     const idx = [_]u32{ 0, 1, 2 };
-    bvh_mod.buildFromMesh(bvh, &verts, &idx);
+    accel.buildFromMesh(bvh, &verts, &idx);
 
     const ao = try testing.allocator.create(AoPool);
     defer testing.allocator.destroy(ao);
@@ -317,9 +317,9 @@ test "AoPool: a vertex deeply inside an enclosed box has AO ≈ 0" {
     // Build a closed box with normals pointing INWARD so each
     // vertex's hemisphere covers the box's interior. Every ray
     // should hit the opposite wall → AO ≈ 0.
-    const bvh = try testing.allocator.create(bvh_mod.Bvh);
+    const bvh = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh);
-    bvh_mod.initInPlace(bvh);
+    accel.initInPlace(bvh);
 
     // Use a generated outward-normal box but bake AO with a vertex
     // whose normal points toward the box interior. We construct a
@@ -327,7 +327,7 @@ test "AoPool: a vertex deeply inside an enclosed box has AO ≈ 0" {
     // because we want a known-deep interior position with a chosen
     // normal direction.
     const b = comptime geom.box(math.Vec3.init(-1, -1, -1), math.Vec3.init(1, 1, 1));
-    bvh_mod.buildFromMesh(bvh, b.vertices, b.indices);
+    accel.buildFromMesh(bvh, b.vertices, b.indices);
 
     // Probe vertex: at the centre of the box, normal pointing +Z.
     // A cosine-weighted hemisphere around +Z covers the upper half,
@@ -349,12 +349,12 @@ test "AoPool: a vertex deeply inside an enclosed box has AO ≈ 0" {
 }
 
 test "AoPool: deterministic across two bakes (PLAN decision 11)" {
-    const bvh = try testing.allocator.create(bvh_mod.Bvh);
+    const bvh = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh);
-    bvh_mod.initInPlace(bvh);
+    accel.initInPlace(bvh);
 
     const b = comptime geom.box(math.Vec3.init(-1, -1, -1), math.Vec3.init(1, 1, 1));
-    bvh_mod.buildFromMesh(bvh, b.vertices, b.indices);
+    accel.buildFromMesh(bvh, b.vertices, b.indices);
 
     const ao_a = try testing.allocator.create(AoPool);
     defer testing.allocator.destroy(ao_a);

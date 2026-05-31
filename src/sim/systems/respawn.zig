@@ -1,0 +1,111 @@
+//! Sim system — respawn loop (Pass 8.7.10).
+//!
+//! Extracted from `sim/tick.zig` (Architecture Cleanup item 3): the
+//! top-of-tick walk that revives every dead slot whose death-tick +
+//! delay has elapsed. `applyRespawns` is the public entry point
+//! `tickOnce` calls *first* each tick, so this tick's input applies
+//! to the freshly-respawned pose. The two leaf helpers reset a peer
+//! slot or the host respectively.
+//!
+//! Spawn picker: round-robins over the box-map spawns keyed by
+//! `slot + respawn_count[slot]` so two players dying at the same
+//! instant don't pile up on one spawn (CLAUDE rule 16: say why).
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const vitals = @import("../health.zig");
+const limits = @import("../../limits.zig");
+const peers = @import("../peer_players.zig");
+const pawn = @import("../../game/player.zig");
+const tick = @import("../tick.zig");
+const weapons = @import("../weapons.zig");
+
+const SimState = tick.SimState;
+
+/// Walk the health table at the top of `tickOnce` and respawn
+/// every dead slot whose death-tick + delay has elapsed. The
+/// pose reset goes through `peerActivate` (peers) or
+/// `player.initInPlace` (host) so the respawned player starts
+/// at full HP, zero velocity, on the ground.
+///
+/// Spawn picker: round-robins over `box_map.map.spawns` keyed
+/// by `slot + respawn_count[slot]`, so a peer that dies twice
+/// alternates between the two box-map spawns. CLAUDE rule 16:
+/// the rotation matters because two peers respawning at the
+/// same instant would otherwise pile up at the same spawn.
+///
+/// CLAUDE rule 5: 32 lines.
+pub fn applyRespawns(self: *SimState) void {
+    const tick_u32: u32 = @intCast(self.tick_index & 0xFFFF_FFFF);
+
+    // Walk peer slots first, then the host slot. Order matters
+    // only for the diagnostic counter — every respawn that fires
+    // bumps `respawns_total` once.
+    var i: u32 = 0;
+    while (i < limits.MAX_NET_PLAYERS) : (i += 1) {
+        const ready = vitals.isRespawnReadyWithDelay(
+            &self.health,
+            i,
+            tick_u32,
+            self.peer_respawn_delay_ticks,
+        );
+        if (!ready) continue;
+        respawnPeerSlot(self, i);
+        vitals.completeRespawn(&self.health, i);
+    }
+
+    // Host slot.
+    if (vitals.isRespawnReady(&self.health, vitals.HOST_INDEX, tick_u32)) {
+        respawnHost(self);
+        vitals.completeRespawn(&self.health, vitals.HOST_INDEX);
+    }
+}
+
+/// Reset peer slot `slot` to a fresh spawn pose + weapon. Only
+/// the active-slot branch does work; an inactive slot (peer
+/// disconnected while dead) is left alone — a future
+/// `peerActivate` will reset the pose on reconnect, and the
+/// matching `healthResetSlot` (in `engine.reconcilePeerPlayers`)
+/// will reset HP.
+///
+/// CLAUDE rule 5: 18 lines.
+fn respawnPeerSlot(self: *SimState, slot: u32) void {
+    assert(slot < limits.MAX_NET_PLAYERS);
+    const pp = self.peer_players orelse return;
+    if (pp.state[slot] != .active) return;
+
+    // Spawn-picker offset: per-slot respawn count provides
+    // deterministic rotation across deaths. Wrap into the
+    // box-map's spawn array length via the picker.
+    const offset = self.health.respawn_count[slot];
+    const spawn = peers.peerSpawnForSlot(slot +% offset);
+    peers.peerActivate(pp, slot, spawn.xy, spawn.yaw);
+
+    // Post: peer is alive at the new spawn with a fresh weapon.
+    assert(pp.state[slot] == .active);
+    assert(pp.weapons[slot].shots_fired == 0);
+}
+
+/// Reset the host's pose + weapon to a fresh spawn. Mirrors
+/// `respawnPeerSlot` but for the local player: writes to
+/// `self.player` and `self.weapon` directly (the host has no
+/// `PeerPlayers` row — the local player IS the engine's primary
+/// player capsule).
+///
+/// CLAUDE rule 5: 12 lines.
+fn respawnHost(self: *SimState) void {
+    // Same picker logic as `respawnPeerSlot` — the host gets a
+    // deterministic spawn rotation based on its own respawn
+    // count. The host conceptually owns "slot 0" of the spawn
+    // round-robin; `respawn_count[HOST_INDEX]` increments on
+    // each commit.
+    const offset = self.health.respawn_count[vitals.HOST_INDEX];
+    const spawn = peers.peerSpawnForSlot(offset);
+    pawn.initInPlace(&self.player, spawn.xy, spawn.yaw);
+    weapons.initInPlace(&self.weapon);
+
+    // Post: local player is alive at the new spawn with a fresh weapon.
+    assert(self.weapon.shots_fired == 0);
+    assert(self.player.on_ground);
+}

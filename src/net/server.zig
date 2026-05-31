@@ -1,0 +1,288 @@
+//! Server-side network orchestration — split out of `net.zig`.
+//!
+//! Holds the server half of the per-tick pipeline: the inbound
+//! `PacketHandler` (`serverHandler`), the per-peer input recorder
+//! (`serverRecordInput`), the snapshot broadcast path
+//! (`serverPublishToPeers`), and the two input-lookup surfaces sim
+//! drives in server mode (`serverLookupInput`,
+//! `netLookupInputForSim`).
+//!
+//! Why a separate file
+//! -------------------
+//! `net.zig` used to carry both server and client orchestration in
+//! one ~1220-line module. The two roles share only the `NetState`
+//! struct and a `mode` discriminator; their bodies never call each
+//! other. Splitting along the role boundary keeps each file under
+//! the CLAUDE rule 24 production-line threshold and makes the
+//! layering legible. `net.zig` remains the owner — it defines
+//! `NetState`, drives `netTick`, and re-exports the public entry
+//! points here so external call sites (`engine`, the bot-soak
+//! harness) keep importing a single `net` module.
+//!
+//! All functions take `*NetState` (or `*const`) explicitly; there
+//! is no back-pointer from `NetState` into this module. CLAUDE
+//! rule 10: each call carries its dependencies, so a test rig can
+//! drive any subset without instantiating the whole engine.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const limits = @import("../limits.zig");
+const snapshot = @import("../sim/snapshot.zig");
+const socket = @import("../platform/socket.zig");
+
+const baseline_ring = @import("baseline_ring.zig");
+const handshake = @import("handshake.zig");
+const input_packet = @import("input_packet.zig");
+const input_ring = @import("input_ring.zig");
+const input_state = @import("../game/input_state.zig");
+const packet = @import("packet.zig");
+const snapshot_delta = @import("snapshot_delta.zig");
+const snapshot_history = @import("snapshot_history.zig");
+const transport = @import("transport.zig");
+
+const net = @import("net.zig");
+const NetState = net.NetState;
+
+// =============================================================================
+// Server — packet handler + publish path
+// =============================================================================
+
+/// `PacketHandler`-shape callback for server mode. Multiplexes
+/// between the handshake layer (`handshake_request`) and the
+/// snapshot/input layers (a future Pass 8.7 will land input
+/// decoding; today's stub silently absorbs any non-handshake
+/// packet from a known peer).
+///
+/// CLAUDE rule 17: every branch is handled; the `else` arm is
+/// the explicit "drop and account for it via the transport's
+/// per-type counter" path.
+pub fn serverHandler(
+    ctx: ?*anyopaque,
+    source: socket.Endpoint,
+    conn_index: ?u32,
+    header: packet.Header,
+    payload: []const u8,
+) void {
+    const self: *NetState = @ptrCast(@alignCast(ctx.?));
+    const ptype = packet.typeOf(header);
+
+    switch (ptype) {
+        .handshake_request => {
+            // Delegate to the handshake layer. It owns the accept
+            // policy + the response retransmit on duplicate.
+            handshake.serverHandlePacket(
+                @ptrCast(&self.server_handshake),
+                source,
+                conn_index,
+                header,
+                payload,
+            );
+        },
+        .ping, .pong => {
+            // Heartbeat / latency probe. The transport has already
+            // bumped `last_recv_tick` and absorbed the ack pair —
+            // nothing else to do here.
+        },
+        .input => {
+            // Client → server predicted input. Pass 8.7.1 records
+            // into the matching peer's ring; sim's apply path
+            // (Pass 8.7.2) consumes from it. Strangers are
+            // dropped silently — only connected peers may submit
+            // inputs.
+            if (conn_index) |idx| {
+                serverRecordInput(self, idx, header.tick, payload);
+            }
+        },
+        else => {
+            // disconnect / snapshot / handshake_response / invalid:
+            // either client-→server doesn't make sense (snapshot,
+            // handshake_response) or not implemented yet
+            // (disconnect — Pass 8.7 owns clean-disconnect handling).
+        },
+    }
+}
+
+/// Decode an input packet payload, record it into the per-peer
+/// ring, and bump the matching counters. Called from
+/// `serverHandler` on every `PacketType.input` packet received
+/// from a connected peer.
+///
+/// `conn_index` is the slot index from `transport.connections`;
+/// the matching `input_rings[conn_index]` is the destination.
+/// `tick` is the header's `tick` field — the client's predicted
+/// tick number the input applies to.
+///
+/// CLAUDE rule 5: 36 lines.
+fn serverRecordInput(
+    self: *NetState,
+    conn_index: u32,
+    tick: u32,
+    payload: []const u8,
+) void {
+    assert(self.mode == .server);
+    assert(conn_index < limits.MAX_NET_CONNECTIONS);
+
+    // Decode the 32-byte body. NonFinite / size mismatch → drop
+    // and bump the counter. CLAUDE rule 17: every error is
+    // handled, never silently swallowed.
+    const cmd = input_packet.decodeInput(payload) catch {
+        self.counters.input_decode_errors_total += 1;
+        return;
+    };
+    self.counters.inputs_received_total += 1;
+
+    const ring = &self.input_rings[conn_index];
+    const outcome = input_ring.inputRingRecord(ring, tick, cmd);
+    switch (outcome) {
+        .accepted => self.counters.inputs_accepted_total += 1,
+        .duplicate => self.counters.inputs_dropped_duplicate_total += 1,
+        .stale => self.counters.inputs_dropped_stale_total += 1,
+        .tick_zero => self.counters.inputs_dropped_tick_zero_total += 1,
+    }
+}
+
+/// Server's per-tick broadcast. Records the latest snapshot into
+/// the history, then walks the connection table; for every
+/// connected peer, picks a baseline, encodes a delta, sends it,
+/// and updates the peer's baseline ring with the
+/// `(outgoing_sequence, tick)` pair we just used.
+///
+/// **Exposed for the Pass 8.9 bot-soak harness** so it can
+/// measure the encode+send phase independently from the
+/// poll+handshake+sweep phase. The production path (`netTick`)
+/// is the only other caller; the bot-soak harness calls
+/// `netTick(server, t, null)` (skipping the auto-publish), then
+/// times this function separately. Re-exporting as `pub` is the
+/// minimal change to net.zig's surface area; the function body
+/// itself is unchanged.
+///
+/// CLAUDE rule 5: 42 lines.
+pub fn serverPublishToPeers(
+    self: *NetState,
+    latest_snapshot: *const snapshot.WorldSnapshot,
+    now_tick: u32,
+) void {
+    // Tick == 0 is the empty-slot sentinel for both rings; the
+    // very first tick the engine ever publishes has tick==0 (sim
+    // increments post-publish, see `sim/tick.zig`). Skipping
+    // tick==0 entirely means we never send the initial all-zeros
+    // snapshot, which would force every newly-connected peer to
+    // re-receive it as a delta against nothing anyway. CLAUDE
+    // rule 11: positive form, "we send when sim has produced
+    // a real publish".
+    if (latest_snapshot.tick == 0) return;
+    assert(latest_snapshot.tick <= std.math.maxInt(u32));
+
+    // Record first so `pickBaseline` finds the just-published
+    // tick if the peer's ack arrives within one round-trip.
+    snapshot_history.snapshotHistoryRecord(self.history, latest_snapshot);
+
+    var i: u32 = 0;
+    while (i < self.transport.connection_high_water) : (i += 1) {
+        const c = &self.transport.connections[i];
+        if (c.state != .connected) continue;
+
+        const decision = snapshot_delta.pickBaseline(
+            c,
+            &self.baseline_rings[i],
+            self.history,
+        );
+        if (decision.miss_reason == .none) {
+            self.counters.baseline_hits_total += 1;
+        } else {
+            self.counters.baseline_misses_total += 1;
+        }
+
+        const written = snapshot_delta.encodeDelta(
+            latest_snapshot,
+            decision.baseline,
+            &self.wire_buf,
+        ) catch {
+            // Encode failures are programming errors (buffer too
+            // small, too many players). Bump the counter; the
+            // next tick may succeed if the cause was transient.
+            self.counters.delta_send_errors_total += 1;
+            continue;
+        };
+
+        // Snapshot the sequence we'll send under so we can record
+        // the (sequence, tick) pair after a successful send. The
+        // transport bumps `outgoing_sequence` inside `sendTo`, so
+        // we capture it here.
+        const out_seq = c.outgoing_sequence;
+
+        transport.transportSendTo(
+            &self.transport,
+            i,
+            .snapshot,
+            self.wire_buf[0..written],
+            now_tick,
+        ) catch {
+            self.counters.delta_send_errors_total += 1;
+            continue;
+        };
+
+        baseline_ring.baselineRingRecord(
+            &self.baseline_rings[i],
+            out_seq,
+            @intCast(latest_snapshot.tick),
+        );
+        self.counters.deltas_sent_total += 1;
+        self.counters.delta_bytes_sent_total += written;
+        self.last_send_tick = now_tick;
+    }
+}
+
+// =============================================================================
+// Server — input lookup (Pass 8.7.1 surface; consumer lands in 8.7.2)
+// =============================================================================
+
+/// Server-side lookup: return the most recent input recorded for
+/// `peer_index` at exactly `tick`, or `null` if the ring has no
+/// entry. Pass 8.7.1 shipped this surface; Pass 8.7.2 wires sim's
+/// apply path through it via the `netLookupInputForSim` adapter
+/// below.
+///
+/// CLAUDE rule 5: 9 lines.
+pub fn serverLookupInput(
+    self: *const NetState,
+    peer_index: u32,
+    tick: u32,
+) ?input_state.FrameCommand {
+    assert(self.mode == .server);
+    assert(peer_index < limits.MAX_NET_CONNECTIONS);
+    return input_ring.inputRingLookup(&self.input_rings[peer_index], tick);
+}
+
+/// `PeerInputLookupFn`-shape adapter — routes sim's per-peer input
+/// query (`(ctx, slot, tick: u64)`) into the server's tick-keyed
+/// ring (`(slot, tick: u32)`). The engine registers this function
+/// alongside `&NetState` as the `ctx` when attaching peer-players
+/// to sim in server mode. Pass 8.7.2.
+///
+/// `tick: u64` is sim's tick index, which is monotonic and never
+/// approaches `u32`-overflow inside a session (`2^32` ticks at
+/// 128 Hz is ~13 years of uptime). The `@intCast` is safe given
+/// that ceiling; CLAUDE rule 17 — we still assert positively.
+///
+/// Returns null on client / offline modes so a test or hot reload
+/// that mistakenly attaches a client-side `NetState` to sim sees
+/// "no input ever" rather than a runtime assert. CLAUDE rule 17
+/// applied positively — the wrong-mode branch is observable, not
+/// hidden.
+///
+/// CLAUDE rule 5: 16 lines.
+pub fn netLookupInputForSim(
+    ctx: *anyopaque,
+    slot: u32,
+    tick: u64,
+) ?input_state.FrameCommand {
+    const self: *const NetState = @ptrCast(@alignCast(ctx));
+    assert(slot < limits.MAX_NET_CONNECTIONS);
+    assert(tick <= std.math.maxInt(u32));
+
+    if (self.mode != .server) return null;
+    if (tick == 0) return null; // Ring's `tick == 0` sentinel.
+    return input_ring.inputRingLookup(&self.input_rings[slot], @intCast(tick));
+}

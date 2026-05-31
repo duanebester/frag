@@ -17,7 +17,7 @@
 
 const std = @import("std");
 
-const arena_mod = @import("core/arena.zig");
+const arena = @import("core/arena.zig");
 const engine = @import("engine.zig");
 const net_cli = @import("net/cli.zig");
 
@@ -61,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
     // is itself heap-allocated *through* the sentinel's allocator —
     // the wrapper has to outlive every allocation made through it,
     // and `main`'s stack is the most natural owner.
-    var sentinel: arena_mod.Sentinel = undefined;
+    var sentinel: arena.Sentinel = undefined;
     sentinel.initInPlace(init.gpa);
     const gpa = sentinel.allocator();
 
@@ -115,7 +115,16 @@ fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
 // dead-code elimination is more aggressive.
 comptime {
     _ = @import("limits.zig");
-    _ = @import("frame_stats.zig");
+    _ = @import("telemetry/frame_stats.zig");
+    // PERF.md Tier 2 click-to-photon ring. Pure CPU tests (correlation,
+    // percentiles); the live NSEvent / present wiring lives in
+    // `platform/input.zig` + `gfx/present_timer.zig`.
+    _ = @import("telemetry/latency_stats.zig");
+    // The present-handler half of Tier 2. Its tests are device-free
+    // (Block-ABI layout, bind/unbind, the unbound no-op paths) — the
+    // real `addPresentedHandler:` dispatch needs a drawable, which is
+    // integration territory like the rest of `gfx/frame.zig`.
+    _ = @import("gfx/present_timer.zig");
     _ = @import("platform/clock.zig");
     _ = @import("platform/metal_api.zig");
     _ = @import("platform/objc.zig");

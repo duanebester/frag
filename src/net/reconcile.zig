@@ -10,7 +10,7 @@
 //!   3. On mismatch beyond an epsilon, snaps the client's local
 //!      `Player` to authoritative and *replays* every buffered
 //!      `FrameCommand` from T+1 through `sim.tick_index - 1`. The
-//!      replay uses the same `player_mod.update` the live sim uses,
+//!      replay uses the same `pawn.update` the live sim uses,
 //!      so the post-replay state is the same as if the client had
 //!      simulated forward from the correct starting state.
 //!
@@ -63,21 +63,21 @@
 //!     parallel array in the snapshot (documented seam in
 //!     `peer_players.zig`'s module doc).
 //!   * `bvh` — the static-level BVH; passed through to
-//!     `player_mod.update` during replay so the capsule sweep
+//!     `pawn.update` during replay so the capsule sweep
 //!     resolves wall penetrations identically to the live sim.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
 
-const bvh_mod = @import("../core/bvh.zig");
+const accel = @import("../core/bvh.zig");
 const input_history = @import("../sim/input_history.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
-const player_mod = @import("../game/player.zig");
+const pawn = @import("../game/player.zig");
 const snapshot = @import("../sim/snapshot.zig");
-const tick_mod = @import("../sim/tick.zig");
+const simtick = @import("../sim/tick.zig");
 
 // =============================================================================
 // Tuning constants
@@ -191,9 +191,9 @@ pub fn reconcile(
     history: *const input_history.InputHistory,
     snap: *const snapshot.WorldSnapshot,
     my_slot: u32,
-    player: *player_mod.Player,
+    player: *pawn.Player,
     sim_tick_index: u64,
-    bvh: *const bvh_mod.Bvh,
+    bvh: *const accel.Bvh,
     counters: *Counters,
 ) Outcome {
     counters.invocations_total += 1;
@@ -280,7 +280,7 @@ pub fn reconcile(
 ///
 /// CLAUDE rule 5: 14 lines.
 fn snapPlayerFromSnapshot(
-    player: *player_mod.Player,
+    player: *pawn.Player,
     src: *const snapshot.PlayerSnapshot,
 ) void {
     player.position = src.transform.position;
@@ -296,7 +296,7 @@ fn snapPlayerFromSnapshot(
 }
 
 /// Replay buffered commands from `(snap_tick, last_predicted_tick]`
-/// through `player_mod.update`. The player is already snapped to
+/// through `pawn.update`. The player is already snapped to
 /// the authoritative state for `snap_tick`; this walks forward to
 /// re-derive the predicted state for the current sim tick.
 ///
@@ -309,21 +309,21 @@ fn snapPlayerFromSnapshot(
 ///
 /// CLAUDE rule 5: 18 lines.
 fn replayCommands(
-    player: *player_mod.Player,
+    player: *pawn.Player,
     history: *const input_history.InputHistory,
     snap_tick: u32,
     last_predicted_tick: u32,
-    bvh: *const bvh_mod.Bvh,
+    bvh: *const accel.Bvh,
 ) void {
     assert(last_predicted_tick > snap_tick);
     assert(last_predicted_tick - snap_tick <= MAX_REPLAY_TICKS);
 
-    const tick_period_s: f32 = tick_mod.TICK_PERIOD_S;
+    const tick_period_s: f32 = simtick.TICK_PERIOD_S;
     var t: u32 = snap_tick + 1;
     while (t <= last_predicted_tick) : (t += 1) {
         const slot = input_history.inputHistoryLookup(history, t);
         const cmd: input_state.FrameCommand = if (slot) |s| s.cmd else input_state.zero_command;
-        player_mod.update(player, &cmd, tick_period_s, bvh);
+        pawn.update(player, &cmd, tick_period_s, bvh);
     }
 }
 
@@ -338,10 +338,10 @@ fn replayCommands(
 const testing = std.testing;
 const box_map = @import("../maps/box_map.zig");
 
-fn makeBvh(allocator: std.mem.Allocator) !*bvh_mod.Bvh {
-    const b = try allocator.create(bvh_mod.Bvh);
-    bvh_mod.initInPlace(b);
-    bvh_mod.buildFromMesh(b, box_map.map.vertices, box_map.map.indices);
+fn makeBvh(allocator: std.mem.Allocator) !*accel.Bvh {
+    const b = try allocator.create(accel.Bvh);
+    accel.initInPlace(b);
+    accel.buildFromMesh(b, box_map.map.vertices, box_map.map.indices);
     return b;
 }
 
@@ -375,9 +375,9 @@ fn populateSnapshotPlayer(
     snap.players[slot].shots_fired = 0;
 }
 
-fn makePlayerAt(x: f32) player_mod.Player {
-    var p: player_mod.Player = undefined;
-    player_mod.initInPlace(&p, math.Vec3.init(x, 0, 0), 0);
+fn makePlayerAt(x: f32) pawn.Player {
+    var p: pawn.Player = undefined;
+    pawn.initInPlace(&p, math.Vec3.init(x, 0, 0), 0);
     return p;
 }
 
@@ -503,8 +503,8 @@ test "snapped_and_replayed: replay walks predicted commands forward" {
     // client thought it was here. zero_command for the replay
     // inputs so the replay's only motion source is gravity
     // (countered by the floor sweep).
-    var p_pred: player_mod.Player = undefined;
-    player_mod.initInPlace(&p_pred, math.Vec3.init(2, 2, 0), 0);
+    var p_pred: pawn.Player = undefined;
+    pawn.initInPlace(&p_pred, math.Vec3.init(2, 2, 0), 0);
     _ = input_history.inputHistoryRecord(h, 10, zeroCmd(), &p_pred);
     _ = input_history.inputHistoryRecord(h, 11, zeroCmd(), &p_pred);
     _ = input_history.inputHistoryRecord(h, 12, zeroCmd(), &p_pred);
@@ -544,8 +544,8 @@ test "replay_too_long: snapshot older than MAX_REPLAY_TICKS is skipped" {
     const snap = try makeSnapshot(gpa);
     defer gpa.destroy(snap);
 
-    var p_pred: player_mod.Player = undefined;
-    player_mod.initInPlace(&p_pred, math.Vec3.init(5, 0, 0.9), 0);
+    var p_pred: pawn.Player = undefined;
+    pawn.initInPlace(&p_pred, math.Vec3.init(5, 0, 0.9), 0);
     _ = input_history.inputHistoryRecord(h, 1, zeroCmd(), &p_pred);
 
     // Authoritative diverges, but the snapshot is for tick 1 and

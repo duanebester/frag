@@ -147,6 +147,20 @@ The whole engine is built around it:
 - **Descriptive commit messages** that inform and delight the reader. PR
   descriptions are not stored in git history and are invisible in
   `git blame` — they are not a replacement for commit messages
+- **Never suffix an import with `_mod`.** An `@import` binding is the
+  domain noun for the module, and the bare noun is the default
+  (`const network = @import("net/net.zig")`). The `_mod` escape hatch
+  existed only to dodge a same-named struct field or parameter
+  (`net: *network.NetState`) — but `_mod` is meaningless and overloads
+  every reader's eye, so it is banned. When the bare noun would shadow a
+  field/param, pick a distinct domain noun instead: a synonym for
+  singular-concept modules (`bvh.zig` → `accel`, `rng.zig` → `random`,
+  `health.zig` → `vitals`, `game/player.zig` → `pawn`), or the
+  **singular module / plural instance** split for collection modules
+  (`sim/decal_ring.zig` → `decal`, used to build `decals: *decal.DecalRing`;
+  likewise `tracer`, `audio_event`). The collision is real — a module that
+  exports free functions needs its namespace _and_ the instance live in
+  the same scope (`decal.push(decals, ...)`), so they cannot share a name.
 
 ### 10. **Shrink Scope Aggressively**
 

@@ -88,8 +88,8 @@ const box_map = @import("../maps/box_map.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
-const player_mod = @import("../game/player.zig");
-const weapons_mod = @import("weapons.zig");
+const pawn = @import("../game/player.zig");
+const guns = @import("weapons.zig");
 
 // =============================================================================
 // Lifecycle enum
@@ -116,7 +116,7 @@ pub const PeerPlayers = struct {
     /// `game/player.zig`). Slots whose `state[i] == inactive` carry
     /// stale or zero-init data — readers must check `state[i]`
     /// first.
-    players: [limits.MAX_NET_PLAYERS]player_mod.Player,
+    players: [limits.MAX_NET_PLAYERS]pawn.Player,
 
     /// Lifecycle per slot. Parallel to `players` — entry `i` is the
     /// state of `players[i]`. Initialised to `inactive` for every
@@ -178,7 +178,7 @@ pub const PeerPlayers = struct {
     /// engine's `last_observed_shots_fired` muzzle-flash trigger,
     /// which expects the counter to never "jump backwards".
     /// Resetting on activate is the correct policy for v1.
-    weapons: [limits.MAX_NET_PLAYERS]weapons_mod.Weapon,
+    weapons: [limits.MAX_NET_PLAYERS]guns.Weapon,
 };
 
 comptime {
@@ -216,7 +216,7 @@ pub fn peerPlayersInitInPlace(self: *PeerPlayers) void {
         // rotation — without it a freshly-init `Player` would have
         // an unset on_ground bit and non-unit pads that downstream
         // assertions would trip on activation.
-        player_mod.initInPlace(&self.players[i], math.Vec3.zero, 0);
+        pawn.initInPlace(&self.players[i], math.Vec3.zero, 0);
         self.state[i] = .inactive;
         self.last_input_cmd[i] = input_state.zero_command;
         self.last_input_tick[i] = 0;
@@ -230,7 +230,7 @@ pub fn peerPlayersInitInPlace(self: *PeerPlayers) void {
         // fire" with zero shots fired. Symmetric with the local
         // player's `weapons.initInPlace(&sim.weapon)` in
         // `tick.simInitInPlace`.
-        weapons_mod.initInPlace(&self.weapons[i]);
+        guns.initInPlace(&self.weapons[i]);
     }
     // Two assertions per CLAUDE rule 3 — one at each end of the array.
     assert(self.state[0] == .inactive);
@@ -268,7 +268,7 @@ pub fn peerActivate(
     assert(slot < limits.MAX_NET_PLAYERS);
     assert(std.math.isFinite(spawn_yaw));
 
-    player_mod.initInPlace(&self.players[slot], spawn_xy, spawn_yaw);
+    pawn.initInPlace(&self.players[slot], spawn_xy, spawn_yaw);
     self.state[slot] = .active;
     self.last_input_cmd[slot] = input_state.zero_command;
     self.last_input_tick[slot] = 0;
@@ -281,7 +281,7 @@ pub fn peerActivate(
     // peer starts at cooldown=0 / shots_fired=0. The local
     // player gets the same reset via `weapons.initInPlace` at
     // `tick.simInitInPlace`; this mirrors that for peers.
-    weapons_mod.initInPlace(&self.weapons[slot]);
+    guns.initInPlace(&self.weapons[slot]);
 
     // Post: the slot is observable to subsequent reads.
     assert(self.state[slot] == .active);
@@ -389,7 +389,7 @@ test "init: Player slots have unit rotation and a sane pose" {
     const p = &pp.players[0];
     try testing.expectEqual(@as(f32, 0), p.position.x());
     try testing.expectEqual(@as(f32, 0), p.position.y());
-    try testing.expectEqual(player_mod.PLAYER_HEIGHT * 0.5, p.position.z());
+    try testing.expectEqual(pawn.PLAYER_HEIGHT * 0.5, p.position.z());
     try testing.expectEqual(@as(f32, 0), p.yaw);
     try testing.expectEqual(@as(f32, 0), p.pitch);
     try testing.expect(p.on_ground);

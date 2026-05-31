@@ -65,7 +65,7 @@ const assert = std.debug.assert;
 
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
-const player_mod = @import("../game/player.zig");
+const pawn = @import("../game/player.zig");
 
 // =============================================================================
 // Wire layout
@@ -109,11 +109,11 @@ pub const HistorySlot = extern struct {
     /// reconciliation path compares this against the authoritative
     /// `PlayerSnapshot` for the matching tick; mismatch triggers
     /// snap + replay.
-    player: player_mod.Player,
+    player: pawn.Player,
 
     /// The `FrameCommand` that was applied to advance sim to `tick`.
     /// On replay, after snapping to authoritative, the reconciler
-    /// re-runs `player_mod.update` with this command for ticks
+    /// re-runs `pawn.update` with this command for ticks
     /// `[snap.tick + 1, sim.tick_index - 1]`.
     cmd: input_state.FrameCommand,
 };
@@ -207,7 +207,7 @@ pub fn inputHistoryInitInPlace(self: *InputHistory) void {
         // explicitly. Passing a zero spawn here keeps the empty-
         // slot data well-defined (CLAUDE rule 21 — buffer bleeds).
         const zero_xy = @import("../core/math.zig").Vec3.zero;
-        player_mod.initInPlace(&self.slots[i].player, zero_xy, 0);
+        pawn.initInPlace(&self.slots[i].player, zero_xy, 0);
         self.slots[i].cmd = input_state.zero_command;
     }
     self.latest_tick = 0;
@@ -245,12 +245,12 @@ pub const RecordOutcome = enum(u8) {
 /// 14-day uptime — straight-line comparison is correct).
 ///
 /// `cmd` is the input that produced this tick's `player` state.
-/// During replay, the reconciler re-runs `player_mod.update` with
+/// During replay, the reconciler re-runs `pawn.update` with
 /// the *next* tick's `cmd` against the snapped-to-authoritative
 /// state — i.e. `cmd[T]` describes the input that ran *into* tick T,
 /// matching sim's "increment after publish" tick semantics.
 ///
-/// `player` is captured *after* `tickOnce` ran `player_mod.update`,
+/// `player` is captured *after* `tickOnce` ran `pawn.update`,
 /// so the stored state is the post-update prediction.
 ///
 /// CLAUDE rule 5: 24 lines.
@@ -258,7 +258,7 @@ pub fn inputHistoryRecord(
     self: *InputHistory,
     tick: u32,
     cmd: input_state.FrameCommand,
-    player: *const player_mod.Player,
+    player: *const pawn.Player,
 ) RecordOutcome {
     // Sentinel guard — `tick == 0` is the empty-slot marker and
     // must never enter the ring. CLAUDE rule 11 (positive form):
@@ -349,9 +349,9 @@ fn makeCommand(forward: f32, fire: f32) input_state.FrameCommand {
     };
 }
 
-fn makePlayer(x: f32) player_mod.Player {
-    var p: player_mod.Player = undefined;
-    player_mod.initInPlace(&p, math.Vec3.init(x, 0, 0), 0);
+fn makePlayer(x: f32) pawn.Player {
+    var p: pawn.Player = undefined;
+    pawn.initInPlace(&p, math.Vec3.init(x, 0, 0), 0);
     return p;
 }
 

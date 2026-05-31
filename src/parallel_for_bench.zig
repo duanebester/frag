@@ -54,7 +54,7 @@ const jobs = @import("jobs/mod.zig");
 const limits = @import("limits.zig");
 const math = @import("core/math.zig");
 const physics = @import("sim/physics.zig");
-const rng_mod = @import("core/rng.zig");
+const random = @import("core/rng.zig");
 
 comptime {
     assert(builtin.target.cpu.arch == .aarch64);
@@ -304,7 +304,7 @@ fn benchParallelForOnce(state: *SumState, slots: []TileSlot, job_arr: []jobs.Job
 // Driver
 // =============================================================================
 
-fn runPrimitiveBenches(allocator: std.mem.Allocator) !void {
+fn runPrimitiveBenches(allocator: std.mem.Allocator, verdict: *bench_util.Verdict) !void {
     std.debug.print("=== Primitive latencies (1 worker, this thread only) ===\n", .{});
     std.debug.print("Targets are PLAN.md §7 Phase 3 budget table.\n\n", .{});
 
@@ -331,7 +331,7 @@ fn runPrimitiveBenches(allocator: std.mem.Allocator) !void {
         defer allocator.free(samples);
         benchKick1Push(samples);
         const r = medianAndP99(samples);
-        printRow("kick(1) push", r.median, r.p99, 50, 200);
+        verdict.record(printRow("kick(1) push", r.median, r.p99, 50, 200));
     }
     {
         const scratch = try allocator.create(Kick64Scratch);
@@ -340,14 +340,14 @@ fn runPrimitiveBenches(allocator: std.mem.Allocator) !void {
         defer allocator.free(samples);
         benchKick64Push(samples, scratch);
         const r = medianAndP99(samples);
-        printRow("kick(64) push", r.median, r.p99, 1_000, 4_000);
+        verdict.record(printRow("kick(64) push", r.median, r.p99, 1_000, 4_000));
     }
     {
         const samples = try allocator.alloc(Sample, ITERATIONS_PRIMITIVE);
         defer allocator.free(samples);
         benchWaitAlreadyZero(samples);
         const r = medianAndP99(samples);
-        printRow("waitForCounter (zero)", r.median, r.p99, 30, 100);
+        verdict.record(printRow("waitForCounter (zero)", r.median, r.p99, 30, 100));
     }
     {
         const samples = try allocator.alloc(Sample, ITERATIONS_PRIMITIVE);
@@ -356,12 +356,12 @@ fn runPrimitiveBenches(allocator: std.mem.Allocator) !void {
         const r = medianAndP99(samples);
         // No PLAN target; this is a derived measurement combining
         // kick + fiber switches + counter decrement + wait.
-        printRow("kick(1) round-trip (info)", r.median, r.p99, 1_000, 2_000);
+        verdict.record(printRow("kick(1) round-trip (info)", r.median, r.p99, 1_000, 2_000));
     }
     std.debug.print("\n", .{});
 }
 
-fn runFrameBench(allocator: std.mem.Allocator, n_workers: u32) !void {
+fn runFrameBench(allocator: std.mem.Allocator, n_workers: u32, verdict: *bench_util.Verdict) !void {
     std.debug.print("=== Frame-total overhead (256 no-op jobs) ===\n", .{});
     std.debug.print("Workers: {d}.  Target: median < 50 µs, p99 < 200 µs.\n\n", .{n_workers});
 
@@ -388,7 +388,7 @@ fn runFrameBench(allocator: std.mem.Allocator, n_workers: u32) !void {
     benchFrame(samples, scratch);
 
     const r = medianAndP99(samples);
-    printRow("frame round-trip", r.median, r.p99, 50_000, 200_000);
+    verdict.record(printRow("frame round-trip", r.median, r.p99, 50_000, 200_000));
     std.debug.print("\n", .{});
 }
 
@@ -475,13 +475,23 @@ pub fn main() !void {
         );
     }
 
-    try runPrimitiveBenches(gpa);
-    try runFrameBench(gpa, 1);
-    try runFrameBench(gpa, limits.MAX_WORKERS);
+    // PERF.md Tier 5: collect every gated row's verdict so the
+    // process can exit non-zero on regression and fail
+    // `zig build perf-gate`. The scaling table emits no gated rows
+    // (it's an efficiency report), so it takes no verdict.
+    var verdict: bench_util.Verdict = .{};
+
+    try runPrimitiveBenches(gpa, &verdict);
+    try runFrameBench(gpa, 1, &verdict);
+    try runFrameBench(gpa, limits.MAX_WORKERS, &verdict);
     try runScalingTable(gpa);
-    try runCollisionBench(gpa);
+    try runCollisionBench(gpa, &verdict);
 
     std.debug.print("done.\n", .{});
+
+    // Exit non-zero if any gated row regressed. On the PASS path this
+    // returns so the `defer gpa_state.deinit()` leak check still runs.
+    verdict.exitOnFailure();
 }
 
 // =============================================================================
@@ -567,26 +577,26 @@ const CollisionWorkset = struct {
 /// inherently noisy), but reproducibility helps when comparing
 /// runs side by side — e.g. before/after a `physics.zig` change.
 fn seedCollisionWorkset(ws: *CollisionWorkset) void {
-    var r: rng_mod.Rng = undefined;
-    rng_mod.initInPlace(&r, 0xBADCAFE_42);
+    var r: random.Rng = undefined;
+    random.initInPlace(&r, 0xBADCAFE_42);
     const arena_half: f32 = 32.0;
     const entity_half: f32 = 0.5;
     const max_speed: f32 = 5.0;
 
     var i: u32 = 0;
     while (i < limits.MAX_ENTITIES) : (i += 1) {
-        const px = rng_mod.next_range_f32(&r, -arena_half, arena_half);
-        const py = rng_mod.next_range_f32(&r, -arena_half, arena_half);
-        const pz = rng_mod.next_range_f32(&r, -arena_half, arena_half);
+        const px = random.next_range_f32(&r, -arena_half, arena_half);
+        const py = random.next_range_f32(&r, -arena_half, arena_half);
+        const pz = random.next_range_f32(&r, -arena_half, arena_half);
         ws.transforms[i] = .{
             .position = math.Vec3.init(px, py, pz),
             .rotation = math.Quat.identity,
         };
         ws.velocities[i] = .{
             .linear = math.Vec3.init(
-                rng_mod.next_range_f32(&r, -max_speed, max_speed),
-                rng_mod.next_range_f32(&r, -max_speed, max_speed),
-                rng_mod.next_range_f32(&r, -max_speed, max_speed),
+                random.next_range_f32(&r, -max_speed, max_speed),
+                random.next_range_f32(&r, -max_speed, max_speed),
+                random.next_range_f32(&r, -max_speed, max_speed),
             ),
         };
         ws.bounds[i] = .{
@@ -631,7 +641,7 @@ fn benchCollisionOnce(ws: *CollisionWorkset, dt_seconds: f32) u64 {
     return end - start;
 }
 
-fn runCollisionBench(allocator: std.mem.Allocator) !void {
+fn runCollisionBench(allocator: std.mem.Allocator, verdict: *bench_util.Verdict) !void {
     std.debug.print("=== Phase 4 sim gate: {d} entities, integrate + SAP broadphase ===\n", .{limits.MAX_ENTITIES});
     std.debug.print(
         "Single-threaded (SAP is serial).  Target: median < 1 ms, p99 < 4 ms.\n\n",
@@ -669,12 +679,12 @@ fn runCollisionBench(allocator: std.mem.Allocator) !void {
     for (samples) |*s| s.* = benchCollisionOnce(ws, dt);
 
     const r = medianAndP99(samples);
-    printRow(
+    verdict.record(printRow(
         "4096-entity sim tick",
         r.median,
         r.p99,
         COLLISION_TARGET_MEDIAN_NS,
         COLLISION_TARGET_P99_NS,
-    );
+    ));
     std.debug.print("\n", .{});
 }

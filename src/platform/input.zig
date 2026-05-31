@@ -108,6 +108,15 @@ pub const Event = struct {
         mouse_button: MouseButtonEvent,
         scroll: ScrollEvent,
     },
+    /// `NSEvent.timestamp` converted to nanoseconds (mach scale), stamped
+    /// when the event enters the ring. This is the *input side* of the
+    /// PERF.md Tier 2 click-to-photon measurement: the engine threads the
+    /// oldest fresh fire/look timestamp drained in a frame down to the
+    /// present, where `telemetry/latency_stats.zig` subtracts it from the
+    /// drawable's `presentedTime`. Defaults to 0 so the input_state test
+    /// helpers (which synthesise events without a real NSEvent) keep
+    /// compiling — 0 also reads as "no real timestamp" downstream.
+    timestamp_ns: u64 = 0,
 };
 
 // =============================================================================
@@ -348,6 +357,19 @@ fn isFlipped(_: objc.Id, _: objc.Sel) callconv(.c) bool {
     return true;
 }
 
+/// Convert `[NSEvent timestamp]` (seconds since boot, mach timebase) to
+/// nanoseconds on the same scale `platform/clock.zig` produces. The
+/// timebase ratio is already folded into the seconds value, so a bare
+/// `* 1e9` is the correct conversion (see `clock.zig`'s header). Returns
+/// 0 for the rare event that reports a non-positive timestamp, which the
+/// latency correlator treats as "no real timestamp". PERF.md Tier 2.
+fn eventTimestampNs(event: objc.Id) u64 {
+    assert(event != null);
+    const seconds: f64 = objc.msg0(f64, event, objc.sel("timestamp"));
+    if (seconds > 0.0) return @intFromFloat(seconds * 1_000_000_000.0);
+    return 0;
+}
+
 fn keyDown(self: objc.Id, _: objc.Sel, event: objc.Id) callconv(.c) void {
     pushKeyEvent(self, event, .key_down);
 }
@@ -375,6 +397,7 @@ fn pushKeyEvent(self: objc.Id, event: objc.Id, tag: EventTag) void {
             .is_repeat = is_repeat,
             .modifiers = @truncate(modifiers),
         } },
+        .timestamp_ns = eventTimestampNs(event),
     });
 }
 
@@ -403,6 +426,7 @@ fn mouseMoved(self: objc.Id, _: objc.Sel, event: objc.Id) callconv(.c) void {
             .delta_x = dx,
             .delta_y = dy,
         } },
+        .timestamp_ns = eventTimestampNs(event),
     });
 }
 
@@ -446,6 +470,7 @@ fn pushMouseButton(self: objc.Id, event: objc.Id, tag: EventTag) void {
             .y = view_loc.y,
             .click_count = @intCast(@max(0, click_count)),
         } },
+        .timestamp_ns = eventTimestampNs(event),
     });
 }
 
@@ -461,5 +486,6 @@ fn scrollWheel(self: objc.Id, _: objc.Sel, event: objc.Id) callconv(.c) void {
     owner.ring.push(.{
         .tag = .scroll,
         .data = .{ .scroll = .{ .delta_x = dx, .delta_y = dy } },
+        .timestamp_ns = eventTimestampNs(event),
     });
 }

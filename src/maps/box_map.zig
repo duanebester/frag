@@ -167,12 +167,12 @@ test "box_map: sun_dir is a unit vector" {
 }
 
 test "box_map: the BVH builds without overflowing MAX_BVH_NODES" {
-    const bvh_mod = @import("../core/bvh.zig");
-    const bvh = try testing.allocator.create(bvh_mod.Bvh);
+    const accel = @import("../core/bvh.zig");
+    const bvh = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh);
 
-    bvh_mod.initInPlace(bvh);
-    bvh_mod.buildFromMesh(bvh, map.vertices, map.indices);
+    accel.initInPlace(bvh);
+    accel.buildFromMesh(bvh, map.vertices, map.indices);
 
     // 72 tris → at most 2*72 - 1 = 143 nodes.
     try testing.expectEqual(@as(u32, 72), bvh.tri_count);
@@ -182,25 +182,25 @@ test "box_map: the BVH builds without overflowing MAX_BVH_NODES" {
     // Sanity: shoot a ray straight up from a spawn — must hit the
     // ceiling, not miss into the void.
     const ray = math.Ray.init(map.spawns[0], math.Vec3.init(0, 0, 1));
-    const hit = bvh_mod.traceRay(bvh, ray, 100.0);
+    const hit = accel.traceRay(bvh, ray, 100.0);
     try testing.expect(hit.hit);
     // Spawn is at z=1, ceiling at z=8 → t ≈ 7.
     try testing.expect(@abs(hit.t - 7.0) < 1e-3);
 }
 
 test "box_map: AO bakes successfully and produces values in [0, 1]" {
-    const bvh_mod = @import("../core/bvh.zig");
-    const ao_mod = @import("../geom/ao.zig");
+    const accel = @import("../core/bvh.zig");
+    const occlusion = @import("../geom/ao.zig");
 
-    const bvh = try testing.allocator.create(bvh_mod.Bvh);
+    const bvh = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh);
-    bvh_mod.initInPlace(bvh);
-    bvh_mod.buildFromMesh(bvh, map.vertices, map.indices);
+    accel.initInPlace(bvh);
+    accel.buildFromMesh(bvh, map.vertices, map.indices);
 
-    const ao = try testing.allocator.create(ao_mod.AoPool);
+    const ao = try testing.allocator.create(occlusion.AoPool);
     defer testing.allocator.destroy(ao);
-    ao_mod.initInPlace(ao);
-    ao_mod.bakeFromMesh(ao, bvh, map.vertices);
+    occlusion.initInPlace(ao);
+    occlusion.bakeFromMesh(ao, bvh, map.vertices);
 
     try testing.expectEqual(@as(u32, 144), ao.count);
     for (ao.slice()) |v| {

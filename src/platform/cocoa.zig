@@ -17,16 +17,16 @@
 //! ----------------
 //! gooey1 (`gooey/src/platform/macos/platform.zig`) calls
 //! `nextEventMatchingMask:untilDate:inMode:dequeue:` with `distantFuture`
-//! so the pump *blocks* until an event arrives. That's right for a
-//! retained-mode UI that only wants to repaint on input, but wrong for
-//! a 120 Hz game that wants to render every vsync regardless of input.
-//!
-//! gooey3 instead uses `untilDate:nil` (poll) inside an outer frame
-//! loop. The Metal `setDisplaySyncEnabled:true` path blocks in
-//! `nextDrawable`, which provides the cadence for free. Phase 6 will
-//! swap that for a CVDisplayLink-driven render thread; Phase 1 ships
-//! the polling shape because it is the simplest way to get a tight
-//! frame loop without a vsync thread.
+//! so the pump *blocks* until an event arrives. gooey3 once ran the
+//! opposite — a hand-rolled `untilDate:nil` poll inside its own frame
+//! loop — but PERF.md lever 2 (§9) replaced that with `[NSApp run]`:
+//! `runMainLoop` hands control to AppKit's own event loop, and a
+//! `CADisplayLink` (see `platform/display_link.zig`) fires one frame per
+//! vsync from inside it. AppKit pumps and dispatches events natively, so
+//! the engine no longer owns a `nextEvent`/`sendEvent` loop. The render
+//! path's `setDisplaySyncEnabled:true` still gates the present on vsync;
+//! the display link adds the compositor-native pacing edge on top.
+//! `stopMainLoop` unwinds `runMainLoop` when the quit path fires.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -44,20 +44,15 @@ comptime {
 // Foundation / AppKit constants
 // =============================================================================
 
-/// `NSDefaultRunLoopMode` is an `NSString *` exported by Foundation. We
-/// take its address (the symbol is itself a pointer to the string),
-/// then dereference to obtain the `id` to pass to AppKit. Same dance
-/// the gooey1 sibling does in `platform/macos/platform.zig`.
-extern "c" var NSDefaultRunLoopMode: ?*anyopaque;
-
 /// `NSApplicationActivationPolicyRegular = 0` — the policy a normal
 /// foreground GUI app uses. `Accessory = 1`, `Prohibited = 2` are not
 /// what we want.
 const NS_APPLICATION_ACTIVATION_POLICY_REGULAR: i64 = 0;
 
-/// `NSEventMaskAny` (matches every event class). Apple defines this as
-/// `NSUIntegerMax`, which on arm64 is `(u64)-1`.
-const NS_EVENT_MASK_ANY: u64 = std.math.maxInt(u64);
+/// `NSEventTypeApplicationDefined = 15`. The harmless event class we
+/// post in `stopMainLoop` to wake `[NSApp run]` so its `stop:` flag is
+/// checked promptly rather than on the next real input.
+const NS_EVENT_TYPE_APPLICATION_DEFINED: u64 = 15;
 
 /// `NSWindowStyleMask` bit positions. We use the four "standard window"
 /// flags. PLAN.md is single-window v1, so we don't expose options.
@@ -68,6 +63,13 @@ const NS_WINDOW_STYLE_MASK_RESIZABLE: u64 = 1 << 3;
 
 /// `NSBackingStoreBuffered = 2`. The only modern value.
 const NS_BACKING_STORE_BUFFERED: u64 = 2;
+
+/// `NSWindowCollectionBehaviorFullScreenPrimary = 1 << 7`. Marks the
+/// window as the app's primary fullscreen window so `-toggleFullScreen:`
+/// gives it its own Space with direct-to-display scanout (PERF.md lever
+/// 3). Set at creation so the green title-bar button also offers
+/// fullscreen; the engine drives the programmatic toggle separately.
+const NS_WINDOW_COLLECTION_BEHAVIOR_FULLSCREEN_PRIMARY: u64 = 1 << 7;
 
 // =============================================================================
 // Re-exports
@@ -130,47 +132,55 @@ pub fn activateApplication(ns_app: objc.Id) void {
     objc.msg0(void, ns_app, finish);
 }
 
-/// Pump every queued event without blocking. Returns the number of
-/// events dispatched this call. If `until_date` is `null`, this is a
-/// pure poll — `nextEventMatchingMask:untilDate:` returns `nil`
-/// immediately when the queue is empty. Phase 6 will optionally pass a
-/// distant-future date to block, but Phase 1 always polls so the
-/// outer frame loop stays in charge of cadence.
-///
-/// The autorelease pool is per-event so we don't accumulate event
-/// objects across a frame. NSEvent has heavy retain/release traffic
-/// internally and a missing pool is a slow leak.
-pub fn pumpEvents(ns_app: objc.Id) u32 {
+/// Hand control to AppKit's main run loop via `-[NSApplication run]`.
+/// Blocks for the whole run: AppKit pumps and dispatches every NSEvent
+/// natively (the `nextEvent`/`sendEvent`/`updateWindows` loop the engine
+/// used to hand-roll lives inside `run`), and the `CADisplayLink`
+/// installed by `platform/display_link.zig` fires one frame per vsync
+/// from inside it. Returns only after `stopMainLoop` runs — see PERF.md
+/// lever 2 (§9). Must be called on thread 0, after the window is shown.
+pub fn runMainLoop(ns_app: objc.Id) void {
+    assert(ns_app != null);
+    objc.msg0(void, ns_app, objc.sel("run"));
+}
+
+/// Ask `runMainLoop` to return. `-[NSApplication stop:]` only sets a flag
+/// that `run` checks *after* it finishes dispatching the current event,
+/// so on its own it would leave `run` blocked until the next real input.
+/// We post a no-op application-defined event at the front of the queue to
+/// wake the loop immediately, making shutdown prompt and deterministic
+/// (the display link may already be invalidated, so we can't rely on the
+/// next vsync tick to carry the flag check). Thread 0 only.
+pub fn stopMainLoop(ns_app: objc.Id) void {
+    assert(ns_app != null);
+    objc.msg(void, ns_app, objc.sel("stop:"), .{@as(objc.Id, null)});
+    postWakeEvent(ns_app);
+}
+
+/// Post a single `NSEventTypeApplicationDefined` event at the front of
+/// `ns_app`'s queue. Carries no payload — its only job is to give
+/// `[NSApp run]` an event to dequeue so it notices a pending `stop:`.
+fn postWakeEvent(ns_app: objc.Id) void {
     assert(ns_app != null);
 
-    const next_event = objc.sel("nextEventMatchingMask:untilDate:inMode:dequeue:");
-    const send_event = objc.sel("sendEvent:");
-    const update_windows = objc.sel("updateWindows");
+    const ns_event = objc.cls("NSEvent");
+    const make = objc.sel("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:");
+    const origin = NSPoint{ .x = 0, .y = 0 };
+    const event: objc.Id = objc.msg(objc.Id, ns_event, make, .{
+        NS_EVENT_TYPE_APPLICATION_DEFINED, // type: NSUInteger
+        origin, // location: NSPoint
+        @as(u64, 0), // modifierFlags: NSUInteger
+        @as(f64, 0), // timestamp: NSTimeInterval
+        @as(i64, 0), // windowNumber: NSInteger
+        @as(objc.Id, null), // context: id (deprecated; nil)
+        @as(i16, 0), // subtype: short
+        @as(i64, 0), // data1: NSInteger
+        @as(i64, 0), // data2: NSInteger
+    });
+    assert(event != null);
 
-    var dispatched: u32 = 0;
-    var i: u32 = 0;
-    while (i < limits.MAX_EVENTS_PER_PUMP) : (i += 1) {
-        const inner_pool = pushAutoreleasePool();
-        defer popAutoreleasePool(inner_pool);
-
-        const event: objc.Id = objc.msg(objc.Id, ns_app, next_event, .{
-            NS_EVENT_MASK_ANY,
-            @as(?*anyopaque, null), // untilDate:nil → return immediately if empty
-            NSDefaultRunLoopMode,
-            @as(bool, true), // dequeue
-        });
-
-        if (event == null) break;
-
-        objc.msg(void, ns_app, send_event, .{event});
-        objc.msg0(void, ns_app, update_windows);
-        dispatched += 1;
-    }
-    // If we hit the cap, we're under denial-of-service-style event
-    // pressure; assert so we notice in dev. Production gameplay should
-    // never come close.
-    assert(i < limits.MAX_EVENTS_PER_PUMP);
-    return dispatched;
+    const post = objc.sel("postEvent:atStart:");
+    objc.msg(void, ns_app, post, .{ event, @as(bool, true) });
 }
 
 // =============================================================================
@@ -242,6 +252,16 @@ pub fn createWindow(options: WindowOptions) Window {
         objc.msg0(void, ns_window, center_sel);
     }
 
+    // Mark the window fullscreen-capable (PERF.md lever 3). This only
+    // *enables* native fullscreen — the green button and the engine's
+    // programmatic `enterFullScreen` toggle both depend on it. It does
+    // not enter fullscreen; doing that here (mid-init, before `[NSApp
+    // run]` pumps) is exactly the launch "lockup" the first attempt hit.
+    const set_collection_behavior = objc.sel("setCollectionBehavior:");
+    objc.msg(void, ns_window, set_collection_behavior, .{
+        NS_WINDOW_COLLECTION_BEHAVIOR_FULLSCREEN_PRIMARY,
+    });
+
     // `backingScaleFactor` returns CGFloat = f64 on arm64. Retina is
     // 2.0, non-Retina is 1.0; ProMotion external displays may report
     // other values (rare; we trust whatever the panel reports).
@@ -284,6 +304,35 @@ pub fn makeFirstResponder(window: *const Window, ns_view: objc.Id) bool {
     assert(ns_view != null);
     const sel_make = objc.sel("makeFirstResponder:");
     return objc.msg(bool, window.ns_window, sel_make, .{ns_view});
+}
+
+/// Return the window's current content view. After a native-fullscreen
+/// transition AppKit may reparent the content view into its own
+/// full-screen host window, so the engine re-queries this in
+/// `windowDidEnterFullScreen:` rather than trusting a cached pointer
+/// (PERF.md lever 3 / PERF_FINDINGS §11).
+pub fn windowContentView(window: *const Window) objc.Id {
+    assert(window.ns_window != null);
+    const view: objc.Id = objc.msg0(objc.Id, window.ns_window, objc.sel("contentView"));
+    assert(view != null);
+    return view;
+}
+
+/// Enter native fullscreen via `-toggleFullScreen:` (PERF.md lever 3).
+///
+/// Must be called *after* `[NSApp run]` is pumping — the engine fires it
+/// from the first `CADisplayLink` tick, never from `initInPlace`. Sending
+/// it mid-init kicks off the Space-switch animation before the run loop
+/// can service it, which is the launch "lockup" the first attempt hit
+/// (PERF_FINDINGS §11). The window must already be fullscreen-capable
+/// (`createWindow` sets `FullScreenPrimary`); this only requests the
+/// transition. AppKit completes it asynchronously and fires the window
+/// delegate's `windowDidEnterFullScreen:` when done — that is where the
+/// engine re-establishes input routing and the drawable size.
+pub fn enterFullScreen(window: *const Window) void {
+    assert(window.ns_window != null);
+    const toggle_sel = objc.sel("toggleFullScreen:");
+    objc.msg(void, window.ns_window, toggle_sel, .{@as(objc.Id, null)});
 }
 
 /// Install a minimal main menu so AppKit can dispatch standard

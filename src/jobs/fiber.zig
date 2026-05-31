@@ -77,7 +77,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
 
-const counter_mod = @import("counter.zig");
+const counters = @import("counter.zig");
 const limits = @import("../limits.zig");
 
 comptime {
@@ -268,7 +268,7 @@ pub const Fiber = struct {
     /// Embedded waiter node. The first field by design — see layout
     /// note above. Initialised lazily inside the `wait` path; not
     /// touched by the pool's free-list machinery.
-    waiter: counter_mod.Waiter,
+    waiter: counters.Waiter,
 
     /// CPU state when this fiber is suspended. `swapInto` reads from
     /// here; `swapOut` writes to here. Undefined while the fiber is
@@ -289,7 +289,7 @@ pub const Fiber = struct {
     /// reused fiber starts clean.
     job_fn: ?JobFn,
     job_payload: ?*anyopaque,
-    job_counter: ?*counter_mod.Counter,
+    job_counter: ?*counters.Counter,
 
     /// The scheduler's (worker's) saved context. The trampoline
     /// switches back to this on job completion. Set by the worker
@@ -308,7 +308,7 @@ pub const Fiber = struct {
         stack_top: [*]u8,
         job_fn: JobFn,
         job_payload: *anyopaque,
-        job_counter: ?*counter_mod.Counter,
+        job_counter: ?*counters.Counter,
     ) void {
         self.job_fn = job_fn;
         self.job_payload = job_payload;
@@ -550,7 +550,7 @@ pub const Pools = struct {
         kind: StackKind,
         job_fn: JobFn,
         job_payload: *anyopaque,
-        job_counter: ?*counter_mod.Counter,
+        job_counter: ?*counters.Counter,
     ) ?*Fiber {
         const fiber: *Fiber = switch (kind) {
             .normal => self.normal.acquire() orelse return null,
@@ -597,7 +597,7 @@ pub const Pools = struct {
         kind: StackKind,
         job_fn: JobFn,
         job_payload: *anyopaque,
-        job_counter: ?*counter_mod.Counter,
+        job_counter: ?*counters.Counter,
     ) void {
         // Caller's contract: the fiber came from the pool of this
         // kind. Mismatched recycle would mis-compute the stack top.
@@ -789,7 +789,7 @@ test "Fiber: end-to-end — switch in, run job, switch back" {
     };
     var state: State = .{};
 
-    var c: counter_mod.Counter = undefined;
+    var c: counters.Counter = undefined;
     c.initInPlace(1);
 
     const fiber = pools.acquire(.normal, &State.cb, &state, &c).?;
@@ -832,7 +832,7 @@ test "Fiber: end-to-end — large stack, a job that consumes some of it" {
     };
     var state: State = .{};
 
-    var c: counter_mod.Counter = undefined;
+    var c: counters.Counter = undefined;
     c.initInPlace(1);
 
     const fiber = pools.acquire(.large, &State.cb, &state, &c).?;
@@ -861,7 +861,7 @@ test "Fiber: counter waiter resumed by a fiber-run job (cross-module wiring)" {
     defer std.testing.allocator.destroy(pools);
     pools.initInPlace();
 
-    var c: counter_mod.Counter = undefined;
+    var c: counters.Counter = undefined;
     c.initInPlace(1);
 
     // Park a Waiter borrowed from a freshly-acquired Fiber. We don't
@@ -879,8 +879,8 @@ test "Fiber: counter waiter resumed by a fiber-run job (cross-module wiring)" {
         }
     };
     var rec: ResumeRecorder = .{};
-    parked_fiber.waiter = counter_mod.Waiter.init(ResumeRecorder.cb, &rec);
-    try std.testing.expectEqual(counter_mod.WaitResult.parked, c.pushWaiter(&parked_fiber.waiter, 0));
+    parked_fiber.waiter = counters.Waiter.init(ResumeRecorder.cb, &rec);
+    try std.testing.expectEqual(counters.WaitResult.parked, c.pushWaiter(&parked_fiber.waiter, 0));
 
     // Now run a job that decrements the counter via the trampoline.
     const Decrementer = struct {
@@ -906,7 +906,7 @@ test "Fiber: counter waiter resumed by a fiber-run job (cross-module wiring)" {
     // The Waiter is in claimed state — drain claimed it, not the
     // self-rescue path.
     try std.testing.expectEqual(
-        counter_mod.Waiter.STATE_CLAIMED,
+        counters.Waiter.STATE_CLAIMED,
         parked_fiber.waiter.state.load(.monotonic),
     );
 }

@@ -36,7 +36,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const clock = @import("platform/clock.zig");
+const clock = @import("../platform/clock.zig");
 
 /// 256 samples covers >1 s at 240 Hz; the windowed report cadence is
 /// 1 s by default so the ring is rewritten once per report interval

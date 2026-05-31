@@ -56,16 +56,16 @@ const assert = std.debug.assert;
 
 const archetype = @import("../ecs/archetype.zig");
 const audio_event_ring = @import("../audio/event_ring.zig");
-const bvh_mod = @import("../core/bvh.zig");
+const accel = @import("../core/bvh.zig");
 const components = @import("components.zig");
-const decal_ring_mod = @import("decal_ring.zig");
+const decal = @import("decal_ring.zig");
 const limits = @import("../limits.zig");
 const input_state = @import("../game/input_state.zig");
 const math = @import("../core/math.zig");
 const rng = @import("../core/rng.zig");
 const snapshot = @import("snapshot.zig");
 const tick = @import("tick.zig");
-const tracer_ring_mod = @import("tracer_ring.zig");
+const tracer = @import("tracer_ring.zig");
 
 // =============================================================================
 // Constants
@@ -167,9 +167,9 @@ comptime {
 pub fn runReplay(
     world: *archetype.World,
     snapshots: *snapshot.Snapshots,
-    bvh: *const bvh_mod.Bvh,
-    decal_ring: *decal_ring_mod.DecalRing,
-    tracer_ring: *tracer_ring_mod.TracerRing,
+    bvh: *const accel.Bvh,
+    decal_ring: *decal.DecalRing,
+    tracer_ring: *tracer.TracerRing,
     audio_events: *audio_event_ring.AudioEventRing,
     capture: *ReplayCapture,
 ) void {
@@ -386,17 +386,17 @@ test "replay: two runs from the same seed produce identical fingerprints" {
     // Empty BVH — see runReplay's docstring. The replay's player
     // never touches the world geometry, so the no-collision
     // pass-through is bit-stable and matches Pass 7.1's path.
-    const bvh_a = try testing.allocator.create(bvh_mod.Bvh);
+    const bvh_a = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh_a);
-    bvh_mod.initInPlace(bvh_a);
+    accel.initInPlace(bvh_a);
 
-    const decal_a = try testing.allocator.create(decal_ring_mod.DecalRing);
+    const decal_a = try testing.allocator.create(decal.DecalRing);
     defer testing.allocator.destroy(decal_a);
-    decal_ring_mod.initInPlace(decal_a);
+    decal.initInPlace(decal_a);
 
-    const tracer_a = try testing.allocator.create(tracer_ring_mod.TracerRing);
+    const tracer_a = try testing.allocator.create(tracer.TracerRing);
     defer testing.allocator.destroy(tracer_a);
-    tracer_ring_mod.initInPlace(tracer_a);
+    tracer.initInPlace(tracer_a);
 
     const audio_a = try testing.allocator.create(audio_event_ring.AudioEventRing);
     defer testing.allocator.destroy(audio_a);
@@ -415,17 +415,17 @@ test "replay: two runs from the same seed produce identical fingerprints" {
     defer testing.allocator.destroy(snapshots_b);
     snapshot.snapshotsInitInPlace(snapshots_b);
 
-    const bvh_b = try testing.allocator.create(bvh_mod.Bvh);
+    const bvh_b = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh_b);
-    bvh_mod.initInPlace(bvh_b);
+    accel.initInPlace(bvh_b);
 
-    const decal_b = try testing.allocator.create(decal_ring_mod.DecalRing);
+    const decal_b = try testing.allocator.create(decal.DecalRing);
     defer testing.allocator.destroy(decal_b);
-    decal_ring_mod.initInPlace(decal_b);
+    decal.initInPlace(decal_b);
 
-    const tracer_b = try testing.allocator.create(tracer_ring_mod.TracerRing);
+    const tracer_b = try testing.allocator.create(tracer.TracerRing);
     defer testing.allocator.destroy(tracer_b);
-    tracer_ring_mod.initInPlace(tracer_b);
+    tracer.initInPlace(tracer_b);
 
     const audio_b = try testing.allocator.create(audio_event_ring.AudioEventRing);
     defer testing.allocator.destroy(audio_b);
@@ -473,17 +473,17 @@ test "replay: tick hashes are non-trivial (not all zero, not all the same)" {
     defer testing.allocator.destroy(snapshots);
     snapshot.snapshotsInitInPlace(snapshots);
 
-    const bvh = try testing.allocator.create(bvh_mod.Bvh);
+    const bvh = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh);
-    bvh_mod.initInPlace(bvh);
+    accel.initInPlace(bvh);
 
-    const decal_ring = try testing.allocator.create(decal_ring_mod.DecalRing);
+    const decal_ring = try testing.allocator.create(decal.DecalRing);
     defer testing.allocator.destroy(decal_ring);
-    decal_ring_mod.initInPlace(decal_ring);
+    decal.initInPlace(decal_ring);
 
-    const tracer_ring = try testing.allocator.create(tracer_ring_mod.TracerRing);
+    const tracer_ring = try testing.allocator.create(tracer.TracerRing);
     defer testing.allocator.destroy(tracer_ring);
-    tracer_ring_mod.initInPlace(tracer_ring);
+    tracer.initInPlace(tracer_ring);
 
     const audio_events = try testing.allocator.create(audio_event_ring.AudioEventRing);
     defer testing.allocator.destroy(audio_events);
