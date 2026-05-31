@@ -521,7 +521,10 @@ The CADisplayLink `sender` exposes `targetTimestamp` (the scanout
 deadline), which `step:` currently ignores. Pacing the encode against it
 (present-at-time) is the lever that could attack the occasional
 single-interval present slip seen in run B's tail — a margin-widening
-optimisation now that the budget is met, tracked for a later pass.
+optimisation now that the budget is met. This is **Lever 5**; §11 "The
+levers" breaks it into the low-risk plumbing half (5a) and the
+just-in-time late-latch (5b), with step-by-step recipes and the
+device-verify-before-flip gate.
 
 ---
 
@@ -826,9 +829,82 @@ lever sequence and is a one-constant queue-depth change.
   input/sim sampling** (_structural_) — the §10 open follow-up, pushing
   toward the ~12.5 ms Stretch tier. Pace the encode against the scanout
   deadline and sample input at the last possible millisecond, shaving
-  `input_wait` toward 0. Not started: the CADisplayLink
-  `sender.targetTimestamp` is currently ignored (`display_link.zig`).
-  The macOS analogue of the Reflex SDK emptying the render queue.
+  `input_wait` (the model's 1 T term) toward 0. The macOS analogue of
+  the Reflex SDK emptying the render queue. Split into a low-risk
+  plumbing half (5a) and the risky win (5b); neither flips the model
+  knob until device-verified, per the lever-3/4 discipline.
+
+  **Design finding — why the naive reorder is a no-op (the trap).**
+  The obvious move is "reorder `runOneFrame` so `nextDrawable` blocks
+  _first_, then drain input + sim + encode" — and on its own it shaves
+  nothing. Input is stamped with `NSEvent.timestamp`, the _hardware_
+  arrival time (`input.zig:eventTimestampNs`), so the metric already
+  charges from true input time; that part is honest. But `nextDrawable`
+  blocks the **main thread inside the `step:` callback**
+  (`gfx/frame.zig`, the ~full-interval `vsync_wait`), and while the main
+  thread is blocked the run loop is **not pumping** — no `mouseMoved:`
+  lands in the ring during the wait. So draining _after_ the block sees
+  the exact same events as draining _before_ it. To capture fresher
+  hardware input the frame must **late-latch**: after acquiring the
+  drawable, _explicitly pump pending `NSEvent`s_ so just-arrived events
+  land in the ring, _then_ drain + sim + encode. That bounded pump is
+  the same primitive **lever 2 deliberately deleted** (§9, "the
+  hand-rolled `pumpEvents` loop is gone") — relocated to the
+  just-in-time slot. Lever 5 is therefore a partial, deliberate reversal
+  of a landed lever-2 decision, not a detail; that is why it is staged
+  and gated rather than landed in one pass.
+  - ⏳ **Lever 5a — `targetTimestamp` plumbing + present-at-time**
+    (_low risk, behaviour-preserving, testable in isolation_). The
+    CADisplayLink `sender.targetTimestamp` (the scanout deadline, in the
+    `CACurrentMediaTime()` timebase) is currently ignored
+    (`display_link.zig:step` drops `sender`). Steps:
+    1. Thread `targetTimestamp` through. `step:` reads
+       `[sender targetTimestamp]` and forwards it on `display_link.Owner`
+       (add a `target_timestamp_s: f64` field or widen `step_fn`'s
+       signature — keep the opaque-callback anti-cycle pattern intact).
+    2. Present at the deadline. Switch the present from
+       `presentDrawable:` to `presentDrawable:atTime:` in
+       `gfx/frame.zig:drawFrame`, passing the threaded deadline so the
+       compositor schedules scanout against it instead of "next vsync
+       after commit."
+    3. Assert + test. Assert the deadline is monotonic and ≥ `now`
+       (`clock` vs the link timebase); a `display_link` unit test feeds
+       two synthetic ticks and checks the forwarded value survives the
+       thunk. No model knob moves — 5a is a prerequisite, not the win.
+
+  - ⏳ **Lever 5b — just-in-time late-latch** (_the risky win; earns the
+    `INPUT_WAIT_FRAMES 1→0` flip_). Steps:
+    1. Split `drawFrame`. Carve `gfx/frame.zig:drawFrame` into
+       `acquireDrawable` (the `nextDrawable` block + `vsync_wait`
+       measurement) and `encodeAndPresent` (graph build → encode →
+       attach handlers → present-at-time from 5a). The render-graph and
+       `present_timer.attach` 1:1 pairing stay in the second half.
+    2. Reorder `runOneFrame`. Acquire the drawable _first_ (pay the
+       vsync wait), then **bounded-pump pending `NSEvent`s**, then
+       `runInputPhase` (drain) → `runSimPhase` (sim) → `encodeAndPresent`.
+       Preserve the determinism-load-bearing input→sim→render ordering
+       (§ frame_loop doc comment) — only the drawable acquisition and
+       the new pump move ahead of the drain.
+    3. Bound the pump. The late-latch event pump needs a hard cap
+       (CLAUDE rule 4) and must not re-enter `step:`; pump only
+       `NSEventMaskAny` already queued, dequeued with a `distantPast`
+       deadline so it never blocks. Add `MAX_LATE_LATCH_EVENTS` to
+       `limits.zig`.
+    4. Guard the dropped-drawable path. A nil `nextDrawable` must skip
+       the pump+sim work cleanly so the photon↔input pairing stays 1:1
+       (mirror the existing `drawFrame` early-return contract).
+    5. **Device-verify, _then_ flip the knob.** Run
+       `zig build run -Doptimize=ReleaseFast` at 120 Hz (plugged in).
+       Require: a ~1-frame continuous-aim median drop (toward the
+       ~16.7 ms→12.5 ms Stretch tier), `faults=0`, and pacing still
+       locked 120 fps / 0 hitches. Only on that evidence flip
+       `latency_bench.INPUT_WAIT_FRAMES 1→0` (model worst 25.00 →
+       16.67 ms) and record the result here — same
+       implement→verify→flip order lever 3 (`COMPOSITOR_FRAMES`) and
+       lever 4 (`SIM_QUANTIZE_TICKS`) followed. A regression of the
+       lever-3-first-attempt class (~521 ms) is the failure mode to
+       watch; `MAX_LATE_LATCH_EVENTS = 0` (skip the pump) is the A/B
+       escape hatch.
 
 Net: at the Target tier we are in NVIDIA's "pro" PC-latency regime,
 limited only by a 120 Hz panel we do not control. Beating the absolute
