@@ -43,6 +43,7 @@ const gfx_shaders = @import("../gfx/shaders.zig");
 const vitals = @import("../sim/health.zig");
 const input = @import("../platform/input.zig");
 const commands = @import("../game/input_state.zig");
+const pawn = @import("../game/player.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const metal = @import("../platform/metal.zig");
@@ -317,6 +318,14 @@ fn runSimPhase(self: *Engine) u64 {
         }
     }
 
+    // Lever 4 (PERF_FINDINGS §11) — advance the render-rate view angle
+    // off this frame's input, decoupled from the tick. Done *after* the
+    // net block so the anchor reads the final authoritative angle
+    // (post-reconcile in client mode). `frame_cmd` carries this frame's
+    // mouse delta (already moved out of `input_state` by `takeFrame`),
+    // and `ticks_run` says whether the sim consumed it.
+    updateViewAngle(self, &frame_cmd, ticks_run);
+
     return now_ns;
 }
 
@@ -579,17 +588,20 @@ fn buildFrameUniforms(self: *const Engine, now_ns: u64) gfx_shaders.FrameUniform
 ///   * Otherwise → snapshot-interpolated camera
 ///
 /// The interpolation alpha is `(now - last_tick_ns) / TICK_PERIOD_NS`
-/// clamped to [0, 1]. With sim at 128 Hz and render at 120 Hz, this
-/// produces a smooth camera that lags ~one tick (~7.8 ms) behind real
-/// time — the standard render-side interpolation tradeoff.
+/// clamped to [0, 1] and drives only the eye *position*, which trails
+/// sim by <1 tick for smooth motion. The look *direction* comes from
+/// the render-rate view angle (`self.view_yaw/view_pitch`, Lever 4 —
+/// PERF_FINDINGS §11), not the snapshot, so perceived aim is not
+/// quantized to the 128 Hz tick. See `updateViewAngle` and
+/// `gfx_camera.fromSnapshotEyeWithViewAngles`.
 fn composeViewProj(self: *const Engine, now_ns: u64, aspect: f32) math.Mat4 {
     if (!self.sim.initialised) return self.camera.viewProj(aspect);
 
     const view = snapshot.renderClaim(self.snapshots);
     if (view.latest.player_count == 0) return self.camera.viewProj(aspect);
 
-    // Lag-comp interp: alpha goes from 0 right after publish to 1
-    // just before next publish. Render trails sim by one tick.
+    // Position interp alpha: 0 right after publish to 1 just before the
+    // next publish. The eye trails sim by <1 tick; the angle does not.
     var alpha: f32 = 0.0;
     if (now_ns > self.sim.last_tick_ns) {
         const elapsed_f: f32 = @floatFromInt(now_ns - self.sim.last_tick_ns);
@@ -597,12 +609,65 @@ fn composeViewProj(self: *const Engine, now_ns: u64, aspect: f32) math.Mat4 {
         alpha = std.math.clamp(elapsed_f / period_f, 0.0, 1.0);
     }
 
-    const cam = gfx_camera.fromPlayerSnapshots(
+    const cam = gfx_camera.fromSnapshotEyeWithViewAngles(
         &view.prev.players[0],
         &view.latest.players[0],
         alpha,
+        self.view_yaw,
+        self.view_pitch,
     );
     return cam.viewProj(aspect);
+}
+
+/// Advance the render-rate view angle (Lever 4 — PERF_FINDINGS §11),
+/// the heart of decoupling perceived aim from the 128 Hz sim tick.
+///
+/// Two cases, keyed on whether the sim consumed this frame's input:
+///
+///   * `ticks_run > 0` (the steady state at 120 Hz render / 128 Hz
+///     sim — every present interval ≥ one tick period, so a tick
+///     almost always runs): the sim has just folded this frame's mouse
+///     delta into the authoritative `sim.player` angle, which is the
+///     *freshest* angle there is. Re-anchor the view to it. This is
+///     drift-free by construction — the render angle can never wander
+///     from authoritative because it is overwritten with it — and it
+///     removes the old lerp trail (the snapshot path rendered the angle
+///     up to one tick *behind* `latest`).
+///   * `ticks_run == 0` (render outpacing sim — the fast-panel case):
+///     the sim did *not* absorb this frame's look input, so advance the
+///     view straight from the live delta via the same `pawn.integrateLook`
+///     the tick uses. The camera keeps rotating sub-tick instead of
+///     freezing until the next tick boundary — exactly the
+///     refresh-independent `sim_quantize` term Lever 4 targets at high
+///     refresh (PERF_FINDINGS §11, "Scaling past 120 Hz").
+///
+/// Eye position is untouched here — it stays snapshot-interpolated in
+/// `composeViewProj`. Firing still resolves on the authoritative tick;
+/// only the *displayed* aim is decoupled. CLAUDE rule 11: the two
+/// branches partition the positive (tick ran) and negative (it didn't)
+/// spaces exhaustively.
+fn updateViewAngle(self: *Engine, frame_cmd: *const commands.FrameCommand, ticks_run: u32) void {
+    // Before the first tick the fixed fallback camera is shown
+    // (`composeViewProj`), so there is nothing to track yet; leave the
+    // seeded angle alone.
+    if (!self.sim.initialised) return;
+
+    if (ticks_run > 0) {
+        self.view_yaw = self.sim.player.yaw;
+        self.view_pitch = self.sim.player.pitch;
+    } else {
+        pawn.integrateLook(
+            &self.view_yaw,
+            &self.view_pitch,
+            frame_cmd.mouse_delta_x,
+            frame_cmd.mouse_delta_y,
+        );
+    }
+
+    // The integrator and the authoritative clamp share `MAX_PITCH_RAD`,
+    // so the view pitch is always in range however we got here.
+    assert(self.view_pitch >= -pawn.MAX_PITCH_RAD);
+    assert(self.view_pitch <= pawn.MAX_PITCH_RAD);
 }
 
 /// Build the FX instance list for the current frame from the

@@ -753,15 +753,75 @@ lever sequence and is a one-constant queue-depth change.
   path), so it is the first thing to bisect if a future OS rev hangs the
   session after the Space switch.
 
-- ⏳ **Lever 4 — view-angle decoupling from the sim tick** (_structural_)
-  — the headline **fast-panel** win. Sample the live mouse delta and
-  rotate the camera at render rate, off the 128 Hz tick, removing
-  `sim_quantize` (7.81 ms, refresh-independent) from _perceived_ aim;
-  firing and other world-state changes stay on the authoritative tick.
-  Not started: `frame_loop.zig:composeViewProj` still derives yaw/pitch
-  from the published snapshot (`PlayerSnapshot.yaw` is "Sim writes from
-  `Player.yaw`") and trails sim by one tick. Why this dominates at high
-  refresh: see "Scaling past 120 Hz".
+- ✅ **Lever 4 — view-angle decoupling from the sim tick** (_structural_;
+  **landed and device-verified**) — the headline **fast-panel** win. The
+  renderer now rotates
+  the camera at render rate off the live mouse delta, off the 128 Hz
+  tick, removing `sim_quantize` (7.81 ms, refresh-independent) from
+  _perceived_ aim; firing and other world-state changes stay on the
+  authoritative tick. Why this dominates at high refresh: see "Scaling
+  past 120 Hz". The wiring:
+  - **Render-rate view angle on `Engine`.** `Engine.view_yaw/view_pitch`
+    are seeded from the authoritative spawn pose (`sim.player`) at init
+    and advanced every frame by `frame_loop.updateViewAngle`, called at
+    the end of the sim phase. Two cases (CLAUDE rule 11): on a frame that
+    ran a tick (the 120 Hz / 128 Hz steady state — every present
+    interval ≥ one tick period) it **re-anchors** to the just-updated
+    authoritative `sim.player` angle, which is the freshest there is and
+    makes the path drift-free by construction; on a tickless frame
+    (render outpacing sim — the fast-panel case) it advances straight
+    from the live delta via `pawn.integrateLook`, so the camera keeps
+    rotating sub-tick instead of freezing to the next tick boundary.
+  - **Shared look math.** `player.update` step 1 and the render path both
+    route through the new `pawn.integrateLook` (one place for sensitivity,
+    pitch clamp, and yaw wrap), so the decoupled view angle applies
+    bit-identical math to the authoritative tick and cannot drift in
+    sensitivity, clamp boundary, or wrap point (CLAUDE rule 10;
+    cross-checked by a unit test that runs both paths on the same delta).
+  - **Position stays interpolated.** `composeViewProj` now builds the
+    camera with `gfx_camera.fromSnapshotEyeWithViewAngles`: the eye
+    _position_ still lerps between the two snapshots (smooth,
+    authoritative tick-paced motion) while the look _direction_ comes
+    from `view_yaw/view_pitch`. Only perceived aim is decoupled; movement
+    and firing remain world-state on the tick.
+  - **Model term flipped.** `latency_bench.SIM_QUANTIZE_TICKS` is
+    accordingly **1→0** (worst-case model 32.81 → 25.00 ms, `[PASS]`),
+    mirroring how lever 3 flipped `COMPOSITOR_FRAMES`. It stays a
+    calibration knob: set it to 1 to model firing latency or a
+    pre-lever-4 build.
+
+  **Device result (plugged-in, 120 Hz ProMotion).** A live
+  `zig build run -Doptimize=ReleaseFast` confirmed the win: pacing held a
+  locked **120 fps / 0 hitches over 2131 frames** (GPU ~0.26 ms), and
+  continuous-aim click-to-photon read **median 15.31 ms, p99 23.88 ms,
+  worst 24.85 ms** (best windows ~8.5 ms min), `[PASS]`, `faults=0`. That
+  is **~4.4 ms off the median** vs the Lever 3 baseline (median 19.67 ms,
+  best windows ~11.3 ms) and ~2.8 ms off the best-window floor — the
+  signature of shedding a 0–7.81 ms uniformly-distributed `sim_quantize`
+  term from perceived aim (mean ≈ 3.9 ms). The **worst case held** at
+  ~24.85 ms because that bound is the structural
+  `input_wait + present_depth` frames, not the sim tick — which is
+  exactly why the
+  median (typical aim) moved and the worst (a frame that just missed its
+  poll, plus firing, which still waits a tick) did not. The median now
+  sits inside the **< 16.7 ms (2-frame) Target tier**, best windows
+  approaching the 1-frame scanout wall.
+
+  _(A power-unplugged run first paced at 30 fps / 33.3 ms frames and
+  read median ~72 ms `[FAIL]` — a low-power ProMotion throttle, not a
+  regression: latency there is frame-period-dominated. Plugging in
+  restored 120 Hz and the numbers above. Worth noting as the A/B knob
+  for power state, same shape as the §10 learning that latency depends
+  on power state.)_
+
+  **Fast-panel caveat:** the re-anchor on tick frames
+  is exact only because the 120 Hz panel runs ≥ 1 tick per frame; on a
+  panel fast enough to produce frequent _tickless_ frames the sim
+  currently drops that frame's mouse delta (`takeFrame` zeroes it,
+  `tickAdvance` runs 0 ticks), so the authoritative angle would lag the
+  displayed one. Carrying sub-tick input forward in the sim (or raising
+  `SIM_HZ`, the documented stopgap) is the companion fast-panel fix.
+
 - ⏳ **Lever 5 — `targetTimestamp` present-at-time + just-in-time
   input/sim sampling** (_structural_) — the §10 open follow-up, pushing
   toward the ~12.5 ms Stretch tier. Pace the encode against the scanout

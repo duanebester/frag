@@ -270,12 +270,11 @@ pub fn update(
     assert(dt_seconds > 0);
     assert(std.math.isFinite(dt_seconds));
 
-    // 1. Look — yaw left/right (negate dx so right-mouse = right-turn
-    // = yaw decreases with our +Z-up CCW-positive convention).
-    self.yaw -= cmd.mouse_delta_x * MOUSE_SENSITIVITY_RAD_PER_POINT;
-    self.pitch -= cmd.mouse_delta_y * MOUSE_SENSITIVITY_RAD_PER_POINT;
-    self.pitch = std.math.clamp(self.pitch, -MAX_PITCH_RAD, MAX_PITCH_RAD);
-    wrapYaw(&self.yaw);
+    // 1. Look — integrate the mouse delta into yaw/pitch. Shared with
+    // the renderer's render-rate view angle (Lever 4) so the decoupled
+    // camera applies bit-identical sensitivity / clamp / wrap; see
+    // `integrateLook`.
+    integrateLook(&self.yaw, &self.pitch, cmd.mouse_delta_x, cmd.mouse_delta_y);
 
     // 2. Movement basis. Forward is the projection of look onto the
     // horizontal plane; right is forward × up.
@@ -367,6 +366,34 @@ pub fn bodyCenterPosition(self: *const Player) math.Vec3 {
 /// yaw + pitch.
 pub fn lookDirection(self: *const Player) math.Vec3 {
     return lookDirectionFromAngles(self.yaw, self.pitch);
+}
+
+/// Integrate one frame/tick of mouse delta into `yaw`/`pitch` in
+/// place. Negate dx so a rightward mouse = right turn (yaw decreases
+/// with our +Z-up, CCW-positive convention); pitch is clamped just
+/// short of vertical so the camera `up` never collapses, and yaw is
+/// wrapped into (-π, π] to keep the float bounded over a long session.
+///
+/// Shared by two callers that MUST agree bit-for-bit (CLAUDE rule 10):
+/// the authoritative 128 Hz sim tick (`update` step 1) and the
+/// renderer's render-rate view angle (Lever 4 — PERF_FINDINGS §11).
+/// Lever 4 rotates the camera every presented frame from the live
+/// mouse delta, off the sim tick, so flick aim reflects the freshest
+/// input at render rate instead of waiting up to one 7.81 ms tick.
+/// Because both paths route through here, the decoupled view angle
+/// tracks the authoritative angle without drifting in sensitivity,
+/// clamp boundary, or wrap point. Pure over primitives (CLAUDE rule
+/// 20) so neither caller needs a `Player`.
+pub fn integrateLook(yaw: *f32, pitch: *f32, mouse_delta_x: f32, mouse_delta_y: f32) void {
+    assert(std.math.isFinite(mouse_delta_x));
+    assert(std.math.isFinite(mouse_delta_y));
+    yaw.* -= mouse_delta_x * MOUSE_SENSITIVITY_RAD_PER_POINT;
+    pitch.* -= mouse_delta_y * MOUSE_SENSITIVITY_RAD_PER_POINT;
+    pitch.* = std.math.clamp(pitch.*, -MAX_PITCH_RAD, MAX_PITCH_RAD);
+    wrapYaw(yaw);
+    // Post-conditions: the clamp + wrap leave both angles in range.
+    assert(pitch.* >= -MAX_PITCH_RAD);
+    assert(pitch.* <= MAX_PITCH_RAD);
 }
 
 /// Free-function form for the renderer's interp path: it lerps yaw
@@ -651,4 +678,58 @@ test "wrapYaw normalises into (-π, π]" {
 test "Player size and alignment are wire-format-stable" {
     try testing.expectEqual(@as(usize, 64), @sizeOf(Player));
     try testing.expectEqual(@as(usize, 16), @alignOf(Player));
+}
+
+test "integrateLook matches the per-tick look math (yaw negates dx)" {
+    // The render-rate view angle (Lever 4) and the authoritative tick
+    // must apply identical math; `update` step 1 routes through this
+    // helper. Verify the sign + sensitivity directly.
+    var yaw: f32 = 0;
+    var pitch: f32 = 0;
+    integrateLook(&yaw, &pitch, 100, 40);
+    try testing.expectApproxEqAbs(-100 * MOUSE_SENSITIVITY_RAD_PER_POINT, yaw, 1e-6);
+    try testing.expectApproxEqAbs(-40 * MOUSE_SENSITIVITY_RAD_PER_POINT, pitch, 1e-6);
+}
+
+test "integrateLook clamps pitch and wraps yaw" {
+    // Pitch saturates at ±MAX_PITCH_RAD; yaw stays bounded across a
+    // huge sweep (the long-session-spin guard).
+    var yaw: f32 = 0;
+    var pitch: f32 = 0;
+    integrateLook(&yaw, &pitch, 0, -100000); // look way up
+    try testing.expectEqual(MAX_PITCH_RAD, pitch);
+    integrateLook(&yaw, &pitch, 0, 100000); // look way down
+    try testing.expectEqual(-MAX_PITCH_RAD, pitch);
+
+    // A yaw step that crosses +π wraps back into (-π, π]. `wrapYaw`
+    // does a single ±2π correction (per-frame deltas are small), so we
+    // start near +π and nudge just past it. dx is negated into yaw, so a
+    // negative dx of -200 adds +0.5 rad: 3.0 → 3.5 → 3.5 - 2π ≈ -2.78.
+    yaw = 3.0;
+    pitch = 0;
+    integrateLook(&yaw, &pitch, -200, 0);
+    try testing.expect(yaw > -std.math.pi);
+    try testing.expect(yaw <= std.math.pi);
+    try testing.expectApproxEqAbs(@as(f32, 3.5 - 2.0 * std.math.pi), yaw, 1e-5);
+}
+
+test "integrateLook agrees with update step 1 for the same delta" {
+    // Cross-check: the standalone helper and the full `update` path
+    // produce the same yaw/pitch for the same input, so the decoupled
+    // camera cannot drift from the authoritative angle in the look math.
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+
+    var p: Player = undefined;
+    initInPlace(&p, math.Vec3.zero, 0.3);
+    var cmd = input_state.zero_command;
+    cmd.mouse_delta_x = 73;
+    cmd.mouse_delta_y = -21;
+    update(&p, &cmd, 1.0 / 128.0, bvh);
+
+    var yaw: f32 = 0.3;
+    var pitch: f32 = 0;
+    integrateLook(&yaw, &pitch, 73, -21);
+    try testing.expectApproxEqAbs(p.yaw, yaw, 1e-6);
+    try testing.expectApproxEqAbs(p.pitch, pitch, 1e-6);
 }

@@ -272,6 +272,23 @@ pub const Engine = struct {
     opaque_pso: gfx_pipelines.OpaquePso,
     camera: gfx_camera.Camera,
 
+    /// Render-rate view angle (Lever 4 — PERF_FINDINGS §11). Yaw/pitch
+    /// the camera looks along this frame, integrated from the live
+    /// mouse delta every presented frame in `frame_loop` rather than
+    /// read from the tick-paced snapshot. Decoupling the *look*
+    /// direction from the 128 Hz sim removes the ~7.81 ms `sim_quantize`
+    /// term from perceived aim; the eye *position* (movement, a
+    /// world-state change) stays snapshot-interpolated, and firing
+    /// still resolves on the authoritative tick. Seeded from
+    /// `sim.player` at init so it starts equal to the authoritative
+    /// angle and tracks it: on every frame that runs a tick (the steady
+    /// state at 120 Hz render / 128 Hz sim) it re-anchors to the fresh
+    /// authoritative angle, drift-free; on a tickless frame (render
+    /// outpacing sim — the fast-panel case) it advances straight from
+    /// the live delta so the camera stays responsive sub-tick.
+    view_yaw: f32,
+    view_pitch: f32,
+
     /// PSO build time (MSL compile + pipeline + depth-stencil).
     /// Phase 6.1 banner reports it; the gate is < 50 ms total init.
     pso_build_ns: u64,
@@ -752,6 +769,14 @@ pub noinline fn initInPlace(
         spawn,
         std.math.pi * 0.5,
     );
+
+    // Lever 4 (PERF_FINDINGS §11): seed the render-rate view angle from
+    // the authoritative spawn pose so the decoupled camera starts equal
+    // to `sim.player` and then tracks it. `frame_loop.updateViewAngle`
+    // advances these every frame off the live mouse delta.
+    self.view_yaw = self.sim.player.yaw;
+    self.view_pitch = self.sim.player.pitch;
+
     // Pass 8.7.2: in server mode, wire sim's peer-apply loop into
     // net's per-peer input ring. The trio (peer_players, ctx,
     // lookup) is attached together; sim's `simAttachPeerPlayers`

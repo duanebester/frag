@@ -192,6 +192,59 @@ pub fn fromPlayerSnapshots(
     );
 }
 
+/// Lever 4 (PERF_FINDINGS §11) camera: interpolate the eye *position*
+/// from the two snapshots (smooth, authoritative tick-paced motion)
+/// but take the look *direction* from the renderer's render-rate view
+/// angle, which is decoupled from the 128 Hz sim tick.
+///
+/// Why split position and angle
+/// ----------------------------
+/// Position is world-state: it changes on the authoritative tick and
+/// reads best when interpolated (render trails sim by <1 tick for
+/// buttery strafing). The view angle is *perceived aim*: making it wait
+/// for the next tick is the 7.81 ms `sim_quantize` term that Lever 4
+/// removes. The engine integrates `view_yaw`/`view_pitch` from the live
+/// mouse delta every presented frame (`pawn.integrateLook`), so the
+/// camera rotates the instant the input is drained rather than on the
+/// next tick boundary. `target = eye + lookDirection(view_yaw,
+/// view_pitch)`.
+///
+/// FOV / near / far match `fromPlayerSnapshots` (75°, 0.05 m, 200 m).
+pub fn fromSnapshotEyeWithViewAngles(
+    prev: *const snapshot.PlayerSnapshot,
+    latest: *const snapshot.PlayerSnapshot,
+    alpha: f32,
+    view_yaw: f32,
+    view_pitch: f32,
+) Camera {
+    assert(alpha >= 0.0);
+    assert(alpha <= 1.0);
+    assert(std.math.isFinite(view_yaw));
+    assert(std.math.isFinite(view_pitch));
+
+    // Eye position: lerp the capsule centre exactly as the snapshot
+    // path does, then lift to eye height. Only the *direction* below
+    // bypasses the snapshot.
+    const centre_prev = prev.transform.position;
+    const centre_latest = latest.transform.position;
+    const centre = centre_prev.lerp(centre_latest, alpha);
+    const eye = math.Vec3.init(
+        centre.x(),
+        centre.y(),
+        centre.z() + pawn.EYE_HEIGHT_FROM_CENTER,
+    );
+
+    const look_dir = pawn.lookDirectionFromAngles(view_yaw, view_pitch);
+    return Camera.init(
+        eye,
+        eye.add(look_dir),
+        math.Vec3.z_axis,
+        75.0 * std.math.pi / 180.0,
+        0.05,
+        200.0,
+    );
+}
+
 /// Wrap-aware angle lerp. Returns an angle in (-π, π]. Used by the
 /// snapshot-interp path; exposed so tests can pin the contract
 /// without instantiating two snapshots.
@@ -344,4 +397,47 @@ test "fromPlayerSnapshots: target is eye + lookDirection (yaw=0 → +X)" {
     const dir = cam.target.sub(cam.eye);
     try testing.expectApproxEqAbs(@as(f32, 1.0), dir.x(), 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 0.0), dir.y(), 1e-5);
+}
+
+test "fromSnapshotEyeWithViewAngles: eye lerps from snapshots, direction from view angle" {
+    // Lever 4 contract: the eye position interpolates from the two
+    // snapshots (authoritative motion) while the look direction comes
+    // from the supplied render-rate view angle — NOT the snapshot's
+    // `look_yaw/look_pitch`. We prove the decoupling by giving the
+    // snapshots a look angle (yaw=π) that points the *opposite* way from
+    // the view angle we pass in (yaw=0 → +X). The camera must follow the
+    // view angle.
+    var prev_snap: snapshot.PlayerSnapshot = std.mem.zeroes(snapshot.PlayerSnapshot);
+    prev_snap.transform.position = math.Vec3.init(0, 0, 0.9);
+    prev_snap.transform.rotation = math.Quat.identity;
+    prev_snap.look_yaw = std.math.pi; // snapshot says "face -X"
+    prev_snap.look_pitch = 0;
+    var latest_snap = prev_snap;
+    latest_snap.transform.position = math.Vec3.init(2, 0, 0.9);
+
+    const cam = fromSnapshotEyeWithViewAngles(&prev_snap, &latest_snap, 0.5, 0.0, 0.0);
+
+    // Eye: x lerps 0 → 2 at alpha 0.5 = 1.0; z is centre + eye height.
+    try testing.expectApproxEqAbs(@as(f32, 1.0), cam.eye.x(), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.9 + pawn.EYE_HEIGHT_FROM_CENTER), cam.eye.z(), 1e-5);
+
+    // Direction follows the view angle (yaw=0 → +X), ignoring the
+    // snapshot's yaw=π. A snapshot-derived direction would point -X.
+    const dir = cam.target.sub(cam.eye);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), dir.x(), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), dir.y(), 1e-5);
+}
+
+test "fromSnapshotEyeWithViewAngles: pitch up tilts the look direction +Z" {
+    // A positive view pitch must lift the look direction's Z without
+    // touching the eye position. Guards against a future refactor that
+    // accidentally feeds pitch into the eye lerp.
+    var snap: snapshot.PlayerSnapshot = std.mem.zeroes(snapshot.PlayerSnapshot);
+    snap.transform.position = math.Vec3.init(0, 0, 0.9);
+    snap.transform.rotation = math.Quat.identity;
+
+    const cam = fromSnapshotEyeWithViewAngles(&snap, &snap, 1.0, 0.0, 0.5);
+    const dir = cam.target.sub(cam.eye);
+    try testing.expect(dir.z() > 0.0);
+    try testing.expectApproxEqAbs(@as(f32, 0.9 + pawn.EYE_HEIGHT_FROM_CENTER), cam.eye.z(), 1e-5);
 }

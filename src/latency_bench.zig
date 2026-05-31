@@ -39,7 +39,11 @@
 //!   input_wait (≤ 1 T)  — an input can arrive just after a frame's
 //!                          input poll and waits a frame to be read;
 //!   sim_quantize (≤ 1 sim tick) — the input is consumed on the next
-//!                          sim tick boundary;
+//!                          sim tick boundary. PERF.md lever 4 rotates
+//!                          the camera at render rate, so this term is
+//!                          gone from *perceived aim* (`SIM_QUANTIZE_TICKS`
+//!                          = 0); it remains only for firing, which
+//!                          still resolves on the tick;
 //!   present_depth (≤ MAX_DRAWABLES · T) — swap-chain + vsync from
 //!                          commit to the drawable's own scanout;
 //!   compositor (≥ 1 T) — a *windowed* CAMetalLayer is not scanned out
@@ -49,10 +53,12 @@
 //!
 //! best-case is ~1 T (read immediately, presented the next vsync). The
 //! median sits between. At the 120 Hz design target with
-//! `MAX_DRAWABLES = 2` the worst case is ~32.8 ms — under the 50 ms
-//! gate. PERF.md lever 3 (native fullscreen, direct scanout) removed
-//! the compositor frame, so `COMPOSITOR_FRAMES` is now 0; before lever
-//! 3 it carried a 1-frame compositor term and the worst case was ~41 ms.
+//! `MAX_DRAWABLES = 2` the worst case is now ~25.0 ms (3 T, no sim-tick
+//! term) — under the 50 ms gate. PERF.md lever 3 (native fullscreen,
+//! direct scanout) removed the compositor frame (`COMPOSITOR_FRAMES`
+//! 1→0, ~41 → ~32.8 ms); PERF.md lever 4 (view-angle decoupling) then
+//! removed the 7.81 ms sim-quantize term from perceived aim
+//! (`SIM_QUANTIZE_TICKS` 1→0, ~32.8 → ~25.0 ms).
 //!
 //! Reconciling with the live device (PERF_FINDINGS)
 //! ------------------------------------------------
@@ -75,6 +81,17 @@
 //! knob: raise it to 1 to model a windowed build (or to make CI fail
 //! when the hardware would), at the cost of pinning the gate to one
 //! machine's compositor behaviour.
+//!
+//! Lever 4 (view-angle decoupling, PERF_FINDINGS §11) is the companion
+//! step on the model's sim-quantize term. The renderer integrates the
+//! camera yaw/pitch from the live mouse delta every presented frame
+//! (`frame_loop.updateViewAngle`), off the 128 Hz tick, so the
+//! perceived-aim pipeline no longer carries a sim tick —
+//! `SIM_QUANTIZE_TICKS` is 0. Like the compositor knob it is a
+//! calibration constant: set it to 1 to model firing latency (firing
+//! still waits for the tick) or a pre-lever-4 build. The term is
+//! refresh-independent (it scales with `SIM_HZ`, not `T`), so removing
+//! it matters most on faster panels — the headline fast-panel win.
 //!
 //! CLAUDE notes: rule 2 (the only state is the inline `LatencyStats`
 //! ring; no per-iteration allocation), rule 4 (`SAMPLE_COUNT` capped),
@@ -111,7 +128,8 @@ const SIM_TICK_NS: u64 = @intFromFloat(1.0e9 / @as(f64, @floatFromInt(limits.SIM
 /// Pipeline-depth terms, in present intervals, for the worst case.
 /// `input_wait` (1 T) + `present_depth` (MAX_DRAWABLES · T) +
 /// `compositor` (COMPOSITOR_FRAMES · T, 0 in the fullscreen build); the
-/// sim quantization adds one sim tick on top. See the file header.
+/// sim quantization adds `SIM_QUANTIZE_TICKS` sim ticks on top. See the
+/// file header.
 const INPUT_WAIT_FRAMES: u64 = 1;
 const PRESENT_DEPTH_FRAMES: u64 = limits.MAX_DRAWABLES;
 
@@ -125,10 +143,26 @@ const PRESENT_DEPTH_FRAMES: u64 = limits.MAX_DRAWABLES;
 /// must keep `limits.FULLSCREEN_ON_LAUNCH = true` for 0 to hold.
 const COMPOSITOR_FRAMES: u64 = 0;
 
+/// Sim-quantization depth, in sim ticks. An input is consumed on the
+/// next 128 Hz tick boundary, so the *authoritative* pipeline carries
+/// one sim tick (7.81 ms) here. PERF.md lever 4 (view-angle decoupling,
+/// PERF_FINDINGS §11) rotates the camera at render rate off the live
+/// mouse delta, so *perceived aim* no longer waits for the tick — hence
+/// this is 0 for the shipped build, which models the continuous-aim
+/// witness the gate optimises (PERF_FINDINGS §10–§11). It stays a
+/// calibration knob: set it to 1 to model *firing* latency (firing
+/// still resolves on the tick) or a pre-lever-4 build. The engine must
+/// keep the render-rate view angle wired (`frame_loop.updateViewAngle`)
+/// for 0 to hold. Refresh-independent: it scales with `SIM_HZ`, not
+/// `T`, so it dominates as the panel gets faster — the reason lever 4
+/// is the headline fast-panel win.
+const SIM_QUANTIZE_TICKS: u64 = 0;
+
 /// Worst-case modelled click-to-photon. This is the number the gate
 /// checks against `latency_stats.GATE_NS_NSEVENT` (50 ms).
 const WORST_NS: u64 =
-    (INPUT_WAIT_FRAMES + PRESENT_DEPTH_FRAMES + COMPOSITOR_FRAMES) * REFRESH_NS + SIM_TICK_NS;
+    (INPUT_WAIT_FRAMES + PRESENT_DEPTH_FRAMES + COMPOSITOR_FRAMES) * REFRESH_NS +
+    SIM_QUANTIZE_TICKS * SIM_TICK_NS;
 
 /// Best-case modelled click-to-photon: input read immediately, presented
 /// the next vsync — one present interval.
@@ -244,11 +278,12 @@ pub fn main() !void {
         },
     );
     std.debug.print(
-        "depth: input_wait {d} T + present {d} T + compositor {d} T + 1 sim tick  →  worst {d:.2} ms (budget {d:.0} ms)\n\n",
+        "depth: input_wait {d} T + present {d} T + compositor {d} T + {d} sim tick  →  worst {d:.2} ms (budget {d:.0} ms)\n\n",
         .{
             INPUT_WAIT_FRAMES,
             PRESENT_DEPTH_FRAMES,
             COMPOSITOR_FRAMES,
+            SIM_QUANTIZE_TICKS,
             @as(f64, @floatFromInt(WORST_NS)) / 1e6,
             @as(f64, @floatFromInt(latency_stats.GATE_NS_NSEVENT)) / 1e6,
         },
