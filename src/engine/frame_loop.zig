@@ -50,7 +50,7 @@ const metal = @import("../platform/metal.zig");
 const objc = @import("../platform/objc.zig");
 const network = @import("../net/net.zig");
 const peers = @import("../sim/peer_players.zig");
-const snapshot = @import("../sim/snapshot.zig");
+const snapshot = @import("../core/snapshot.zig");
 const tick = @import("../sim/tick.zig");
 
 const diagnostics = @import("diagnostics.zig");
@@ -483,6 +483,36 @@ fn runRenderPhase(
     }
     const flash_intensity = gfx_hud.computeFlashIntensity(self.last_fire_ns, now_ns);
 
+    // Hit-feedback #1 (hit-marker) — re-arm the hit-marker decay on
+    // each new local-player connect. Read sim's monotonic
+    // `host_capsule_hits_landed` straight off `SimState`: the sim
+    // already ran this frame's ticks above on this same (main)
+    // thread, so the read is current and race-free — the same
+    // rationale as the death-state read just below, and the right
+    // pattern for a host-local presentation signal (no wire-format
+    // round-trip needed). The counter is cumulative and never
+    // resets mid-session, so a single `!=` test resolves to either
+    // an increment or the completeness-only u32 wrap — both mean
+    // "a fresh connect landed", so we re-arm and latch the variant.
+    // CLAUDE rule 3: two assertions record independent properties
+    // of the transition; rule 11: positive form.
+    const latest_hits = self.sim.host_capsule_hits_landed;
+    if (latest_hits != self.last_observed_capsule_hits) {
+        const wrapped = self.last_observed_capsule_hits == std.math.maxInt(u32) and
+            latest_hits == 0;
+        const is_new_hit = latest_hits > self.last_observed_capsule_hits or wrapped;
+        // Monotonic by construction: the only legal transitions are
+        // an increase or the wrap. A decrement would mean sim reset
+        // the counter mid-session, which nothing does (it lives in
+        // `SimState`, untouched by `respawnHost`).
+        assert(is_new_hit);
+        self.last_hit_ns = now_ns;
+        self.last_hit_was_headshot = self.sim.host_last_hit_region == .head;
+        self.last_observed_capsule_hits = latest_hits;
+        assert(self.last_observed_capsule_hits == latest_hits);
+    }
+    const hitmarker_intensity = gfx_hud.computeHitmarkerIntensity(self.last_hit_ns, now_ns);
+
     // Pass 7.7 follow-up (death freeze) — local-player death state
     // for the HUD's dim overlay + draining respawn bar. Read
     // straight from sim's inline `HealthState`: the sim already ran
@@ -503,6 +533,8 @@ fn runRenderPhase(
         @floatCast(self.renderer.drawable_pixels.height),
         firing,
         flash_intensity,
+        hitmarker_intensity,
+        self.last_hit_was_headshot,
         host_dead,
         respawn_remaining,
     );

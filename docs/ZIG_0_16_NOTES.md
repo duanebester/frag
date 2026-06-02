@@ -1,4 +1,4 @@
-# Zig 0.16 — gooey3 cheat-sheet
+# Zig 0.16 — frag cheat-sheet
 
 This is **not** a comprehensive Zig 0.16 changelog. The exhaustive notes
 already exist next door in
@@ -6,13 +6,13 @@ already exist next door in
 (28 sections, ~1400 lines of `0.15.x → 0.16.0` migration notes that the
 sibling project paid the cost to write). Read that first.
 
-This doc captures only the parts that matter for `gooey3` — what we
+This doc captures only the parts that matter for `frag` — what we
 adopt, what we deliberately reject, and where in the source tree each
 decision shows up.
 
-## TL;DR — what gooey3 keeps from 0.16
+## TL;DR — what frag keeps from 0.16
 
-| Feature                                   | Use it in gooey3?                                                                                                                                 |
+| Feature                                   | Use it in frag?                                                                                                                                 |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `std.Io` interface                        | **No.** Hand-rolled job system instead. See §1 below.                                                                                             |
 | `Io.Threaded`, `Io.Dispatch` (schedulers) | **No.** We own our worker pool.                                                                                                                   |
@@ -83,7 +83,7 @@ the sibling `gooey` project deliberately keeps the `CVDisplayLink`
 render callback off `std.Io` for the same reason
 ([gooey docs/zig-0.16-io-migration.md, "Deliberately shimmed"][shim]).
 
-`gooey3` extends the principle: the entire sim+render+audio pipeline is
+`frag` extends the principle: the entire sim+render+audio pipeline is
 real-time, so `std.Io` lives only at the edges (asset bake, optional
 debug logging) where allocations are fine.
 
@@ -134,7 +134,7 @@ runs at init or during asset bake. If it's reachable from
 
 ## 2. Time
 
-`gooey3` ignores `std.Io.Timestamp` for one specific reason:
+`frag` ignores `std.Io.Timestamp` for one specific reason:
 `mach_absolute_time` is the same clock that `CVDisplayLink` reports its
 `host_time` in (PLAN decision 13). Subtracting them gives render
 latency directly. See `src/platform/clock.zig`.
@@ -166,7 +166,7 @@ pub fn main(init: std.process.Init) !void {
     // Phase 1: hand init.arena into the engine's one-shot setup; never
     // touch init.gpa from sim/render code paths. Phase 2 will wrap it
     // in a sentinel allocator that asserts unused after init.
-    var engine: gooey3.Engine = undefined;
+    var engine: frag.Engine = undefined;
     try engine.initInPlace(init.arena.allocator());
     engine.run();
 }
@@ -193,7 +193,7 @@ Zig 0.16 split `@Type` into eight typed builtins
 
 [changelog-20]: ../../gooey/docs/zig-0.16-changes.md#20-type-split-into-individual-builtins
 
-**Where this hits gooey3 in Phase 1**: `src/platform/objc.zig` builds a
+**Where this hits frag in Phase 1**: `src/platform/objc.zig` builds a
 function-pointer type from a comptime tuple of arg types so we can cast
 `objc_msgSend` to the right C-ABI signature at every call site. The
 0.16-correct way is `@Fn(...)`. As of Zig `0.16.0` (the version we're
@@ -257,10 +257,10 @@ See [changelog §25–26][changelog-25].
 ## 7. Where to look in the gooey1 sibling
 
 The neighbouring `gooey/` project has paid the migration cost on
-several macOS-specific patterns that gooey3 reuses (in spirit, never
+several macOS-specific patterns that frag reuses (in spirit, never
 imports). Read these when designing:
 
-| gooey3 phase / file               | Reference in `../gooey/`                                         |
+| frag phase / file               | Reference in `../gooey/`                                         |
 | --------------------------------- | ---------------------------------------------------------------- |
 | `src/platform/objc.zig` (Phase 1) | `src/platform/macos/window.zig` — `objc_msgSend` patterns        |
 | `src/platform/cocoa.zig`          | `src/platform/macos/platform.zig` — `NSApplication.run` loop     |
@@ -302,5 +302,5 @@ The patterns that we are **not** copying:
 - [`../../gooey/docs/zig-0.16-io-migration.md`](../../gooey/docs/zig-0.16-io-migration.md) — sibling project's `std.Io` adoption
 - [`../../gooey/docs/IPAD_SUPPORT.md`](../../gooey/docs/IPAD_SUPPORT.md) — UIKit equivalents for our AppKit patterns (informational only)
 - [Naughty Dog fibers, GDC 2015](https://www.gdcvault.com/play/1022186/Parallelizing-the-Naughty-Dog-Engine) — PLAN reference 1
-- [`PLAN.md`](./PLAN.md) — locked decisions for gooey3
+- [`PLAN.md`](./PLAN.md) — locked decisions for frag
 - [`../CLAUDE.md`](../CLAUDE.md) — engineering rules

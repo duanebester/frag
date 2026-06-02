@@ -168,7 +168,7 @@ pub const EventRing = struct {
 // View class registration
 // =============================================================================
 //
-// We register a single `GooeyInputView` class at startup. Each
+// We register a single `FragInputView` class at startup. Each
 // instance carries an ivar pointing at a `*Owner` defined here.
 // The instance method implementations are plain C functions cast
 // to `Imp`.
@@ -190,12 +190,12 @@ var view_class: objc.Class = null;
 
 const IVAR_OWNER_NAME: [*:0]const u8 = "_owner";
 
-/// Register `GooeyInputView` with the runtime. Idempotent.
+/// Register `FragInputView` with the runtime. Idempotent.
 pub fn registerInputViewClass() void {
     if (view_class != null) return;
 
     const ns_view = objc.cls("NSView");
-    const cls = objc.objc_allocateClassPair(ns_view, "GooeyInputView", 0);
+    const cls = objc.objc_allocateClassPair(ns_view, "FragInputView", 0);
     assert(cls != null);
 
     // Pointer-sized ivar holding the `*Owner`. Alignment 3 = 1 << 3 =

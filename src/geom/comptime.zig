@@ -113,7 +113,7 @@ pub const BakedMap = struct {
     /// slice to know which planes belong to which brush; v1
     /// collapses everything into a flat list because the box map's
     /// static collision uses the BVH directly (see `core/bvh.zig`
-    /// + `sim/capsule.zig`). The per-brush plane test is not on the
+    /// + `core/capsule.zig`). The per-brush plane test is not on the
     /// roadmap for v1 — every consumer goes through the BVH.
     brush_planes: []const math.Plane,
     spawns: []const math.Vec3,
@@ -279,7 +279,7 @@ pub fn plane(center: math.Vec3, half_extent_x: f32, half_extent_y: f32) Brush {
 ///
 /// `planes` is empty — a cylinder is not a polytope (the round side
 /// has infinitely many planes). The static-mesh collision path
-/// (`sim/capsule.zig` + `core/bvh.zig`) falls back to per-triangle
+/// (`core/capsule.zig` + `core/bvh.zig`) falls back to per-triangle
 /// tests for cylinders, which is what consumers actually use today;
 /// the empty plane list is a deliberate signal, not a TODO.
 pub fn cylinder(

@@ -572,7 +572,7 @@ test "loopback round-trip: a -> b, b reads identical payload" {
     try testing.expectEqual(@as(u32, INADDR_LOOPBACK), a_ep.host_addr);
     try testing.expectEqual(@as(u32, INADDR_LOOPBACK), b_ep.host_addr);
 
-    const payload = "gooey3 ping packet";
+    const payload = "frag ping packet";
     _ = try send(&a, payload, b_ep);
 
     // Loopback delivery is fast but not synchronous; spin briefly

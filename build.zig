@@ -1,4 +1,4 @@
-//! Build script for gooey3.
+//! Build script for frag.
 //!
 //! Locked decisions (see docs/PLAN.md §1):
 //!   1. macOS + Apple Silicon only — we do not honour `-Dtarget=...`.
@@ -28,7 +28,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const exe = b.addExecutable(.{
-        .name = "gooey3",
+        .name = "frag",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
@@ -86,7 +86,7 @@ pub fn build(b: *std.Build) void {
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     if (b.args) |args| run_cmd.addArgs(args);
-    const run_step = b.step("run", "Run the gooey3 executable");
+    const run_step = b.step("run", "Run the frag executable");
     run_step.dependOn(&run_cmd.step);
 
     // `zig build test` — only the executable's root module has tests in
@@ -307,20 +307,69 @@ fn addAppleSdkPaths(b: *std.Build, mod: *std.Build.Module) !void {
 // import that climbs:
 //
 //   rank 0  core                                     (leaf kernel)
-//   rank 1  jobs, ecs                                 (depend only on core)
-//   rank 2  geom, maps, game, sim, audio, platform    (mutually recursive mid-tier)
-//   rank 3  gfx, net, ai, telemetry                    (consumers of the mid-tier)
-//   rank 4  engine, bench, main/bot_soak/bench mains  (top-level orchestration)
+//   rank 1  jobs, ecs, geom, audio                     (depend only on core)
+//   rank 2  maps, game, platform                       (acyclic mid-tier)
+//   rank 3  sim, gfx, telemetry                         (sim core + sim-free consumers)
+//   rank 4  net, ai                                     (consumers that import sim)
+//   rank 5  engine, bench, main/bot_soak/bench mains  (top-level orchestration)
 //
-// Why the mid-tier is one rank and not the tidy `core ← geom ← sim ← …` chain
-// PLAN §4 sketches: that chain is aspirational. The live tree already contains
-// production cycles — `sim ↔ game`, `sim ↔ audio`, and `platform → audio → sim
-// → game → platform` — plus `geom → game` (bot_proxy reuses player constants).
-// Mutually-recursive directories cannot be totally ordered, so they share a
-// rank. The checker still enforces the load-bearing boundaries that *do* hold:
-// the `core` kernel imports nothing upward, and nothing below `gfx`/`net`/`ai`/
-// `engine` reaches up into them. Breaking the mid-tier cycles (so geom/sim can
-// be split into finer ranks) is future work tracked by items 3, 4, and 7.
+// `geom` now sits at rank 1 with `jobs`/`ecs`: it depends only on `core` +
+// `limits`. It earned the promotion when the lone `geom → game` edge was cut
+// — `geom/bot_proxy.zig` used to climb into `game/player.zig` for the player's
+// body/head dimensions, which are pure geometry. Those constants moved to
+// `geom/figure.zig` (the lowest layer the render mesh, the hit volumes, the
+// FX, and the controller can all reach *downward*), so the render mesh no
+// longer reaches up. This is the first concrete cut of PLAN §4's aspirational
+// `core ← geom ← sim ← …` chain.
+//
+// Second cut — `game → sim` removed. `game/player.zig` was the lone edge from
+// the mid-tier *down-and-back-up* into `sim`: it climbed into `sim/capsule.zig`
+// for the move-and-slide sweep. But `capsule.zig` is a pure geometric primitive
+// over `core/bvh.zig` + `core/math.zig` (no `sim` file even imported it), so it
+// moved down to `core/capsule.zig` beside its deps and its sibling
+// `core/frustum.zig`. That deleted the `sim ↔ game` cycle: `sim → game` is now
+// one-way (the higher layer reaching down), which is exactly what the layering
+// wants.
+//
+// Third cut — `audio → sim` removed, and with it the last mid-tier cycles.
+// `audio` reached up into `sim` for exactly one thing: the shared wire/interp
+// contract `sim/snapshot.zig` (the mixer reads `players[0]` for the listener
+// pose; the SPSC ring stores `AudioEvent`, which lived in the same file). But
+// the snapshot is *data*, not sim logic — its only tie to `sim` was embedding
+// `components.{Transform,Velocity}`. Those two PODs moved to `core/transform.zig`
+// (re-exported by `sim/components.zig` so call sites are unchanged), and the
+// contract itself moved to `core/snapshot.zig`, beside the other shared
+// stateful primitives (`pool`/`arena`/`bvh`). With no `sim` import left,
+// `audio` depends only on `core` + `limits`, so it joins rank 1. Severing that
+// single edge breaks *both* remaining cycles at once: `sim ↔ audio` is gone,
+// and `platform → audio → sim → game → platform` no longer closes (the
+// `audio → sim` link is the one that's cut). The whole mid-tier is now a DAG.
+//
+// Fourth cut — `sim` promoted to its own rank. With the mid-tier acyclic, the
+// only thing keeping `sim` lumped with `maps`/`game`/`platform` was numbering:
+// the consumers `net` and `ai` import `sim` *downward*, so lifting `sim` above
+// the old rank 2 forced a renumber of everything above it. That renumber is
+// now done, and it cost no code movement — only rank assignments changed.
+// `sim` moves to rank 3; the consumers that *don't* touch it (`gfx` draws from
+// `game`/`platform`, `telemetry` instruments `platform`) stay at rank 3 as its
+// peers, while the two that *do* (`net`, `ai`) move to rank 4, and the
+// top-level orchestration (`engine` + bench mains) follows to rank 5. The
+// checker now *enforces* that nothing below `sim` reaches up into it — the
+// concrete payoff of PLAN §4's `core ← geom ← sim ← …` chain.
+//
+// The rank-2 group (`maps, game, platform`) stays coarsely grouped at one
+// rank: it is acyclic (`game → platform`, `game → maps`; `maps`/`platform` are
+// sources that reach only *down* to rank 1), and same-rank imports are legal,
+// so no cycle forces them together — only the choice not to spend further
+// ranks splitting a three-node tier. `maps` (core+geom) and `platform`
+// (core+audio) are each promotable below `game`, but that would introduce
+// intra-rank-1 edges (`maps → geom`, `platform → audio`) and break rank 1's
+// honest "depends only on core" invariant, so the finer split is deliberately
+// left for a future longest-path renumber if it ever earns its keep. The
+// checker enforces the boundaries that hold: the `core` kernel imports nothing
+// upward, `geom`/`audio` import nothing above rank 1, `sim` sits strictly
+// above the mid-tier, and `net`/`ai`/`engine` may reach down into `sim` but
+// never the reverse.
 
 /// Layer rank for a directory directly under `src/`. Returns null for an
 /// unrecognised directory so the checker fails loudly — a new top-level module
@@ -331,23 +380,38 @@ fn rankForDir(dir: []const u8) ?u8 {
         .{ .name = "core", .rank = 0 },
         .{ .name = "jobs", .rank = 1 },
         .{ .name = "ecs", .rank = 1 },
-        .{ .name = "geom", .rank = 2 },
+        // `geom` is pure comptime mesh/figure geometry over `core` only, so it
+        // ranks with the other core-only utility layers (item 7's first cut;
+        // see the rank table above for why it left the mid-tier).
+        .{ .name = "geom", .rank = 1 },
+        // `audio` is the synth/mixer/SPSC-ring stack; after the wire contract
+        // (`snapshot.zig`) moved down to `core`, it imports only `core` +
+        // `limits` (third cut — see the rank table above), so it joins the
+        // core-only utility layers at rank 1.
+        .{ .name = "audio", .rank = 1 },
         .{ .name = "maps", .rank = 2 },
         .{ .name = "game", .rank = 2 },
-        .{ .name = "sim", .rank = 2 },
-        .{ .name = "audio", .rank = 2 },
         .{ .name = "platform", .rank = 2 },
+        // `sim` is the simulation core (tick, snapshot interp, broadphase).
+        // With the mid-tier acyclic it earns its own rank above
+        // `maps`/`game`/`platform` (fourth cut — see the rank table above), so
+        // the checker enforces that nothing below `sim` reaches up into it.
+        .{ .name = "sim", .rank = 3 },
+        // `gfx` draws from `game`/`platform`; `telemetry` is the instrumentation
+        // layer (frame_stats today; GpuStats / click-to-photon / hitch-counter
+        // from PERF.md land here) over platform/clock. Both are sim-free, so
+        // they sit at rank 3 as `sim`'s peers, not above it.
         .{ .name = "gfx", .rank = 3 },
-        .{ .name = "net", .rank = 3 },
-        .{ .name = "ai", .rank = 3 },
-        // Instrumentation layer (frame_stats today; GpuStats / click-to-photon
-        // / hitch-counter from PERF.md land here). Consumes platform/clock, so
-        // it sits above the mid-tier with gfx/net/ai.
         .{ .name = "telemetry", .rank = 3 },
+        // `net` (snapshot replication) and `ai` (bot control) both import `sim`
+        // downward, so they rank one above it.
+        .{ .name = "net", .rank = 4 },
+        .{ .name = "ai", .rank = 4 },
         // `engine/` does not exist yet; pre-classified for item 4's split so
-        // the extracted frame_loop / diagnostics land at the right rank.
-        .{ .name = "engine", .rank = 4 },
-        .{ .name = "bench", .rank = 4 },
+        // the extracted frame_loop / diagnostics land at the right rank. It
+        // wires `net`/`ai` (rank 4), so it tops the DAG at rank 5.
+        .{ .name = "engine", .rank = 5 },
+        .{ .name = "bench", .rank = 5 },
     };
     for (table) |row| {
         if (std.mem.eql(u8, dir, row.name)) return row.rank;
@@ -364,12 +428,12 @@ fn rankForDir(dir: []const u8) ?u8 {
 fn rankForRootFile(name: []const u8) ?u8 {
     const table = [_]struct { name: []const u8, rank: u8 }{
         .{ .name = "limits.zig", .rank = 0 }, // pure caps, imported everywhere
-        .{ .name = "engine.zig", .rank = 4 },
-        .{ .name = "main.zig", .rank = 4 },
-        .{ .name = "bot_soak.zig", .rank = 4 },
-        .{ .name = "parallel_for_bench.zig", .rank = 4 },
-        .{ .name = "stress_bench.zig", .rank = 4 },
-        .{ .name = "latency_bench.zig", .rank = 4 },
+        .{ .name = "engine.zig", .rank = 5 },
+        .{ .name = "main.zig", .rank = 5 },
+        .{ .name = "bot_soak.zig", .rank = 5 },
+        .{ .name = "parallel_for_bench.zig", .rank = 5 },
+        .{ .name = "stress_bench.zig", .rank = 5 },
+        .{ .name = "latency_bench.zig", .rank = 5 },
     };
     for (table) |row| {
         if (std.mem.eql(u8, name, row.name)) return row.rank;
@@ -406,6 +470,11 @@ fn isAllowedException(importer_rel: []const u8, target_rel: []const u8) bool {
         // test-only edge: production bvh never imports geom, so the kernel stays
         // pure at runtime (see core/mesh.zig's header, which states the rule).
         .{ "core/bvh.zig", "geom/comptime.zig" },
+        // core/capsule.zig's *tests* build a fixture BVH from the box map to
+        // exercise move-and-slide against real walls/floor. Test-only edge,
+        // same shape as the bvh one above: production capsule imports only
+        // core/bvh.zig + core/math.zig (see core/capsule.zig's header).
+        .{ "core/capsule.zig", "maps/box_map.zig" },
     };
     for (exceptions) |pair| {
         const importer_match = std.mem.eql(u8, importer_rel, pair[0]);
@@ -470,7 +539,7 @@ fn scanImports(
     content: []const u8,
 ) !u32 {
     assert(importer_rel.len > 0);
-    assert(importer_rank <= 4);
+    assert(importer_rank <= 5);
     const needle = "@import(\"";
     var violations: u32 = 0;
     var search_from: usize = 0;

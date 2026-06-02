@@ -63,7 +63,7 @@ const limits = @import("../limits.zig");
 const input_state = @import("../game/input_state.zig");
 const math = @import("../core/math.zig");
 const rng = @import("../core/rng.zig");
-const snapshot = @import("snapshot.zig");
+const snapshot = @import("../core/snapshot.zig");
 const tick = @import("tick.zig");
 const tracer = @import("tracer_ring.zig");
 

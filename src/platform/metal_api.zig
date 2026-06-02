@@ -1,4 +1,4 @@
-//! Metal API type definitions for gooey3.
+//! Metal API type definitions for frag.
 //!
 //! Hand-rolled clean Zig types that mirror `<Metal/Metal.h>`. Inspired
 //! by the gooey1 sibling at `gooey/src/platform/macos/metal/api.zig`,

@@ -81,12 +81,15 @@ const shaders = @import("shaders.zig");
 /// exactly the Metal `setVertexBytes:` ceiling. CLAUDE rule 4 (cap
 /// everything).
 ///
-/// Slot layout (Pass 7.4):
+/// Slot layout (hit-feedback follow-up):
 ///   * `HUD_FLASH_INSTANCES` fullscreen muzzle-flash overlay
 ///     (drawn first so the panel + crosshair sit on top of it)
 ///   * 1 panel background
 ///   * up to `HUD_BAR_CAPACITY` frame-time histogram bars
 ///   * `HUD_CROSSHAIR_INSTANCES` crosshair tick rectangles
+///   * `HUD_HITMARKER_INSTANCES` diagonal hit-confirm ticks (on top
+///     of the crosshair so a connect reads over the firing flash)
+///   * `HUD_DEATH_INSTANCES` death dim + respawn bar (topmost)
 pub const HUD_INSTANCE_CAPACITY: u32 = 128;
 
 /// Muzzle-flash instance budget (Pass 7.4). Exactly one fullscreen
@@ -106,6 +109,22 @@ pub const HUD_FLASH_INSTANCES: u32 = 1;
 /// against any background.
 pub const HUD_CROSSHAIR_INSTANCES: u32 = 4;
 
+/// Hit-marker instance budget (hit-feedback #1). Four small squares
+/// in the diagonal quadrants (NE/NW/SE/SW) — a screen-space "hit
+/// confirmed" mark that lands on a connecting *local-player* shot.
+/// Why four diagonal squares and not a literal rotated `✕`: the
+/// `shaders.HudInstance` ABI is an axis-aligned `rect` (x, y, w, h)
+/// with no rotation lane (pinned 32 B / 4096 B ceiling), so a true
+/// diagonal stroke is impossible without growing the ABI. Four
+/// squares nestled in the *gaps* of the N/S/E/W hollow-plus
+/// crosshair give the hit-marker its own visual channel — exactly
+/// what the colour-collision constraint asks for (a distinct shape,
+/// not just a colour, so the connect never blends into the firing
+/// flash). Reserved as a fixed slot count (like `HUD_FLASH_INSTANCES`)
+/// so `HUD_BAR_CAPACITY` stays one stable comptime constant; the
+/// marks are only *emitted* when the decay intensity is positive.
+pub const HUD_HITMARKER_INSTANCES: u32 = 4;
+
 /// Death-overlay instance budget (death-freeze follow-up). Three
 /// rects, emitted only while the local player is dead: the
 /// fullscreen dim, the respawn-bar track, and the draining fill.
@@ -116,17 +135,20 @@ pub const HUD_CROSSHAIR_INSTANCES: u32 = 4;
 pub const HUD_DEATH_INSTANCES: u32 = 3;
 
 /// One bar per recent frame. = `HUD_INSTANCE_CAPACITY - 1 (panel) -
-/// HUD_FLASH_INSTANCES - HUD_DEATH_INSTANCES - HUD_CROSSHAIR_INSTANCES`.
-/// Sized so the worst-case frame (dead + flashing + full bar
-/// history) hits the 4096 B ceiling on the nose; producing one
-/// extra instance would trip Metal's validation assertion.
+/// HUD_FLASH_INSTANCES - HUD_DEATH_INSTANCES - HUD_CROSSHAIR_INSTANCES
+/// - HUD_HITMARKER_INSTANCES`. Sized so the worst-case frame (dead +
+/// flashing + hit-confirmed + full bar history) hits the 4096 B
+/// ceiling on the nose; producing one extra instance would trip
+/// Metal's validation assertion.
 pub const HUD_BAR_CAPACITY: u32 =
-    HUD_INSTANCE_CAPACITY - 1 - HUD_FLASH_INSTANCES - HUD_DEATH_INSTANCES - HUD_CROSSHAIR_INSTANCES;
+    HUD_INSTANCE_CAPACITY - 1 - HUD_FLASH_INSTANCES - HUD_DEATH_INSTANCES -
+    HUD_CROSSHAIR_INSTANCES - HUD_HITMARKER_INSTANCES;
 
 comptime {
     assert(HUD_BAR_CAPACITY > 0);
     assert(HUD_INSTANCE_CAPACITY >=
-        HUD_FLASH_INSTANCES + HUD_DEATH_INSTANCES + 1 + HUD_BAR_CAPACITY + HUD_CROSSHAIR_INSTANCES);
+        HUD_FLASH_INSTANCES + HUD_DEATH_INSTANCES + 1 + HUD_BAR_CAPACITY +
+            HUD_CROSSHAIR_INSTANCES + HUD_HITMARKER_INSTANCES);
     assert(HUD_INSTANCE_CAPACITY <= limits.MAX_INSTANCES_PER_DRAW);
     // Stays at or under Apple's documented `setVertexBytes:` ceiling.
     // Going over by even 32 B (one extra instance) trips the
@@ -257,6 +279,58 @@ pub const HUD_FLASH_PEAK_ALPHA: f32 = 0.18;
 /// punchiest perceptual fall-off and the simplest arithmetic.
 pub const HUD_FLASH_DURATION_NS: u64 = 80_000_000;
 
+// Hit-marker tunables (hit-feedback #1). A screen-space "you
+// connected" confirm: four small squares in the diagonal quadrants
+// of the crosshair, faded in linearly from the connect instant.
+// Driven by the *local* player's own connecting `.capsule` shot
+// (sim's `host_capsule_hits_landed` counter), never by an incoming
+// hit — so a bot shooting the host can't raise the host's marker.
+//
+// Pixel-space like the crosshair. Headshot vs body is carried in
+// SHAPE/SIZE first and colour second (per HIT_FEEDBACK.md's
+// colour-collision constraint): a headshot pulls the four marks
+// into a tighter, fatter cluster and tints them gold; a body hit
+// sits wider and thinner in near-white. Neither uses red — red is
+// reserved across the HUD for "terminal" states (firing flash,
+// death bar, budget breach), so the routine connect reads in a
+// non-red accent and a future kill confirm (#5) can claim red.
+
+/// Linear decay window for the hit-marker, nanoseconds. 150 ms is a
+/// touch longer than the 80 ms muzzle flash so the confirm reads as
+/// its own beat after the shot rather than blending into the firing
+/// pulse — in line with the ~120–200 ms hit-markers in CoD/Overwatch.
+/// Still well under the rifle's ~100 ms fire interval × 2, so rapid
+/// connects re-arm cleanly (each new hit restarts the decay).
+pub const HUD_HITMARKER_DURATION_NS: u64 = 150_000_000;
+
+/// Peak alpha of the marks on the connect frame, before decay. The
+/// marks are small, so a high alpha keeps them legible against a
+/// bright scene without the fullscreen wash a muzzle flash risks.
+pub const HUD_HITMARKER_PEAK_ALPHA: f32 = 0.95;
+
+/// Body-hit geometry, pixels. `GAP` is the diagonal offset from the
+/// screen centre to the inner corner of each square; `SIZE` is the
+/// square's side. Wider gap + thinner mark than a headshot so the
+/// two read apart at a glance.
+pub const HUD_HITMARKER_BODY_GAP_PX: f32 = 7.0;
+pub const HUD_HITMARKER_BODY_SIZE_PX: f32 = 3.0;
+
+/// Headshot geometry, pixels. Tighter cluster + fatter square than a
+/// body hit — a headshot reads as a harder, more compact "crunch".
+pub const HUD_HITMARKER_HEAD_GAP_PX: f32 = 5.0;
+pub const HUD_HITMARKER_HEAD_SIZE_PX: f32 = 4.0;
+
+/// Body-hit tint (opaque linear RGB; the append helper premultiplies
+/// by the decaying alpha). Near-white with a faint cool cast so it
+/// reads as a clean UI confirm distinct from the warm muzzle flash.
+pub const HUD_HITMARKER_BODY_RGB: math.Vec4 = math.Vec4.init(0.90, 0.95, 1.0, 0.0);
+
+/// Headshot tint (opaque linear RGB). Gold — the classic "special
+/// hit" accent, clearly non-red and distinct from the cool body
+/// tint so the region reads in colour as a second channel after
+/// the shape/size difference.
+pub const HUD_HITMARKER_HEAD_RGB: math.Vec4 = math.Vec4.init(1.0, 0.82, 0.30, 0.0);
+
 // Death overlay + respawn-bar tunables (death-freeze follow-up).
 // Drawn last in the HUD pass (topmost in source-over order) when
 // the local player is dead: a fullscreen dim to read as "you're
@@ -355,6 +429,16 @@ pub fn initInPlace(self: *HudFrame) void {
 /// decay through `computeFlashIntensity`; HUD just plumbs the
 /// shape.
 ///
+/// `hitmarker_intensity` (hit-feedback #1) is the per-frame
+/// hit-confirm alpha in `[0, 1]`. `0` skips the four diagonal
+/// marks entirely (the common idle case); a positive value emits
+/// them in the crosshair's diagonal gaps, premultiplied by
+/// `HUD_HITMARKER_PEAK_ALPHA * hitmarker_intensity`. The engine
+/// drives the decay through `computeHitmarkerIntensity` off the
+/// local player's connect counter. `hitmarker_headshot` selects
+/// the tighter/fatter gold variant over the wider/thinner
+/// near-white body variant; ignored when the intensity is zero.
+///
 /// `dead` (death-freeze follow-up) gates the death overlay: when
 /// true, a fullscreen dim + a draining respawn bar are appended
 /// last (topmost). `respawn_remaining` is the fraction of the
@@ -369,6 +453,8 @@ pub fn update(
     drawable_height_px: f32,
     firing: bool,
     flash_intensity: f32,
+    hitmarker_intensity: f32,
+    hitmarker_headshot: bool,
     dead: bool,
     respawn_remaining: f32,
 ) void {
@@ -377,6 +463,8 @@ pub fn update(
     assert(display_refresh_hz > 0);
     assert(flash_intensity >= 0.0);
     assert(flash_intensity <= 1.0);
+    assert(hitmarker_intensity >= 0.0);
+    assert(hitmarker_intensity <= 1.0);
     assert(respawn_remaining >= 0.0);
     assert(respawn_remaining <= 1.0);
 
@@ -462,6 +550,23 @@ pub fn update(
     // emit at depth 0 and the HUD pass disables depth testing.
     appendCrosshair(self, drawable_width_px, drawable_height_px, firing);
 
+    // Hit-marker on top of the crosshair so a connect reads *over*
+    // the firing flash rather than under it (the whole point of
+    // #1: a positive "you hit" signal the firing-red crosshair
+    // doesn't already provide). Skip the four slots entirely when
+    // the decay has elapsed — the common case, same rationale as
+    // the flash slot. CLAUDE rule 11: positive form ("a live hit
+    // draws the marks").
+    if (hitmarker_intensity > 0.0) {
+        appendHitmarker(
+            self,
+            drawable_width_px,
+            drawable_height_px,
+            hitmarker_intensity,
+            hitmarker_headshot,
+        );
+    }
+
     // Death overlay strictly last so the dim + respawn bar sit on
     // top of everything else, including the crosshair (a dead
     // player can't aim, so dimming the reticle reinforces the
@@ -525,6 +630,90 @@ fn appendCrosshair(self: *HudFrame, viewport_w: f32, viewport_h: f32, firing: bo
 }
 
 // =============================================================================
+// Hit-marker
+// =============================================================================
+
+/// Append the four diagonal hit-confirm squares to the current HUD
+/// frame. Called from `update` only when `intensity > 0`. Always
+/// emits exactly `HUD_HITMARKER_INSTANCES` (4) instances so the slot
+/// reservation is fixed.
+///
+/// Layout (four squares in the crosshair's diagonal gaps, so they
+/// never overlap the N/S/E/W hollow-plus ticks):
+///
+///   x   x        (NW, NE: above-left / above-right of centre)
+///     +          (the hollow-plus crosshair sits between them)
+///   x   x        (SW, SE: below-left / below-right of centre)
+///
+/// `headshot` picks the geometry + tint: a tighter, fatter, gold
+/// cluster for a head connect; a wider, thinner, near-white cluster
+/// for a body connect (shape/size first, colour second — see the
+/// tunable block). Colour is premultiplied by the decaying alpha
+/// here, matching the HUD PSO's source-over-premul blend exactly as
+/// `appendFlash` does.
+fn appendHitmarker(
+    self: *HudFrame,
+    viewport_w: f32,
+    viewport_h: f32,
+    intensity: f32,
+    headshot: bool,
+) void {
+    assert(self.instance_count + HUD_HITMARKER_INSTANCES <= HUD_INSTANCE_CAPACITY);
+    assert(intensity > 0.0);
+    assert(intensity <= 1.0);
+    assert(viewport_w > 0);
+    assert(viewport_h > 0);
+
+    const cx = viewport_w * 0.5;
+    const cy = viewport_h * 0.5;
+    // Resolve geometry + tint from the region in one place so the
+    // two never fall out of sync (CLAUDE rule 10), mirroring
+    // `weapons.pushHitSpark`'s single region→FX table.
+    const gap: f32 = if (headshot) HUD_HITMARKER_HEAD_GAP_PX else HUD_HITMARKER_BODY_GAP_PX;
+    const size: f32 = if (headshot) HUD_HITMARKER_HEAD_SIZE_PX else HUD_HITMARKER_BODY_SIZE_PX;
+    const rgb: math.Vec4 = if (headshot) HUD_HITMARKER_HEAD_RGB else HUD_HITMARKER_BODY_RGB;
+    assert(gap > 0);
+    assert(size > 0);
+
+    const a: f32 = HUD_HITMARKER_PEAK_ALPHA * intensity;
+    // Premultiplied straight RGB * alpha (same convention as the
+    // flash + death rects): final.rgb = rgb*a + dst*(1-a).
+    const color = math.Vec4.init(rgb.x() * a, rgb.y() * a, rgb.z() * a, a);
+
+    // Each square's *inner* corner sits `gap` px diagonally from the
+    // centre; the square then grows outward by `size`. So the
+    // left-column squares start at `cx - gap - size` and the
+    // top-row squares at `cy - gap - size`; the right/bottom ones
+    // start at `cx + gap` / `cy + gap`. The centre stays clear for
+    // the crosshair underneath.
+    const left_x = cx - gap - size;
+    const right_x = cx + gap;
+    const top_y = cy - gap - size;
+    const bottom_y = cy + gap;
+
+    // NW.
+    appendInstance(self, .{
+        .rect = math.Vec4.init(left_x, top_y, size, size),
+        .color = color,
+    });
+    // NE.
+    appendInstance(self, .{
+        .rect = math.Vec4.init(right_x, top_y, size, size),
+        .color = color,
+    });
+    // SW.
+    appendInstance(self, .{
+        .rect = math.Vec4.init(left_x, bottom_y, size, size),
+        .color = color,
+    });
+    // SE.
+    appendInstance(self, .{
+        .rect = math.Vec4.init(right_x, bottom_y, size, size),
+        .color = color,
+    });
+}
+
+// =============================================================================
 // Flash
 // =============================================================================
 
@@ -540,18 +729,40 @@ fn appendCrosshair(self: *HudFrame, viewport_w: f32, viewport_h: f32, firing: bo
 /// keep the call site obvious and let the compiler avoid struct-
 /// pointer chasing through `self` inside the formula.
 pub fn computeFlashIntensity(last_fire_ns: u64, now_ns: u64) f32 {
-    if (last_fire_ns == 0) return 0.0;
-    // Strict `<` (not `<=`): `now == last_fire` is the peak instant
-    // of the fire — it produces `elapsed = 0` and intensity = 1.0.
-    // Only a render frame whose clock genuinely precedes the fire
+    return linearFadeIntensity(last_fire_ns, now_ns, HUD_FLASH_DURATION_NS);
+}
+
+/// Compute the per-frame hit-marker intensity. Identical linear-
+/// decay shape to `computeFlashIntensity` but over
+/// `HUD_HITMARKER_DURATION_NS`, driven off the local player's
+/// most-recent-connect timestamp (`Engine.last_hit_ns`). Returns 0
+/// when `last_hit_ns == 0` (never connected) so the engine needs no
+/// separate "has the player ever hit?" flag. CLAUDE rule 20:
+/// primitive args, no `Engine` chasing.
+pub fn computeHitmarkerIntensity(last_hit_ns: u64, now_ns: u64) f32 {
+    return linearFadeIntensity(last_hit_ns, now_ns, HUD_HITMARKER_DURATION_NS);
+}
+
+/// Shared linear fade-out from 1.0 at `start_ns` to 0.0 at
+/// `start_ns + duration_ns`, clamped to `[0, 1]`. Returns 0 when
+/// `start_ns == 0` (the never-armed sentinel both the muzzle flash
+/// and the hit-marker use) or when `now_ns` precedes `start_ns`.
+/// Factored out of `computeFlashIntensity` so the two decays can't
+/// drift apart (CLAUDE rule 10: one source of truth).
+fn linearFadeIntensity(start_ns: u64, now_ns: u64, duration_ns: u64) f32 {
+    assert(duration_ns > 0);
+    if (start_ns == 0) return 0.0;
+    // Strict `<` (not `<=`): `now == start` is the peak instant of
+    // the event — it produces `elapsed = 0` and intensity = 1.0.
+    // Only a render frame whose clock genuinely precedes the event
     // should yield zero (defensive: a non-monotonic clock or an
     // arithmetic re-order).
-    if (now_ns < last_fire_ns) return 0.0;
-    const elapsed_ns: u64 = now_ns - last_fire_ns;
-    if (elapsed_ns >= HUD_FLASH_DURATION_NS) return 0.0;
-    // Linear ramp: t=0 at fire, t=1 at end. Intensity = 1 - t.
+    if (now_ns < start_ns) return 0.0;
+    const elapsed_ns: u64 = now_ns - start_ns;
+    if (elapsed_ns >= duration_ns) return 0.0;
+    // Linear ramp: t=0 at the event, t=1 at end. Intensity = 1 - t.
     const elapsed_f: f32 = @floatFromInt(elapsed_ns);
-    const total_f: f32 = @floatFromInt(HUD_FLASH_DURATION_NS);
+    const total_f: f32 = @floatFromInt(duration_ns);
     const t: f32 = elapsed_f / total_f;
     return 1.0 - t;
 }
@@ -805,7 +1016,7 @@ test "update on empty stats produces panel + crosshair (no bars yet)" {
 
     var hud: HudFrame = undefined;
     initInPlace(&hud);
-    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 0.0, false, 0.0);
+    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 0.0, 0.0, false, false, 0.0);
 
     try testing.expectEqual(@as(u32, 1 + HUD_CROSSHAIR_INSTANCES), hud.instance_count);
     // Panel color matches the constant.
@@ -828,7 +1039,7 @@ test "update produces panel + N bars + crosshair when samples are present" {
 
     var hud: HudFrame = undefined;
     initInPlace(&hud);
-    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 0.0, false, 0.0);
+    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 0.0, 0.0, false, false, 0.0);
 
     // 1 panel + 5 bars + 4 crosshair instances; no flash when
     // `flash_intensity = 0.0`, no death overlay when `dead = false`.
@@ -843,11 +1054,11 @@ test "crosshair colour reflects the firing flag" {
 
     var hud_idle: HudFrame = undefined;
     initInPlace(&hud_idle);
-    update(&hud_idle, &stats, 120.0, 1280.0, 720.0, false, 0.0, false, 0.0);
+    update(&hud_idle, &stats, 120.0, 1280.0, 720.0, false, 0.0, 0.0, false, false, 0.0);
 
     var hud_firing: HudFrame = undefined;
     initInPlace(&hud_firing);
-    update(&hud_firing, &stats, 120.0, 1280.0, 720.0, true, 0.0, false, 0.0);
+    update(&hud_firing, &stats, 120.0, 1280.0, 720.0, true, 0.0, 0.0, false, false, 0.0);
 
     // The first crosshair instance is the top tick at slot
     // [1] (panel at [0]; no bars when stats is empty). Compare
@@ -874,7 +1085,7 @@ test "crosshair sits on the screen centre" {
 
     var hud: HudFrame = undefined;
     initInPlace(&hud);
-    update(&hud, &stats, 120.0, w, h, false, 0.0, false, 0.0);
+    update(&hud, &stats, 120.0, w, h, false, 0.0, 0.0, false, false, 0.0);
 
     // Top tick: x at cx - half_th, y above centre. Slots when
     // `flash_intensity = 0.0`:
@@ -892,13 +1103,14 @@ test "crosshair sits on the screen centre" {
     try testing.expect(@abs(right.rect.y() - (cy - HUD_CROSSHAIR_THICKNESS_PX * 0.5)) < 1e-3);
 }
 
-test "HUD instance budget: flash + panel + max bars + crosshair fits exactly" {
+test "HUD instance budget: flash + panel + max bars + crosshair + hitmarker fits exactly" {
     // Catch a silent budget regression at test time. CLAUDE rule 4
     // (cap everything) — the comptime block above asserts the size
     // budget; this asserts the slot accounting.
     try testing.expectEqual(
         HUD_INSTANCE_CAPACITY,
-        HUD_FLASH_INSTANCES + HUD_DEATH_INSTANCES + 1 + HUD_BAR_CAPACITY + HUD_CROSSHAIR_INSTANCES,
+        HUD_FLASH_INSTANCES + HUD_DEATH_INSTANCES + 1 + HUD_BAR_CAPACITY +
+            HUD_CROSSHAIR_INSTANCES + HUD_HITMARKER_INSTANCES,
     );
 }
 
@@ -921,10 +1133,12 @@ test "update never overflows HUD_INSTANCE_CAPACITY at the dead + flash + full-ba
     // worst case is every overlay active at once: flash on
     // (intensity = 1.0) AND dead (the 3 death-overlay rects). Total
     // = HUD_FLASH_INSTANCES + HUD_DEATH_INSTANCES + 1 panel +
-    // HUD_BAR_CAPACITY bars + crosshair, which must equal
-    // HUD_INSTANCE_CAPACITY exactly -- every other combination is
-    // strictly less. A regression here would trip Metal's 4096 B
-    // `setVertexBytes:` ceiling.
+    // HUD_BAR_CAPACITY bars + crosshair + hitmarker, which must
+    // equal HUD_INSTANCE_CAPACITY exactly -- every other
+    // combination is strictly less. The hit-marker reserves its
+    // four slots only when `hitmarker_intensity > 0`, so the
+    // worst case below also turns the marker on. A regression here
+    // would trip Metal's 4096 B `setVertexBytes:` ceiling.
     const clock = @import("../platform/clock.zig");
     clock.init();
     var stats: frame_stats.FrameStats = undefined;
@@ -936,7 +1150,7 @@ test "update never overflows HUD_INSTANCE_CAPACITY at the dead + flash + full-ba
 
     var hud: HudFrame = undefined;
     initInPlace(&hud);
-    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 1.0, true, 1.0);
+    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 1.0, 1.0, true, true, 1.0);
 
     try testing.expectEqual(HUD_INSTANCE_CAPACITY, hud.instance_count);
 }
@@ -982,7 +1196,7 @@ test "update emits fullscreen flash rect at slot 0 when intensity > 0" {
     initInPlace(&hud);
     const w: f32 = 1280.0;
     const h: f32 = 720.0;
-    update(&hud, &stats, 120.0, w, h, false, 1.0, false, 0.0);
+    update(&hud, &stats, 120.0, w, h, false, 1.0, 0.0, false, false, 0.0);
 
     // Slot 0 is the flash; covers the entire drawable.
     const flash = hud.instances[0];
@@ -1015,7 +1229,7 @@ test "update skips the flash slot entirely when intensity == 0" {
 
     var hud: HudFrame = undefined;
     initInPlace(&hud);
-    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 0.0, false, 0.0);
+    update(&hud, &stats, 120.0, 1280.0, 720.0, false, 0.0, 0.0, false, false, 0.0);
 
     // Slot 0 is the panel (the flash was skipped). The panel's
     // rect anchors at `HUD_PADDING_X, HUD_PADDING_Y` — NOT the
@@ -1038,14 +1252,14 @@ test "update emits the death overlay (dim + draining bar) only when dead" {
     // crosshair only.
     var alive: HudFrame = undefined;
     initInPlace(&alive);
-    update(&alive, &stats, 120.0, w, h, false, 0.0, false, 0.0);
+    update(&alive, &stats, 120.0, w, h, false, 0.0, 0.0, false, false, 0.0);
     try testing.expectEqual(@as(u32, 1 + HUD_CROSSHAIR_INSTANCES), alive.instance_count);
 
     // Dead: the same baseline plus exactly HUD_DEATH_INSTANCES more,
     // appended last (topmost).
     var dead: HudFrame = undefined;
     initInPlace(&dead);
-    update(&dead, &stats, 120.0, w, h, false, 0.0, true, 1.0);
+    update(&dead, &stats, 120.0, w, h, false, 0.0, 0.0, false, true, 1.0);
     try testing.expectEqual(
         @as(u32, 1 + HUD_CROSSHAIR_INSTANCES + HUD_DEATH_INSTANCES),
         dead.instance_count,
@@ -1087,7 +1301,7 @@ test "death respawn bar drains with the remaining fraction" {
     // Half-remaining: fill width is half the inset track.
     var half: HudFrame = undefined;
     initInPlace(&half);
-    update(&half, &stats, 120.0, w, h, false, 0.0, true, 0.5);
+    update(&half, &stats, 120.0, w, h, false, 0.0, 0.0, false, true, 0.5);
     const half_fill = half.instances[half.instance_count - 1];
     try testing.expectApproxEqAbs(inset_track_w * 0.5, half_fill.rect.z(), 1e-3);
 
@@ -1095,11 +1309,163 @@ test "death respawn bar drains with the remaining fraction" {
     // is still emitted so the budget accounting holds).
     var empty: HudFrame = undefined;
     initInPlace(&empty);
-    update(&empty, &stats, 120.0, w, h, false, 0.0, true, 0.0);
+    update(&empty, &stats, 120.0, w, h, false, 0.0, 0.0, false, true, 0.0);
     const empty_fill = empty.instances[empty.instance_count - 1];
     try testing.expectApproxEqAbs(@as(f32, 0.0), empty_fill.rect.z(), 1e-5);
     try testing.expectEqual(
         @as(u32, 1 + HUD_CROSSHAIR_INSTANCES + HUD_DEATH_INSTANCES),
         empty.instance_count,
     );
+}
+
+// Hit-marker tests (hit-feedback #1). The decay helper mirrors
+// `computeFlashIntensity`; the emission tests cover slot accounting,
+// the headshot-vs-body shape/size/colour split, and the diagonal
+// placement that keeps the marks clear of the hollow-plus crosshair.
+
+test "computeHitmarkerIntensity: returns 0 when never connected" {
+    // `last_hit_ns = 0` is the engine-init sentinel — treated as
+    // "marker off" so the engine needs no separate "ever hit?" flag.
+    try testing.expectEqual(@as(f32, 0.0), computeHitmarkerIntensity(0, 1_000_000_000));
+}
+
+test "computeHitmarkerIntensity: 1.0 at connect, 0.0 at end, ~0.5 at midpoint" {
+    const hit_ns: u64 = 1_000_000_000;
+    try testing.expectApproxEqAbs(@as(f32, 1.0), computeHitmarkerIntensity(hit_ns, hit_ns), 1e-6);
+    const mid_ns: u64 = hit_ns + HUD_HITMARKER_DURATION_NS / 2;
+    try testing.expectApproxEqAbs(@as(f32, 0.5), computeHitmarkerIntensity(hit_ns, mid_ns), 1e-2);
+    const end_ns: u64 = hit_ns + HUD_HITMARKER_DURATION_NS;
+    try testing.expectEqual(@as(f32, 0.0), computeHitmarkerIntensity(hit_ns, end_ns));
+    try testing.expectEqual(@as(f32, 0.0), computeHitmarkerIntensity(hit_ns, end_ns + 1_000_000));
+}
+
+test "computeHitmarkerIntensity: returns 0 when now precedes last_hit" {
+    // Same non-monotonic-clock defence as the flash helper; the
+    // shared `linearFadeIntensity` guards the unsigned subtraction.
+    try testing.expectEqual(
+        @as(f32, 0.0),
+        computeHitmarkerIntensity(2_000_000_000, 1_000_000_000),
+    );
+}
+
+test "update emits four hit-marker squares when intensity > 0, skips them at 0" {
+    const clock = @import("../platform/clock.zig");
+    clock.init();
+    var stats: frame_stats.FrameStats = undefined;
+    frame_stats.initInPlace(&stats);
+
+    // Marker on: baseline (panel + crosshair) plus exactly the four
+    // hit-marker slots. No flash, no death, empty stats ring.
+    var on: HudFrame = undefined;
+    initInPlace(&on);
+    update(&on, &stats, 120.0, 1280.0, 720.0, false, 0.0, 1.0, false, false, 0.0);
+    try testing.expectEqual(
+        @as(u32, 1 + HUD_CROSSHAIR_INSTANCES + HUD_HITMARKER_INSTANCES),
+        on.instance_count,
+    );
+
+    // Marker off: the four slots vanish (same skip policy as the
+    // flash slot), leaving just panel + crosshair.
+    var off: HudFrame = undefined;
+    initInPlace(&off);
+    update(&off, &stats, 120.0, 1280.0, 720.0, false, 0.0, 0.0, false, false, 0.0);
+    try testing.expectEqual(@as(u32, 1 + HUD_CROSSHAIR_INSTANCES), off.instance_count);
+}
+
+test "hit-marker squares straddle the centre in all four diagonal quadrants" {
+    const clock = @import("../platform/clock.zig");
+    clock.init();
+    var stats: frame_stats.FrameStats = undefined;
+    frame_stats.initInPlace(&stats);
+
+    const w: f32 = 1280.0;
+    const h: f32 = 720.0;
+    const cx: f32 = w * 0.5;
+    const cy: f32 = h * 0.5;
+
+    var hud: HudFrame = undefined;
+    initInPlace(&hud);
+    // Body variant (headshot = false).
+    update(&hud, &stats, 120.0, w, h, false, 0.0, 1.0, false, false, 0.0);
+
+    // The four marks are the last four slots (crosshair precedes
+    // them, death overlay is absent). Each must sit fully in its
+    // diagonal quadrant: left marks end at/left of centre, right
+    // marks start at/right of centre, likewise top/bottom — so the
+    // crosshair's centre stays clear.
+    const base = hud.instance_count - HUD_HITMARKER_INSTANCES;
+    const gap = HUD_HITMARKER_BODY_GAP_PX;
+    const size = HUD_HITMARKER_BODY_SIZE_PX;
+    var saw_nw = false;
+    var saw_ne = false;
+    var saw_sw = false;
+    var saw_se = false;
+    var k: u32 = 0;
+    while (k < HUD_HITMARKER_INSTANCES) : (k += 1) {
+        const r = hud.instances[base + k].rect;
+        // Square, sized per the body tunable.
+        try testing.expectApproxEqAbs(size, r.z(), 1e-4);
+        try testing.expectApproxEqAbs(size, r.w(), 1e-4);
+        const left = r.x() < cx;
+        const top = r.y() < cy;
+        if (left and top) {
+            saw_nw = true;
+            // Inner corner sits exactly `gap` from centre.
+            try testing.expectApproxEqAbs(cx - gap, r.x() + size, 1e-3);
+            try testing.expectApproxEqAbs(cy - gap, r.y() + size, 1e-3);
+        } else {
+            if (!left and top) {
+                saw_ne = true;
+                try testing.expectApproxEqAbs(cx + gap, r.x(), 1e-3);
+            } else {
+                if (left and !top) {
+                    saw_sw = true;
+                    try testing.expectApproxEqAbs(cy + gap, r.y(), 1e-3);
+                } else {
+                    saw_se = true;
+                    try testing.expectApproxEqAbs(cx + gap, r.x(), 1e-3);
+                    try testing.expectApproxEqAbs(cy + gap, r.y(), 1e-3);
+                }
+            }
+        }
+    }
+    try testing.expect(saw_nw and saw_ne and saw_sw and saw_se);
+}
+
+test "hit-marker: headshot reads tighter + fatter + gold vs body" {
+    const clock = @import("../platform/clock.zig");
+    clock.init();
+    var stats: frame_stats.FrameStats = undefined;
+    frame_stats.initInPlace(&stats);
+
+    const w: f32 = 1280.0;
+    const h: f32 = 720.0;
+
+    var body: HudFrame = undefined;
+    initInPlace(&body);
+    update(&body, &stats, 120.0, w, h, false, 0.0, 1.0, false, false, 0.0);
+
+    var head: HudFrame = undefined;
+    initInPlace(&head);
+    update(&head, &stats, 120.0, w, h, false, 0.0, 1.0, true, false, 0.0);
+
+    const body_mark = body.instances[body.instance_count - HUD_HITMARKER_INSTANCES].rect;
+    const head_mark = head.instances[head.instance_count - HUD_HITMARKER_INSTANCES].rect;
+
+    // Shape/size is the primary channel: headshot squares are
+    // fatter (bigger side) and pulled into a tighter cluster
+    // (smaller gap) than body squares.
+    try testing.expect(head_mark.z() > body_mark.z());
+    try testing.expect(HUD_HITMARKER_HEAD_GAP_PX < HUD_HITMARKER_BODY_GAP_PX);
+
+    // Colour is the secondary channel: gold head vs cool-white
+    // body, and crucially neither is red — red stays reserved for
+    // terminal states (the colour-collision constraint). We compare
+    // the *un-premultiplied* base constants so the assertion is
+    // independent of the decay alpha.
+    try testing.expect(HUD_HITMARKER_HEAD_RGB.x() != HUD_HITMARKER_BODY_RGB.x());
+    // "Not red" — a red accent would have R dominate G and B; both
+    // our tints keep green + blue high relative to red's lead.
+    try testing.expect(HUD_HITMARKER_BODY_RGB.z() > 0.5); // strong blue, cool white
+    try testing.expect(HUD_HITMARKER_HEAD_RGB.y() > 0.6); // strong green → gold, not red
 }

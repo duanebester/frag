@@ -8,7 +8,7 @@
 //!
 //! Why a separate ring (vs. extending `Snapshots`)
 //! ----------------------------------------------
-//! `sim/snapshot.zig`'s triple-buffer ring (`Snapshots`) holds at
+//! `core/snapshot.zig`'s triple-buffer ring (`Snapshots`) holds at
 //! most three snapshots at any instant: the buffer sim is writing
 //! into, the published `latest`, and the published `prev`. Render
 //! interpolates between `prev` and `latest` and never extrapolates
@@ -70,7 +70,7 @@ const assert = std.debug.assert;
 const builtin = @import("builtin");
 
 const limits = @import("../limits.zig");
-const snapshot = @import("../sim/snapshot.zig");
+const snapshot = @import("../core/snapshot.zig");
 
 // =============================================================================
 // Capacity

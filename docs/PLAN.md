@@ -1,4 +1,4 @@
-# gooey3 — Stripped-down CS, Geometry-Only, macOS/Metal
+# frag — Stripped-down CS, Geometry-Only, macOS/Metal
 
 A 3D first-person shooter engine in pure Zig, hand-rolled top to bottom, targeting
 Apple Silicon only. The spec is "stripped-down Counter-Strike": flat-shaded
@@ -61,8 +61,8 @@ research that informed it.
 
 ## 2. Engineering rules
 
-See [`../CLAUDE.md`](../CLAUDE.md) for the full set of 23 engineering rules
-that govern every line of `gooey3` code. They are non-negotiable and were
+See [`../CLAUDE.md`](../CLAUDE.md) for the full set of 24 engineering rules
+that govern every line of `frag` code. They are non-negotiable and were
 invented by the AAA engine teams whose architectures we are copying
 (Naughty Dog, id Software, Bungie, Frostbite, TigerBeetle).
 
@@ -75,7 +75,7 @@ invented by the AAA engine teams whose architectures we are copying
   before writing any code that smells like concurrency, time, or I/O.
 - [`../../gooey/docs/zig-0.16-changes.md`](../../gooey/docs/zig-0.16-changes.md)
   — exhaustive 0.15 → 0.16 changelog from the sibling project. The
-  `gooey3` cheat-sheet links into it for the long-form rationale.
+  `frag` cheat-sheet links into it for the long-form rationale.
 - [`../../gooey/src/platform/macos/`](../../gooey/src/platform/macos/) —
   source of truth for AppKit + Metal + `objc_msgSend` patterns we
   reuse in spirit. We never import from here, but every Phase 1 file
@@ -109,6 +109,7 @@ commit message:
 | 21  | Buffer Bleeds                         |
 | 22  | Resource Allocation Grouping          |
 | 23  | Compiler Warnings                     |
+| 24  | Test File Organization                |
 
 ---
 
@@ -172,7 +173,7 @@ dedicated worker, **not** kicked from the render loop.
 > file's header comment.
 
 ```
-gooey3/
+frag/
 ├── docs/
 │   ├── PLAN.md                      this document
 │   ├── PROGRESS.md                  pass-by-pass build log
@@ -185,9 +186,14 @@ gooey3/
     ├── main.zig                     entry point
     ├── engine.zig                   top-level Engine, owns all state
     ├── limits.zig                   all hard caps in one file (CLAUDE rule 4)
-    ├── frame_stats.zig              rolling per-frame timing (avg/min/max)
     ├── bot_soak.zig                 `bot-soak` main — 8-bot LAN deathmatch soak
     ├── parallel_for_bench.zig       `bench` main — Phase 3/4 budget gates
+    ├── latency_bench.zig            `latency` main — deterministic click-to-photon harness
+    ├── stress_bench.zig             `stress` main — render stress-scene sweep
+    │
+    ├── engine/                      (Engine internals — Cleanup item 4)
+    │   ├── diagnostics.zig          startup banners + diagnostics
+    │   └── frame_loop.zig           per-frame driver (runOneFrame)
     │
     ├── platform/                    (Apple-only system glue)
     │   ├── objc.zig                 objc_msgSend glue, sel/cls helpers
@@ -199,6 +205,7 @@ gooey3/
     │   ├── mouse.zig                mouse capture + cursor hide
     │   ├── coreaudio.zig            CoreAudio AudioUnit (HAL) bindings
     │   ├── socket.zig               UDP / IPv4 BSD socket primitives
+    │   ├── display_link.zig         CADisplayLink frame pacing (PERF lever 2)
     │   └── clock.zig                mach_absolute_time monotonic clock
     │
     ├── core/                        (leaf kernel — no upward deps)
@@ -221,8 +228,9 @@ gooey3/
     ├── ecs/
     │   └── archetype.zig            SoA chunk storage, queries
     │
-    ├── sim/                         (fixed 128 Hz simulation — 14 files + systems/)
+    ├── sim/                         (fixed 128 Hz simulation — 15 files + systems/ + tests)
     │   ├── tick.zig                 fixed-timestep tick orchestrator
+    │   ├── tick_test.zig            tick.zig's test suite (split per CLAUDE rule 24)
     │   ├── systems/                 per-tick systems called by tick.zig
     │   │   ├── movement.zig         moving-collidable integration
     │   │   ├── peer_input.zig       per-peer input apply + fire
@@ -239,6 +247,7 @@ gooey3/
     │   ├── health.zig               per-player HP + respawn timing
     │   ├── decal_ring.zig           decal ring buffer (512)
     │   ├── tracer_ring.zig          tracer ring buffer
+    │   ├── hit_spark_ring.zig       opponent body-hit spark FX ring
     │   ├── peer_players.zig         per-peer Player sim state
     │   ├── player_history.zig       per-tick capsule history (lag-comp)
     │   ├── input_history.zig        client-side input history ring
@@ -255,7 +264,7 @@ gooey3/
     │   ├── mixer.zig                positional real-time mixer
     │   └── event_ring.zig           lock-free SPSC sim → audio ring
     │
-    ├── gfx/                         (Metal render path — 9 files)
+    ├── gfx/                         (Metal render path — 12 files)
     │   ├── rg.zig                   tiny render graph (~10 passes)
     │   ├── pipelines.zig            pipeline state objects
     │   ├── shaders.zig              MSL strings + Zig uniform ABI
@@ -264,10 +273,15 @@ gooey3/
     │   ├── frame.zig                per-frame render encoding
     │   ├── fx.zig                   FX pass producer + buffers
     │   ├── hud.zig                  HUD pass producer
-    │   └── peers.zig                peer-capsule pass + GPU buffer ring
+    │   ├── peers.zig                peer-capsule pass + GPU buffer ring
+    │   ├── gpu_timer.zig            whole-frame GPU timer (addCompletedHandler)
+    │   ├── gpu_counters.zig         per-pass GPU counter sample buffer
+    │   └── present_timer.zig        click-to-photon present timer (addPresentedHandler)
     │
-    ├── net/                         (Phase 8 networking — 13 files)
+    ├── net/                         (Phase 8 networking — 16 files)
     │   ├── net.zig                  per-engine network orchestrator
+    │   ├── server.zig               server-side orchestration (split from net.zig)
+    │   ├── client.zig               client-side orchestration (split from net.zig)
     │   ├── cli.zig                  net CLI parsing
     │   ├── transport.zig            UDP transport: socket + connection table
     │   ├── connection.zig           per-peer connection record
@@ -279,7 +293,8 @@ gooey3/
     │   ├── baseline_ring.zig        per-connection seq → tick ring
     │   ├── input_packet.zig         input packet wire format
     │   ├── input_ring.zig           per-peer server-side input ring
-    │   └── reconcile.zig            client-side prediction reconciliation
+    │   ├── reconcile.zig            client-side prediction reconciliation
+    │   └── net_test.zig             the net suite (split per CLAUDE rule 24)
     │
     ├── ai/
     │   └── bot.zig                  patrol + see-player + shoot
@@ -287,6 +302,13 @@ gooey3/
     ├── game/
     │   ├── player.zig               player capsule controller
     │   └── input_state.zig          held-state input snapshot
+    │
+    ├── telemetry/                   (perf instruments — PERF.md tiers)
+    │   ├── frame_stats.zig          rolling per-frame timing (avg/min/max)
+    │   ├── gpu_stats.zig            whole-frame GPU timing window
+    │   ├── pass_stats.zig           per-pass GPU timing window
+    │   ├── hitch_counter.zig        Tier 5 frame-time hitch gate
+    │   └── latency_stats.zig        Tier 2 click-to-photon instrument
     │
     ├── bench/
     │   ├── util.zig                 shared bench/soak timing utilities

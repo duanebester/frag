@@ -1,4 +1,4 @@
-# gooey3 — implementation progress
+# frag — implementation progress
 
 Living document. Update as files land. The phase definitions and
 "done when" gates are the source of truth in
@@ -37,19 +37,19 @@ wrapper that proves it._
 
 ### Source files
 
-| Status | File                            | Notes                                                                                                                                                                                                                                                      |
-| ------ | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| ✅     | `src/limits.zig`                | All hard caps in one place. Phase 1 consumes the window/objc-cache/event-pump caps; rest are forward-decls for later phases.                                                                                                                               |
-| ✅     | `src/platform/objc.zig`         | Hand-rolled `objc_msgSend` glue. `sel()` + `cls()` cached by literal-pointer identity. `FnType` uses Zig 0.16 `@Fn` builtin.                                                                                                                               |
-| ✅     | `src/platform/clock.zig`        | `mach_absolute_time` + `mach_timebase_info`. Shared clock with `CVDisplayLink.host_time` (PLAN decision 13).                                                                                                                                               |
-| ✅     | `src/platform/metal_api.zig`    | Subset: `MTLClearColor`, `MTLViewport`, `MTLLoadAction`/`StoreAction`, `MTLPixelFormat`, `CGSize`/`CGRect`. Layout-asserted.                                                                                                                               |
-| ✅     | `src/platform/cocoa.zig`        | `NSApplication`, `NSWindow`, polling event pump on thread 0. Per-event autorelease pool. `MAX_EVENTS_PER_PUMP` cap. `makeFirstResponder` + `setApplicationDelegate` / `setWindowDelegate`.                                                                 |
-| ✅     | `src/platform/metal.zig`        | `MTLCreateSystemDefaultDevice` + `newCommandQueue` + `CAMetalLayer`, `bgra8unorm_srgb` + display-sync vsync. Hot-pink clear. CVDisplayLink probe-only.                                                                                                     |
-| ✅     | `src/platform/input.zig`        | `GooeyInputView` NSView subclass. `NSTrackingArea` for `mouseMoved:`. Mouse + key events into a fixed-cap SPSC `EventRing`. No IME, no raw HID.                                                                                                            |
-| ✅     | `src/platform/app_delegate.zig` | `GooeyAppDelegate` — single class wired to both NSApp and NSWindow. `applicationShouldTerminate:` returns `NSTerminateCancel`, `windowShouldClose:` returns `NO`; both flip `engine.running = false` so we exit through our own loop instead of `exit(0)`. |
-| ✅     | `src/frame_stats.zig`           | Fixed-cap rolling frame timer. Reports `min / avg / max ms` + window-FPS to stderr once per second. CLAUDE rules 2+4+7.                                                                                                                                    |
-| ✅     | `src/engine.zig`                | Top-level `Engine`. `noinline initInPlace(*Engine)` per CLAUDE rule 14. Frame loop = pump → drain → draw → record stats → release pool. Owns the GooeyAppDelegate so AppKit's weak ref stays valid.                                                        |
-| ✅     | `src/main.zig`                  | `std.process.Init` "juicy main"; heap-allocates the `Engine` to keep it off thread 0's stack and runs `engine.run`.                                                                                                                                        |
+| Status | File                            | Notes                                                                                                                                                                                                                                                     |
+| ------ | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ✅     | `src/limits.zig`                | All hard caps in one place. Phase 1 consumes the window/objc-cache/event-pump caps; rest are forward-decls for later phases.                                                                                                                              |
+| ✅     | `src/platform/objc.zig`         | Hand-rolled `objc_msgSend` glue. `sel()` + `cls()` cached by literal-pointer identity. `FnType` uses Zig 0.16 `@Fn` builtin.                                                                                                                              |
+| ✅     | `src/platform/clock.zig`        | `mach_absolute_time` + `mach_timebase_info`. Shared clock with `CVDisplayLink.host_time` (PLAN decision 13).                                                                                                                                              |
+| ✅     | `src/platform/metal_api.zig`    | Subset: `MTLClearColor`, `MTLViewport`, `MTLLoadAction`/`StoreAction`, `MTLPixelFormat`, `CGSize`/`CGRect`. Layout-asserted.                                                                                                                              |
+| ✅     | `src/platform/cocoa.zig`        | `NSApplication`, `NSWindow`, polling event pump on thread 0. Per-event autorelease pool. `MAX_EVENTS_PER_PUMP` cap. `makeFirstResponder` + `setApplicationDelegate` / `setWindowDelegate`.                                                                |
+| ✅     | `src/platform/metal.zig`        | `MTLCreateSystemDefaultDevice` + `newCommandQueue` + `CAMetalLayer`, `bgra8unorm_srgb` + display-sync vsync. Hot-pink clear. CVDisplayLink probe-only.                                                                                                    |
+| ✅     | `src/platform/input.zig`        | `FragInputView` NSView subclass. `NSTrackingArea` for `mouseMoved:`. Mouse + key events into a fixed-cap SPSC `EventRing`. No IME, no raw HID.                                                                                                            |
+| ✅     | `src/platform/app_delegate.zig` | `FragAppDelegate` — single class wired to both NSApp and NSWindow. `applicationShouldTerminate:` returns `NSTerminateCancel`, `windowShouldClose:` returns `NO`; both flip `engine.running = false` so we exit through our own loop instead of `exit(0)`. |
+| ✅     | `src/frame_stats.zig`           | Fixed-cap rolling frame timer. Reports `min / avg / max ms` + window-FPS to stderr once per second. CLAUDE rules 2+4+7.                                                                                                                                   |
+| ✅     | `src/engine.zig`                | Top-level `Engine`. `noinline initInPlace(*Engine)` per CLAUDE rule 14. Frame loop = pump → drain → draw → record stats → release pool. Owns the FragAppDelegate so AppKit's weak ref stays valid.                                                        |
+| ✅     | `src/main.zig`                  | `std.process.Init` "juicy main"; heap-allocates the `Engine` to keep it off thread 0's stack and runs `engine.run`.                                                                                                                                       |
 
 ### Notes on Phase 1 design choices worth re-reading later
 
@@ -79,7 +79,7 @@ InVisibleRect`. `InVisibleRect` makes AppKit re-derive the rect on
   `Engine.initInPlace` time. Drag the window to a different panel and
   the banner is stale; the live FPS log (`[fps] ...` once per second)
   reflects reality. Phase 6 will re-probe on `windowDidChangeScreen:`.
-- **Quit goes through `GooeyAppDelegate`, not `exit(0)`.** AppKit's
+- **Quit goes through `FragAppDelegate`, not `exit(0)`.** AppKit's
   default `[NSApp terminate:]` path calls `exit(0)` after the
   delegate's `applicationShouldTerminate:` callback returns
   `NSTerminateNow`. We instead return `NSTerminateCancel`, flip
@@ -122,9 +122,9 @@ phase that will actually consume them:
       startup banner. The CVDisplayLink probe lives in `metal.zig`._
 - [x] `Cmd+Q` quits cleanly with no objc autorelease pool warnings.
       _Confirmed on this dev machine._ The path is:
-      menu bar's "Quit gooey3" item (key equiv ⌘Q, action
+      menu bar's "Quit frag" item (key equiv ⌘Q, action
       `terminate:`) → `[NSApp terminate:]` →
-      `GooeyAppDelegate.applicationShouldTerminate:` returns
+      `FragAppDelegate.applicationShouldTerminate:` returns
       `NSTerminateCancel` and flips `engine.running = false` →
       `Engine.run` falls out of the loop → `main` runs
       `gpa.destroy(eng)` → process returns 0 without going
@@ -1154,7 +1154,7 @@ separate executable.
 
 - [x] CLAUDE rule 4 (every loop has a cap) — the SAP outer loop
       walks `2 * count` endpoints (bounded by `2 *
-  MAX_ENTITIES`). The inner `removeFromActive` scan is
+MAX_ENTITIES`). The inner `removeFromActive` scan is
       bounded by `active_count <= MAX_ENTITIES`. `packEndpoints`
       walks `count <= MAX_ENTITIES`. All caps live in
       `limits.zig`.
@@ -1202,12 +1202,12 @@ separate executable.
       `*Scratch` in. No global state.
 
 - [x] CLAUDE rule 11 (positive invariants) — `if (count < 2)
-  return 0` (positive: "if too few entities to pair, return
+return 0` (positive: "if too few entities to pair, return
       zero"). `if (endpointIsMax(ep)) ... else ...` (positive
       both ways). `lessByCoord` reads `a.coord != b.coord`
       first (split coord-tied from coord-distinct — each branch
       is a positive `<` compare). The sweep's `active_count <=
-  count` assertion is positive.
+count` assertion is positive.
 
 - [x] CLAUDE rule 12 (zero dependencies) — only stdlib
       (`std.mem.sort`, `std.testing`) and in-tree imports
@@ -1288,7 +1288,7 @@ the v1 box map's BVH builds in 20 µs and AO in ~1.2 ms in
 `ReleaseFast`. Banner output:_
 
 ```
-gooey3 phase 5: map verts=144 indices=216 tris=72 bvh_nodes=35 bvh_ms=0.02 ao_ms=1.24
+frag phase 5: map verts=144 indices=216 tris=72 bvh_nodes=35 bvh_ms=0.02 ao_ms=1.24
 ```
 
 ### Source files
@@ -1520,7 +1520,7 @@ init cost; everything else is microseconds._
   type in `gfx/` for now lets Phase 6 ship without touching
   `snapshot.zig`.
 - **Why MSL is here as a string and not a precompiled metallib.**
-  `gooey3` ships a single executable with no external assets (PLAN
+  `frag` ships a single executable with no external assets (PLAN
   decision 1). MSL compile at process init is a few milliseconds
   on Apple's frontend; in exchange we keep one source of truth for
   the GPU code right next to the Zig data layout. Phase 6.3 may
@@ -1623,7 +1623,7 @@ for diagnostics. Snapshot interpolation is deferred to Phase 7—the
 camera pose isn't published into the snapshot ring yet. Per-pass
 GPU timing via `MTLCommandBuffer.GPUStartTime`/`GPUEndTime` is
 deferred to Phase 6.3 because it requires bridging Objective-C
-blocks for the completion handler, which the gooey3 `objc.zig`
+blocks for the completion handler, which the frag `objc.zig`
 shim doesn't yet support._
 
 #### What you see when you run `zig build run`
@@ -1632,7 +1632,7 @@ A single 1280×720 logical / 2560×1440 px (on Retina) window with a
 lit interior cuboid view and a frame-time histogram in the top-left:
 
 ```
-                       gooey3 window — 1280×720 logical / 2560×1440 px on Retina
+                       frag window — 1280×720 logical / 2560×1440 px on Retina
   ┌───────────────────────────────────────────────────────────────────────────┐
   │ ┌──── HUD panel ───────────────────┐                                       │
   │ │░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░│   ← top-left, x=16,y=16, ~387×64 px      │
@@ -1738,7 +1738,7 @@ wired to receive per-tick poses, but no producer publishes them yet.
 - **Why a tiny graph instead of a full FrameGraph.** Modern AAA
   render graphs (FrostBite, FrameGraph, RenderGraph) handle
   resource lifetime, transient texture aliasing, automatic barrier
-  insertion, and pass culling. gooey3 has none of these problems
+  insertion, and pass culling. frag has none of these problems
   in v1: every attachment is an externally-owned texture (drawable
   color, engine-owned depth), Apple Silicon's Metal driver inserts
   barriers between sequential render passes against the same
@@ -1890,7 +1890,7 @@ None of these block the gate. They land in 6.3 / Phase 7:
       panel's refresh rate (120 Hz on ProMotion) with the HUD
       histogram visible in the top-left corner. The Phase 6.2
       banner reports `hud_pso_ms=<a few> hud_bar_cap=127 rg_pass_cap=32`.
-- [x] `MTL_DEBUG_LAYER=1 ./zig-out/bin/gooey3` runs cleanly: no
+- [x] `MTL_DEBUG_LAYER=1 ./zig-out/bin/frag` runs cleanly: no
       Metal validation assertions, no "Set Vertex Bytes Validation"
       failures. The 4096-B ceiling on `setVertexBytes:` is hit
       _exactly_ by 128 instances × 32 B; one extra instance trips
@@ -2561,7 +2561,7 @@ Pass 7.2's playable arena is now a _shooting_ arena:
 | ✅     | `src/sim/tick.zig`       | `SimState` gains `weapon: weapons.Weapon` (inline 16 B) and `decal_ring: *DecalRing` (borrowed). `simInitInPlace` takes the decal_ring pointer as a new arg before `spawn_xy` / `spawn_yaw`. `tickOnce` calls `weapons.update` after `player_mod.update` so the eye + look come from this tick's pose. `writeSnapshot` now takes `*const weapons.UpdateOutputs`, calls `writeDecals` (uses `decal_ring.copyLive`) and `writeAudioEvents`. `writePlayerZero` reads `weapon.event_flags` and sets `PLAYER_FLAG_FIRING` when fired. `TestRig` allocates + frees the decal_ring.       |
 | ✅     | `src/sim/replay.zig`     | `runReplay` takes `*DecalRing`. Replay's `zero_command.fire == 0` keeps the ring empty; the per-tick fingerprint stays bit-stable across 7680 ticks. The two replay tests heap-allocate a fresh `DecalRing` for each run.                                                                                                                                                                                                                                                                                                                                                          |
 | ✅     | `src/gfx/hud.zig`        | `HUD_BAR_CAPACITY` shrinks from 127 to 123 to make room for `HUD_CROSSHAIR_INSTANCES = 4`; `HUD_INSTANCE_CAPACITY = 1 + 123 + 4 = 128` exactly (= 4096 B, the `setVertexBytes:` ceiling). New tunables: `HUD_CROSSHAIR_GAP_PX`, `HUD_CROSSHAIR_LENGTH_PX`, `HUD_CROSSHAIR_THICKNESS_PX`, idle/firing colours. `update` takes a `firing: bool` parameter and always emits the crosshair (no early-return on empty stats). 4 new tests: empty-stats panel + crosshair, full-stats panel + bars + crosshair, firing-flag colour swap, centre-of-screen positioning, full-load budget. |
-| ✅     | `src/engine.zig`         | New field `decal_ring: *DecalRing`; allocated at step 8.4 between AO bake and sim init. New helper `readFiringFlag` reads `PLAYER_FLAG_FIRING` from the latest snapshot's `players[0]`. `runOneFrame` passes the flag to `gfx_hud.update`. New banner line at startup: `gooey3 phase 7.3: weapon rpm=591 range=128m decal_cap=512 crosshair_gap=8px (LMB fires)`.                                                                                                                                                                                                                  |
+| ✅     | `src/engine.zig`         | New field `decal_ring: *DecalRing`; allocated at step 8.4 between AO bake and sim init. New helper `readFiringFlag` reads `PLAYER_FLAG_FIRING` from the latest snapshot's `players[0]`. `runOneFrame` passes the flag to `gfx_hud.update`. New banner line at startup: `frag phase 7.3: weapon rpm=591 range=128m decal_cap=512 crosshair_gap=8px (LMB fires)`.                                                                                                                                                                                                                    |
 | ✅     | `src/main.zig`           | Adds `sim/weapons.zig` and `sim/decal_ring.zig` to the comptime test-import block.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 #### Notes on Pass 7.3 design choices worth re-reading later
@@ -2773,7 +2773,7 @@ MAX_DECALS` (positive); ground/firing flag tests are
       ticks, decal_count = 0, audio_event_count = 0,
       `PLAYER_FLAG_FIRING` never set; two runs produce
       byte-identical snapshots and identical tick fingerprints.
-- [x] Live binary smoke test: `./zig-out/bin/gooey3` prints
+- [x] Live binary smoke test: `./zig-out/bin/frag` prints
       all 7 banner lines including the new Pass 7.3 line
       (`weapon rpm=591 range=128m decal_cap=512 crosshair_gap=8px
 (LMB fires)`) and quits cleanly on Esc / Cmd+Q.
@@ -2845,7 +2845,7 @@ MAX_DECALS` (positive); ground/firing flag tests are
   | ✅     | `src/gfx/pipelines.zig`   | New `FxPso` struct (library + pipeline + depth-stencil + build_ns). New `fxInitInPlace` compiles MSL and builds the PSO with depth-test on/depth-write off + premultiplied source-over alpha. New helpers `buildFxPipelineState` and `buildFxDepthStencilState`.                                                                                                                 |
   | ✅     | `src/gfx/fx.zig`          | New module. Public: `FxFrame` (CPU staging), `FxBuffers` (3 × `MTLBuffer` ring), `produce`, `fxBuffersInitInPlace`, `fxBuffersUpload`. Tunables: `MAX_FX_INSTANCES = 641`, `FX_DECAL_FADE_TICKS = 3840` (30 s), `FX_TRACER_LIFETIME_TICKS = 3`, `FX_DECAL_DEPTH_BIAS_M = 0.005`, `FX_MUZZLE_RADIUS_M = 0.075`, `FX_MUZZLE_COLOR`. 12 tests covering produce/fade/budgets.        |
   | ✅     | `src/gfx/frame.zig`       | New `FxContext` + `encodeFx`. Opaque pass's depth `store` flips from `dont_care` to `store` so FX can read it. FX pass added between opaque and HUD; _skipped_ via `if (fx_ctx.instance_count > 0)` when nothing to draw. `drawFrame` takes one extra arg (`fx_ctx`).                                                                                                            |
-  | ✅     | `src/engine.zig`          | New fields: `fx_pso`, `fx_buffers`, `fx_frame`, `fx_pso_build_ns`, `tracer_ring`. Init step 8.4b allocates the tracer ring; step 8d builds the FX PSO + buffers. New `produceFxFrame` + `renderInterpAlpha` helpers (CLAUDE rule 5). New banner line: `gooey3 phase 7.4: fx_pso_ms=... fx_max_instances=641 decal_fade_s=30 tracer_life_ms=23 muzzle_radius_m=0.075`.            |
+  | ✅     | `src/engine.zig`          | New fields: `fx_pso`, `fx_buffers`, `fx_frame`, `fx_pso_build_ns`, `tracer_ring`. Init step 8.4b allocates the tracer ring; step 8d builds the FX PSO + buffers. New `produceFxFrame` + `renderInterpAlpha` helpers (CLAUDE rule 5). New banner line: `frag phase 7.4: fx_pso_ms=... fx_max_instances=641 decal_fade_s=30 tracer_life_ms=23 muzzle_radius_m=0.075`.              |
   | ✅     | `src/main.zig`            | Adds `sim/tracer_ring.zig` and `gfx/fx.zig` to the comptime test-import block.                                                                                                                                                                                                                                                                                                   |
 
   #### Notes on Pass 7.4 design choices worth re-reading later
@@ -3070,7 +3070,7 @@ player_count > 0 AND initialised)`; tracer skip is
         = 0, tracer_count = 0, audio_event_count = 0; two runs
         produce byte-identical snapshots and identical tick
         fingerprints.
-  - [x] Live binary smoke test: `./zig-out/bin/gooey3` prints all
+  - [x] Live binary smoke test: `./zig-out/bin/frag` prints all
         8 banner lines including the new Pass 7.4 line
         (`fx_pso_ms=... fx_max_instances=641 decal_fade_s=30
 tracer_life_ms=23 muzzle_radius_m=0.075`) and quits
@@ -3324,7 +3324,7 @@ free voice` guard would skip it. Profile-driven; v1 has
         mixer is dormant). Audio is _not_ part of the determinism
         boundary; sim runs identically with audio armed or
         silent.
-  - [x] Live binary smoke test: `./zig-out/bin/gooey3` prints
+  - [x] Live binary smoke test: `./zig-out/bin/frag` prints
         all 9 banner lines including the new Pass 7.5 line
         (`audio=armed sample_rate=48000Hz buffer=256fr (5.33ms)
 voices=64 sounds_kib=13.7 init_errors=0`) and quits
@@ -3673,7 +3673,7 @@ agents).
   (`ai_bot.botContextLookup`) replacing the network's
   `netLookupInputForSim`; from sim's perspective the two
   wires are identical. New banner line
-  (`gooey3 phase 7.6: bots=N sight=... aim_cap=... fire_thresh=... seed=...`)
+  (`frag phase 7.6: bots=N sight=... aim_cap=... fire_thresh=... seed=...`)
   prints when bot_count > 0.
 - **`src/sim/tick.zig`** — modified `buildLagcompCapsules` to
   fall back to a new `packLiveCapsulesForPeerFirer` helper
@@ -3854,7 +3854,7 @@ from the snapshot's `look_yaw`.
 
 - **`src/geom/capsule_proxy.zig`** — NEW module. Comptime-baked
   capsule mesh (`PLAYER_HEIGHT = 1.8 m`, `PLAYER_RADIUS =
-  0.4 m`, `RING_SEGMENTS = 12`, `HEMI_RINGS = 4`). 132
+0.4 m`, `RING_SEGMENTS = 12`, `HEMI_RINGS = 4`). 132
   vertices, 192 triangles. Pure `.rodata`; the runtime cost
   to "load" the mesh is one `memcpy` into a shared-storage
   `MTLBuffer` at engine init. 6 unit tests covering the
@@ -4018,7 +4018,7 @@ from the snapshot's `look_yaw`.
   has the budget for it. Deliberately omitted in v1 to keep
   the mesh diff minimal.
 - **Peer count > 32 not supported.** `MAX_PEER_INSTANCES =
-  MAX_PLAYERS - 1 = 31` is pinned to the snapshot's player
+MAX_PLAYERS - 1 = 31` is pinned to the snapshot's player
   cap. A 64-player mode would need to bump `MAX_PLAYERS` and
   thread the new cap through the snapshot delta + reconcile
   paths; the peer pass would just need its instance buffer
@@ -4037,7 +4037,7 @@ from the snapshot's `look_yaw`.
       code path, and the bench harness has no display).
 - [x] `zig build run -Doptimize=ReleaseFast -- --offline --bots 4`
       launches, the startup banner prints the new
-      `gooey3 phase 7.7: peer_pso_ms=...` line, FPS stabilises
+      `frag phase 7.7: peer_pso_ms=...` line, FPS stabilises
       at refresh rate, no Metal validation errors.
 - [ ] Bot capsules are _visibly distinct_ coloured pills in
       the arena, facing the direction they're aimed at, snap
@@ -6301,21 +6301,21 @@ diff: 453 → 481.
 Three distinct modes, same `zig build run`:
 
 ```
-$ ./zig-out/bin/gooey3                       # default: single-player
-gooey3 phase 8.6: net=offline (single-player)
+$ ./zig-out/bin/frag                       # default: single-player
+frag phase 8.6: net=offline (single-player)
 
-$ ./zig-out/bin/gooey3 --server               # listen on UDP/24816
-gooey3 phase 8.6: net=server bound=0.0.0.0:24816 max_peers=32 history_slots=32
+$ ./zig-out/bin/frag --server               # listen on UDP/24816
+frag phase 8.6: net=server bound=0.0.0.0:24816 max_peers=32 history_slots=32
 [net] server peers=0/32 pending=0 sent=0 bytes=0 errors=0 baseline_hit=0.0%
 [net] server peers=1/32 pending=0 sent=128 bytes=20480 errors=0 baseline_hit=98.4%
 
-$ ./zig-out/bin/gooey3 --client 127.0.0.1:24816
-gooey3 phase 8.6: net=client target=127.0.0.1:24816 handshake_retries=10
+$ ./zig-out/bin/frag --client 127.0.0.1:24816
+frag phase 8.6: net=client target=127.0.0.1:24816 handshake_retries=10
 [net] client connected decoded=128 errors=0 latest_tick=4500 handshake_reqs=1
 
-$ ./zig-out/bin/gooey3 --sever
+$ ./zig-out/bin/frag --sever
 error: UnknownFlag
-usage: ./zig-out/bin/gooey3 [--offline | --server [PORT] | --client HOST:PORT]
+usage: ./zig-out/bin/frag [--offline | --server [PORT] | --client HOST:PORT]
   --offline                 single-player (default)
   --server [24816]          listen on UDP/IPv4 (default port 24816)
   --client HOST:PORT        connect to a server (IPv4 dotted-decimal)
@@ -6670,17 +6670,17 @@ ticks_per_send`. Cheap to add, but only
       `zig build -Doptimize=ReleaseFast`
       produce clean binaries.
 
-- [x] `./zig-out/bin/gooey3 --sever` prints
+- [x] `./zig-out/bin/frag --sever` prints
       the usage hint with `error: UnknownFlag`
       and exits non-zero without touching
       Metal / AppKit. (Verified manually.)
 
-- [x] `./zig-out/bin/gooey3 --client
+- [x] `./zig-out/bin/frag --client
 256.0.0.0:1234` prints the usage
       hint with `error: BadHostAddress`.
 
-- [x] `./zig-out/bin/gooey3` (no args) and
-      `./zig-out/bin/gooey3 --offline`
+- [x] `./zig-out/bin/frag` (no args) and
+      `./zig-out/bin/frag --offline`
       launch the existing single-player
       engine bit-for-bit identical to Phase 7
       — no socket, no `[net]` line, no
@@ -6901,8 +6901,8 @@ connectedPeerCount >= 1` in
       ReleaseSmall.
 
 - [x] Live binary smoke test:
-      `./zig-out/bin/gooey3 --server` and
-      `./zig-out/bin/gooey3 --client
+      `./zig-out/bin/frag --server` and
+      `./zig-out/bin/frag --client
 127.0.0.1:24816` in two terminals
       bring up two windows (the engine
       still renders single-player in
@@ -7071,13 +7071,13 @@ The single-player view is bit-identical to
 Pass 8.6. The wire activity changes:
 
 ```
-$ ./zig-out/bin/gooey3 --server                       # listen on UDP/24816
-gooey3 phase 8.7.1: net=server bound=0.0.0.0:24816 max_peers=32 history_slots=32 input_ring=64
+$ ./zig-out/bin/frag --server                       # listen on UDP/24816
+frag phase 8.7.1: net=server bound=0.0.0.0:24816 max_peers=32 history_slots=32 input_ring=64
 [net] server peers=0/32 pending=0 sent=0 bytes=0 errors=0 baseline_hit=0.0% inputs_in=0 accepted=0 dec_err=0 stale=0 dup=0
 [net] server peers=1/32 pending=0 sent=128 bytes=20480 errors=0 baseline_hit=98.4% inputs_in=120 accepted=120 dec_err=0 stale=0 dup=0
 
-$ ./zig-out/bin/gooey3 --client 127.0.0.1:24816
-gooey3 phase 8.7.1: net=client target=127.0.0.1:24816 handshake_retries=10
+$ ./zig-out/bin/frag --client 127.0.0.1:24816
+frag phase 8.7.1: net=client target=127.0.0.1:24816 handshake_retries=10
 [net] client connected decoded=128 errors=0 latest_tick=4500 handshake_reqs=1 inputs_out=120 send_err=0
 ```
 
@@ -7374,14 +7374,14 @@ is foundation only. Remaining sub-passes:
       `zig build -Doptimize=ReleaseFast`
       produce clean binaries.
 
-- [x] `./zig-out/bin/gooey3` (no args)
-      and `./zig-out/bin/gooey3 --offline`
+- [x] `./zig-out/bin/frag` (no args)
+      and `./zig-out/bin/frag --offline`
       launch the existing single-player
       engine bit-for-bit identical to
       Pass 8.6. No socket, no `[net]`
       line.
 
-- [x] `./zig-out/bin/gooey3 --sever`
+- [x] `./zig-out/bin/frag --sever`
       still prints `error: UnknownFlag`
       and exits non-zero without
       touching Metal / AppKit. The CLI
@@ -7619,8 +7619,8 @@ conn_index, tick, payload)` —
       ReleaseFast, ReleaseSmall.
 
 - [x] Live binary smoke test:
-      `./zig-out/bin/gooey3 --server`
-      and `./zig-out/bin/gooey3
+      `./zig-out/bin/frag --server`
+      and `./zig-out/bin/frag
 --client 127.0.0.1:24816` in two
       terminals bring up two windows;
       the server’s `[net]` line
@@ -7899,13 +7899,13 @@ the apply loop short-circuits. The
 networked view changes:
 
 ```
-$ ./zig-out/bin/gooey3 --server                            # listen on UDP/24816
-gooey3 phase 8.7.2: net=server bound=0.0.0.0:24816 max_peers=32 history_slots=32 input_ring=64 peer_players=32
+$ ./zig-out/bin/frag --server                            # listen on UDP/24816
+frag phase 8.7.2: net=server bound=0.0.0.0:24816 max_peers=32 history_slots=32 input_ring=64 peer_players=32
 [net] server peers=0/32 pending=0 ... peer_sim=0
 [net] server peers=1/32 pending=0 sent=128 bytes=20480 errors=0 baseline_hit=98.4% inputs_in=120 accepted=120 dec_err=0 stale=0 dup=0 peer_sim=1
 
-$ ./zig-out/bin/gooey3 --client 127.0.0.1:24816
-gooey3 phase 8.7.2: net=client target=127.0.0.1:24816 handshake_retries=10
+$ ./zig-out/bin/frag --client 127.0.0.1:24816
+frag phase 8.7.2: net=client target=127.0.0.1:24816 handshake_retries=10
 [net] client connected decoded=128 errors=0 latest_tick=4500 handshake_reqs=1 inputs_out=120 send_err=0
 ```
 
@@ -8412,8 +8412,8 @@ INPUT_RING_MASK` (matching the
 -Doptimize=ReleaseFast` produce
       clean binaries.
 
-- [x] `./zig-out/bin/gooey3` (no
-      args) and `./zig-out/bin/gooey3
+- [x] `./zig-out/bin/frag` (no
+      args) and `./zig-out/bin/frag
 --offline` launch the existing
       single-player engine
       bit-for-bit identical to
@@ -8750,8 +8750,8 @@ netLookupInputForSim)`, every
       ReleaseSmall.
 
 - [x] Live binary smoke test
-      (network): `./zig-out/bin/gooey3
---server` and `./zig-out/bin/gooey3
+      (network): `./zig-out/bin/frag
+--server` and `./zig-out/bin/frag
 --client 127.0.0.1:24816` in
       two terminals bring up two
       windows. The server’s
@@ -9193,9 +9193,9 @@ sim_tick_index, *Bvh)` on
 -Doptimize=ReleaseFast`
       produce clean binaries.
 
-- [x] `./zig-out/bin/gooey3`
+- [x] `./zig-out/bin/frag`
       (no args) and
-      `./zig-out/bin/gooey3
+      `./zig-out/bin/frag
 --offline` launch the
       existing single-player
       engine bit-for-bit
@@ -9209,7 +9209,7 @@ sim_tick_index, *Bvh)` on
       change to the offline
       path.
 
-- [x] `./zig-out/bin/gooey3
+- [x] `./zig-out/bin/frag
 --sever` still prints
       `error: UnknownFlag`
       and exits non-zero
@@ -9521,9 +9521,9 @@ self.input_history)`;
 
 - [x] Live binary smoke
       test (network):
-      `./zig-out/bin/gooey3
+      `./zig-out/bin/frag
 --server` and
-      `./zig-out/bin/gooey3
+      `./zig-out/bin/frag
 --client 127.0.0.1:24816`
       in two terminals
       bring up two windows.
@@ -9775,8 +9775,8 @@ churn.
       606 KiB (no observable change from 8.7.3 — the
       identity scan inlines into the reconcile call site).
 
-- [x] `./zig-out/bin/gooey3` (no args) and
-      `./zig-out/bin/gooey3 --offline` still launch the
+- [x] `./zig-out/bin/frag` (no args) and
+      `./zig-out/bin/frag --offline` still launch the
       single-player engine bit-for-bit identical to 8.7.3.
       `writePlayers` produces `player_ids = {HOST, NONE,
 …, NONE}` with `player_count = 1`; no consumer in
@@ -9785,7 +9785,7 @@ churn.
       memset per tick, invisible against the 8.33 ms frame
       budget at 120 Hz.
 
-- [x] `./zig-out/bin/gooey3 --sever` still prints
+- [x] `./zig-out/bin/frag --sever` still prints
       `error: UnknownFlag` and exits non-zero without
       touching Metal / AppKit. CLI parsing surface from
       8.6 / 8.7.1 / 8.7.2 / 8.7.3 unchanged.
@@ -9913,9 +9913,9 @@ churn.
       at Debug, ReleaseSafe, ReleaseFast, ReleaseSmall.
 
 - [x] Live binary smoke test (network): two
-      `./zig-out/bin/gooey3 --client 127.0.0.1:24816`
+      `./zig-out/bin/frag --client 127.0.0.1:24816`
       processes connect to a single
-      `./zig-out/bin/gooey3 --server`. Each client's
+      `./zig-out/bin/frag --server`. Each client's
       `[net]` line reports a distinct `my_slot` value (1
       and 2 respectively, mirroring connection-slot order
       on the server). When the first-connected client
@@ -10153,8 +10153,8 @@ shots_fired = 0, event_flags = 0` by
       paths inline into the existing `applyOnePeerInput`
       and `writePeerSnapshotSlot` call sites).
 
-- [x] `./zig-out/bin/gooey3` (no args) and
-      `./zig-out/bin/gooey3 --offline` still launch the
+- [x] `./zig-out/bin/frag` (no args) and
+      `./zig-out/bin/frag --offline` still launch the
       single-player engine bit-for-bit identical to 8.7.4.
       The offline path leaves `peer_players` null on sim,
       so the new `applyOnePeerInput` weapon update is never
@@ -10162,7 +10162,7 @@ shots_fired = 0, event_flags = 0` by
       `weapons.initInPlace` at engine startup (one i32 store
       × 4 fields × 32 slots = 128 stores, invisible).
 
-- [x] `./zig-out/bin/gooey3 --sever` still prints
+- [x] `./zig-out/bin/frag --sever` still prints
       `error: UnknownFlag` and exits non-zero without
       touching Metal / AppKit. CLI parsing surface
       unchanged from 8.6 / 8.7.1 / 8.7.2 / 8.7.3 / 8.7.4.
@@ -10568,14 +10568,14 @@ rewind_drop=N`. Adding it now without a consumer would
       binary because `player_history` is statically null in
       that mode).
 
-- [x] `./zig-out/bin/gooey3` (no args) and
-      `./zig-out/bin/gooey3 --offline` still launch the
+- [x] `./zig-out/bin/frag` (no args) and
+      `./zig-out/bin/frag --offline` still launch the
       single-player engine bit-for-bit identical to 8.7.5.
       Both modes leave `engine.player_history = null` so the
       new `tickOnce` recording branch is never reached; the
       offline path's cost is one extra null-check per tick.
 
-- [x] `./zig-out/bin/gooey3 --sever` still prints
+- [x] `./zig-out/bin/frag --sever` still prints
       `error: UnknownFlag` and exits non-zero without touching
       Metal / AppKit. CLI parsing surface unchanged from
       8.6 → 8.7.5.
@@ -11062,15 +11062,15 @@ round-trip` section: a non-zero view_tick survives the
       a comparison in `applyOnePeerInput`, both of which
       inline cleanly).
 
-- [x] `./zig-out/bin/gooey3` (no args) and
-      `./zig-out/bin/gooey3 --offline` still launch the
+- [x] `./zig-out/bin/frag` (no args) and
+      `./zig-out/bin/frag --offline` still launch the
       single-player engine bit-for-bit identical to 8.7.6.
       Both modes leave the new wire path unreached — `mode
 != .client` skips the stamp + send entirely, and the
       apply path is also `peer_players`-null so the capture
       branch never runs.
 
-- [x] `./zig-out/bin/gooey3 --sever` still prints
+- [x] `./zig-out/bin/frag --sever` still prints
       `error: UnknownFlag` and exits non-zero without touching
       Metal / AppKit. CLI parsing surface unchanged from
       8.6 → 8.7.6.
@@ -11506,14 +11506,14 @@ radius)`. Not in v1's scope.
       binary only links the capsule-aware path once Pass
       8.7.9 switches the `weapons.update` call site over).
 
-- [x] `./zig-out/bin/gooey3` (no args), `--offline`, and
+- [x] `./zig-out/bin/frag` (no args), `--offline`, and
       `--client/--server` modes still launch bit-for-bit
       identical to 8.7.7. `weapons.update` still calls
       `traceShot` (world-only); the new `traceShotWithCapsules`
       has no production call site this pass. The rewind
       foundation lands without affecting any running mode.
 
-- [x] `./zig-out/bin/gooey3 --sever` still prints
+- [x] `./zig-out/bin/frag --sever` still prints
       `error: UnknownFlag` and exits non-zero without touching
       Metal / AppKit. CLI parsing surface unchanged from
       8.6 → 8.7.7.
@@ -12019,25 +12019,25 @@ own slot is excluded` documents this in code.
       helpers — net byte cost is dominated by the new
       tests, not by the production paths).
 
-- [x] `./zig-out/bin/gooey3` (no args) and `--offline`
+- [x] `./zig-out/bin/frag` (no args) and `--offline`
       modes are bit-for-bit identical to 8.7.8. The local
       player's hitscan still routes through `traceShot`
       (`capsules` defaults to `&.{}`), and no
       `PlayerHistory` is attached — the lag-comp path is
       unreachable on these modes.
 
-- [x] `./zig-out/bin/gooey3 --client/--server` — the lag-
+- [x] `./zig-out/bin/frag --client/--server` — the lag-
       comp path now runs in production server mode. With a
       single host + one connected client, the `[net]` line
       surfaces `lagcomp latest=N rewound=N cap_hits=N
 oow=N` — verified manually via
-      `./zig-out/bin/gooey3 --server` in one window and
-      `./zig-out/bin/gooey3 --client 127.0.0.1:24816` in
+      `./zig-out/bin/frag --server` in one window and
+      `./zig-out/bin/frag --client 127.0.0.1:24816` in
       another. `rewound` advances each time the client
       fires; `cap_hits` advances when the shot resolves on
       the host's capsule; `oow` stays at 0 on a LAN.
 
-- [x] `./zig-out/bin/gooey3 --sever` still prints
+- [x] `./zig-out/bin/frag --sever` still prints
       `error: UnknownFlag` and exits non-zero without
       touching Metal / AppKit. CLI parsing surface
       unchanged from 8.6 → 8.7.8.
@@ -12482,16 +12482,22 @@ loop tests` (~370 lines).
   kill counter is a 5-line addition. Not in v1 because
   there's no HUD widget to surface it.
 
-- **Damage feedback for the firer.** When a host fire
-  lands on a peer, the host's screen / audio / crosshair
-  should react (a CS-style hitmarker beep). Today the
-  feedback is silent — `weapon_out.last_shot_kind ==
-.capsule` is read only by `applyDamageFromCapsuleHit`,
-  not by any audio / render path. The hook is the same:
-  `weapons.UpdateOutputs` already carries the kind +
-  the target id; a future audio event (`SOUND_ID_HITMARKER`
-  in `audio/sounds.zig`) wired off this field is
-  straightforward.
+- ~~**Damage feedback for the firer.**~~ ✅ **shipped** —
+  see [`HIT_FEEDBACK.md`](./HIT_FEEDBACK.md) §1.4 (screen-space
+  hit-marker) and §1.5 (audio hitsound). Exactly the hook this
+  bullet predicted: `weapon_out.last_shot_kind == .capsule` is
+  now also read at the host-only connect site in `tick.tickOnce`,
+  which bumps `SimState.host_capsule_hits_landed` /
+  `host_last_hit_region` (drives the crosshair `✕` marker via
+  `Engine.last_hit_ns`) and calls `weapons.retargetHostHitConfirm`
+  to swap the host's impact audio event for a centred enemy-hit
+  tick (`SOUND_ID_HIT_BODY` / pitched-up `SOUND_ID_HIT_HEAD` in
+  `audio/sounds.zig`). Both are local-player-only and headshot-vs-
+  body aware; a bot shooting the host never raises either, since
+  peer fire resolves against a separate `weapon_out` that never
+  reaches the site. Still open: the **kill**-confirm escalation
+  (#5 in the hit-feedback backlog), which needs a second trigger
+  in the damage path (`killed_this_tick`), not the connect signal.
 
 - **Friendly fire / team-based damage scaling.** v1 is
   free-for-all (every peer can damage every other peer
@@ -12579,7 +12585,7 @@ tests` section.
       produce clean binaries. Binary size at ReleaseFast:
       593 KiB (606,872 bytes), down from 8.7.9's 606 KiB.
 
-- [x] `./zig-out/bin/gooey3` (no args) and `--offline`
+- [x] `./zig-out/bin/frag` (no args) and `--offline`
       modes are bit-for-bit identical to 8.7.9. Local
       player's hitscan still routes through
       `traceShotWithCapsules` with an empty capsule list
@@ -12683,7 +12689,7 @@ false`). The damage-already-dead check is
       (positive: "if the target is dead").
 
 - [x] CLAUDE rule 12 (zero dependencies) — no new
-      imports outside the gooey3 tree. `health.zig`
+      imports outside the frag tree. `health.zig`
       imports only `std`, `limits.zig`, and
       `snapshot.zig`.
 
@@ -13126,7 +13132,7 @@ hit)` test in the no-loss case covers the baseline-
       ReleaseFast: 632 KiB (646,568 bytes), up from
       8.7.10's 593 KiB.
 
-- [x] `./zig-out/bin/gooey3` (no args) and
+- [x] `./zig-out/bin/frag` (no args) and
       `--offline` modes are bit-for-bit identical to
       8.7.10. The transport `loss_config` defaults to
       `NO_LOSS` and the `transportSendTo` hot path's
@@ -13136,16 +13142,16 @@ hit)` test in the no-loss case covers the baseline-
       the byte-comparison invariant for the
       determinism replay harness remains unchanged.
 
-- [x] `./zig-out/bin/gooey3 --loss 0.05` starts in
+- [x] `./zig-out/bin/frag --loss 0.05` starts in
       offline mode and prints `loss_send=0` in the
       `[net]` line (no transport at all in offline
       mode, so the field source is the default-zeroed
       counter on the never-instantiated `Transport`).
-      `./zig-out/bin/gooey3 --server --loss 0.05`
+      `./zig-out/bin/frag --server --loss 0.05`
       starts the server and the diagnostic line
       surfaces non-zero drops once peers connect.
 
-- [x] `./zig-out/bin/gooey3 --loss BADVALUE` prints
+- [x] `./zig-out/bin/frag --loss BADVALUE` prints
       `error: BadLossFraction` and the usage banner.
       Same for `--loss 1.5`, `--loss -0.1`,
       `--loss nan`.
@@ -13230,7 +13236,7 @@ hit)` test in the no-loss case covers the baseline-
       (positive: "if loss is configured, install").
 
 - [x] CLAUDE rule 12 (zero dependencies) — no new
-      imports outside the gooey3 tree.
+      imports outside the frag tree.
       `net/transport.zig` adds an import of
       `core/rng.zig` (already in-tree).
       `net/cli.zig` adds no imports. `net/net.zig`

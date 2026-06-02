@@ -2,7 +2,7 @@
 //!
 //! Why we ship our own
 //! -------------------
-//! gooey3 needs *bit-deterministic* sim (PLAN decision 11) so that
+//! frag needs *bit-deterministic* sim (PLAN decision 11) so that
 //! client prediction and server reconciliation in Phase 8 agree on
 //! every byte. `std.Random.Xoshiro256` is the same algorithm and would
 //! produce identical bytes today, but the standard library is allowed

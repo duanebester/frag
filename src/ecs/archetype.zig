@@ -1,4 +1,4 @@
-//! Archetype-based ECS for gooey3 — Phase 4 (PLAN.md §7).
+//! Archetype-based ECS for frag — Phase 4 (PLAN.md §7).
 //!
 //! Layout
 //! ------

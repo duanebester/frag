@@ -995,7 +995,7 @@ pub fn main() !void {
     const gpa = gpa_state.allocator();
 
     std.debug.print("\n", .{});
-    std.debug.print("gooey3 render stress sweep — PERF.md Tier 3\n", .{});
+    std.debug.print("frag render stress sweep — PERF.md Tier 3\n", .{});
     std.debug.print("optimisation:  {s}\n", .{@tagName(builtin.mode)});
     std.debug.print("render target: {d}x{d} offscreen (bgra8unorm_srgb + depth32float)\n", .{ WIDTH_PX, HEIGHT_PX });
     std.debug.print("MAX_DRAW_CALLS={d}  MAX_INSTANCES_PER_DRAW={d}  OVERDRAW_MAX_LAYERS={d}\n", .{ limits.MAX_DRAW_CALLS, limits.MAX_INSTANCES_PER_DRAW, OVERDRAW_MAX_LAYERS });

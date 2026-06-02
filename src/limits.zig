@@ -84,6 +84,14 @@ pub const MAX_DECALS: u32 = 512;
 pub const MAX_TRACERS: u32 = 128;
 pub const MAX_MUZZLE_FLASHES: u32 = 64;
 
+/// Hit-spark FX: the short-lived impact flash stamped on an
+/// opponent when the local player's hitscan lands on a body/head
+/// capsule. Far rarer than tracers (one per *connecting* shot, not
+/// one per shot) and short-lived (~100 ms), so 64 covers a full
+/// burst of fast fire with margin. The ring evicts oldest-first
+/// like the decal/tracer rings.
+pub const MAX_HIT_SPARKS: u32 = 64;
+
 // =============================================================================
 // Rendering (Phase 6)
 // =============================================================================

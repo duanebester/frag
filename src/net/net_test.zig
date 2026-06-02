@@ -14,7 +14,7 @@ const std = @import("std");
 
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
-const snapshot = @import("../sim/snapshot.zig");
+const snapshot = @import("../core/snapshot.zig");
 const socket = @import("../platform/socket.zig");
 
 const cli = @import("cli.zig");

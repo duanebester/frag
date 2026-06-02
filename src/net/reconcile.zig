@@ -76,7 +76,7 @@ const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const pawn = @import("../game/player.zig");
-const snapshot = @import("../sim/snapshot.zig");
+const snapshot = @import("../core/snapshot.zig");
 const simtick = @import("../sim/tick.zig");
 
 // =============================================================================

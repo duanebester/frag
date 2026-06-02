@@ -76,7 +76,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const limits = @import("../limits.zig");
-const snapshot = @import("../sim/snapshot.zig");
+const snapshot = @import("../core/snapshot.zig");
 
 // =============================================================================
 // Compile-time constants

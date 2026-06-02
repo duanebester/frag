@@ -1,4 +1,4 @@
-//! Monotonic clock for gooey3, sourced from `mach_absolute_time`.
+//! Monotonic clock for frag, sourced from `mach_absolute_time`.
 //!
 //! Why mach time and not `clock_gettime(CLOCK_MONOTONIC)`?
 //! ----------------------------------------------------------

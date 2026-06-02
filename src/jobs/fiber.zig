@@ -1,4 +1,4 @@
-//! Stackful fibers for the gooey3 job system (PLAN.md §7 Phase 3,
+//! Stackful fibers for the frag job system (PLAN.md §7 Phase 3,
 //! file `jobs/fiber.zig`).
 //!
 //! What this module owns
@@ -82,7 +82,7 @@ const limits = @import("../limits.zig");
 
 comptime {
     // The trampoline asm and the Context layout are aarch64-specific.
-    // gooey3 is aarch64-only by PLAN decision 1; assert it loud so a
+    // frag is aarch64-only by PLAN decision 1; assert it loud so a
     // future port catches the issue at compile time.
     assert(builtin.target.cpu.arch == .aarch64);
 }

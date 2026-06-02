@@ -1,4 +1,4 @@
-//! Public surface of the gooey3 job system — Phase 3 (PLAN.md §7).
+//! Public surface of the frag job system — Phase 3 (PLAN.md §7).
 //!
 //! What's exported here, and only here, is the **locked** API that
 //! the rest of the engine is allowed to depend on. Internals

@@ -1,4 +1,4 @@
-//! Allocator scaffolding for gooey3.
+//! Allocator scaffolding for frag.
 //!
 //! Three roles, distinguished by name and lifetime per CLAUDE rule 9:
 //!
@@ -143,7 +143,7 @@ pub const Sentinel = struct {
         // post-init) is a fail-fast event. Print enough context that
         // the dev can find the call site without a debugger session.
         std.debug.print(
-            "[sentinel] post-init {s}: gooey3 forbids dynamic memory after Engine.initInPlace returns. " ++
+            "[sentinel] post-init {s}: frag forbids dynamic memory after Engine.initInPlace returns. " ++
                 "Pre-allocate a fixed-cap pool in core/pool.zig instead.\n",
             .{op},
         );

@@ -192,7 +192,7 @@ pub fn main(init: std.process.Init) !void {
     clock.init();
 
     std.debug.print("\n", .{});
-    std.debug.print("gooey3 bot-soak — Pass 8.9 (PLAN §7 Phase 8 done-when)\n", .{});
+    std.debug.print("frag bot-soak — Pass 8.9 (PLAN §7 Phase 8 done-when)\n", .{});
     std.debug.print("optimisation: {s}\n", .{@tagName(builtin.mode)});
     std.debug.print("bots:         host + {d} clients = {d} total\n", .{ N_CLIENTS, N_BOTS_TOTAL });
     std.debug.print("duration:     {d} s × {d} Hz = {d} ticks per pass\n", .{ SOAK_SECONDS, SIM_HZ, SOAK_TICKS });

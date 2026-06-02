@@ -25,7 +25,8 @@ const math = @import("../../core/math.zig");
 const peers = @import("../peer_players.zig");
 const pose_history = @import("../player_history.zig");
 const pawn = @import("../../game/player.zig");
-const snapshot = @import("../snapshot.zig");
+const vitals = @import("../health.zig");
+const snapshot = @import("../../core/snapshot.zig");
 const tick = @import("../tick.zig");
 const weapons = @import("../weapons.zig");
 
@@ -98,12 +99,22 @@ pub fn buildLagcompCapsules(
     return packCapsulesFromSlot(rewind_slot, firer_id_u8, out);
 }
 
-/// Append one player's two hit volumes — a wide body capsule and a
-/// narrow head capsule — to `out` at `count.*`, both tagged with the
+/// Append one player's two hit volumes — a wide body cylinder and a
+/// narrow head cylinder — to `out` at `count.*`, both tagged with the
 /// same stable `id` but differing `region`. This is the single place
 /// that knows the two-cylinder split; the three pack functions below
 /// all route through it so a future pose change (crouch, prone) lands
 /// in one spot (CLAUDE rule 10: don't duplicate state derivation).
+///
+/// Both volumes are `.cylinder`, not `.capsule`: the rendered proxy
+/// (`geom/bot_proxy.zig`) is two capped cylinders, and a capsule
+/// inscribed in a cylinder leaves the rim uncovered — that gap is
+/// exactly the "headshots don't always connect" report (a shot on
+/// the visible head's edge passes through the inscribed sphere). The
+/// `height`/`radius`/`centre` here are already the rendered cylinder
+/// dimensions, so flipping the shape to `.cylinder` makes the hitbox
+/// equal the silhouette pixel-for-pixel (CLAUDE rule 1: solve it
+/// right; CLAUDE rule 10: one source of truth for both).
 ///
 /// `centre` is the player's capsule centre (= `position`); the body
 /// and head sub-volumes are offset from it by the model constants in
@@ -135,6 +146,7 @@ fn appendPlayerHitboxes(
         .radius = pawn.BODY_RADIUS_M,
         .id = id,
         .region = .body,
+        .shape = .cylinder,
     };
     count.* += 1;
 
@@ -149,6 +161,7 @@ fn appendPlayerHitboxes(
         .radius = pawn.HEAD_RADIUS_M,
         .id = id,
         .region = .head,
+        .shape = .cylinder,
     };
     count.* += 1;
 }
@@ -183,14 +196,22 @@ fn packLiveCapsulesForPeerFirer(
     // Host first. `PLAYER_ID_HOST = 0xFE` never collides with
     // any peer slot index (< 32) — asserted at the snapshot
     // module's comptime block. CLAUDE rule 3. Two volumes
-    // (body + head) are appended per call.
-    appendPlayerHitboxes(out, &count, self.player.position, @as(u32, snapshot.PLAYER_ID_HOST));
+    // (body + head) are appended per call. Only when the host is
+    // alive: a dead host is culled from rendering (it stops
+    // publishing a drawable pose during its respawn delay), so
+    // its hit volume must be culled too. CLAUDE rule 11: positive
+    // form ("alive host is a target").
+    if (vitals.isAlive(&self.health, vitals.HOST_INDEX)) {
+        appendPlayerHitboxes(out, &count, self.player.position, @as(u32, snapshot.PLAYER_ID_HOST));
+    }
 
-    // Active peers, firer excluded.
+    // Active peers, firer excluded, dead peers excluded — see the
+    // liveness rationale on `packLivePeerCapsules` below.
     var slot: u32 = 0;
     while (slot < limits.MAX_NET_PLAYERS) : (slot += 1) {
         if (pp.state[slot] != .active) continue;
         if (slot == firer_slot) continue;
+        if (!vitals.isAlive(&self.health, slot)) continue;
         assert(slot < snapshot.PLAYER_ID_HOST);
         appendPlayerHitboxes(out, &count, pp.players[slot].position, @as(u32, slot));
     }
@@ -266,6 +287,19 @@ pub fn packLivePeerCapsules(
     var slot: u32 = 0;
     while (slot < limits.MAX_NET_PLAYERS) : (slot += 1) {
         if (pp.state[slot] != .active) continue;
+        // Dead players are culled from rendering (`gfx/peers.zig`
+        // skips `health == 0` for the whole respawn delay), so their
+        // hit volumes must be culled too. Otherwise an invisible
+        // corpse keeps absorbing shots — `applyDamage` no-ops it as
+        // `already_dead` while the hit still fires the spark / hit-
+        // sound — so a shot at a live bot standing behind (or on top
+        // of) a corpse reads as "I'm hitting it but it won't die."
+        // CLAUDE rule 10: render and hit-test share one source of
+        // truth for "present == alive". `healthIndexForId(slot) ==
+        // slot` for every peer, so the slot indexes the HP table
+        // directly. CLAUDE rule 11: positive form ("alive peer is a
+        // target").
+        if (!vitals.isAlive(&self.health, slot)) continue;
         // CLAUDE rule 18: explicit cast guard — slot < 32 fits
         // in u8 without alias against `PLAYER_ID_HOST = 0xFE`.
         // `appendPlayerHitboxes` asserts the output cap internally;

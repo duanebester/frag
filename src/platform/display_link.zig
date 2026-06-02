@@ -1,4 +1,4 @@
-//! CADisplayLink-driven frame pacing for gooey3 (PERF.md lever 2 / §9).
+//! CADisplayLink-driven frame pacing for frag (PERF.md lever 2 / §9).
 //!
 //! Lever 2 replaces the hand-rolled poll loop (`while (runOneFrame) {}`
 //! plus `cocoa.pumpEvents`) with the compositor-native pacing signal.
@@ -13,7 +13,7 @@
 //! CVDisplayLink is the older API, deprecated as of macOS 15. Apple's
 //! documented replacement is `-[NSView displayLinkWithTarget:selector:]`,
 //! which returns a `CADisplayLink` (macOS 14+) wired into WindowServer's
-//! frame scheduler. gooey3 renders on the main thread, so CVDisplayLink's
+//! frame scheduler. frag renders on the main thread, so CVDisplayLink's
 //! one advantage (a dedicated render thread) doesn't apply — it would
 //! leave us with a deprecated primitive and a cross-thread bounce for no
 //! gain. See PERF_FINDINGS §9 for the full decision record.
@@ -102,12 +102,12 @@ var target_class: objc.Class = null;
 
 const IVAR_OWNER_NAME: [*:0]const u8 = "_owner";
 
-/// Register `GooeyDisplayLinkTarget` with the runtime. Idempotent.
+/// Register `FragDisplayLinkTarget` with the runtime. Idempotent.
 pub fn registerTargetClass() void {
     if (target_class != null) return;
 
     const ns_object = objc.cls("NSObject");
-    const cls = objc.objc_allocateClassPair(ns_object, "GooeyDisplayLinkTarget", 0);
+    const cls = objc.objc_allocateClassPair(ns_object, "FragDisplayLinkTarget", 0);
     assert(cls != null);
 
     // Pointer-sized ivar for `*Owner`. Alignment 3 = 1 << 3 = 8 bytes
@@ -134,7 +134,7 @@ inline fn addMethod(
     assert(ok == objc.YES);
 }
 
-/// Allocate, init, and bind a `GooeyDisplayLinkTarget` to `owner`. Caller
+/// Allocate, init, and bind a `FragDisplayLinkTarget` to `owner`. Caller
 /// retains `owner`; the target stores a non-owning pointer. The returned
 /// target is retained by the CADisplayLink once `createForView` links it.
 pub fn createTarget(owner: *Owner) objc.Id {

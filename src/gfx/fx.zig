@@ -63,20 +63,22 @@ const math = @import("../core/math.zig");
 const metal_api = @import("../platform/metal_api.zig");
 const objc = @import("../platform/objc.zig");
 const shaders = @import("shaders.zig");
-const snapshot = @import("../sim/snapshot.zig");
+const snapshot = @import("../core/snapshot.zig");
 
 // =============================================================================
 // Public caps + tunables
 // =============================================================================
 
 /// Total FX instance cap per frame. Sized as the sum of the
-/// worst-case draw counts for decals + tracers. CLAUDE rule 4 —
-/// cap everything.
+/// worst-case draw counts for decals + tracers + hit sparks.
+/// CLAUDE rule 4 — cap everything.
 ///
 /// Layout:
 ///   * up to `MAX_DECALS` decal quads
 ///   * up to `MAX_TRACERS` tracer quads
-pub const MAX_FX_INSTANCES: u32 = limits.MAX_DECALS + limits.MAX_TRACERS;
+///   * up to `MAX_HIT_SPARKS` hit-spark quads
+pub const MAX_FX_INSTANCES: u32 =
+    limits.MAX_DECALS + limits.MAX_TRACERS + limits.MAX_HIT_SPARKS;
 
 /// One GPU buffer slot per in-flight frame. Matches `MAX_DRAWABLES`
 /// (the max frames the swap chain has in flight) so the slot the CPU
@@ -110,6 +112,17 @@ pub const FX_TRACER_LIFETIME_TICKS: u32 = 20;
 /// flicker, larger values (> 1 cm) look like floating stickers.
 pub const FX_DECAL_DEPTH_BIAS_M: f32 = 0.005;
 
+/// Hit-spark lifetime in ticks. 12 ticks at 128 Hz ≈ 94 ms — long
+/// enough to register as a distinct "connected!" pop at 120 Hz
+/// render (≈11 frames), short enough that a strafing opponent
+/// (~6 m/s) has only drifted ~0.5 m by the time it fades, so the
+/// world-space flash still reads as "on the body" rather than
+/// trailing behind. Deliberately shorter than the tracer's 20
+/// ticks: a tracer is a streak the eye follows, a spark is an
+/// instantaneous impact. After this many ticks the FX producer
+/// skips the entry (the ring's FIFO eviction handles cleanup).
+pub const FX_HIT_SPARK_LIFETIME_TICKS: u32 = 12;
+
 // =============================================================================
 // FxFrame
 // =============================================================================
@@ -119,9 +132,9 @@ pub const FX_DECAL_DEPTH_BIAS_M: f32 = 0.005;
 /// the array is undefined.
 ///
 /// Sized at `MAX_FX_INSTANCES * 64 B`. With `MAX_DECALS = 512`,
-/// `MAX_TRACERS = 128`, +1 muzzle = 641 instances * 64 B \u2248 41 KiB.
-/// Inline-OK per CLAUDE rule 14 (the engine struct is already
-/// heap-allocated; we're sub-50 KB).
+/// `MAX_TRACERS = 128`, `MAX_HIT_SPARKS = 64` = 704 instances *
+/// 64 B ≈ 44 KiB. Inline-OK per CLAUDE rule 14 (the engine struct
+/// is already heap-allocated; we're sub-50 KB).
 pub const FxFrame = struct {
     instances: [MAX_FX_INSTANCES]shaders.FxInstance,
     instance_count: u32,
@@ -249,6 +262,10 @@ pub fn produce(frame: *FxFrame, inputs: ProduceInputs) void {
 
     appendDecals(frame, inputs.snap);
     appendTracers(frame, inputs.snap, inputs.eye);
+    // Hit sparks last so they draw on top of any overlapping decal
+    // or tracer — the "I connected" flash should never be punched
+    // out by an older effect sharing the same pixels.
+    appendHitSparks(frame, inputs.snap, inputs.eye);
 
     assert(frame.instance_count <= MAX_FX_INSTANCES);
 }
@@ -360,6 +377,69 @@ fn appendTracers(
             .center = math.Vec4.fromVec3(midpoint, 0.0),
             .axis_u = math.Vec4.fromVec3(streak_dir, streak_len),
             .axis_v = math.Vec4.fromVec3(billboard_v, thickness),
+            .color = color,
+        });
+    }
+}
+
+// =============================================================================
+// Internals -- hit sparks
+// =============================================================================
+
+/// Walk the snapshot's `hit_sparks[0..hit_spark_count]` and emit one
+/// *camera-facing* quad per live spark — the impact flash on an
+/// opponent the local player struck. Unlike decals (surface-aligned)
+/// and tracers (streak-aligned), a spark always faces the camera so
+/// it reads as a bright pop regardless of view angle: both quad axes
+/// lie in the plane perpendicular to the view direction
+/// (`eye -> spark`).
+fn appendHitSparks(
+    frame: *FxFrame,
+    snap: *const snapshot.WorldSnapshot,
+    eye: math.Vec3,
+) void {
+    assert(snap.hit_spark_count <= limits.MAX_HIT_SPARKS);
+
+    const tick_now: u32 = @intCast(snap.tick & 0xFFFF_FFFF);
+    var i: u32 = 0;
+    while (i < snap.hit_spark_count) : (i += 1) {
+        const s = &snap.hit_sparks[i];
+        assert(s.radius_metres > 0);
+
+        const age = if (tick_now >= s.tick_spawned) tick_now - s.tick_spawned else 0;
+        if (age >= FX_HIT_SPARK_LIFETIME_TICKS) continue;
+
+        const fade: f32 = 1.0 - @as(f32, @floatFromInt(age)) /
+            @as(f32, @floatFromInt(FX_HIT_SPARK_LIFETIME_TICKS));
+
+        // Camera-facing basis: two unit axes perpendicular to the
+        // view direction. `orthogonalAxis` gives the first;
+        // `cross(view, u)` gives the second (perpendicular to both,
+        // hence also in the view-facing plane). Fall back to world
+        // axes for the degenerate eye-on-spark case (length ≈ 0).
+        const view_raw = s.position.sub(eye);
+        const view_len_sq = math.Vec3.lengthSquared(view_raw);
+        const axis_u_dir = if (view_len_sq > 1.0e-8)
+            orthogonalAxis(view_raw)
+        else
+            math.Vec3.x_axis;
+        const axis_v_raw = if (view_len_sq > 1.0e-8)
+            math.Vec3.cross(view_raw, axis_u_dir)
+        else
+            math.Vec3.y_axis;
+        const v_len_sq = math.Vec3.lengthSquared(axis_v_raw);
+        const axis_v_dir = if (v_len_sq > 1.0e-8)
+            axis_v_raw.scale(1.0 / std.math.sqrt(v_len_sq))
+        else
+            orthogonalAxis(axis_u_dir);
+
+        const side = s.radius_metres * 2.0;
+        const color = unpackRgbaWithFade(s.color, fade);
+
+        appendInstance(frame, .{
+            .center = math.Vec4.fromVec3(s.position, 0.0),
+            .axis_u = math.Vec4.fromVec3(axis_u_dir, side),
+            .axis_v = math.Vec4.fromVec3(axis_v_dir, side),
             .color = color,
         });
     }
@@ -567,11 +647,12 @@ test "produce: degenerate zero-length tracer is skipped" {
     try testing.expectEqual(@as(u32, 0), frame.instance_count);
 }
 
-test "produce: full ring of decals + tracers stays under MAX_FX_INSTANCES" {
+test "produce: full ring of decals + tracers + hit sparks stays under MAX_FX_INSTANCES" {
     var snap = emptySnapshot();
     snap.tick = 0;
     snap.decal_count = limits.MAX_DECALS;
     snap.tracer_count = limits.MAX_TRACERS;
+    snap.hit_spark_count = limits.MAX_HIT_SPARKS;
     var i: u32 = 0;
     while (i < limits.MAX_DECALS) : (i += 1) {
         snap.decals[i] = .{
@@ -592,17 +673,77 @@ test "produce: full ring of decals + tracers stays under MAX_FX_INSTANCES" {
             .tick_spawned = 0,
         };
     }
+    i = 0;
+    while (i < limits.MAX_HIT_SPARKS) : (i += 1) {
+        snap.hit_sparks[i] = .{
+            .position = math.Vec3.init(@floatFromInt(i), 2, 1),
+            .normal = math.Vec3.x_axis,
+            .color = 0xFFCC66FF,
+            .radius_metres = 0.12,
+            .tick_spawned = 0,
+        };
+    }
 
     var frame: FxFrame = undefined;
     fxFrameInitInPlace(&frame);
     produce(&frame, neutralInputs(&snap));
 
-    // = decals + tracers.
+    // = decals + tracers + hit sparks (all live at tick 0).
     try testing.expectEqual(
-        limits.MAX_DECALS + limits.MAX_TRACERS,
+        limits.MAX_DECALS + limits.MAX_TRACERS + limits.MAX_HIT_SPARKS,
         frame.instance_count,
     );
     try testing.expect(frame.instance_count <= MAX_FX_INSTANCES);
+}
+
+test "produce: one hit spark becomes one camera-facing instance with non-zero alpha" {
+    var snap = emptySnapshot();
+    snap.tick = 0;
+    snap.hit_spark_count = 1;
+    snap.hit_sparks[0] = .{
+        .position = math.Vec3.init(5, 0, 1.5),
+        .normal = math.Vec3.init(-1, 0, 0),
+        .color = 0xFF4444_FF,
+        .radius_metres = 0.12,
+        .tick_spawned = 0,
+    };
+    var frame: FxFrame = undefined;
+    fxFrameInitInPlace(&frame);
+    produce(&frame, neutralInputs(&snap));
+    try testing.expectEqual(@as(u32, 1), frame.instance_count);
+
+    const inst = frame.instances[0];
+    // Non-zero alpha at age 0.
+    try testing.expect(inst.color.w() > 0.0);
+    // Both quad axes face the camera: perpendicular to the view
+    // direction (eye -> spark) and to each other.
+    const eye = math.Vec3.init(0, 0, 1.6);
+    const view = snap.hit_sparks[0].position.sub(eye);
+    const u = math.Vec3.init(inst.axis_u.x(), inst.axis_u.y(), inst.axis_u.z());
+    const v = math.Vec3.init(inst.axis_v.x(), inst.axis_v.y(), inst.axis_v.z());
+    try testing.expectApproxEqAbs(@as(f32, 0.0), math.Vec3.dot(view, u), 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), math.Vec3.dot(view, v), 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), math.Vec3.dot(u, v), 1e-4);
+    // Side length = 2 * radius on each axis.
+    try testing.expectApproxEqAbs(@as(f32, 0.24), inst.axis_u.w(), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.24), inst.axis_v.w(), 1e-5);
+}
+
+test "produce: hit spark older than FX_HIT_SPARK_LIFETIME_TICKS is skipped" {
+    var snap = emptySnapshot();
+    snap.tick = FX_HIT_SPARK_LIFETIME_TICKS + 5;
+    snap.hit_spark_count = 1;
+    snap.hit_sparks[0] = .{
+        .position = math.Vec3.init(5, 0, 1.5),
+        .normal = math.Vec3.x_axis,
+        .color = 0xFFCC66_FF,
+        .radius_metres = 0.12,
+        .tick_spawned = 0,
+    };
+    var frame: FxFrame = undefined;
+    fxFrameInitInPlace(&frame);
+    produce(&frame, neutralInputs(&snap));
+    try testing.expectEqual(@as(u32, 0), frame.instance_count);
 }
 
 test "orthogonalAxis returns a unit vector perpendicular to the input" {
@@ -633,9 +774,9 @@ test "unpackRgbaWithFade: fade=0 zeroes alpha but not rgb" {
     try testing.expect(c.x() > 0); // still has chroma
 }
 
-test "MAX_FX_INSTANCES sums decals + tracers correctly" {
+test "MAX_FX_INSTANCES sums decals + tracers + hit sparks correctly" {
     try testing.expectEqual(
-        limits.MAX_DECALS + limits.MAX_TRACERS,
+        limits.MAX_DECALS + limits.MAX_TRACERS + limits.MAX_HIT_SPARKS,
         MAX_FX_INSTANCES,
     );
 }

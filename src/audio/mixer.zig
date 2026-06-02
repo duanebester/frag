@@ -77,7 +77,7 @@ const assert = std.debug.assert;
 const event_ring = @import("event_ring.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
-const snapshot = @import("../sim/snapshot.zig");
+const snapshot = @import("../core/snapshot.zig");
 const sounds = @import("sounds.zig");
 
 // =============================================================================

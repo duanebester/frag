@@ -88,12 +88,12 @@ var delegate_class: objc.Class = null;
 
 const IVAR_OWNER_NAME: [*:0]const u8 = "_owner";
 
-/// Register `GooeyAppDelegate` with the runtime. Idempotent.
+/// Register `FragAppDelegate` with the runtime. Idempotent.
 pub fn registerDelegateClass() void {
     if (delegate_class != null) return;
 
     const ns_object = objc.cls("NSObject");
-    const cls = objc.objc_allocateClassPair(ns_object, "GooeyAppDelegate", 0);
+    const cls = objc.objc_allocateClassPair(ns_object, "FragAppDelegate", 0);
     assert(cls != null);
 
     // Pointer-sized ivar for `*Owner`. Alignment 3 = 1 << 3 = 8 bytes;
@@ -106,7 +106,7 @@ pub fn registerDelegateClass() void {
     addMethod(cls, "applicationShouldTerminate:", @ptrCast(&applicationShouldTerminate), "L@:@");
 
     // NSWindowDelegate. Returns BOOL — `B` for `_Bool` is the
-    // encoding the rest of gooey3 (see `input.zig`) uses.
+    // encoding the rest of frag (see `input.zig`) uses.
     addMethod(cls, "windowShouldClose:", @ptrCast(&windowShouldClose), "B@:@");
 
     // NSWindowDelegate fullscreen notification (PERF.md lever 3). Void
@@ -129,7 +129,7 @@ inline fn addMethod(
     assert(ok == objc.YES);
 }
 
-/// Allocate, init, and bind a `GooeyAppDelegate` to `owner`. Caller
+/// Allocate, init, and bind a `FragAppDelegate` to `owner`. Caller
 /// retains `owner`; the delegate stores a non-owning pointer.
 pub fn createDelegate(owner: *Owner) objc.Id {
     assert(delegate_class != null);
@@ -213,7 +213,7 @@ fn windowShouldClose(
 /// `windowDidEnterFullScreen:` — AppKit fires this once the native
 /// fullscreen transition (and its Space-switch animation) has fully
 /// settled (PERF.md lever 3). The transition reparents the content view,
-/// which silently breaks the `GooeyInputView` tracking area + first
+/// which silently breaks the `FragInputView` tracking area + first
 /// responder (so mouse-look stops) and leaves the Metal drawable at the
 /// old windowed size. We forward to the engine's hook so it can
 /// re-establish all three; doing it here — *after* the transition, not

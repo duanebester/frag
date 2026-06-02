@@ -22,7 +22,7 @@ const lagcomp = @import("lagcomp.zig");
 const limits = @import("../../limits.zig");
 const peers = @import("../peer_players.zig");
 const pawn = @import("../../game/player.zig");
-const snapshot = @import("../snapshot.zig");
+const snapshot = @import("../../core/snapshot.zig");
 const tick = @import("../tick.zig");
 const weapons = @import("../weapons.zig");
 

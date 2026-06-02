@@ -1,4 +1,4 @@
-//! Hand-rolled Objective-C runtime glue for gooey3.
+//! Hand-rolled Objective-C runtime glue for frag.
 //!
 //! This is the pattern from `gooey/src/platform/macos/` (which uses
 //! `zig-objc`), reimplemented in-tree per CLAUDE rule 12 (zero

@@ -1,4 +1,4 @@
-//! Fixed-capacity containers for gooey3.
+//! Fixed-capacity containers for frag.
 //!
 //! `Pool(T, N)`        — slot allocator with stable handles
 //! `BoundedQueue(T,N)` — single-producer / single-consumer FIFO

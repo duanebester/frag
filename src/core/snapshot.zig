@@ -1,6 +1,20 @@
 //! Triple-buffered snapshot ring for the sim → render handshake.
 //! Phase 4 (PLAN.md §7 + §8 "Triple-buffered snapshot").
 //!
+//! Why this lives in `core/` (not `sim/`)
+//! --------------------------------------
+//! `WorldSnapshot` is the shared world-state *record* — the wire and
+//! interpolation contract that sim (the sole producer), render/`gfx`,
+//! `net`, and `audio` all read or write. It is data, not sim logic,
+//! and it depends only on `core/math.zig`, `core/transform.zig`, and
+//! `limits`. Keeping it in `sim/` forced `audio` to import `sim` for
+//! the listener pose, which closed the `sim ↔ audio` cycle (and the
+//! `platform → audio → sim → game → platform` cycle through it).
+//! Sitting in `core` — beside the other shared, stateful primitives
+//! `pool`/`arena`/`bvh` — the contract has no upward dependency, so
+//! the layer checker can now *prove* every higher subsystem reaches
+//! down to it and never the reverse (build.zig item-8 third cut).
+//!
 //! Layout
 //! ------
 //!   * `Snapshots` owns three `WorldSnapshot` buffers + an atomic
@@ -61,9 +75,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const limits = @import("../limits.zig");
-const archetype = @import("../ecs/archetype.zig");
-const components = @import("components.zig");
-const math = @import("../core/math.zig");
+const math = @import("math.zig");
+const transform = @import("transform.zig");
 
 // =============================================================================
 // AudioEvent
@@ -140,8 +153,8 @@ pub fn quantizePos(p: f32) i16 {
 /// instead of leaving them as silent struct-alignment padding
 /// (CLAUDE rule 21).
 pub const PlayerSnapshot = extern struct {
-    transform: components.Transform,
-    velocity: components.Velocity,
+    transform: transform.Transform,
+    velocity: transform.Velocity,
     health: u16,
     /// Bitfield: bit 0 = on_ground, bit 1 = crouched, bit 2 = firing.
     /// Producer (sim) sets bit 0 from `Player.on_ground`; bits 1/2
@@ -228,8 +241,8 @@ comptime {
 
 /// Per-projectile snapshot data. Just transform + velocity for v1.
 pub const ProjectileSnapshot = extern struct {
-    transform: components.Transform,
-    velocity: components.Velocity,
+    transform: transform.Transform,
+    velocity: transform.Velocity,
 };
 
 comptime {
@@ -296,6 +309,52 @@ comptime {
     assert(@alignOf(TracerSnapshot) == 16);
 }
 
+/// Hit spark — the impact flash stamped on an opponent's body when
+/// the local player's hitscan lands on a capsule/cylinder hit
+/// volume. The complement to the wall/floor decal: decals mark
+/// *world* hits, hit sparks mark *player* hits. The FX render pass
+/// draws each as a short-lived camera-facing quad that fades over
+/// `fx.FX_HIT_SPARK_LIFETIME_TICKS` (~100 ms).
+///
+/// Why short-lived and camera-facing (not a stamped decal): the
+/// hit point lives in world space but the opponent is moving, so a
+/// long-lived stamped quad would hang in mid-air the instant they
+/// step away (the original "bullet holes against my HUD" bug that
+/// made `weapons.update` skip decals on capsule hits). A flash that
+/// is gone within ~100 ms reads as "impact here" before the target
+/// drifts far enough for the placement to look wrong.
+///
+/// Layout matches `DecalSnapshot` / `TracerSnapshot` (48 B) so a
+/// future pass that merges the FX slices shares one shape. `normal`
+/// is the surface normal at the hit (pointing back toward the
+/// shooter); v1 uses it only to nudge the flash a few mm proud of
+/// the body so it doesn't z-fight, but it's carried for a future
+/// oriented spurt effect.
+pub const HitSparkSnapshot = extern struct {
+    /// World-space impact point (the capsule/cylinder hit position).
+    position: math.Vec3,
+    /// Surface normal at the hit, unit length, pointing outward
+    /// toward the shooter. Used for the depth-bias nudge; reserved
+    /// otherwise.
+    normal: math.Vec3,
+    /// 0xRRGGBBAA, sRGB. Tinted by hit region — a neutral spark for
+    /// a body hit, a hotter colour for a headshot — so the flash
+    /// doubles as headshot confirmation.
+    color: u32,
+    /// Spark half-size in metres; the FX shader expands it into a
+    /// camera-facing quad of side `2 * radius_metres`.
+    radius_metres: f32,
+    /// Tick at which the spark was emitted; the FX producer fades
+    /// alpha by `(current_tick - tick_spawned) / lifetime`.
+    tick_spawned: u32,
+    _pad: u32 = 0,
+};
+
+comptime {
+    assert(@sizeOf(HitSparkSnapshot) == 48);
+    assert(@alignOf(HitSparkSnapshot) == 16);
+}
+
 // =============================================================================
 // WorldSnapshot
 // =============================================================================
@@ -332,6 +391,16 @@ pub const WorldSnapshot = extern struct {
     tracer_count: u32,
     _pad4: u32 = 0,
     tracers: [limits.MAX_TRACERS]TracerSnapshot,
+
+    /// Hit sparks emitted this frame's live window — the impact
+    /// flashes on opponents the local player struck. Copied from
+    /// `SimState.hit_spark_ring` each tick, same lifetime-vs-
+    /// handover split as decals/tracers. Local-only FX: never
+    /// serialised over the wire (the net delta encodes `players[]`
+    /// only — see `net/snapshot_delta.zig`).
+    hit_spark_count: u32,
+    _pad5: u32 = 0,
+    hit_sparks: [limits.MAX_HIT_SPARKS]HitSparkSnapshot,
 
     // -------------------------------------------------------------
     // Pass 8.7.4 — stable peer identity per `players[]` entry.
@@ -711,6 +780,8 @@ test "WorldSnapshot.player_ids: default-init is PLAYER_ID_NONE everywhere" {
         .decals = std.mem.zeroes([limits.MAX_DECALS]DecalSnapshot),
         .tracer_count = 0,
         .tracers = std.mem.zeroes([limits.MAX_TRACERS]TracerSnapshot),
+        .hit_spark_count = 0,
+        .hit_sparks = std.mem.zeroes([limits.MAX_HIT_SPARKS]HitSparkSnapshot),
     };
     var i: u32 = 0;
     while (i < limits.MAX_PLAYERS) : (i += 1) {

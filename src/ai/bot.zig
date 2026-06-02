@@ -317,6 +317,38 @@ pub const PATROL_AIM_RATE_FRACTION: f32 = 0.30;
 /// `FIRE_COOLDOWN_TICKS` for something closer to full-auto.
 pub const BOT_FIRE_INTERVAL_TICKS: u32 = limits.SIM_HZ * 10;
 
+/// Ticks a bot must hold the host in *continuous* line of sight
+/// before it is allowed to fire — a reaction / spawn-protection
+/// window. `SIM_HZ * 3 / 2 = 192` → 1.5 s. This is the fix for the
+/// "I spawn and instantly die" problem: at match start, and again
+/// on every host respawn or corner-peek, the bot sees the host but
+/// holds fire until it has tracked them this long — long enough for
+/// the host to move off the spawn line. The streak resets whenever
+/// line of sight breaks (host ducks behind cover, or respawns out
+/// of view), so the window re-applies on every fresh engagement,
+/// not just the opening one. CLAUDE rule 16: the *why* is
+/// anti-spawn-kill, not realism for its own sake.
+pub const BOT_SIGHT_ACQUIRE_TICKS: u32 = limits.SIM_HZ * 3 / 2;
+
+/// Minimum distance (m) a fresh bot spawn keeps from the host. The
+/// arena is 64 m wide; 24 m means even a bot running straight in
+/// needs ~3 s to reach the host (move speed ~7 m/s) — comfortably
+/// longer than `BOT_SIGHT_ACQUIRE_TICKS`. CLAUDE rule 7:
+/// back-of-envelope keeps the opening fair.
+pub const BOT_SPAWN_MIN_DISTANCE_M: f32 = 24.0;
+
+/// Keep bot spawns this far inside the arena walls so the capsule
+/// sweep never starts embedded in a wall brush. Mirrors
+/// `PATROL_MARGIN_M`.
+pub const BOT_SPAWN_MARGIN_M: f32 = 4.0;
+
+/// Bounded rejection-sampling budget for a far-enough spawn.
+/// CLAUDE rule 4: every loop is capped. If every candidate lands
+/// inside the min-distance ring (only likely with the host dead
+/// centre of a tiny arena), `botSpawnPose` keeps the farthest one
+/// sampled rather than looping forever.
+pub const BOT_SPAWN_MAX_ATTEMPTS: u32 = 8;
+
 comptime {
     assert(SIGHT_RANGE_M > 0.0);
     assert(PATROL_ARRIVE_RADIUS_M > 0.0);
@@ -331,6 +363,14 @@ comptime {
     // is a slow, deliberate shot, not a faster-than-the-gun cap
     // that would never bind. CLAUDE rule 11: positive form.
     assert(BOT_FIRE_INTERVAL_TICKS >= limits.SIM_HZ);
+    assert(BOT_SIGHT_ACQUIRE_TICKS > 0);
+    assert(BOT_SPAWN_MIN_DISTANCE_M > 0.0);
+    assert(BOT_SPAWN_MARGIN_M > 0.0);
+    assert(BOT_SPAWN_MARGIN_M < box_map.ARENA_HALF);
+    // A standoff that fits inside the playable rectangle — otherwise
+    // no sampled point could ever clear it. CLAUDE rule 11.
+    assert(BOT_SPAWN_MIN_DISTANCE_M < 2.0 * (box_map.ARENA_HALF - BOT_SPAWN_MARGIN_M));
+    assert(BOT_SPAWN_MAX_ATTEMPTS > 0);
 }
 
 // =============================================================================
@@ -368,6 +408,16 @@ pub const Bot = struct {
     /// tick and need at least one update to set up their aim).
     last_seen_player_tick: u32,
 
+    /// First tick of the bot's *current* continuous line-of-sight
+    /// streak on the host. `botUpdate` restarts it whenever the
+    /// streak breaks (a gap since `last_seen_player_tick`) and
+    /// suppresses fire until `tick >= sight_acquired_tick +
+    /// BOT_SIGHT_ACQUIRE_TICKS` — the spawn / peek reaction window
+    /// that stops a freshly-spawned host being deleted on sight.
+    /// Pairs with `last_seen_player_tick`: the two bracket the
+    /// streak (its first and latest tick).
+    sight_acquired_tick: u32,
+
     /// Earliest tick at which this bot may fire again. Enforces
     /// the `BOT_FIRE_INTERVAL_TICKS` tap cadence: `botUpdate`
     /// suppresses the on-target fire bit until `tick` reaches
@@ -391,6 +441,7 @@ pub fn botInitInPlace(self: *Bot, global_seed: u64, slot: u32) void {
     self.patrol_target = math.Vec3.zero;
     self.has_target = false;
     self.last_seen_player_tick = 0;
+    self.sight_acquired_tick = 0;
     self.next_fire_tick = botFirstFireOffset(slot);
 
     // Post: subsequent botUpdate sees the "no target yet" branch
@@ -413,6 +464,78 @@ pub fn botInitInPlace(self: *Bot, global_seed: u64, slot: u32) void {
 fn botFirstFireOffset(slot: u32) u32 {
     const scattered = slot *% 0x9E3779B1;
     return scattered % BOT_FIRE_INTERVAL_TICKS;
+}
+
+/// Pick a deterministic-random spawn pose for an offline bot,
+/// biased far from the host. Rejection-samples up to
+/// `BOT_SPAWN_MAX_ATTEMPTS` points in the arena's playable
+/// rectangle, taking the first that clears `BOT_SPAWN_MIN_DISTANCE_M`
+/// from `host_xy` (else the farthest sampled), and faces the host.
+///
+/// Why not `peer_players.peerSpawnForSlot`: that round-robins the
+/// box map's two fixed spawns, which put bot slot 0 *on* the host's
+/// own spawn and kept every bot ~20 m away on the same axis. This
+/// scatters bots across the arena and guarantees a standoff so the
+/// host isn't deleted before it can move (pairs with
+/// `BOT_SIGHT_ACQUIRE_TICKS`). Seeded from `(global_seed, slot)` so
+/// the opening layout replays from CLI args alone. The z component
+/// is ignored downstream — `peerActivate` lifts the capsule to
+/// `PLAYER_HEIGHT/2`.
+///
+/// CLAUDE rule 5: under 70 lines.
+pub fn botSpawnPose(
+    global_seed: u64,
+    slot: u32,
+    host_xy: math.Vec3,
+) struct { xy: math.Vec3, yaw: f32 } {
+    // Two preconditions per CLAUDE rule 3.
+    assert(slot < MAX_BOTS);
+    assert(std.math.isFinite(host_xy.x()));
+    assert(std.math.isFinite(host_xy.y()));
+
+    // Independent RNG stream from the patrol driver: salt the seed
+    // with an arbitrary odd constant so a bot's spawn pick doesn't
+    // consume bits from (or correlate with) its patrol stream
+    // (CLAUDE rule 10 — keep the streams decoupled).
+    var seed_state = global_seed ^
+        (@as(u64, slot) *% 0x9E3779B97F4A7C15) ^ 0xD1B54A32D192ED03;
+    const seed = random.splitMix64(&seed_state);
+    var rng: random.Rng = undefined;
+    random.initInPlace(&rng, seed);
+
+    const max_xy = box_map.ARENA_HALF - BOT_SPAWN_MARGIN_M;
+    assert(max_xy > 0.0);
+    const min_dist_sq = BOT_SPAWN_MIN_DISTANCE_M * BOT_SPAWN_MIN_DISTANCE_M;
+
+    // Fallback seed: the host's own XY, distance 0, so the first
+    // sample always wins the `>` below.
+    var best_x: f32 = host_xy.x();
+    var best_y: f32 = host_xy.y();
+    var best_dist_sq: f32 = -1.0;
+
+    var attempt: u32 = 0;
+    while (attempt < BOT_SPAWN_MAX_ATTEMPTS) : (attempt += 1) {
+        const x = random.next_range_f32(&rng, -max_xy, max_xy);
+        const y = random.next_range_f32(&rng, -max_xy, max_xy);
+        const dx = x - host_xy.x();
+        const dy = y - host_xy.y();
+        const dist_sq = dx * dx + dy * dy;
+        if (dist_sq > best_dist_sq) {
+            best_dist_sq = dist_sq;
+            best_x = x;
+            best_y = y;
+        }
+        // Positive form: stop as soon as we clear the standoff ring.
+        if (dist_sq >= min_dist_sq) break;
+    }
+
+    // Face the host from the chosen spot.
+    const yaw = std.math.atan2(host_xy.y() - best_y, host_xy.x() - best_x);
+    assert(std.math.isFinite(yaw));
+    // Post: inside the playable rectangle (sampling is clamped to it).
+    assert(@abs(best_x) <= box_map.ARENA_HALF);
+    assert(@abs(best_y) <= box_map.ARENA_HALF);
+    return .{ .xy = math.Vec3.init(best_x, best_y, 0), .yaw = yaw };
 }
 
 /// Produce one `FrameCommand` for this bot at `tick`. Three
@@ -444,8 +567,23 @@ pub fn botUpdate(
     assert(std.math.isFinite(observer.yaw));
 
     if (checkLineOfSight(me, observer, bvh)) {
+        // Track the continuous-sight streak. A gap since the last
+        // seen tick — first acquisition, or re-acquisition after the
+        // host broke line of sight / respawned out of view — restarts
+        // the reaction window. CLAUDE rule 11: act on the implication
+        // with a single-line `if`.
+        const reacquired = (self.last_seen_player_tick +% 1 != tick_index);
+        if (reacquired) self.sight_acquired_tick = tick_index;
         self.last_seen_player_tick = tick_index;
-        const cmd = chaseAndShoot(me, observer);
+
+        var cmd = chaseAndShoot(me, observer);
+        // Spawn / acquisition protection (see BOT_SIGHT_ACQUIRE_TICKS):
+        // hold fire until the bot has tracked the host for the
+        // reaction window. Positive form — fire is allowed once the
+        // streak is old enough.
+        const acquired = (tick_index >= self.sight_acquired_tick +% BOT_SIGHT_ACQUIRE_TICKS);
+        if (!acquired) cmd.fire = 0;
+
         return throttleFire(&self.next_fire_tick, cmd, tick_index);
     }
     return patrol(self, me);
@@ -1080,11 +1218,18 @@ test "botUpdate: when LOS clear, sets fire bit when aim is nearly on-target" {
 
     var bot: Bot = undefined;
     botInitInPlace(&bot, 1, 0);
+    // Put the bot past its spawn/acquire window: pretend it has
+    // tracked the target continuously up to the previous tick, so
+    // only the on-target aim gate decides the fire bit here (slot 0's
+    // throttle offset is 0, so the cadence gate is already open).
+    const fire_tick = BOT_SIGHT_ACQUIRE_TICKS;
+    bot.sight_acquired_tick = 0;
+    bot.last_seen_player_tick = fire_tick - 1;
 
-    const cmd = botUpdate(&bot, &me, &them, bvh, 100);
+    const cmd = botUpdate(&bot, &me, &them, bvh, fire_tick);
     try testing.expectEqual(@as(f32, 1.0), cmd.fire);
-    // Last-seen-tick was just set.
-    try testing.expectEqual(@as(u32, 100), bot.last_seen_player_tick);
+    // Last-seen-tick advanced to the call tick.
+    try testing.expectEqual(fire_tick, bot.last_seen_player_tick);
 }
 
 test "botUpdate: when LOS clear but aim off, fire bit is zero" {
@@ -1163,23 +1308,74 @@ test "botUpdate: throttles fire to one shot per BOT_FIRE_INTERVAL_TICKS" {
 
     var bot: Bot = undefined;
     botInitInPlace(&bot, 1, 0); // slot 0 → first-fire offset 0
-    const start = bot.next_fire_tick; // 0 for slot 0
 
-    // First on-target tick at/after the offset fires.
+    // Drive the *throttle* in isolation. Start past the spawn/acquire
+    // window and re-stamp the sight streak before every call so the
+    // reaction gate (BOT_SIGHT_ACQUIRE_TICKS) stays open and only the
+    // tap cadence decides the fire bit — without the re-stamp each
+    // tick jump below would read as a fresh acquisition and suppress.
+    const start = BOT_SIGHT_ACQUIRE_TICKS;
+    bot.next_fire_tick = start;
+
+    // First on-target tick at/after the cadence window fires.
+    bot.sight_acquired_tick = 0;
+    bot.last_seen_player_tick = start - 1;
     try testing.expectEqual(@as(f32, 1.0), botUpdate(&bot, &me, &them, bvh, start).fire);
 
     // Every tick within the interval is suppressed.
+    bot.sight_acquired_tick = 0;
+    bot.last_seen_player_tick = start;
     try testing.expectEqual(@as(f32, 0.0), botUpdate(&bot, &me, &them, bvh, start + 1).fire);
+
+    bot.sight_acquired_tick = 0;
+    bot.last_seen_player_tick = start + BOT_FIRE_INTERVAL_TICKS - 2;
     try testing.expectEqual(
         @as(f32, 0.0),
         botUpdate(&bot, &me, &them, bvh, start + BOT_FIRE_INTERVAL_TICKS - 1).fire,
     );
 
     // The first tick past the interval fires again.
+    bot.sight_acquired_tick = 0;
+    bot.last_seen_player_tick = start + BOT_FIRE_INTERVAL_TICKS - 1;
     try testing.expectEqual(
         @as(f32, 1.0),
         botUpdate(&bot, &me, &them, bvh, start + BOT_FIRE_INTERVAL_TICKS).fire,
     );
+}
+
+test "botUpdate: holds fire through the spawn/acquire window, then fires" {
+    // Goal: a bot with clear LOS and on-target aim still must track
+    // the host for BOT_SIGHT_ACQUIRE_TICKS before it may shoot — the
+    // anti-instant-spawn-kill gate. Methodology: empty BVH (always-
+    // clear LOS), torso-pitched aim, slot 0 (throttle offset 0 so the
+    // cadence gate is open), driving *continuous* sight from tick 2.
+    const bvh = try emptyBvhForTest();
+    defer testing.allocator.destroy(bvh);
+
+    var me: pawn.Player = undefined;
+    var them: pawn.Player = undefined;
+    pawn.initInPlace(&me, math.Vec3.zero, 0);
+    pawn.initInPlace(&them, math.Vec3.init(5, 0, 0), std.math.pi);
+    me.pitch = pitchOntoBody(&me, &them);
+
+    var bot: Bot = undefined;
+    botInitInPlace(&bot, 1, 0);
+
+    // Acquisition starts at tick 2 (the first tick with a gap from the
+    // zero-initialised last_seen), so the earliest legal shot is
+    // tick 2 + BOT_SIGHT_ACQUIRE_TICKS. Every earlier tick holds fire.
+    const acquire_tick: u32 = 2;
+    const expect_fire_tick = acquire_tick + BOT_SIGHT_ACQUIRE_TICKS;
+    var fired_tick: u32 = 0;
+    var tick: u32 = acquire_tick;
+    while (tick <= expect_fire_tick) : (tick += 1) {
+        if (botUpdate(&bot, &me, &them, bvh, tick).fire > 0.5) {
+            fired_tick = tick;
+            break;
+        }
+    }
+    try testing.expectEqual(expect_fire_tick, fired_tick);
+    try testing.expectEqual(acquire_tick, bot.sight_acquired_tick);
 }
 
 test "botFirstFireOffset: stays within one interval and staggers slots" {
@@ -1199,6 +1395,49 @@ test "botFirstFireOffset: stays within one interval and staggers slots" {
     try testing.expect(a != b);
     try testing.expect(b != c);
     try testing.expect(c != d);
+}
+
+test "botSpawnPose: every spawn lands inside the playable rectangle" {
+    // Sampling is clamped to [-max_xy, max_xy]^2, so this holds for
+    // every slot regardless of the draw; yaw is always finite.
+    const host = math.Vec3.init(-10, 0, 1);
+    const max_xy = box_map.ARENA_HALF - BOT_SPAWN_MARGIN_M;
+    var slot: u32 = 0;
+    while (slot < MAX_BOTS) : (slot += 1) {
+        const s = botSpawnPose(0xABCDEF, slot, host);
+        try testing.expect(@abs(s.xy.x()) <= max_xy + 1e-3);
+        try testing.expect(@abs(s.xy.y()) <= max_xy + 1e-3);
+        try testing.expect(std.math.isFinite(s.yaw));
+    }
+}
+
+test "botSpawnPose: keeps the standoff distance from the host" {
+    // Host in a corner so the far region dominates the arena and the
+    // 8-attempt budget reliably clears the 24 m ring — this pins the
+    // standoff guarantee deterministically (fixed seed → fixed draw).
+    const corner = box_map.ARENA_HALF - BOT_SPAWN_MARGIN_M;
+    const host = math.Vec3.init(-corner, -corner, 1);
+    const min_sq = BOT_SPAWN_MIN_DISTANCE_M * BOT_SPAWN_MIN_DISTANCE_M;
+    var slot: u32 = 0;
+    while (slot < 8) : (slot += 1) {
+        const s = botSpawnPose(0x13579B, slot, host);
+        const dx = s.xy.x() - host.x();
+        const dy = s.xy.y() - host.y();
+        try testing.expect(dx * dx + dy * dy >= min_sq);
+    }
+}
+
+test "botSpawnPose: deterministic in (seed, slot); distinct slots diverge" {
+    const host = math.Vec3.init(-10, 0, 1);
+    const a = botSpawnPose(0x1234, 2, host);
+    const b = botSpawnPose(0x1234, 2, host);
+    try testing.expectEqual(a.xy.x(), b.xy.x());
+    try testing.expectEqual(a.xy.y(), b.xy.y());
+    try testing.expectEqual(a.yaw, b.yaw);
+
+    // A different slot draws an independent stream.
+    const c = botSpawnPose(0x1234, 3, host);
+    try testing.expect(a.xy.x() != c.xy.x() or a.xy.y() != c.xy.y());
 }
 
 test "botUpdate: patrol target stays inside the arena" {

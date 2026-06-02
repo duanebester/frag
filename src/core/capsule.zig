@@ -1,5 +1,21 @@
 //! Capsule-vs-mesh sweep — Phase 7 Pass 7.2.
 //!
+//! Why this lives in `core/`
+//! -------------------------
+//! This is a pure, deterministic geometric primitive: a function of
+//! `(pos, motion, height, radius, bvh)` over `core/bvh.zig` and
+//! `core/math.zig` and nothing else. It is the lowest layer the
+//! player controller (`game/player.zig`) reaches *downward* for
+//! collision response — so it belongs beside its dependencies and
+//! its sibling spatial primitive `core/frustum.zig`, not above them.
+//! It used to live in `sim/`, where it was the lone back-edge tying
+//! `game → sim` (and so the `sim ↔ game` cycle); no `sim` file ever
+//! imported it. Moving it down cut that edge (see build.zig's
+//! layer-DAG header and ARCHITECTURE_CLEANUP item 8). Production
+//! `core` stays runtime-pure: only the *tests* reach up to
+//! `maps/box_map.zig` for a fixture arena, an allow-listed test-only
+//! edge mirroring `core/bvh.zig`'s fixture-mesh edge.
+//!
 //! What this is and what it isn't
 //! ------------------------------
 //! Pure geometric primitives (closest-point on segment, closest-point
@@ -61,8 +77,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const accel = @import("../core/bvh.zig");
-const math = @import("../core/math.zig");
+const accel = @import("bvh.zig");
+const math = @import("math.zig");
 
 // =============================================================================
 // Tunables

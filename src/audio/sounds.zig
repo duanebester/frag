@@ -8,9 +8,20 @@
 //! Sound ID layout
 //! ---------------
 //!   0 — silence (sentinel; a stray `sound_id == 0` is a no-op).
-//!   1 — `SOUND_ID_FIRE`   (gun shot — short tonal click + noise tail).
-//!   2 — `SOUND_ID_IMPACT` (bullet hit — softer tonal thunk).
-//!   3..7 — reserved for the future step / jump / hit / death cues.
+//!   1 — `SOUND_ID_FIRE`     (gun shot — short tonal click + noise tail).
+//!   2 — `SOUND_ID_IMPACT`   (bullet hit on world/wall — softer thunk).
+//!   3 — `SOUND_ID_HIT_BODY` (enemy body-hit confirm — clean high tick).
+//!   4 — `SOUND_ID_HIT_HEAD` (enemy headshot confirm — body tick, up a fifth).
+//!   5..7 — reserved for the future step / jump / death cues.
+//!
+//! Hit-feedback #2 (hitsound) note
+//! -------------------------------
+//! Slots 3/4 are the *local player's* enemy-hit confirm, retargeted
+//! onto the impact slot host-only in `sim/tick.zig`
+//! (`weapons.retargetHostHitConfirm`) and centred on the listener so
+//! they read as crisp 2-D UI ticks, not positional world thunks. The
+//! head blob is the body blob pitched up — the "headshot pitched up"
+//! cue — so the two are obviously siblings.
 //!
 //! Why the 0-slot is silence
 //! -------------------------
@@ -33,10 +44,12 @@
 //! Sizing budget
 //! -------------
 //! v1 palette:
-//!   * fire:    80 ms = 3840 samples × 2 B = 7.5 KiB
-//!   * impact:  60 ms = 2880 samples × 2 B = 5.6 KiB
-//!   * silence: 1 ms  = 48 samples   × 2 B = 96 B
-//! Total: ~13 KiB in `.rodata`. Bumping any sound to 1 s would
+//!   * fire:     80 ms = 3840 samples × 2 B = 7.5 KiB
+//!   * impact:   60 ms = 2880 samples × 2 B = 5.6 KiB
+//!   * hit_body: 45 ms = 2160 samples × 2 B = 4.2 KiB
+//!   * hit_head: 35 ms = 1680 samples × 2 B = 3.3 KiB
+//!   * silence:  1 ms  = 48 samples   × 2 B = 96 B
+//! Total: ~21 KiB in `.rodata`. Bumping any sound to 1 s would
 //! cost 96 KiB; the `MAX_SOUND_DURATION_SAMPLES` cap is the gate.
 
 const std = @import("std");
@@ -88,6 +101,44 @@ const impact_pcm: [synth.samplesFor(0.060)]i16 = synth.envelope(
     },
 );
 
+/// Enemy body-hit confirm (Hit-feedback #2) — a short, clean 1.4 kHz
+/// "tick" with a light noise edge. Pitched well above the 600 Hz
+/// `impact` thunk and mostly tonal (sine, not square) so the shooter
+/// hears "I hit a body" as a crisp blip, distinct from the muddy
+/// wall thunk. 45 ms with a 1 ms attack — UI feedback should be
+/// snappy and out of the way, not a sustained tone.
+const hit_body_pcm: [synth.samplesFor(0.045)]i16 = synth.envelope(
+    synth.mix(
+        synth.sine(1400.0, 0.045, 0.7),
+        synth.noise(0x4849_5442, 0.045, 0.2), // seed "HITB"
+    ),
+    .{
+        .attack_ms = 1,
+        .decay_ms = 40,
+        .peak_gain = 1.0,
+        .sustain_gain = 1.0,
+    },
+);
+
+/// Enemy headshot confirm (Hit-feedback #2) — the body tick pitched
+/// up a perfect fifth (1.4 kHz → 2.1 kHz) and trimmed to 35 ms so a
+/// headshot reads as a brighter, snappier "ting" the instant it
+/// lands. Same shape as the body tick so the two are obviously
+/// siblings, only higher — the canonical "headshot pitched up" cue
+/// every arena shooter ships.
+const hit_head_pcm: [synth.samplesFor(0.035)]i16 = synth.envelope(
+    synth.mix(
+        synth.sine(2100.0, 0.035, 0.7),
+        synth.noise(0x4845_4144, 0.035, 0.18), // seed "HEAD"
+    ),
+    .{
+        .attack_ms = 1,
+        .decay_ms = 31,
+        .peak_gain = 1.0,
+        .sustain_gain = 1.0,
+    },
+);
+
 // =============================================================================
 // Sound metadata
 // =============================================================================
@@ -128,17 +179,23 @@ comptime {
 /// The full sound table. Indexed by `sound_id` from `sim/weapons.zig`.
 /// Slot 0 is silence so a stray `sound_id == 0` is audibly silent.
 /// Slots beyond the v1 palette are also silence (placeholders for
-/// step / jump / hit / death — fill in alongside the AI bots in a
-/// future pass).
+/// step / jump / death — fill in alongside the AI bots in a future
+/// pass).
+///
+/// Per-sound `gain`: the hit confirms (3/4) sit a touch hotter than
+/// the world cues (1/2) because they're the player's own feedback and
+/// must cut through a firefight; the headshot is hottest of all so it
+/// reads as the bigger event. All stay under `PER_VOICE_GAIN_CEILING`
+/// (0.9) once the mixer applies it.
 pub const sounds: [limits.MAX_SOUND_IDS]Sound = .{
-    .{ .pcm_ptr = &silence_pcm, .pcm_len = silence_pcm.len, .gain = 1.0 },
-    .{ .pcm_ptr = &fire_pcm, .pcm_len = fire_pcm.len, .gain = 0.6 },
-    .{ .pcm_ptr = &impact_pcm, .pcm_len = impact_pcm.len, .gain = 0.5 },
-    .{ .pcm_ptr = &silence_pcm, .pcm_len = silence_pcm.len, .gain = 1.0 },
-    .{ .pcm_ptr = &silence_pcm, .pcm_len = silence_pcm.len, .gain = 1.0 },
-    .{ .pcm_ptr = &silence_pcm, .pcm_len = silence_pcm.len, .gain = 1.0 },
-    .{ .pcm_ptr = &silence_pcm, .pcm_len = silence_pcm.len, .gain = 1.0 },
-    .{ .pcm_ptr = &silence_pcm, .pcm_len = silence_pcm.len, .gain = 1.0 },
+    .{ .pcm_ptr = &silence_pcm, .pcm_len = silence_pcm.len, .gain = 1.0 }, // 0 silence
+    .{ .pcm_ptr = &fire_pcm, .pcm_len = fire_pcm.len, .gain = 0.6 }, // 1 fire
+    .{ .pcm_ptr = &impact_pcm, .pcm_len = impact_pcm.len, .gain = 0.5 }, // 2 impact (wall)
+    .{ .pcm_ptr = &hit_body_pcm, .pcm_len = hit_body_pcm.len, .gain = 0.7 }, // 3 enemy body
+    .{ .pcm_ptr = &hit_head_pcm, .pcm_len = hit_head_pcm.len, .gain = 0.8 }, // 4 enemy head
+    .{ .pcm_ptr = &silence_pcm, .pcm_len = silence_pcm.len, .gain = 1.0 }, // 5 reserved
+    .{ .pcm_ptr = &silence_pcm, .pcm_len = silence_pcm.len, .gain = 1.0 }, // 6 reserved
+    .{ .pcm_ptr = &silence_pcm, .pcm_len = silence_pcm.len, .gain = 1.0 }, // 7 reserved
 };
 
 /// Look up a sound by `sound_id`. Returns the silence sentinel for
@@ -192,6 +249,30 @@ test "lookup: id 2 is impact" {
     try testing.expect(s.pcm_len > 0);
 }
 
+test "lookup: id 3 is the enemy body-hit confirm" {
+    const s = lookup(3);
+    try testing.expectEqual(@as(u32, hit_body_pcm.len), s.pcm_len);
+    try testing.expect(s.pcm_len > 0);
+}
+
+test "lookup: id 4 is the enemy headshot confirm" {
+    const s = lookup(4);
+    try testing.expectEqual(@as(u32, hit_head_pcm.len), s.pcm_len);
+    try testing.expect(s.pcm_len > 0);
+}
+
+test "hit confirms: headshot is pitched up, so it is shorter than the body tick" {
+    // The headshot blob is the body tick pitched up a fifth and
+    // trimmed shorter — a regression that re-baked them at the same
+    // length (or swapped the pair) would defeat the "headshot reads
+    // brighter/snappier" intent. Assert the length ordering rather
+    // than the exact sample count so a small duration retune doesn't
+    // churn the test.
+    try testing.expect(hit_head_pcm.len < hit_body_pcm.len);
+    // And both are distinct from the world thunk they replace.
+    try testing.expect(hit_body_pcm.len != impact_pcm.len);
+}
+
 test "lookup: out-of-range id falls back to silence" {
     const s = lookup(255);
     try testing.expectEqual(@as(u32, silence_pcm.len), s.pcm_len);
@@ -204,10 +285,12 @@ test "lookup: id past MAX_SOUND_IDS falls back to silence" {
 
 test "totalBytes: sums all PCM lengths" {
     const expected: u32 =
-        @as(u32, silence_pcm.len * @sizeOf(i16)) +
-        @as(u32, fire_pcm.len * @sizeOf(i16)) +
-        @as(u32, impact_pcm.len * @sizeOf(i16)) +
-        @as(u32, silence_pcm.len * @sizeOf(i16)) * 5; // five trailing silence slots
+        @as(u32, silence_pcm.len * @sizeOf(i16)) + // slot 0
+        @as(u32, fire_pcm.len * @sizeOf(i16)) + // slot 1
+        @as(u32, impact_pcm.len * @sizeOf(i16)) + // slot 2
+        @as(u32, hit_body_pcm.len * @sizeOf(i16)) + // slot 3
+        @as(u32, hit_head_pcm.len * @sizeOf(i16)) + // slot 4
+        @as(u32, silence_pcm.len * @sizeOf(i16)) * 3; // slots 5..7 (silence)
     try testing.expectEqual(expected, totalBytes());
 }
 
@@ -228,4 +311,16 @@ test "fire and impact PCM blobs contain non-zero samples" {
         break;
     };
     try testing.expect(impact_nonzero);
+    var hit_body_nonzero: bool = false;
+    for (hit_body_pcm) |s| if (s != 0) {
+        hit_body_nonzero = true;
+        break;
+    };
+    try testing.expect(hit_body_nonzero);
+    var hit_head_nonzero: bool = false;
+    for (hit_head_pcm) |s| if (s != 0) {
+        hit_head_nonzero = true;
+        break;
+    };
+    try testing.expect(hit_head_nonzero);
 }

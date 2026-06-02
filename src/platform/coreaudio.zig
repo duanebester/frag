@@ -1,4 +1,4 @@
-//! CoreAudio AudioUnit (HAL output) bindings for gooey3 — Pass 7.5.
+//! CoreAudio AudioUnit (HAL output) bindings for frag — Pass 7.5.
 //!
 //! Hand-rolled per CLAUDE rule 12 (zero dependencies). The macOS
 //! audio API is C-only — `AudioUnit` is a typedef for `void*` —

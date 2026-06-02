@@ -1,4 +1,4 @@
-//! Cocoa / AppKit glue for gooey3.
+//! Cocoa / AppKit glue for frag.
 //!
 //! This module wraps just enough of `NSApplication` + `NSWindow` to open
 //! a single window and pump events on thread 0. It is deliberately
@@ -17,7 +17,7 @@
 //! ----------------
 //! gooey1 (`gooey/src/platform/macos/platform.zig`) calls
 //! `nextEventMatchingMask:untilDate:inMode:dequeue:` with `distantFuture`
-//! so the pump *blocks* until an event arrives. gooey3 once ran the
+//! so the pump *blocks* until an event arrives. frag once ran the
 //! opposite — a hand-rolled `untilDate:nil` poll inside its own frame
 //! loop — but PERF.md lever 2 (§9) replaced that with `[NSApp run]`:
 //! `runMainLoop` hands control to AppKit's own event loop, and a
@@ -259,7 +259,7 @@ pub fn pumpPendingEvents(ns_app: objc.Id, max_events: u32) u32 {
 // =============================================================================
 
 pub const WindowOptions = struct {
-    title: [:0]const u8 = "gooey3",
+    title: [:0]const u8 = "frag",
     width: f64 = @floatFromInt(limits.DEFAULT_WINDOW_WIDTH),
     height: f64 = @floatFromInt(limits.DEFAULT_WINDOW_HEIGHT),
     centered: bool = true,
@@ -357,7 +357,7 @@ pub fn showWindow(window: *const Window) void {
     });
 }
 
-/// Set the content view (e.g. our custom `GooeyInputView`).
+/// Set the content view (e.g. our custom `FragInputView`).
 pub fn setContentView(window: *const Window, ns_view: objc.Id) void {
     assert(window.ns_window != null);
     assert(ns_view != null);
@@ -419,7 +419,7 @@ pub fn enterFullScreen(window: *const Window) void {
 ///     mainMenu (NSMenu)
 ///       └─ menubar item (NSMenuItem, no key equivalent)
 ///            └─ app menu (NSMenu)
-///                 └─ "Quit gooey3" item (key equiv "q", action terminate:)
+///                 └─ "Quit frag" item (key equiv "q", action terminate:)
 ///
 /// The top-level item's title is *ignored* on the App menu by
 /// convention; AppKit always renders the executable's name there.

@@ -1,6 +1,6 @@
 //! Wire-format quantisation primitives — Phase 8 Pass 8.4.
 //!
-//! All gooey3 network payloads use fixed-point integer encodings,
+//! All frag network payloads use fixed-point integer encodings,
 //! not raw f32, for three reasons:
 //!
 //!   1. **Bandwidth.** A 3-component f32 position is 12 B; a 3-i16

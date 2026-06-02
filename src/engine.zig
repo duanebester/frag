@@ -1,4 +1,4 @@
-//! Top-level engine for gooey3 — Phase 1 + Phase 4 Pass 2.
+//! Top-level engine for frag — Phase 1 + Phase 4 Pass 2.
 //!
 //! Owns the platform handles (NSApp, NSWindow, Metal renderer), the
 //! job system, the ECS world, the triple-buffered snapshot ring, and
@@ -59,6 +59,7 @@ const coreaudio = @import("platform/coreaudio.zig");
 const vsync = @import("platform/display_link.zig");
 const components = @import("sim/components.zig");
 const decal = @import("sim/decal_ring.zig");
+const hit_spark = @import("sim/hit_spark_ring.zig");
 const frame_stats = @import("telemetry/frame_stats.zig");
 const gpu_stats = @import("telemetry/gpu_stats.zig");
 const hitch_counter = @import("telemetry/hitch_counter.zig");
@@ -91,7 +92,7 @@ const peers = @import("sim/peer_players.zig");
 const vitals = @import("sim/health.zig");
 const input_log = @import("sim/input_history.zig");
 const pose_history = @import("sim/player_history.zig");
-const snapshot = @import("sim/snapshot.zig");
+const snapshot = @import("core/snapshot.zig");
 const tick = @import("sim/tick.zig");
 
 // Architecture Cleanup item 4: the frame loop and the diagnostic /
@@ -130,7 +131,7 @@ pub const Engine = struct {
 
     // Quit plumbing. The `app_delegate.Owner` holds a pointer back
     // into `running` below; the delegate id is the registered
-    // GooeyAppDelegate instance attached to NSApp + the window.
+    // FragAppDelegate instance attached to NSApp + the window.
     // AppKit holds weak refs, so the delegate must outlive the
     // run loop — storing it inside `Engine` does that.
     quit_owner: app_delegate.Owner,
@@ -193,6 +194,16 @@ pub const Engine = struct {
     /// Hitscan tracers are pushed onto it from `weapons.update`
     /// and copied into `WorldSnapshot.tracers[]` every tick.
     tracer_ring: *tracer.TracerRing,
+
+    /// Opponent hit-spark ring — the body-hit complement to the
+    /// decal ring. ~3 KiB; heap-allocated alongside the decal /
+    /// tracer rings (CLAUDE rule 22). The local player's
+    /// `weapons.update` pushes one spark per connecting `.capsule`
+    /// shot; `writeSnapshot` copies live entries into
+    /// `WorldSnapshot.hit_sparks[]` for the FX pass. Attached to
+    /// sim via `simAttachHitSparkRing` — only the rendering engine
+    /// owns one, so headless paths leave sim's pointer null.
+    hit_spark_ring: *hit_spark.HitSparkRing,
 
     /// Pass 7.5.1 — audio event SPSC ring. ~12 KiB; heap-allocated
     /// because the events array is too big to inline (CLAUDE rule
@@ -508,6 +519,36 @@ pub const Engine = struct {
     /// condition it records.
     last_observed_shots_fired: u32,
 
+    /// Monotonic-clock timestamp of the most recent local-player
+    /// connect (hit-feedback #1), in nanoseconds. The HUD pass uses
+    /// `gfx_hud.computeHitmarkerIntensity(last_hit_ns, now_ns)` to
+    /// derive the per-frame hit-marker alpha (linear decay over
+    /// `HUD_HITMARKER_DURATION_NS`). Initialised to 0; the intensity
+    /// helper treats that as "never connected". Re-armed exactly
+    /// like `last_fire_ns`, but off sim's `host_capsule_hits_landed`
+    /// counter rather than `shots_fired`.
+    last_hit_ns: u64,
+
+    /// Last `host_capsule_hits_landed` value the renderer observed.
+    /// Each frame, render compares sim's live counter against this;
+    /// an increase means the local player connected since the
+    /// previous frame, so `last_hit_ns` is re-armed and the
+    /// hit-marker decay restarts. Monotonic by construction (the
+    /// counter never resets mid-session), so unlike the
+    /// `shots_fired` watcher there is no respawn-decrement case to
+    /// handle — only "unchanged" or "increased" (plus the
+    /// completeness-only u32 wrap). CLAUDE rule 11: named for the
+    /// positive condition it records.
+    last_observed_capsule_hits: u32,
+
+    /// Whether the most-recent observed connect was a headshot,
+    /// captured at the `last_hit_ns` re-arm instant so the marker
+    /// keeps its variant through the whole decay even if sim's
+    /// `host_last_hit_region` is overwritten by a later connect.
+    /// Meaningless until the first connect; the HUD reads it only
+    /// when `computeHitmarkerIntensity > 0`.
+    last_hit_was_headshot: bool,
+
     // True until we observe Cmd+Q or some external close request.
     running: bool,
 
@@ -592,8 +633,8 @@ pub noinline fn initInPlace(
     // matching `keyEquivalent`), so the keystroke falls through to
     // the view's `keyDown:` and `[NSApp terminate:]` is never
     // called — which means our delegate never runs. The single
-    // "Quit gooey3" item is enough to wire the system path.
-    cocoa.installMinimalMainMenu(self.ns_app, "gooey3");
+    // "Quit frag" item is enough to wire the system path.
+    cocoa.installMinimalMainMenu(self.ns_app, "frag");
 
     const content_size = cocoa.getContentSize(&self.window);
     const view_frame = metal_api.CGRect{
@@ -679,6 +720,16 @@ pub noinline fn initInPlace(
     self.tracer_ring = try gpa.create(tracer.TracerRing);
     errdefer gpa.destroy(self.tracer_ring);
     tracer.initInPlace(self.tracer_ring);
+
+    // 8.4b'. Hit-spark ring — the body-hit complement to the decal
+    // ring. ~3 KiB; lives for the engine's lifetime alongside the
+    // tracer ring. The local player's connecting `.capsule` shots
+    // push one spark each here, and `writeSnapshot` copies live
+    // entries into `WorldSnapshot.hit_sparks[]` for the FX pass.
+    // Attached to sim below via `simAttachHitSparkRing`.
+    self.hit_spark_ring = try gpa.create(hit_spark.HitSparkRing);
+    errdefer gpa.destroy(self.hit_spark_ring);
+    hit_spark.initInPlace(self.hit_spark_ring);
 
     // 8.4c. Audio event SPSC ring (Pass 7.5.1). ~12 KiB; lives for
     // the engine's lifetime. Decouples sim from the audio thread
@@ -798,6 +849,13 @@ pub noinline fn initInPlace(
     // on null — the offline path stays bit-for-bit identical to
     // Pass 7.
     tick.simAttachInputHistory(&self.sim, self.input_history);
+    // Opponent hit-spark FX ring — attached unconditionally because
+    // the engine always renders. The local player's connecting
+    // `.capsule` shots flash a spark on the struck opponent; the
+    // snapshot writer then copies live sparks into the per-tick
+    // snapshot for the FX pass. Headless paths (replay / soak /
+    // tests) never attach one, so sim's pointer stays null there.
+    tick.simAttachHitSparkRing(&self.sim, self.hit_spark_ring);
 
     // Pass 8.7.6: server mode wires the player capsule history
     // into sim so `tickOnce` records the just-published player
@@ -927,6 +985,9 @@ pub noinline fn initInPlace(
     self.sim_tick_total = 0;
     self.last_fire_ns = 0;
     self.last_observed_shots_fired = 0;
+    self.last_hit_ns = 0;
+    self.last_observed_capsule_hits = 0;
+    self.last_hit_was_headshot = false;
 
     // Frame stats anchor on the current clock; must be after
     // `clock.init()` above.
@@ -1118,6 +1179,7 @@ pub fn deinit(self: *Engine) void {
     if (self.input_history) |h| self.gpa.destroy(h);
     self.gpa.destroy(self.peer_players);
     self.gpa.destroy(self.audio_event_ring);
+    self.gpa.destroy(self.hit_spark_ring);
     self.gpa.destroy(self.tracer_ring);
     self.gpa.destroy(self.decal_ring);
     self.gpa.destroy(self.ao);
@@ -1188,21 +1250,28 @@ pub const BOT_SEED_V1: u64 = 0xB07_5EED_BEEF_C0DE;
 /// deactivate (no disconnect / death cycle gating slot
 /// lifecycle in offline mode).
 ///
-/// Spawn poses come from `peerSpawnForSlot`, which round-
-/// robins over the box-map's two opposing spawns. A future
-/// per-slot spawn picker would replace the helper call here
-/// with a richer policy (e.g. "don't spawn bot N on top of
-/// bot N-1"); v1 accepts the round-robin overlap because
-/// the bots spread out within ~1 s of sim time.
+/// Spawn poses come from `ai_bot.botSpawnPose`, which scatters
+/// bots across the arena at a deterministic-random spot kept at
+/// least `BOT_SPAWN_MIN_DISTANCE_M` from the host's spawn. This
+/// replaced the old `peerSpawnForSlot` round-robin, which put bot
+/// slot 0 *on* the host's own spawn point and lined every bot up
+/// 20 m away on the same axis — the "a bot shoots me the instant I
+/// spawn" report. The far, randomised opening pairs with the
+/// `BOT_SIGHT_ACQUIRE_TICKS` hold-fire window so the host gets a
+/// beat to move. Network peers still use `peerSpawnForSlot`.
 ///
-/// CLAUDE rule 5: 14 lines.
+/// CLAUDE rule 5: 16 lines.
 fn activateBotPeerSlots(self: *Engine) void {
     assert(self.bot_count > 0);
     assert(self.bot_count <= ai_bot.MAX_BOTS);
 
+    // The host spawns at box-map spawn 0; bots are placed far from
+    // it (see `botSpawnPose`). CLAUDE rule 10: read it once here.
+    const host_xy = box_map.map.spawns[0];
+
     var slot: u32 = 0;
     while (slot < self.bot_count) : (slot += 1) {
-        const spawn = peers.peerSpawnForSlot(slot);
+        const spawn = ai_bot.botSpawnPose(BOT_SEED_V1, slot, host_xy);
         peers.peerActivate(self.peer_players, slot, spawn.xy, spawn.yaw);
         // Mirror the per-slot HP reset the network path does
         // in `reconcilePeerPlayers` so a fresh bot spawn
@@ -1265,7 +1334,7 @@ fn enteredFullScreenThunk(context: *anyopaque) void {
 /// `step:` tick (the delegate callback is not nested inside one).
 ///
 /// Three things break across the reparent and are restored in order:
-///   1. The `GooeyInputView` tracking area + first responder — without
+///   1. The `FragInputView` tracking area + first responder — without
 ///      this `mouseMoved:` stops feeding the input ring (the first
 ///      attempt's `no_input` flood + frozen newest-input timestamps).
 ///   2. The Metal drawable size — the layer keeps its windowed size
@@ -1282,7 +1351,7 @@ fn onEnteredFullScreen(self: *Engine) void {
     // Re-fetch the content view: the reparent can swap which view the
     // window reports, and our input handlers must be reinstalled on
     // whatever view is now live. In practice this is the same
-    // `GooeyInputView` object, but we trust the window, not the cache.
+    // `FragInputView` object, but we trust the window, not the cache.
     self.ns_view = cocoa.windowContentView(&self.window);
     assert(self.ns_view != null);
 
@@ -1332,7 +1401,7 @@ fn rebuildDisplayLink(self: *Engine) void {
 }
 
 /// Run the engine until the user quits. The quit path goes through our
-/// `GooeyAppDelegate` — Cmd+Q (NSApp terminate:), the red close button,
+/// `FragAppDelegate` — Cmd+Q (NSApp terminate:), the red close button,
 /// and Cmd+W all flip `running = false` and return `NSTerminateCancel` /
 /// `NO`, which keeps AppKit from calling `exit(0)`. `step:` then sees the
 /// flag, calls `stopMainLoop`, and `[NSApp run]` unwinds back here and on

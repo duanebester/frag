@@ -1,4 +1,4 @@
-//! Entry point for gooey3.
+//! Entry point for frag.
 //!
 //! Phase 1 wired `std.process.Init` ("juicy main", see
 //! `docs/ZIG_0_16_NOTES.md` §3) into the engine. Phase 2 adds the
@@ -94,7 +94,7 @@ pub fn main(init: std.process.Init) !void {
 /// rather than a dedicated flag, because we'd otherwise have to
 /// route every flag through it (and v1 has three).
 fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
-    const program = if (args.len > 0) args[0] else "gooey3";
+    const program = if (args.len > 0) args[0] else "frag";
     std.debug.print(
         "error: {s}\nusage: {s} [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N]\n" ++
             "  --offline                 single-player (default)\n" ++
@@ -160,8 +160,9 @@ comptime {
     // snapshot tests cover the triple-buffered sim/render handshake
     // and the audio-events ring's SPSC drain.
     _ = @import("ecs/archetype.zig");
+    _ = @import("core/transform.zig");
     _ = @import("sim/components.zig");
-    _ = @import("sim/snapshot.zig");
+    _ = @import("core/snapshot.zig");
 
     // Phase 4 Pass 2 — the hot-loop physics (integrate_motion,
     // integrate_aabbs, aabb_overlap_count) and the fixed-timestep
@@ -225,9 +226,11 @@ comptime {
 
     // Phase 7 Pass 7.2 — capsule-vs-mesh sweep + mouse capture. The
     // capsule module carries closest-point primitives and the
-    // iterative move-and-slide; the mouse module owns the CGEvent
-    // calls to hide the cursor and decouple it from physical motion.
-    _ = @import("sim/capsule.zig");
+    // iterative move-and-slide; it lives in `core/` beside its BVH +
+    // math deps (it is a pure geometric primitive — see its header).
+    // The mouse module owns the CGEvent calls to hide the cursor and
+    // decouple it from physical motion.
+    _ = @import("core/capsule.zig");
     _ = @import("platform/mouse.zig");
 
     // Phase 7 Pass 7.3 — hitscan + crosshair. The weapons module

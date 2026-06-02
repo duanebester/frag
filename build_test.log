@@ -1,0 +1,19 @@
+test
++- run test w
+[latency] summary: 0 post-warmup samples (2 warm-up excluded)  [PASS]
+[latency] summary: 2 samples, median  20.00 ms, p99  20.00 ms, worst  20.00 ms (budget 50 ms)  faults=0  warmup=0  [PASS]
+[latency] summary: 1 samples, median  59.00 ms, p99  59.00 ms, worst  59.00 ms (budget 50 ms)  faults=0  warmup=0  [FAIL]
+[latency] summary: 0 post-warmup samples (0 warm-up excluded)  [PASS]
+failed command: ./.zig-cache/o/f4729166ebfac024bd6821f014c47297/test --cache-dir=./.zig-cache --seed=0xe499ba53 --listen=-
+
+test
++- run test w
+[latency] summary: 0 post-warmup samples (2 warm-up excluded)  [PASS]
+[latency] summary: 2 samples, median  20.00 ms, p99  20.00 ms, worst  20.00 ms (budget 50 ms)  faults=0  warmup=0  [PASS]
+[latency] summary: 1 samples, median  59.00 ms, p99  59.00 ms, worst  59.00 ms (budget 50 ms)  faults=0  warmup=0  [FAIL]
+[latency] summary: 0 post-warmup samples (0 warm-up excluded)  [PASS]
+  under both                       median 100.00 ns   p99 200.00 ns   (target 100ns / 200ns)  [PASS]
+  median over                      median 101.00 ns   p99 200.00 ns   (target 100ns / 200ns)  [FAIL]
+  p99 over                         median 100.00 ns   p99 201.00 ns   (target 100ns / 200ns)  [FAIL]
+failed command: ./.zig-cache/o/f5e94758f1eaafba22f67adbff8faeaf/test --cache-dir=./.zig-cache --seed=0xe499ba53 --listen=-
+

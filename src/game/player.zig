@@ -39,85 +39,42 @@ const assert = std.debug.assert;
 
 const box_map = @import("../maps/box_map.zig");
 const accel = @import("../core/bvh.zig");
-const capsule = @import("../sim/capsule.zig");
+const capsule = @import("../core/capsule.zig");
+const figure = @import("../geom/figure.zig");
 const input_state = @import("input_state.zig");
 const math = @import("../core/math.zig");
 
 // =============================================================================
-// Tunables
-// =============================================================================
-
-/// Total capsule height in metres. CS uses 1.8 m for the standing
-/// model; we keep the same so player-vs-player line-of-sight tests
-/// match a familiar mental model.
-pub const PLAYER_HEIGHT: f32 = 1.8;
-
-/// Capsule radius in metres. 0.4 m is the CS-class "shoulders" radius.
-/// Affects clamp distance from walls and (Pass 7.2) capsule sweep.
-pub const PLAYER_RADIUS: f32 = 0.4;
-
-// =============================================================================
-// Two-cylinder bot model — body + head
+// Figure dimensions — re-exported from `geom/figure.zig`
 // =============================================================================
 //
-// The rendered peer/bot proxy (`geom/bot_proxy.zig`) and the hitscan hit
-// volumes (`sim/tick.zig` builds two `weapons.CapsuleTarget`s per player)
-// share these constants so the silhouette the player aims at and the
-// volume the bullet tests are the same shape. Both live in model space
-// with z = 0 at the *capsule centre* (= `Player.position`): the feet sit
-// at `-PLAYER_HEIGHT/2`, the crown at `+PLAYER_HEIGHT/2`.
+// The player's body/head measurements (height, radii, the two hit-cylinder
+// z-offsets) are *geometry*, and they used to live here. They now live in
+// `geom/figure.zig`: the rendered proxy (`geom/bot_proxy.zig`) needs them
+// too, and reaching up from `geom` into `game/` for them was the lone
+// `geom → game` import that trapped `geom` in the mid-tier cycle (PLAN §4,
+// build.zig's layer-DAG notes). `geom` is the lowest layer all consumers —
+// render, hit volumes, FX, and this controller — can reach *downward*, so
+// the figure spec belongs there.
 //
-// Why two volumes rather than one full-height capsule plus a z-threshold:
-// the head is deliberately *narrower* than the body, so a z-only test on a
-// full-width capsule would register "phantom" headshots beside the visible
-// head. Separate volumes keep the hitbox honest to the model (CLAUDE
-// rule 1: solve it correctly the first time).
+// These re-exports keep the names that every `pawn.PLAYER_HEIGHT`-style
+// call site (sim, telemetry, tests) already uses. They are compile-time
+// aliases to the single `figure` definition — one value, two namespaces —
+// so they cannot drift from the source (CLAUDE rule 10). The behaviour
+// tunables below (walk speed, gravity, eye height, …) stay here because
+// they are player *dynamics*, not figure geometry.
+pub const PLAYER_HEIGHT = figure.PLAYER_HEIGHT;
+pub const PLAYER_RADIUS = figure.PLAYER_RADIUS;
+pub const HEAD_RADIUS_M = figure.HEAD_RADIUS_M;
+pub const HEAD_HEIGHT_M = figure.HEAD_HEIGHT_M;
+pub const BODY_RADIUS_M = figure.BODY_RADIUS_M;
+pub const BODY_HEIGHT_M = figure.BODY_HEIGHT_M;
+pub const BODY_CENTER_Z_OFFSET_M = figure.BODY_CENTER_Z_OFFSET_M;
+pub const HEAD_CENTER_Z_OFFSET_M = figure.HEAD_CENTER_Z_OFFSET_M;
 
-/// Head cylinder radius. Under half the body radius — a clearly smaller
-/// target that rewards precise aim. Drives both the rendered head and the
-/// head hit-volume.
-pub const HEAD_RADIUS_M: f32 = 0.18;
-
-/// Head cylinder height (vertical extent of the small top cylinder).
-/// Pinned to `2 * HEAD_RADIUS_M` so the head hit-capsule's central segment
-/// collapses to a point (a sphere of `HEAD_RADIUS_M`): the hit volume then
-/// never bulges above the rendered cylinder's crown. CLAUDE rule 18 — the
-/// `2 *` shows the radius→diameter intent explicitly.
-pub const HEAD_HEIGHT_M: f32 = 2.0 * HEAD_RADIUS_M;
-
-/// Body cylinder radius. Reuses `PLAYER_RADIUS` so the wide lower hitbox
-/// matches the movement capsule the BVH sweep already uses.
-pub const BODY_RADIUS_M: f32 = PLAYER_RADIUS;
-
-/// Body cylinder height — the rest of the standing height under the head.
-pub const BODY_HEIGHT_M: f32 = PLAYER_HEIGHT - HEAD_HEIGHT_M;
-
-/// Model-space z of the *body* hit-capsule centre, relative to the player
-/// capsule centre. The body occupies `[-H/2, H/2 - HEAD_HEIGHT_M]`, whose
-/// midpoint is `-HEAD_HEIGHT_M/2`.
-pub const BODY_CENTER_Z_OFFSET_M: f32 = -(HEAD_HEIGHT_M / 2.0);
-
-/// Model-space z of the *head* hit-capsule centre, relative to the player
-/// capsule centre. The head occupies `[H/2 - HEAD_HEIGHT_M, H/2]`, whose
-/// midpoint is `(H - HEAD_HEIGHT_M)/2`.
-pub const HEAD_CENTER_Z_OFFSET_M: f32 = (PLAYER_HEIGHT - HEAD_HEIGHT_M) / 2.0;
-
-comptime {
-    // CLAUDE rule 3 — split assertions, one invariant each.
-    // The head must be a strictly smaller target than the body, else the
-    // "small one on top" framing (and the headshot reward) is meaningless.
-    assert(HEAD_RADIUS_M < BODY_RADIUS_M);
-    // Body must be a valid capsule (height >= 2*radius) for the hit trace.
-    assert(BODY_HEIGHT_M > 2.0 * BODY_RADIUS_M);
-    // Head hit-capsule degenerates to a sphere; its segment half-length is
-    // exactly zero, which `weapons.traceShotWithCapsules` accepts (>= 0).
-    assert(HEAD_HEIGHT_M >= 2.0 * HEAD_RADIUS_M);
-    // The two stacked cylinders must reconstruct the full standing height
-    // with no gap or overlap. CLAUDE rule 11: positive form.
-    assert(BODY_HEIGHT_M + HEAD_HEIGHT_M == PLAYER_HEIGHT);
-    // Head sits above the body: its centre is higher than the body's.
-    assert(HEAD_CENTER_Z_OFFSET_M > BODY_CENTER_Z_OFFSET_M);
-}
+// =============================================================================
+// Tunables — player dynamics
+// =============================================================================
 
 /// Eye height above the *capsule centre*, not above the feet. The
 /// capsule centre sits at z = PLAYER_HEIGHT/2 = 0.9 m when standing,

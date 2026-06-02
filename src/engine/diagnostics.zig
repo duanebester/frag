@@ -42,7 +42,7 @@ const Engine = engine_root.Engine;
 pub fn logStartupBanner(self: *const Engine) void {
     const size = cocoa.getContentSize(&self.window);
     std.debug.print(
-        "gooey3 phase 1: window {d:.0}x{d:.0} @ {d:.1}x backing scale, drawable {d:.0}x{d:.0}px, display {d:.1} Hz\n",
+        "frag phase 1: window {d:.0}x{d:.0} @ {d:.1}x backing scale, drawable {d:.0}x{d:.0}px, display {d:.1} Hz\n",
         .{
             size.width,
             size.height,
@@ -57,7 +57,7 @@ pub fn logStartupBanner(self: *const Engine) void {
     const ms_bvh = @as(f64, @floatFromInt(self.bvh_build_ns)) / 1.0e6;
     const ms_ao = @as(f64, @floatFromInt(self.ao_bake_ns)) / 1.0e6;
     std.debug.print(
-        "gooey3 phase 5: map verts={d} indices={d} tris={d} bvh_nodes={d} bvh_ms={d:.2} ao_ms={d:.2}\n",
+        "frag phase 5: map verts={d} indices={d} tris={d} bvh_nodes={d} bvh_ms={d:.2} ao_ms={d:.2}\n",
         .{
             box_map.map.vertices.len,
             box_map.map.indices.len,
@@ -72,7 +72,7 @@ pub fn logStartupBanner(self: *const Engine) void {
     // resident. PLAN gate: render at 120 Hz, GPU < 0.5 ms.
     const ms_pso = @as(f64, @floatFromInt(self.pso_build_ns)) / 1.0e6;
     std.debug.print(
-        "gooey3 phase 6.1: gpu_bytes={d} pso_ms={d:.2} cam_eye=({d:.1},{d:.1},{d:.1})\n",
+        "frag phase 6.1: gpu_bytes={d} pso_ms={d:.2} cam_eye=({d:.1},{d:.1},{d:.1})\n",
         .{
             gfx_buffers.bytesUploaded(&self.mesh),
             ms_pso,
@@ -86,7 +86,7 @@ pub fn logStartupBanner(self: *const Engine) void {
     // MAX_PASSES_PER_FRAME shows up in stderr.
     const ms_hud_pso = @as(f64, @floatFromInt(self.hud_pso_build_ns)) / 1.0e6;
     std.debug.print(
-        "gooey3 phase 6.2: hud_pso_ms={d:.2} hud_bar_cap={d} rg_pass_cap={d}\n",
+        "frag phase 6.2: hud_pso_ms={d:.2} hud_bar_cap={d} rg_pass_cap={d}\n",
         .{
             ms_hud_pso,
             gfx_hud.HUD_BAR_CAPACITY,
@@ -97,7 +97,7 @@ pub fn logStartupBanner(self: *const Engine) void {
     // camera. Reports spawn point, initial yaw, and the sim hz.
     // Controls: WASD = walk, Space = jump, Esc = quit.
     std.debug.print(
-        "gooey3 phase 7.1: player spawn=({d:.1},{d:.1},{d:.1}) yaw_deg={d:.0} sim_hz={d} (WASD/Space/Esc)\n",
+        "frag phase 7.1: player spawn=({d:.1},{d:.1},{d:.1}) yaw_deg={d:.0} sim_hz={d} (WASD/Space/Esc)\n",
         .{
             self.sim.player.position.x(),
             self.sim.player.position.y(),
@@ -110,12 +110,12 @@ pub fn logStartupBanner(self: *const Engine) void {
     // capture. Reports the player capsule dims, sweep tunables,
     // and whether mouse capture armed successfully.
     std.debug.print(
-        "gooey3 phase 7.2: capsule h={d:.2}m r={d:.2}m sweep_iters={d} skin={d:.4}m mouse_capture={s}\n",
+        "frag phase 7.2: capsule h={d:.2}m r={d:.2}m sweep_iters={d} skin={d:.4}m mouse_capture={s}\n",
         .{
             @import("../game/player.zig").PLAYER_HEIGHT,
             @import("../game/player.zig").PLAYER_RADIUS,
-            @import("../sim/capsule.zig").MAX_PUSH_ITERATIONS,
-            @import("../sim/capsule.zig").SKIN_M,
+            @import("../core/capsule.zig").MAX_PUSH_ITERATIONS,
+            @import("../core/capsule.zig").SKIN_M,
             if (self.mouse_capture.armed) "armed" else "disarmed",
         },
     );
@@ -127,7 +127,7 @@ pub fn logStartupBanner(self: *const Engine) void {
     const cooldown_f: f32 = @floatFromInt(guns.FIRE_COOLDOWN_TICKS);
     const rpm: f32 = (sim_hz_f / cooldown_f) * 60.0;
     std.debug.print(
-        "gooey3 phase 7.3: weapon rpm={d:.0} range={d:.0}m decal_cap={d} crosshair_gap={d:.0}px (LMB fires)\n",
+        "frag phase 7.3: weapon rpm={d:.0} range={d:.0}m decal_cap={d} crosshair_gap={d:.0}px (LMB fires)\n",
         .{
             rpm,
             guns.HITSCAN_MAX_RANGE_M,
@@ -149,7 +149,7 @@ pub fn logStartupBanner(self: *const Engine) void {
     const flash_ms: f32 =
         @as(f32, @floatFromInt(gfx_hud.HUD_FLASH_DURATION_NS)) / 1.0e6;
     std.debug.print(
-        "gooey3 phase 7.4: fx_pso_ms={d:.2} fx_max_instances={d} decal_fade_s={d:.0} tracer_life_ms={d:.0} flash_ms={d:.0} flash_peak={d:.2}\n",
+        "frag phase 7.4: fx_pso_ms={d:.2} fx_max_instances={d} decal_fade_s={d:.0} tracer_life_ms={d:.0} flash_ms={d:.0} flash_peak={d:.2}\n",
         .{
             ms_fx_pso,
             gfx_fx.MAX_FX_INSTANCES,
@@ -166,7 +166,7 @@ pub fn logStartupBanner(self: *const Engine) void {
     const ms_peer_pso = @as(f64, @floatFromInt(self.peer_pso_build_ns)) / 1.0e6;
     const bot_proxy = @import("../geom/bot_proxy.zig");
     std.debug.print(
-        "gooey3 phase 7.7: peer_pso_ms={d:.2} max_peers={d} bot_verts={d} bot_tris={d}\n",
+        "frag phase 7.7: peer_pso_ms={d:.2} max_peers={d} bot_verts={d} bot_tris={d}\n",
         .{
             ms_peer_pso,
             gfx_peers.MAX_PEER_INSTANCES,
@@ -183,7 +183,7 @@ pub fn logStartupBanner(self: *const Engine) void {
         @as(f32, @floatFromInt(limits.AUDIO_BUFFER_FRAMES)) /
         @as(f32, @floatFromInt(limits.AUDIO_SAMPLE_RATE)) * 1000.0;
     std.debug.print(
-        "gooey3 phase 7.5: audio={s} sample_rate={d}Hz buffer={d}fr ({d:.2}ms) voices={d} sounds_kib={d:.1} init_errors={d}\n",
+        "frag phase 7.5: audio={s} sample_rate={d}Hz buffer={d}fr ({d:.2}ms) voices={d} sounds_kib={d:.1} init_errors={d}\n",
         .{
             if (self.audio.armed) "armed" else "silent",
             limits.AUDIO_SAMPLE_RATE,
@@ -212,7 +212,7 @@ pub fn logStartupBanner(self: *const Engine) void {
             @as(f32, @floatFromInt(ai_bot.BOT_FIRE_INTERVAL_TICKS)) /
             @as(f32, @floatFromInt(limits.SIM_HZ));
         std.debug.print(
-            "gooey3 phase 7.6: bots={d} sight={d:.0}m aim_cap={d:.0}pts/tick fire_thresh={d:.3}rad fire_every={d:.1}s seed=0x{x}\n",
+            "frag phase 7.6: bots={d} sight={d:.0}m aim_cap={d:.0}pts/tick fire_thresh={d:.3}rad fire_every={d:.1}s seed=0x{x}\n",
             .{
                 self.bot_count,
                 ai_bot.SIGHT_RANGE_M,
@@ -230,7 +230,7 @@ pub fn logStartupBanner(self: *const Engine) void {
 fn logNetStartupBanner(self: *const Engine) void {
     switch (self.net_config.mode) {
         .offline => std.debug.print(
-            "gooey3 phase 8.7.2: net=offline (single-player)\n",
+            "frag phase 8.7.2: net=offline (single-player)\n",
             .{},
         ),
         .server => {
@@ -241,7 +241,7 @@ fn logNetStartupBanner(self: *const Engine) void {
                 ._pad = 0,
             };
             std.debug.print(
-                "gooey3 phase 8.7.2: net=server bound=0.0.0.0:{d} max_peers={d} history_slots={d} input_ring={d} peer_players={d}\n",
+                "frag phase 8.7.2: net=server bound=0.0.0.0:{d} max_peers={d} history_slots={d} input_ring={d} peer_players={d}\n",
                 .{
                     ep.host_port,
                     limits.MAX_NET_CONNECTIONS,
@@ -255,7 +255,7 @@ fn logNetStartupBanner(self: *const Engine) void {
             const cfg = self.net_config;
             const addr = cfg.connect_endpoint.host_addr;
             std.debug.print(
-                "gooey3 phase 8.7.2: net=client target={d}.{d}.{d}.{d}:{d} handshake_retries={d}\n",
+                "frag phase 8.7.2: net=client target={d}.{d}.{d}.{d}:{d} handshake_retries={d}\n",
                 .{
                     (addr >> 24) & 0xFF,
                     (addr >> 16) & 0xFF,
@@ -287,6 +287,13 @@ pub fn logAudioDiagnostic(self: *Engine) void {
     const shots_fired: u32 = self.sim.weapon.shots_fired;
     const fire_drained: u32 = self.mixer.events_by_sound_id[guns.SOUND_ID_FIRE];
     const impact_drained: u32 = self.mixer.events_by_sound_id[guns.SOUND_ID_IMPACT];
+    // Hit-feedback #2 — local-player enemy-hit confirms (body + head).
+    // These are the centred ticks retargeted off the impact slot in
+    // `tick.tickOnce`; their drain count should track the host's
+    // capsule connects. A non-zero `hit` with `impact` only climbing
+    // on wall shots is the signal the split landed correctly.
+    const hit_drained: u32 = self.mixer.events_by_sound_id[guns.SOUND_ID_HIT_BODY] +
+        self.mixer.events_by_sound_id[guns.SOUND_ID_HIT_HEAD];
     const last_id: u8 = self.mixer.last_voice_sound_id;
     const last_dist: f32 = self.mixer.last_voice_distance;
     const last_gl: f32 = self.mixer.last_voice_gain_l;
@@ -306,13 +313,14 @@ pub fn logAudioDiagnostic(self: *Engine) void {
     // listener-relative distance and stereo gains; gain near zero
     // explains "event drained but no sound heard."
     std.debug.print(
-        "[audio] {s} cb={d} shots={d} fire={d} impact={d} active={d} ring={d}/{d} overruns={d} | last id={d} dist={d:.2}m L={d:.2} R={d:.2}\n",
+        "[audio] {s} cb={d} shots={d} fire={d} impact={d} hit={d} active={d} ring={d}/{d} overruns={d} | last id={d} dist={d:.2}m L={d:.2} R={d:.2}\n",
         .{
             armed_str,
             cb_invocations,
             shots_fired,
             fire_drained,
             impact_drained,
+            hit_drained,
             audio_mixer.activeVoiceCount(self.mixer),
             ring_pending,
             audio_event.Capacity,

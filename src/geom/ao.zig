@@ -9,7 +9,7 @@
 //!
 //! Why per-vertex and not per-pixel
 //! --------------------------------
-//! gooey3 v1 maps are 100% static brushwork (PLAN.md §1). Per-vertex
+//! frag v1 maps are 100% static brushwork (PLAN.md §1). Per-vertex
 //! AO is exactly enough fidelity for hard-edge boxy geometry where
 //! the renderer interpolates linearly across each face. Per-pixel
 //! SSAO would be ~100× more GPU work for a visible improvement only

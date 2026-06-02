@@ -46,11 +46,12 @@ const assert = std.debug.assert;
 
 const accel = @import("../core/bvh.zig");
 const decal = @import("decal_ring.zig");
+const hit_spark = @import("hit_spark_ring.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const pawn = @import("../game/player.zig");
-const snapshot = @import("snapshot.zig");
+const snapshot = @import("../core/snapshot.zig");
 const tracer = @import("tracer_ring.zig");
 
 // =============================================================================
@@ -100,6 +101,60 @@ pub const TRACER_RADIUS_M: f32 = 0.02;
 /// red bands. Alpha 0xFF; render-side fade scales it down by age.
 pub const TRACER_COLOR_RGBA: u32 = 0xCCEEFF_FF;
 
+/// Hit-spark half-size as a *fraction of the struck region's rendered
+/// radius* — so the flash scales with the bot it lands on instead of
+/// being a fixed-size blob. The FX shader expands the radius into a
+/// world-space camera-facing quad of side `2 * radius` (`gfx/fx.zig`
+/// builds `centre ± axis * side` then runs it through `view_proj`),
+/// so the quad already shrinks with distance through the projection.
+/// Pinning the metric size to the region radius is the *missing half*:
+/// the old single 0.12 m constant gave a headshot on the narrow head
+/// the same blob as a body hit, so the mark tracked neither the
+/// target's size nor — relative to the head — its distance. Deriving
+/// it from the region radius makes the mark scale with both. 0.5 reads
+/// as a punchy pop centred on the struck region without blanketing it
+/// (a body hit still covers only ~half the torso width, honouring the
+/// original "don't smear the whole body" intent).
+pub const HIT_SPARK_RADIUS_FRACTION: f32 = 0.5;
+
+/// Concrete spark half-sizes for the two hit regions, derived from the
+/// pawn model radii so the rendered proxy (`geom/bot_proxy.zig`), the
+/// hit volume (`lagcomp.appendPlayerHitboxes`), and this FX flash can
+/// never drift apart (CLAUDE rule 10: one source of truth). Head:
+/// `0.18 m × 0.5 = 0.09 m`; body: `0.4 m × 0.5 = 0.2 m`.
+pub const HIT_SPARK_HEAD_RADIUS_M: f32 = pawn.HEAD_RADIUS_M * HIT_SPARK_RADIUS_FRACTION;
+pub const HIT_SPARK_BODY_RADIUS_M: f32 = pawn.BODY_RADIUS_M * HIT_SPARK_RADIUS_FRACTION;
+
+comptime {
+    // CLAUDE rule 3 — split assertions, one invariant each.
+    // Both radii must be positive (the FX producer asserts
+    // `radius_metres > 0` on read; catch a bad pawn constant here).
+    assert(HIT_SPARK_HEAD_RADIUS_M > 0);
+    assert(HIT_SPARK_BODY_RADIUS_M > 0);
+    // The head is the smaller target, so its spark must be smaller too
+    // — else the proportional sizing has silently inverted.
+    assert(HIT_SPARK_HEAD_RADIUS_M < HIT_SPARK_BODY_RADIUS_M);
+}
+
+/// Hit-spark colour for a *body* hit, packed `0xRRGGBBAA` sRGB. A
+/// hot white-orange spark — clearly distinct from the cyan tracer
+/// so "my bullet flew" and "my bullet landed" never blur together.
+/// Render-side fade scales alpha by age.
+pub const HIT_SPARK_BODY_COLOR_RGBA: u32 = 0xFFCC66_FF;
+
+/// Hit-spark colour for a *headshot*, packed `0xRRGGBBAA` sRGB. A
+/// hotter red-white so a landed headshot reads differently from a
+/// body hit at a glance — doubling as the "yes, that headshot
+/// connected" confirmation the cylinder hitbox now reliably awards.
+pub const HIT_SPARK_HEAD_COLOR_RGBA: u32 = 0xFF4444_FF;
+
+/// How far along the hit normal to nudge the spark off the body so
+/// it sits proud of the opponent's mesh instead of z-fighting it.
+/// 2 cm, same order as the decal depth bias; the spark is
+/// camera-facing so this only needs to clear the surface, not look
+/// like a floating sticker.
+pub const HIT_SPARK_NORMAL_BIAS_M: f32 = 0.02;
+
 /// Visual gun-muzzle offset from the camera eye, in metres, used as
 /// the tracer streak's origin. The hitscan ray still fires from the
 /// eye (see `tryFireShot`); only the *rendered* streak starts here.
@@ -115,12 +170,23 @@ pub const MUZZLE_FORWARD_M: f32 = 0.25;
 pub const MUZZLE_RIGHT_M: f32 = 0.15;
 pub const MUZZLE_DOWN_M: f32 = 0.12;
 
-/// Sound IDs used by Pass 7.3. Pinned here (not in `audio/sounds.zig`,
-/// which doesn't exist yet) so the snapshot writer and any future
-/// audio mixer agree on the mapping. Phase 7's audio pass will move
-/// these into a single source of truth.
+/// Sound IDs. Pinned here (the source of truth) so the snapshot
+/// writer, the sim's connect site, and the audio mixer's table in
+/// `audio/sounds.zig` all agree on the mapping. `audio/sounds.zig`
+/// indexes its `.rodata` PCM blobs by exactly these constants.
 pub const SOUND_ID_FIRE: u8 = 1;
 pub const SOUND_ID_IMPACT: u8 = 2;
+
+/// Hit-feedback #2 (hitsound) — the local player's own enemy-hit
+/// confirm, distinct from the generic positional `SOUND_ID_IMPACT`
+/// wall-thunk so the shooter can tell "I hit a body" from "I hit a
+/// wall" by ear. Body vs head differ in pitch (the head blob is the
+/// body tick pitched up — the canonical "headshot pitched up" cue).
+/// Emitted local-player-only from `tick.tickOnce`'s connect site via
+/// `retargetHostHitConfirm`, never the peer path — so a bot hitting
+/// the host can't raise the host's confirm.
+pub const SOUND_ID_HIT_BODY: u8 = 3;
+pub const SOUND_ID_HIT_HEAD: u8 = 4;
 
 /// Voice priority for the gunshot, on the 0..255 scale used by
 /// `AudioEvent.voice_priority`. The mixer (Phase 7.5) will evict
@@ -129,6 +195,12 @@ pub const SOUND_ID_IMPACT: u8 = 2;
 /// (~250).
 pub const FIRE_VOICE_PRIORITY: u8 = 200;
 pub const IMPACT_VOICE_PRIORITY: u8 = 150;
+
+/// Voice priority for the local-player hit confirm. Above the
+/// gunshot (200) so a rapid-fire string never steals the confirm
+/// out from under the player — it's the single most important audio
+/// cue in a fight — and below the reserved death cue (~250).
+pub const HIT_CONFIRM_VOICE_PRIORITY: u8 = 220;
 
 // =============================================================================
 // Weapon state
@@ -285,25 +357,42 @@ pub const ShotHit = struct {
 /// magic-number comparison (CLAUDE rule 11).
 pub const HIT_ID_NONE: u32 = std.math.maxInt(u32);
 
-/// A capsule target for `traceShotWithCapsules` — a vertical
-/// player-sized capsule plus a stable identifier. Built by the
-/// caller per shot from the rewound `PlayerHistory` slot, then
-/// thrown away.
+/// Which solid a `CapsuleTarget` is hit-tested as. The rendered
+/// bot/peer proxy is a stack of two *capped cylinders* (see
+/// `geom/bot_proxy.zig`), so production player hitboxes use
+/// `.cylinder` to match the silhouette exactly — a capsule
+/// inscribed in that cylinder would leave the rim uncovered and
+/// drop edge-of-head shots (the "headshots don't always connect"
+/// report). `.capsule` is kept as the default because the older
+/// hitscan tests and the lag-comp fixtures were written against
+/// capsule geometry; only `sim/systems/lagcomp.zig` builds the
+/// real `.cylinder` volumes. Backed by `u8` so it tucks into the
+/// struct's trailing pad without growing it.
+pub const TargetShape = enum(u8) {
+    capsule = 0,
+    cylinder = 1,
+};
+
+/// A hit-volume target for `traceShotWithCapsules` — a vertical
+/// player-sized solid (capsule or cylinder, per `shape`) plus a
+/// stable identifier. Built by the caller per shot from the rewound
+/// `PlayerHistory` slot (or the live pose), then thrown away.
 ///
 /// Layout: 32 B (one cache line half). Caller stacks an array of
 /// these up to `MAX_NET_PLAYERS = 32` entries (~1 KiB worst case)
 /// without touching the heap.
 pub const CapsuleTarget = struct {
-    /// World-space capsule centre. Same convention as
+    /// World-space volume centre. Same convention as
     /// `Player.position` — the midpoint along the central axis,
     /// *not* the feet.
     centre: math.Vec3,
-    /// Total capsule height in metres (`PLAYER_HEIGHT = 1.8` for
-    /// stand-pose v1). The capsule's central segment spans
-    /// `[centre - (h/2 - r) * Z, centre + (h/2 - r) * Z]`, so the
-    /// caller need not pre-compute segment endpoints.
+    /// Total height in metres along +Z. For a `.cylinder` this is
+    /// the full flat-capped extent `[centre.z ± h/2]`; for a
+    /// `.capsule` it's the tip-to-tip extent and the central
+    /// segment spans `[centre - (h/2 - r) * Z, centre + (h/2 - r) *
+    /// Z]`, so the caller need not pre-compute segment endpoints.
     height: f32,
-    /// Capsule radius in metres (`PLAYER_RADIUS = 0.4` for v1).
+    /// Radius in metres (`PLAYER_RADIUS = 0.4` body / `0.18` head).
     radius: f32,
     /// Caller's identifier (Pass 8.7.9 uses the peer's connection-
     /// slot index, or `PLAYER_ID_HOST` when the host is a target).
@@ -319,13 +408,20 @@ pub const CapsuleTarget = struct {
     /// fixture) still reads as a body hit; production callers in
     /// `sim/tick.zig` set it explicitly for both volumes.
     region: HitRegion = .body,
+    /// Which solid to hit-test this volume as. Defaults to
+    /// `.capsule` so existing capsule-era tests and fixtures are
+    /// unchanged; `sim/systems/lagcomp.zig` sets `.cylinder` for
+    /// the production body + head volumes so the hitbox matches
+    /// the rendered two-cylinder proxy pixel-for-pixel.
+    shape: TargetShape = .capsule,
 };
 
 comptime {
     // 16 (centre) + 4 (height) + 4 (radius) + 4 (id) + 1 (region)
-    // + 3 (pad to 16-align). The region byte lands in the trailing
-    // pad the previous layout already wasted, so the size is
-    // unchanged. Pinned so a future field add lights up here.
+    // + 1 (shape) + 2 (pad to 16-align). The region + shape bytes
+    // land in the trailing pad the original layout already wasted,
+    // so the size is unchanged. Pinned so a future field add lights
+    // up here.
     assert(@sizeOf(CapsuleTarget) == 32);
     assert(@alignOf(CapsuleTarget) == 16);
 }
@@ -439,52 +535,103 @@ pub fn traceShotWithCapsules(
     var capsule_index: u32 = 0;
     while (capsule_index < capsules.len) : (capsule_index += 1) {
         const target = &capsules[capsule_index];
-        assert(target.height > 0);
-        assert(target.radius > 0);
-        // Vertical capsule — v1 has no body-tilt. Segment endpoints
-        // sit at `centre ± (h/2 - r)` along +Z.
-        const half_seg = (target.height * 0.5) - target.radius;
-        assert(half_seg >= 0);
-        const seg_a = math.Vec3.init(
-            target.centre.x(),
-            target.centre.y(),
-            target.centre.z() - half_seg,
-        );
-        const seg_b = math.Vec3.init(
-            target.centre.x(),
-            target.centre.y(),
-            target.centre.z() + half_seg,
-        );
-        const maybe_t = math.rayIntersectCapsule(
-            ray,
-            seg_a,
-            seg_b,
-            target.radius,
-            best.distance,
-        );
-        if (maybe_t) |t| {
-            // `rayIntersectCapsule` clamps to its own `max_t` (which
-            // we pass as `best.distance`), so a hit here is
-            // strictly an improvement — except for the boundary
-            // case `t == best.distance`, which we skip to honour
-            // the "world wins ties / earlier capsule wins ties"
-            // rule.
-            if (t < best.distance) {
-                const hit_pos = ray.at(t);
+        // `intersectTarget` dispatches on `target.shape` and returns
+        // the entry distance + surface normal, or null on miss. We
+        // pass `best.distance` as the leaf's `max_t` so it can
+        // reject anything farther than the current winner up front.
+        const maybe = intersectTarget(ray, target, best.distance);
+        if (maybe) |th| {
+            // The leaf already clamped to `max_t = best.distance`, so
+            // a hit here is strictly an improvement — except the
+            // boundary case `t == best.distance`, which we skip to
+            // honour the "world wins ties / earlier target wins
+            // ties" rule. CLAUDE rule 11: strict-less is the
+            // positive form of that invariant.
+            if (th.t < best.distance) {
                 best = .{
                     .hit = true,
                     .kind = .capsule,
-                    .position = hit_pos,
-                    .normal = capsuleHitNormal(hit_pos, seg_a, seg_b),
+                    .position = ray.at(th.t),
+                    .normal = th.normal,
                     .tri_id = HIT_ID_NONE,
                     .capsule_id = target.id,
                     .region = target.region,
-                    .distance = t,
+                    .distance = th.t,
                 };
             }
         }
     }
     return best;
+}
+
+/// Entry distance + surface normal for one resolved target hit.
+/// Returned by `intersectTarget`; consumed only inside
+/// `traceShotWithCapsules`. Two fields so the parent doesn't have
+/// to re-derive the normal (which needs the shape-specific segment
+/// / cylinder geometry the leaf already computed).
+const TargetHit = struct {
+    t: f32,
+    normal: math.Vec3,
+};
+
+/// Intersect `ray` against one `target`, dispatching on its
+/// `shape`. Returns the entry distance (clamped to `max_t`) and the
+/// outward surface normal at the hit, or `null` on miss. Pure leaf
+/// (CLAUDE rule 20: primitive-ish args, no `*self`); the per-target
+/// shape `if` lives down here so the parent loop stays flat
+/// (CLAUDE rule 6: push fors down, the dispatch with them).
+fn intersectTarget(
+    ray: math.Ray,
+    target: *const CapsuleTarget,
+    max_t: f32,
+) ?TargetHit {
+    assert(target.height > 0);
+    assert(target.radius > 0);
+
+    switch (target.shape) {
+        .capsule => {
+            // Vertical capsule — v1 has no body-tilt. Segment
+            // endpoints sit at `centre ± (h/2 - r)` along +Z.
+            const half_seg = (target.height * 0.5) - target.radius;
+            assert(half_seg >= 0);
+            const seg_a = math.Vec3.init(
+                target.centre.x(),
+                target.centre.y(),
+                target.centre.z() - half_seg,
+            );
+            const seg_b = math.Vec3.init(
+                target.centre.x(),
+                target.centre.y(),
+                target.centre.z() + half_seg,
+            );
+            const t = math.rayIntersectCapsule(
+                ray,
+                seg_a,
+                seg_b,
+                target.radius,
+                max_t,
+            ) orelse return null;
+            return .{ .t = t, .normal = capsuleHitNormal(ray.at(t), seg_a, seg_b) };
+        },
+        .cylinder => {
+            // Flat-capped cylinder matching the rendered proxy. The
+            // full extent is `[centre.z ± h/2]`, so the half-height
+            // is simply `h/2` (no radius subtraction — a cylinder
+            // has no hemisphere caps).
+            const half_height = target.height * 0.5;
+            const t = math.rayIntersectVerticalCylinder(
+                ray,
+                target.centre,
+                half_height,
+                target.radius,
+                max_t,
+            ) orelse return null;
+            return .{
+                .t = t,
+                .normal = cylinderHitNormal(ray.at(t), target.centre, half_height, target.radius),
+            };
+        },
+    }
 }
 
 /// Surface normal at a capsule hit point: the unit vector pointing
@@ -515,6 +662,44 @@ fn capsuleHitNormal(hit: math.Vec3, a: math.Vec3, b: math.Vec3) math.Vec3 {
     // normal is always finite. CLAUDE rule 21 (no NaN bleed).
     if (len_sq <= 1.0e-12) return math.Vec3.z_axis;
     return radial.scale(1.0 / std.math.sqrt(len_sq));
+}
+
+/// Surface normal at a vertical-cylinder hit point. A flat cap hit
+/// (z at either end plane) returns the axial normal `±Z`; a side
+/// wall hit returns the radial outward `(x, y)` unit vector. The
+/// cap test compares the hit's `z` against the end planes with a
+/// small tolerance because the intersection lands exactly on the
+/// plane in exact arithmetic, but f32 rounding can leave it a few
+/// ulps inside.
+///
+/// For player hits this normal is currently informational only
+/// (the damage path ignores it; capsule/cylinder hits emit no
+/// world decal), but we compute it correctly so a future oriented
+/// hit effect can rely on it. CLAUDE rule 20: primitive args.
+fn cylinderHitNormal(
+    hit: math.Vec3,
+    centre: math.Vec3,
+    half_height: f32,
+    radius: f32,
+) math.Vec3 {
+    assert(half_height > 0);
+    assert(radius > 0);
+    const dz = hit.z() - centre.z();
+    // Cap tolerance: scaled to the cylinder so it works for the
+    // 0.18 m head and the 0.72 m half-height body alike.
+    const cap_eps = half_height * 1.0e-3;
+    if (dz >= half_height - cap_eps) return math.Vec3.z_axis;
+    if (dz <= -half_height + cap_eps) return math.Vec3.init(0, 0, -1);
+    // Side wall — radial outward in the xy plane.
+    const rx = hit.x() - centre.x();
+    const ry = hit.y() - centre.y();
+    const len_sq = rx * rx + ry * ry;
+    // Degenerate fallback (hit on the axis): impossible for a
+    // non-zero radius side hit, but keep the normal finite.
+    // CLAUDE rule 21 (no NaN bleed).
+    if (len_sq <= 1.0e-12) return math.Vec3.z_axis;
+    const inv_len = 1.0 / std.math.sqrt(len_sq);
+    return math.Vec3.init(rx * inv_len, ry * inv_len, 0);
 }
 
 /// World-space gun-muzzle position for the visual tracer origin.
@@ -580,6 +765,13 @@ pub const UpdateInputs = struct {
 pub const UpdateRings = struct {
     decals: *decal.DecalRing,
     tracers: *tracer.TracerRing,
+    /// Optional opponent hit-spark ring. Only the *local* player's
+    /// fire supplies it (`tick.tickOnce`); the peer/bot fire path
+    /// leaves it null so a bot shooting the host never parks a
+    /// flash in front of the host camera. Null → no spark pushed,
+    /// which keeps every headless caller (replay, soak, tests)
+    /// byte-identical. CLAUDE rule 11: present-means-emit.
+    hit_sparks: ?*hit_spark.HitSparkRing = null,
 };
 
 /// Outputs from `update`. The caller (`tick.tickOnce`) inspects
@@ -768,6 +960,21 @@ fn tryFireShot(
                 .radius_metres = DECAL_RADIUS_M,
                 .tick_spawned = tick_u32,
             });
+        } else {
+            // `.capsule` — we struck an opponent's body/head volume.
+            // World decals were the wrong tool here (they hang in
+            // mid-air the instant the target moves — see the decal
+            // module doc); a hit spark is the right one: a short-
+            // lived camera-facing flash that's gone before the
+            // target drifts. Emitted only when a ring is attached,
+            // which is the local-player fire path only. CLAUDE rule
+            // 11: positive form on the kind, and an explicit
+            // `else` so both the world and player cases are
+            // handled (CLAUDE rule 6).
+            assert(shot.kind == .capsule);
+            if (rings.hit_sparks) |sparks| {
+                pushHitSpark(sparks, shot, tick_u32);
+            }
         }
     }
 
@@ -797,6 +1004,37 @@ fn tryFireShot(
     assert(out.audio_event_count <= limits.MAX_AUDIO_EVENTS_PER_TICK);
 }
 
+/// Push one opponent hit spark from a resolved `.capsule` shot.
+/// Colour is chosen by hit region so a headshot flashes hotter than
+/// a body hit — doubling as the "that headshot connected"
+/// confirmation. The spark sits at the impact point, nudged
+/// `HIT_SPARK_NORMAL_BIAS_M` along the hit normal so it clears the
+/// opponent's mesh rather than z-fighting it. CLAUDE rule 20:
+/// primitive-ish args (`shot` is a value, `sparks` the only
+/// pointer).
+fn pushHitSpark(sparks: *hit_spark.HitSparkRing, shot: ShotHit, tick_u32: u32) void {
+    assert(shot.hit);
+    assert(shot.kind == .capsule);
+    // Single region→FX table: colour *and* size both key off the
+    // struck region, so resolve them together rather than in two
+    // parallel switches that could fall out of sync. Headshots flash
+    // hotter (red) and tighter (head radius); body hits flash
+    // white-orange and wider (body radius).
+    const fx: struct { color: u32, radius_metres: f32 } = switch (shot.region) {
+        .head => .{ .color = HIT_SPARK_HEAD_COLOR_RGBA, .radius_metres = HIT_SPARK_HEAD_RADIUS_M },
+        .body => .{ .color = HIT_SPARK_BODY_COLOR_RGBA, .radius_metres = HIT_SPARK_BODY_RADIUS_M },
+    };
+    assert(fx.radius_metres > 0);
+    const biased = shot.position.add(shot.normal.scale(HIT_SPARK_NORMAL_BIAS_M));
+    hit_spark.push(sparks, .{
+        .position = biased,
+        .normal = shot.normal,
+        .color = fx.color,
+        .radius_metres = fx.radius_metres,
+        .tick_spawned = tick_u32,
+    });
+}
+
 /// Build one `AudioEvent` from the unquantised world position.
 /// Quantisation (i16 fixed-point at 1/1024 m) saturates at ±32 m,
 /// which is exactly the arena half-size — a shot at the far corner
@@ -815,6 +1053,58 @@ fn makeAudioEvent(
         .position_z_q15 = snapshot.quantizePos(pos.z()),
         .tick_emitted = @intCast(tick_index & 0xFFFF_FFFF),
     };
+}
+
+/// Hit-feedback #2 (hitsound) — retarget the local player's own
+/// impact audio event from the generic positional wall-thunk
+/// (`SOUND_ID_IMPACT`) to a dedicated, centred enemy-hit confirm
+/// (body vs head → distinct pitch). Called *only* from the host's
+/// connect site in `tick.tickOnce`, never the peer path, so a bot
+/// hitting the host can't raise the host's confirm — the same
+/// locality the hit-spark ring and the hit-marker counter enforce.
+///
+/// Why retarget index 1 rather than push a third event: a connecting
+/// `.capsule` shot always emits exactly fire (slot 0) + impact
+/// (slot 1), and `audio_events_out` is a fixed `[2]` — there is no
+/// third slot without an ABI change. Replacing the wall-thunk is
+/// also what the "enemy-hit vs wall" distinction asks for: an enemy
+/// hit should sound *different from* a wall hit, not wall-plus-extra.
+///
+/// Why centre on the listener (`listener_pos`, the host's own capsule
+/// centre) instead of leaving it at the capsule contact point: this
+/// is UI feedback for the shooter, not a world sound, so it must read
+/// at full gain regardless of how far the target was. The mixer
+/// attenuates positional voices (`MAX_HEAR_DIST_M = 32 m`), so a 20 m
+/// headshot left at the contact point would be near-inaudible —
+/// exactly the off-screen case the hitsound channel exists to cover.
+/// Co-locating with the listener lands on the mixer's centre-pan,
+/// full-gain path.
+pub fn retargetHostHitConfirm(
+    out: *UpdateOutputs,
+    listener_pos: math.Vec3,
+) void {
+    // Only ever called on a resolved opponent connect, where the
+    // fire + impact pair is guaranteed present. CLAUDE rule 3:
+    // three assertions record independent properties of the shape
+    // we're about to mutate, so a future change to the emit order
+    // lights up here rather than silently mis-pitching the confirm.
+    assert(out.last_shot_kind == .capsule);
+    assert(out.audio_event_count == 2);
+    assert(out.audio_events_out[1].sound_id == SOUND_ID_IMPACT);
+
+    const sound_id: u8 = switch (out.last_shot_region) {
+        .head => SOUND_ID_HIT_HEAD,
+        .body => SOUND_ID_HIT_BODY,
+    };
+    // Preserve the original emit tick — the confirm and its retargeted
+    // wall-thunk fired on the same tick, by construction.
+    out.audio_events_out[1] = makeAudioEvent(
+        sound_id,
+        HIT_CONFIRM_VOICE_PRIORITY,
+        listener_pos,
+        out.audio_events_out[1].tick_emitted,
+    );
+    assert(out.audio_events_out[1].sound_id != SOUND_ID_IMPACT);
 }
 
 // =============================================================================
@@ -1401,6 +1691,116 @@ test "traceShotWithCapsules: 32-capsule fan-out works (no heap growth)" {
 }
 
 // =============================================================================
+// Cylinder targets — the "headshots don't always connect" fix
+// =============================================================================
+//
+// These exercise `TargetShape.cylinder` at the `traceShotWithCapsules`
+// boundary, where production builds its body + head volumes. The
+// load-bearing case is the head *rim*: a shot that lands on the
+// visible head's edge must connect on the cylinder where the old
+// inscribed-sphere capsule dropped it.
+
+fn headTarget(shape: TargetShape) CapsuleTarget {
+    // The real head volume from `sim/systems/lagcomp.zig`: a player
+    // standing at the origin (capsule centre z = PLAYER_HEIGHT/2).
+    const player_centre_z = pawn.PLAYER_HEIGHT * 0.5;
+    return .{
+        .centre = math.Vec3.init(
+            5,
+            0,
+            player_centre_z + pawn.HEAD_CENTER_Z_OFFSET_M,
+        ),
+        .height = pawn.HEAD_HEIGHT_M,
+        .radius = pawn.HEAD_RADIUS_M,
+        .id = 7,
+        .region = .head,
+        .shape = shape,
+    };
+}
+
+test "traceShotWithCapsules: cylinder head connects on a corner shot the capsule drops" {
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+
+    // Aim at a *diagonal corner* of the head silhouette — offset in
+    // both y and z. The front-on head silhouette is a rectangle
+    // (y ∈ [±HEAD_RADIUS_M], z ∈ [crown - HEAD_HEIGHT_M, crown]); the
+    // inscribed sphere is the circle inscribed in it, so the
+    // rectangle's corners are visible head with no sphere behind
+    // them. A dead-centre (y = 0) shot would hit *either* shape
+    // — the gap only shows at the corners, which is exactly where
+    // a player flicking onto a head lands.
+    //
+    // Head cylinder: centre (5, 0, 1.62), radius 0.18, z-band
+    // [1.44, 1.80]. Pick y = 0.15 (< 0.18, inside the cylinder) and
+    // z = 1.76 (inside the band). Distance from the sphere's centre
+    // line = hypot(0.15, 1.76 - 1.62) = hypot(0.15, 0.14) ≈ 0.205 >
+    // 0.18 — the sphere misses; the cylinder catches it.
+    const head_centre_z = pawn.PLAYER_HEIGHT * 0.5 + pawn.HEAD_CENTER_Z_OFFSET_M;
+    const y_off: f32 = 0.15;
+    const z_off: f32 = 0.14;
+    const origin = math.Vec3.init(0, y_off, head_centre_z + z_off);
+    const dir = math.Vec3.init(1, 0, 0);
+
+    // Cylinder: connects (head one-tap region).
+    const cyl = [_]CapsuleTarget{headTarget(.cylinder)};
+    const cyl_hit = traceShotWithCapsules(origin, dir, bvh, &cyl);
+    try testing.expect(cyl_hit.hit);
+    try testing.expectEqual(ShotHitKind.capsule, cyl_hit.kind);
+    try testing.expectEqual(HitRegion.head, cyl_hit.region);
+    // Side wall entry: (t-5)² + y_off² = r² → t = 5 - sqrt(r² - y²).
+    const expected_t = 5.0 - std.math.sqrt(pawn.HEAD_RADIUS_M * pawn.HEAD_RADIUS_M - y_off * y_off);
+    try testing.expectApproxEqAbs(expected_t, cyl_hit.distance, 1e-3);
+
+    // Capsule (the old shape): the same corner shot sails past the
+    // inscribed sphere and misses entirely. This is the bug.
+    const cap = [_]CapsuleTarget{headTarget(.capsule)};
+    const cap_hit = traceShotWithCapsules(origin, dir, bvh, &cap);
+    try testing.expect(!cap_hit.hit);
+}
+
+test "traceShotWithCapsules: cylinder head crown does NOT bulge above the silhouette" {
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+
+    // A hair *above* the rendered crown must miss — the cylinder
+    // ends flat at the crown, so unlike a circumscribing sphere it
+    // produces no phantom headshot above the head.
+    const crown_z = pawn.PLAYER_HEIGHT * 0.5 +
+        pawn.HEAD_CENTER_Z_OFFSET_M + pawn.HEAD_HEIGHT_M * 0.5;
+    const origin = math.Vec3.init(0, 0, crown_z + 0.02);
+    const dir = math.Vec3.init(1, 0, 0);
+    const cyl = [_]CapsuleTarget{headTarget(.cylinder)};
+    const hit = traceShotWithCapsules(origin, dir, bvh, &cyl);
+    try testing.expect(!hit.hit);
+}
+
+test "traceShotWithCapsules: cylinder centre-mass shot still connects with a radial normal" {
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+
+    // Dead-centre head shot, same as a capsule would catch. Confirms
+    // the dispatch didn't break the common case and the side-wall
+    // normal is unit-length radial (+? toward the shooter).
+    const head_z = pawn.PLAYER_HEIGHT * 0.5 + pawn.HEAD_CENTER_Z_OFFSET_M;
+    const cyl = [_]CapsuleTarget{headTarget(.cylinder)};
+    const hit = traceShotWithCapsules(
+        math.Vec3.init(0, 0, head_z),
+        math.Vec3.init(1, 0, 0),
+        bvh,
+        &cyl,
+    );
+    try testing.expect(hit.hit);
+    try testing.expectEqual(HitRegion.head, hit.region);
+    // Side wall hit → normal points back along -X (radial outward
+    // toward the shooter at x = 0).
+    try testing.expect(hit.normal.x() < -0.99);
+    const n = hit.normal;
+    const len_sq = n.x() * n.x() + n.y() * n.y() + n.z() * n.z();
+    try testing.expectApproxEqAbs(@as(f32, 1.0), len_sq, 1e-5);
+}
+
+// =============================================================================
 // Pass 8.7.9 — UpdateInputs.capsules + UpdateOutputs.last_shot_kind
 // =============================================================================
 //
@@ -1599,4 +1999,66 @@ test "update: held fire on cooldown leaves last_shot_kind = .miss" {
     );
     try testing.expectEqual(ShotHitKind.miss, out.last_shot_kind);
     try testing.expectEqual(HIT_ID_NONE, out.last_shot_capsule_id);
+}
+
+// =============================================================================
+// Hit-feedback #2 — retargetHostHitConfirm
+// =============================================================================
+//
+// These build the exact `UpdateOutputs` shape a connecting `.capsule`
+// shot leaves behind (fire at slot 0, generic `SOUND_ID_IMPACT` at
+// slot 1) and assert the retarget swaps slot 1 for the centred,
+// pitched enemy-hit confirm without touching the fire event.
+
+/// Hand-build the post-`tryFireShot` output for a capsule connect:
+/// fire (slot 0) + generic impact at a *distant* contact point
+/// (slot 1, the wall-thunk we expect to be replaced).
+fn capsuleHitOutputs(region: HitRegion) UpdateOutputs {
+    const contact = math.Vec3.init(20.0, -8.0, 1.5); // far from the listener
+    var out: UpdateOutputs = undefined;
+    out.last_shot_kind = .capsule;
+    out.last_shot_capsule_id = 0;
+    out.last_shot_region = region;
+    out.audio_events_out[0] = makeAudioEvent(SOUND_ID_FIRE, FIRE_VOICE_PRIORITY, math.Vec3.zero, 7);
+    out.audio_events_out[1] = makeAudioEvent(SOUND_ID_IMPACT, IMPACT_VOICE_PRIORITY, contact, 7);
+    out.audio_event_count = 2;
+    return out;
+}
+
+test "retargetHostHitConfirm: body hit swaps the wall-thunk for the body confirm" {
+    var out = capsuleHitOutputs(.body);
+    const listener = math.Vec3.init(3.0, 4.0, 0.9);
+    retargetHostHitConfirm(&out, listener);
+
+    // Fire event is untouched.
+    try testing.expectEqual(SOUND_ID_FIRE, out.audio_events_out[0].sound_id);
+    try testing.expectEqual(@as(u32, 2), out.audio_event_count);
+
+    // Impact slot is now the body confirm at the confirm priority.
+    try testing.expectEqual(SOUND_ID_HIT_BODY, out.audio_events_out[1].sound_id);
+    try testing.expectEqual(HIT_CONFIRM_VOICE_PRIORITY, out.audio_events_out[1].voice_priority);
+
+    // Centred on the listener (so the mixer plays it at full gain),
+    // *not* at the far contact point it carried before.
+    try testing.expectApproxEqAbs(
+        listener.x(),
+        snapshot.unquantizePos(out.audio_events_out[1].position_x_q15),
+        0.01,
+    );
+    try testing.expectApproxEqAbs(
+        listener.y(),
+        snapshot.unquantizePos(out.audio_events_out[1].position_y_q15),
+        0.01,
+    );
+    // Emit tick is preserved across the retarget.
+    try testing.expectEqual(@as(u32, 7), out.audio_events_out[1].tick_emitted);
+}
+
+test "retargetHostHitConfirm: headshot picks the pitched-up head confirm" {
+    var out = capsuleHitOutputs(.head);
+    retargetHostHitConfirm(&out, math.Vec3.zero);
+    try testing.expectEqual(SOUND_ID_HIT_HEAD, out.audio_events_out[1].sound_id);
+    // Body and head resolve to *different* ids — the whole point of
+    // the variant. CLAUDE rule 3: a second, independent property.
+    try testing.expect(SOUND_ID_HIT_HEAD != SOUND_ID_HIT_BODY);
 }

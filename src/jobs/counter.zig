@@ -1,5 +1,5 @@
 //! Atomic counter + lock-free waiter list — the synchronisation
-//! primitive for the gooey3 job system (PLAN.md §7 Phase 3).
+//! primitive for the frag job system (PLAN.md §7 Phase 3).
 //!
 //! Why a counter and not a futex / mutex / semaphore?
 //! --------------------------------------------------
@@ -48,7 +48,7 @@
 //! v1 limitation: `target` is asserted to be 0
 //! -------------------------------------------
 //! The locked PLAN API is `waitForCounter(c, target)`. In every
-//! gooey3 use case so far ("wait for this batch of N jobs") `target`
+//! frag use case so far ("wait for this batch of N jobs") `target`
 //! is 0. Multi-target support is straightforward (the decrementer
 //! walks the list and resumes only the waiters whose target is
 //! satisfied) but adds ~30 lines we don't need today. The signature
@@ -68,7 +68,7 @@ comptime {
     // The acq/rel-only memory ordering scheme above relies on arm64
     // STLR/LDAR semantics. On x86 a `.release` store does not
     // synchronise Store-Load against a subsequent `.acquire` load.
-    // gooey3 is aarch64-only by PLAN decision 1, but we assert it
+    // frag is aarch64-only by PLAN decision 1, but we assert it
     // here so a future port catches the issue at compile time.
     assert(builtin.target.cpu.arch == .aarch64);
 }

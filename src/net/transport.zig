@@ -39,7 +39,7 @@
 //! Stack budget per call: `pollOnce` allocates `MAX_PACKET_BYTES = 1400`
 //! bytes for the recv buffer; `sendTo` allocates the same for the wire
 //! buffer. Both fit in the macOS thread stack budget (8 MiB main, 512
-//! KiB workers — see `docs/ZIG_0_16_NOTES.md` §1.2 / `gooey3/CLAUDE.md`
+//! KiB workers — see `docs/ZIG_0_16_NOTES.md` §1.2 / `frag/CLAUDE.md`
 //! rule 14).
 
 const std = @import("std");

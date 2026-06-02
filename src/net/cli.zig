@@ -383,41 +383,41 @@ test "parseArgs: empty argv → offline" {
 }
 
 test "parseArgs: program name only → offline" {
-    const cfg = try parseArgs(&.{"gooey3"});
+    const cfg = try parseArgs(&.{"frag"});
     try testing.expectEqual(Mode.offline, cfg.mode);
 }
 
 test "parseArgs: explicit --offline → offline" {
-    const cfg = try parseArgs(&.{ "gooey3", "--offline" });
+    const cfg = try parseArgs(&.{ "frag", "--offline" });
     try testing.expectEqual(Mode.offline, cfg.mode);
 }
 
 test "parseArgs: --server with no port → DEFAULT_PORT on INADDR_ANY" {
-    const cfg = try parseArgs(&.{ "gooey3", "--server" });
+    const cfg = try parseArgs(&.{ "frag", "--server" });
     try testing.expectEqual(Mode.server, cfg.mode);
     try testing.expectEqual(@as(u32, socket.INADDR_ANY), cfg.listen_endpoint.host_addr);
     try testing.expectEqual(DEFAULT_PORT, cfg.listen_endpoint.host_port);
 }
 
 test "parseArgs: --server with explicit port" {
-    const cfg = try parseArgs(&.{ "gooey3", "--server", "31337" });
+    const cfg = try parseArgs(&.{ "frag", "--server", "31337" });
     try testing.expectEqual(Mode.server, cfg.mode);
     try testing.expectEqual(@as(u16, 31337), cfg.listen_endpoint.host_port);
 }
 
 test "parseArgs: --client requires HOST:PORT" {
-    try testing.expectError(ParseError.MissingArgument, parseArgs(&.{ "gooey3", "--client" }));
+    try testing.expectError(ParseError.MissingArgument, parseArgs(&.{ "frag", "--client" }));
 }
 
 test "parseArgs: --client with valid HOST:PORT" {
-    const cfg = try parseArgs(&.{ "gooey3", "--client", "127.0.0.1:24816" });
+    const cfg = try parseArgs(&.{ "frag", "--client", "127.0.0.1:24816" });
     try testing.expectEqual(Mode.client, cfg.mode);
     try testing.expectEqual(@as(u32, 0x7F000001), cfg.connect_endpoint.host_addr);
     try testing.expectEqual(DEFAULT_PORT, cfg.connect_endpoint.host_port);
 }
 
 test "parseArgs: --client with arbitrary IPv4" {
-    const cfg = try parseArgs(&.{ "gooey3", "--client", "192.168.1.50:31337" });
+    const cfg = try parseArgs(&.{ "frag", "--client", "192.168.1.50:31337" });
     try testing.expectEqual(@as(u32, 0xC0A80132), cfg.connect_endpoint.host_addr);
     try testing.expectEqual(@as(u16, 31337), cfg.connect_endpoint.host_port);
 }
@@ -425,28 +425,28 @@ test "parseArgs: --client with arbitrary IPv4" {
 test "parseArgs: --server and --client together → ConflictingModes" {
     try testing.expectError(
         ParseError.ConflictingModes,
-        parseArgs(&.{ "gooey3", "--server", "--client", "127.0.0.1:1234" }),
+        parseArgs(&.{ "frag", "--server", "--client", "127.0.0.1:1234" }),
     );
 }
 
 test "parseArgs: --server twice → ConflictingModes" {
     try testing.expectError(
         ParseError.ConflictingModes,
-        parseArgs(&.{ "gooey3", "--server", "--server" }),
+        parseArgs(&.{ "frag", "--server", "--server" }),
     );
 }
 
 test "parseArgs: unknown flag → UnknownFlag" {
     try testing.expectError(
         ParseError.UnknownFlag,
-        parseArgs(&.{ "gooey3", "--sever" }),
+        parseArgs(&.{ "frag", "--sever" }),
     );
 }
 
 test "parseArgs: --server with bad port (zero)" {
     try testing.expectError(
         ParseError.BadPort,
-        parseArgs(&.{ "gooey3", "--server", "0" }),
+        parseArgs(&.{ "frag", "--server", "0" }),
     );
 }
 
@@ -502,19 +502,19 @@ test "DEFAULT_CONFIG mirrors no-arg parseArgs" {
 // =============================================================================
 
 test "parseArgs: --loss 0.05 sets loss_fraction" {
-    const cfg = try parseArgs(&.{ "gooey3", "--loss", "0.05" });
+    const cfg = try parseArgs(&.{ "frag", "--loss", "0.05" });
     try testing.expectEqual(Mode.offline, cfg.mode);
     try testing.expectEqual(@as(f32, 0.05), cfg.loss_fraction);
 }
 
 test "parseArgs: --loss combines with --server" {
-    const cfg = try parseArgs(&.{ "gooey3", "--server", "--loss", "0.10" });
+    const cfg = try parseArgs(&.{ "frag", "--server", "--loss", "0.10" });
     try testing.expectEqual(Mode.server, cfg.mode);
     try testing.expectEqual(@as(f32, 0.10), cfg.loss_fraction);
 }
 
 test "parseArgs: --loss combines with --client" {
-    const cfg = try parseArgs(&.{ "gooey3", "--client", "127.0.0.1:24816", "--loss", "0.02" });
+    const cfg = try parseArgs(&.{ "frag", "--client", "127.0.0.1:24816", "--loss", "0.02" });
     try testing.expectEqual(Mode.client, cfg.mode);
     try testing.expectEqual(@as(f32, 0.02), cfg.loss_fraction);
 }
@@ -522,45 +522,45 @@ test "parseArgs: --loss combines with --client" {
 test "parseArgs: --loss without argument → MissingArgument" {
     try testing.expectError(
         ParseError.MissingArgument,
-        parseArgs(&.{ "gooey3", "--loss" }),
+        parseArgs(&.{ "frag", "--loss" }),
     );
 }
 
 test "parseArgs: --loss with non-numeric value → BadLossFraction" {
     try testing.expectError(
         ParseError.BadLossFraction,
-        parseArgs(&.{ "gooey3", "--loss", "banana" }),
+        parseArgs(&.{ "frag", "--loss", "banana" }),
     );
 }
 
 test "parseArgs: --loss with negative value → BadLossFraction" {
     try testing.expectError(
         ParseError.BadLossFraction,
-        parseArgs(&.{ "gooey3", "--loss", "-0.1" }),
+        parseArgs(&.{ "frag", "--loss", "-0.1" }),
     );
 }
 
 test "parseArgs: --loss > 1.0 → BadLossFraction" {
     try testing.expectError(
         ParseError.BadLossFraction,
-        parseArgs(&.{ "gooey3", "--loss", "1.5" }),
+        parseArgs(&.{ "frag", "--loss", "1.5" }),
     );
 }
 
 test "parseArgs: --loss with NaN → BadLossFraction" {
     try testing.expectError(
         ParseError.BadLossFraction,
-        parseArgs(&.{ "gooey3", "--loss", "nan" }),
+        parseArgs(&.{ "frag", "--loss", "nan" }),
     );
 }
 
 test "parseArgs: --loss 0.0 is explicitly allowed (the default)" {
-    const cfg = try parseArgs(&.{ "gooey3", "--loss", "0.0" });
+    const cfg = try parseArgs(&.{ "frag", "--loss", "0.0" });
     try testing.expectEqual(@as(f32, 0.0), cfg.loss_fraction);
 }
 
 test "parseArgs: --loss 1.0 is allowed (drop-all)" {
-    const cfg = try parseArgs(&.{ "gooey3", "--loss", "1.0" });
+    const cfg = try parseArgs(&.{ "frag", "--loss", "1.0" });
     try testing.expectEqual(@as(f32, 1.0), cfg.loss_fraction);
 }
 
@@ -569,54 +569,54 @@ test "parseArgs: --loss 1.0 is allowed (drop-all)" {
 // -----------------------------------------------------------------------------
 
 test "parseArgs: --bots 4 implies offline mode" {
-    const cfg = try parseArgs(&.{ "gooey3", "--bots", "4" });
+    const cfg = try parseArgs(&.{ "frag", "--bots", "4" });
     try testing.expectEqual(Mode.offline, cfg.mode);
     try testing.expectEqual(@as(u32, 4), cfg.bot_count);
 }
 
 test "parseArgs: --offline --bots 4 explicit" {
-    const cfg = try parseArgs(&.{ "gooey3", "--offline", "--bots", "4" });
+    const cfg = try parseArgs(&.{ "frag", "--offline", "--bots", "4" });
     try testing.expectEqual(Mode.offline, cfg.mode);
     try testing.expectEqual(@as(u32, 4), cfg.bot_count);
 }
 
 test "parseArgs: --bots 0 is the explicit default" {
-    const cfg = try parseArgs(&.{ "gooey3", "--bots", "0" });
+    const cfg = try parseArgs(&.{ "frag", "--bots", "0" });
     try testing.expectEqual(@as(u32, 0), cfg.bot_count);
 }
 
 test "parseArgs: --bots without argument → MissingArgument" {
     try testing.expectError(
         ParseError.MissingArgument,
-        parseArgs(&.{ "gooey3", "--bots" }),
+        parseArgs(&.{ "frag", "--bots" }),
     );
 }
 
 test "parseArgs: --bots with non-numeric value → BadBotCount" {
     try testing.expectError(
         ParseError.BadBotCount,
-        parseArgs(&.{ "gooey3", "--bots", "four" }),
+        parseArgs(&.{ "frag", "--bots", "four" }),
     );
 }
 
 test "parseArgs: --bots above MAX_NET_PLAYERS → BadBotCount" {
     try testing.expectError(
         ParseError.BadBotCount,
-        parseArgs(&.{ "gooey3", "--bots", "999" }),
+        parseArgs(&.{ "frag", "--bots", "999" }),
     );
 }
 
 test "parseArgs: --bots with --server → ConflictingModes" {
     try testing.expectError(
         ParseError.ConflictingModes,
-        parseArgs(&.{ "gooey3", "--server", "--bots", "4" }),
+        parseArgs(&.{ "frag", "--server", "--bots", "4" }),
     );
 }
 
 test "parseArgs: --bots with --client → ConflictingModes" {
     try testing.expectError(
         ParseError.ConflictingModes,
-        parseArgs(&.{ "gooey3", "--client", "127.0.0.1:24816", "--bots", "4" }),
+        parseArgs(&.{ "frag", "--client", "127.0.0.1:24816", "--bots", "4" }),
     );
 }
 
@@ -624,7 +624,7 @@ test "parseArgs: --bots 0 + --server is allowed (no conflict at zero)" {
     // The conflict gate only fires when bot_count > 0 — the
     // default 0 must coexist with any mode. CLAUDE rule 11:
     // positive test of the gate's threshold.
-    const cfg = try parseArgs(&.{ "gooey3", "--server", "--bots", "0" });
+    const cfg = try parseArgs(&.{ "frag", "--server", "--bots", "0" });
     try testing.expectEqual(Mode.server, cfg.mode);
     try testing.expectEqual(@as(u32, 0), cfg.bot_count);
 }

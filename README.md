@@ -1,0 +1,225 @@
+# frag
+
+A first-person shooter engine in **pure Zig**, hand-rolled top to bottom,
+targeting **Apple Silicon only**. The brief is "stripped-down
+Counter-Strike": flat-shaded geometric primitives, comptime-baked maps,
+deterministic simulation, snapshot/delta networking with client prediction
+and lag compensation — and ridiculous performance.
+
+No engine. No third-party libraries. No `build.zig.zon` dependencies. Just
+Zig, Metal, Cocoa, CoreAudio, and ~63k lines of code that all fits in
+`.rodata` plus a handful of pre-allocated pools.
+
+> **Status:** playable. `zig build run` drops you into a lit box map with
+> a first-person capsule, mouse-look, hitscan shooting with decals/tracers/
+> muzzle-flash + synthesized audio, and AI bots to frag. The full
+> snapshot/delta netcode (UDP transport, handshake, client prediction,
+> server reconciliation, lag-comp rewind, damage + respawn) is implemented
+> and exercised by an 8-bot LAN soak harness.
+
+---
+
+## Requirements
+
+- **Apple Silicon Mac** (M1 or newer). The build is hard-pinned to
+  `aarch64-macos`; cross-compilation is explicitly out of scope.
+- **macOS** with a current **Xcode** (or Command Line Tools) SDK — the
+  build resolves Apple frameworks via `xcrun --show-sdk-path`.
+- **Zig 0.16.0** (see `.minimum_zig_version` in `build.zig.zon`).
+
+There is nothing else to install. `build.zig.zon` has no `.dependencies`
+block, by design.
+
+---
+
+## Build & run
+
+```sh
+# Debug build, windowed, single-player + 4 bots by default
+zig build run
+
+# Optimized build (recommended for anything perf-related)
+zig build run -Doptimize=ReleaseFast
+
+# Run the test suite (also enforces the source-tree layer DAG)
+zig build test
+```
+
+### Command-line flags
+
+The binary accepts a small set of flags (everything after `--` is forwarded
+by `zig build run`):
+
+```
+frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N]
+
+  --offline            single-player (default)
+  --server [PORT]      listen on UDP/IPv4 (default port)
+  --client HOST:PORT   connect to a server (IPv4 dotted-decimal)
+  --loss FRACTION      synthetic send-side packet loss in [0.0, 1.0]
+  --bots N             spawn N AI bots in offline mode (0–32; conflicts
+                       with --server / --client)
+```
+
+Examples:
+
+```sh
+zig build run -- --bots 8                 # offline deathmatch vs 8 bots
+zig build run -- --server                 # host a LAN server
+zig build run -- --client 192.168.1.10:0  # connect to a server
+zig build run -- --server --loss 0.05     # host with 5% synthetic loss
+```
+
+A bad flag prints a usage hint and exits before touching Metal or AppKit.
+
+### Controls
+
+| Input            | Action                          |
+| ---------------- | ------------------------------- |
+| `W` `A` `S` `D`  | Move                            |
+| Mouse            | Look (yaw / pitch)              |
+| Space            | Jump                            |
+| Left mouse       | Fire (hitscan)                  |
+| `Esc` / `Cmd+Q`  | Quit                            |
+
+Key codes are keyed to physical key position (`[NSEvent keyCode]`), so they
+are layout-independent.
+
+---
+
+## What's in the box
+
+A walk through the source tree (`src/`, ~105 files, ~63k lines of Zig):
+
+| Layer         | Path             | What lives there                                                                 |
+| ------------- | ---------------- | -------------------------------------------------------------------------------- |
+| **Core**      | `src/core/`      | math, transforms, fixed pools, static BVH, capsule/frustum, mesh, RNG, snapshot, sentinel allocator |
+| **Platform**  | `src/platform/`  | hand-rolled `objc_msgSend` glue, Metal, Cocoa, IOHID input, CoreAudio, display link, UDP sockets |
+| **Jobs**      | `src/jobs/`      | work-stealing deques, fibers, atomic-counter sync, worker pool                   |
+| **ECS**       | `src/ecs/`       | archetype ECS with SoA chunks                                                    |
+| **Geometry**  | `src/geom/`      | comptime geometry generators, per-vertex AO bake, bot/figure proxies             |
+| **Maps**      | `src/maps/`      | comptime-triangulated box map (vertex/index blobs in `.rodata`)                  |
+| **Sim**       | `src/sim/`       | 128 Hz tick driver, physics (AABB sweep, capsule-vs-mesh), weapons, health, decal/tracer/spark rings, broadphase, history rings, replay |
+| **Graphics**  | `src/gfx/`       | tiny render graph, pipelines, camera, HUD (5×7 bitmap font), FX, peer proxies, GPU timers |
+| **Audio**     | `src/audio/`     | comptime synth, mixer, SPSC event ring, sound table                              |
+| **Net**       | `src/net/`       | UDP transport, connection table, handshake, snapshot delta encode/decode, baseline + history rings, client prediction, reconciliation, quantisation |
+| **AI**        | `src/ai/`        | offline deathmatch bots                                                          |
+| **Telemetry** | `src/telemetry/` | frame/GPU/pass stats, hitch counter, latency stats                               |
+| **Engine**    | `src/engine/`    | frame loop + diagnostics; `src/engine.zig` ties everything together              |
+| **Benches**   | `src/bench/`     | the headless soak/stress harnesses (see below)                                   |
+
+The overall dependency shape is a strict layer DAG — lower layers never
+import higher ones, and `zig build check-layers` (folded into `zig build
+test`) fails the build if that invariant is ever broken.
+
+```mermaid
+graph TD
+    main[main.zig / engine.zig]:::accent0 --> gfx[gfx]:::accent1
+    main --> net[net]:::accent1
+    main --> ai[ai]:::accent1
+    main --> telemetry[telemetry]:::accent1
+    gfx --> sim[sim]:::accent2
+    net --> sim
+    ai --> sim
+    sim --> geom[geom]:::accent3
+    sim --> ecs[ecs]:::accent3
+    sim --> audio[audio]:::accent3
+    geom --> maps[maps]:::accent3
+    sim --> jobs[jobs]:::accent4
+    jobs --> platform[platform]:::accent5
+    gfx --> platform
+    net --> platform
+    audio --> platform
+    sim --> core[core]:::accent6
+    platform --> core
+```
+
+---
+
+## Performance tooling
+
+`frag` treats performance as a build-time invariant, not a vibe. Several
+headless harnesses are wired as build steps:
+
+```sh
+zig build bench      -Doptimize=ReleaseFast   # parallel_for job-system benchmark
+zig build bot-soak   -Doptimize=ReleaseFast   # 8-bot LAN deathmatch soak (+ CSV)
+zig build stress     -Doptimize=ReleaseFast   # offscreen render scaling sweep
+zig build latency    -Doptimize=ReleaseFast   # deterministic click-to-photon model
+zig build perf-gate  -Doptimize=ReleaseFast   # runs the above and FAILS on regression
+```
+
+`perf-gate` is the enforcement layer: each bench folds its results into a
+verdict and exits non-zero if any gated row regresses past its target, so a
+regression turns CI red rather than silently rotting.
+
+### Budget (targets for v1 on M-series Pro/Max)
+
+| Metric                                       | Target        |
+| -------------------------------------------- | ------------- |
+| Frame at ProMotion 120 Hz                    | 8.33 ms total |
+| GPU per frame                                | < 2 ms        |
+| CPU sim (16 players + projectiles + AI bots) | < 2 ms        |
+| CPU render submission                        | < 0.5 ms      |
+| Click-to-photon (NSEvent path, v1)           | < 50 ms       |
+| Triangles drawn                              | 30k–80k       |
+| Draw calls                                   | 50–150        |
+| Allocations after init                       | 0 (asserted)  |
+| Cold start to first frame                    | < 200 ms      |
+
+The "0 allocations after init" target has a runtime witness: a sentinel
+allocator (`src/core/arena.zig`) aborts the process on any alloc/free once
+the engine is armed.
+
+---
+
+## Design pillars
+
+These are the load-bearing decisions. The full rationale lives in
+[`docs/PLAN.md`](docs/PLAN.md); the engineering rules that govern every line
+live in [`CLAUDE.md`](CLAUDE.md).
+
+- **macOS-only, Apple-Silicon-only.** One platform, ruthless focus. TBDR
+  fits the workload.
+- **Metal directly**, via hand-rolled `objc_msgSend` glue. No abstraction
+  layer.
+- **Zero third-party libraries.** Zig + system frameworks, full stop.
+- **Geometry only** — solid color per surface, no textures, materials, or
+  asset importers. It all fits in tile memory.
+- **Comptime-triangulated maps**; BVH + per-vertex AO baked once at init
+  into fixed pools.
+- **Comptime-generated audio** — square waves + noise envelopes embedded as
+  `const [N]i16`.
+- **Static allocation only after init**, asserted at runtime.
+- **Bit-deterministic simulation** at a fixed 128 Hz tick — the precondition
+  for client prediction and lag compensation.
+- **Cocoa run-loop on thread 0**; sim/render workers pinned to other
+  P-cores.
+
+### What `frag` deliberately does **not** build
+
+No texture/material/PBR system, no GLTF/OBJ importers, no skeletal animation,
+no virtual texturing or Nanite-style clustering, no GPU-driven culling, no
+GI/probe systems, no bindless argument buffers, no upscaling, no hot-reload
+or scripting or editor, and no cross-platform anything. See `docs/PLAN.md §1`
+for the full exclusion list and why.
+
+---
+
+## Documentation
+
+- [`CLAUDE.md`](CLAUDE.md) — the 24 engineering rules every line of `frag`
+  obeys (static allocation, assertion density, hard caps, 70-line functions,
+  explicit control flow, naming discipline, …).
+- [`docs/PLAN.md`](docs/PLAN.md) — the design source of truth: locked
+  decisions, architecture, hard caps, performance budget, phased roadmap.
+- [`docs/PROGRESS.md`](docs/PROGRESS.md) — the build log, phase by phase and
+  pass by pass, with verdict numbers and verification checklists.
+- [`docs/ZIG_0_16_NOTES.md`](docs/ZIG_0_16_NOTES.md) — what we adopt from and
+  reject in Zig 0.16.
+
+---
+
+## License
+
+Not yet specified. (Add a `LICENSE` file before distributing.)

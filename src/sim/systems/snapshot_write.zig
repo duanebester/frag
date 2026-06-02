@@ -15,11 +15,12 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const decal = @import("../decal_ring.zig");
+const hit_spark = @import("../hit_spark_ring.zig");
 const vitals = @import("../health.zig");
 const limits = @import("../../limits.zig");
 const math = @import("../../core/math.zig");
 const pawn = @import("../../game/player.zig");
-const snapshot = @import("../snapshot.zig");
+const snapshot = @import("../../core/snapshot.zig");
 const tick = @import("../tick.zig");
 const tracer = @import("../tracer_ring.zig");
 const weapons = @import("../weapons.zig");
@@ -54,6 +55,7 @@ pub fn writeSnapshot(
     buf.projectile_count = 0;
     writeDecals(self, buf);
     writeTracers(self, buf);
+    writeHitSparks(self, buf);
 
     // CLAUDE rule 21 (buffer bleeds): we explicitly do *not* zero
     // the trailing arrays beyond [0..count). The producer contract
@@ -81,6 +83,23 @@ fn writeTracers(self: *const SimState, buf: *snapshot.WorldSnapshot) void {
     const written = tracer.copyLive(self.tracer_ring, buf.tracers[0..]);
     assert(written <= limits.MAX_TRACERS);
     buf.tracer_count = written;
+}
+
+/// Copy the live opponent hit-spark ring into the snapshot's
+/// `hit_sparks[]` slice. The ring is optional — only the rendering
+/// engine attaches one. When `null` (headless modes), the count is
+/// 0 and the slice is untouched, keeping the snapshot byte-image
+/// identical to the pre-hit-spark path (load-bearing for the
+/// replay determinism harness). The ring's capacity matches the
+/// snapshot's (`MAX_HIT_SPARKS`) so no truncation is possible.
+fn writeHitSparks(self: *const SimState, buf: *snapshot.WorldSnapshot) void {
+    if (self.hit_spark_ring) |ring| {
+        const written = hit_spark.copyLive(ring, buf.hit_sparks[0..]);
+        assert(written <= limits.MAX_HIT_SPARKS);
+        buf.hit_spark_count = written;
+    } else {
+        buf.hit_spark_count = 0;
+    }
 }
 
 /// Write `players[0]` from the local player capsule. Out-pointer

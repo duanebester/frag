@@ -36,7 +36,30 @@
 //! to inspect the engine's tree.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
+
+// =============================================================================
+// Verdict reporting
+// =============================================================================
+
+/// Print a verdict row / summary line — but only outside the test binary.
+///
+/// Verdict tables are a *runtime* artifact of the bench executables
+/// (`zig build bench`, `bot-soak`, `latency`). The unit tests below assert
+/// on the returned `bool`, never on the printed text, and several of them
+/// deliberately drive the `[FAIL]` branch. Letting those prints reach
+/// stderr during `zig build test` is pure noise — worse, the alarming
+/// `[FAIL]` rows, combined with how the test runner frames child output
+/// over `--listen=-`, make a fully green suite *look* broken (it emits
+/// spurious `failed command:` lines). Gating every verdict print behind
+/// `!is_test` keeps a real bench run byte-for-byte unchanged while the
+/// test suite stays quiet. This is control-plane reporting (CLAUDE rule
+/// 8) — safe to compile out of the test binary.
+fn reportPrint(comptime fmt: []const u8, args: anytype) void {
+    if (builtin.is_test) return;
+    std.debug.print(fmt, args);
+}
 
 // =============================================================================
 // Public surface
@@ -112,7 +135,7 @@ pub fn printRow(
     const ok_p99 = p99_ns <= target_p99_ns;
     const passed = ok_median and ok_p99;
     const verdict = if (passed) "PASS" else "FAIL";
-    std.debug.print(
+    reportPrint(
         "  {s:<32} median {d:>6.2} {s:<3}  p99 {d:>6.2} {s:<3}  (target {d:.0}{s} / {d:.0}{s})  [{s}]\n",
         .{ name, m.value, m.unit, p.value, p.unit, tm.value, tm.unit, tp.value, tp.unit, verdict },
     );
@@ -163,13 +186,13 @@ pub const Verdict = struct {
     pub fn exitOnFailure(self: *const Verdict) void {
         assert(self.rows_failed <= self.rows_gated);
         if (self.rows_failed > 0) {
-            std.debug.print(
+            reportPrint(
                 "\n[perf-gate] {d}/{d} gated row(s) FAILED — see the [FAIL] rows above.\n",
                 .{ self.rows_failed, self.rows_gated },
             );
             std.process.exit(1);
         }
-        std.debug.print(
+        reportPrint(
             "\n[perf-gate] all {d} gated row(s) PASSED.\n",
             .{self.rows_gated},
         );
@@ -190,7 +213,7 @@ pub const Verdict = struct {
 pub fn printInfoRow(name: []const u8, median_ns: u64, p99_ns: u64) void {
     const m = fmtNs(median_ns);
     const p = fmtNs(p99_ns);
-    std.debug.print(
+    reportPrint(
         "  {s:<32} median {d:>6.2} {s:<3}  p99 {d:>6.2} {s:<3}  (info-only)\n",
         .{ name, m.value, m.unit, p.value, p.unit },
     );

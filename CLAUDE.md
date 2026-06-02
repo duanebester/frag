@@ -1,12 +1,12 @@
-# Engineering Notes — gooey3
+# Engineering Notes — frag
 
-These rules govern every line of code in `gooey3`. They were invented and proven
+These rules govern every line of code in `frag`. They were invented and proven
 by AAA engine teams (Naughty Dog, id Software, Bungie, Frostbite, TigerBeetle)
 and they're the difference between an engine that "runs" and an engine that
 _sprints_ — sub-millisecond GPU frames, deterministic frame times, no hitches,
 no allocator jitter.
 
-`gooey3` is an Apple-Silicon-only Metal-only first-person shooter engine in
+`frag` is an Apple-Silicon-only Metal-only first-person shooter engine in
 pure Zig. No third-party dependencies. The whole game lives in `.rodata` plus
 a few pre-allocated pools. See `docs/PLAN.md` for the design and roadmap.
 
@@ -27,7 +27,7 @@ This is the bedrock of the engine:
   voices, network snapshots at startup.
 - Use fixed-capacity arrays/pools. Never `ArrayList.append` during a frame.
 
-For `gooey3`, this means: ECS chunks, render-graph passes, decal ring buffers,
+For `frag`, this means: ECS chunks, render-graph passes, decal ring buffers,
 hitscan history buffers, audio mixer voices, and command buffers all have
 fixed upper bounds allocated at init time. This eliminates allocation jitter
 during sim and frame rendering. A sentinel allocator that aborts on any
@@ -35,7 +35,7 @@ post-init use proves the property at runtime.
 
 ### 3. **Assertion Density**
 
-**Minimum 2 assertions per function.** For `gooey3`:
+**Minimum 2 assertions per function.** For `frag`:
 
 - Assert entity handles are alive before dereferencing
 - Assert ray length, capsule radius, plane normal magnitude before physics
@@ -211,7 +211,7 @@ Prefer the positive form.
 
 ### 12. **Zero Dependencies**
 
-This is a **hard rule** for `gooey3`, not a "spirit of." We use Zig and
+This is a **hard rule** for `frag`, not a "spirit of." We use Zig and
 system frameworks (Metal, Cocoa, IOKit, CoreAudio, libobjc) — that's it.
 **No third-party Zig packages.** No `vulkan-zig`, no `zmath`, no `zphysics`,
 no `mach-*`, no `zigimg`, no SDL. `build.zig.zon` has no `.dependencies`
@@ -306,7 +306,7 @@ software ([OSDI'14](https://www.usenix.org/system/files/conference/osdi14/osdi14
 Every error return must be handled — no silent discards, no blind
 `catch unreachable` without justification.
 
-For `gooey3`: Metal errors during init are abort-the-process; errors during
+For `frag`: Metal errors during init are abort-the-process; errors during
 a frame are _recovered_ (skip the frame, log, continue). Network packet
 parsing errors are _dropped_ (log, increment counter, continue) — never
 crash the server because of a malformed packet.

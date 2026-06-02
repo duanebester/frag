@@ -19,7 +19,7 @@
 //!   * pass culling when outputs are unused
 //!   * compute / blit / accel-structure passes alongside render
 //!
-//! gooey3 does *none* of that yet:
+//! frag does *none* of that yet:
 //!   * Every attachment is an externally-owned `MTLTexture` (the
 //!     drawable color, the engine-owned depth) -- no aliasing.
 //!   * Apple Silicon's Metal driver inserts memory barriers between

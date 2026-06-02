@@ -51,7 +51,7 @@ const math = @import("../core/math.zig");
 const metal_api = @import("../platform/metal_api.zig");
 const objc = @import("../platform/objc.zig");
 const shaders = @import("shaders.zig");
-const snapshot = @import("../sim/snapshot.zig");
+const snapshot = @import("../core/snapshot.zig");
 
 // =============================================================================
 // Constants

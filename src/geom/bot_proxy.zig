@@ -14,7 +14,7 @@
 //! reads as a clear body + head, which matches the hitscan model:
 //! `sim/tick.zig` packs two `weapons.CapsuleTarget`s per player — a
 //! wide body volume (4 shots to kill) and a narrow head volume (a
-//! one-tap headshot) — using the *same* `game/player.zig` constants
+//! one-tap headshot) — using the *same* `geom/figure.zig` constants
 //! that drive this mesh. Render and hitbox therefore share one source
 //! of truth (CLAUDE rule 10: don't duplicate state derivation).
 //!
@@ -42,9 +42,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const figure = @import("figure.zig");
 const math = @import("../core/math.zig");
 const mesh = @import("../core/mesh.zig");
-const player = @import("../game/player.zig");
 
 // =============================================================================
 // Tunables
@@ -66,14 +66,14 @@ comptime {
 // =============================================================================
 
 /// Bottom of the body cylinder — the feet, at the capsule's base.
-pub const BODY_BOTTOM_Z: f32 = -player.PLAYER_HEIGHT / 2.0;
+pub const BODY_BOTTOM_Z: f32 = -figure.PLAYER_HEIGHT / 2.0;
 
 /// Top of the body cylinder = bottom of the head cylinder. The body
 /// owns the lower `BODY_HEIGHT_M`; the head owns the rest on top.
-pub const BODY_TOP_Z: f32 = BODY_BOTTOM_Z + player.BODY_HEIGHT_M;
+pub const BODY_TOP_Z: f32 = BODY_BOTTOM_Z + figure.BODY_HEIGHT_M;
 
 /// Top of the head cylinder — the crown, at the capsule's apex.
-pub const HEAD_TOP_Z: f32 = player.PLAYER_HEIGHT / 2.0;
+pub const HEAD_TOP_Z: f32 = figure.PLAYER_HEIGHT / 2.0;
 
 comptime {
     // The two cylinders stack with no gap and no overlap, spanning the
@@ -81,7 +81,7 @@ comptime {
     assert(BODY_TOP_Z > BODY_BOTTOM_Z);
     assert(HEAD_TOP_Z > BODY_TOP_Z);
     // The seam between body-top and head-bottom is exactly BODY_TOP_Z.
-    assert(HEAD_TOP_Z - BODY_TOP_Z == player.HEAD_HEIGHT_M);
+    assert(HEAD_TOP_Z - BODY_TOP_Z == figure.HEAD_HEIGHT_M);
 }
 
 // =============================================================================
@@ -163,7 +163,7 @@ pub inline fn bake() Mesh {
         &i_off,
         &cos_lon,
         &sin_lon,
-        player.BODY_RADIUS_M,
+        figure.BODY_RADIUS_M,
         BODY_BOTTOM_Z,
         BODY_TOP_Z,
     );
@@ -176,7 +176,7 @@ pub inline fn bake() Mesh {
         &i_off,
         &cos_lon,
         &sin_lon,
-        player.HEAD_RADIUS_M,
+        figure.HEAD_RADIUS_M,
         BODY_TOP_Z,
         HEAD_TOP_Z,
     );
@@ -352,7 +352,7 @@ test "vertex positions stay within the body radius and the model height" {
     // outside the [feet, crown] band in z. CLAUDE rule 21: catch a
     // stray pole/rim that bled past the intended extents.
     const m = comptime bake();
-    const r_max = player.BODY_RADIUS_M + 1.0e-5;
+    const r_max = figure.BODY_RADIUS_M + 1.0e-5;
     for (m.vertices) |v| {
         const xy = std.math.sqrt(v.position.x() * v.position.x() +
             v.position.y() * v.position.y());
@@ -366,12 +366,12 @@ test "head rim verts are inside the head radius, narrower than the body" {
     // The head must read as the *small* cylinder: every vertex at or
     // above the body/head seam stays within the head radius.
     const m = comptime bake();
-    try testing.expect(player.HEAD_RADIUS_M < player.BODY_RADIUS_M);
+    try testing.expect(figure.HEAD_RADIUS_M < figure.BODY_RADIUS_M);
     for (m.vertices) |v| {
         if (v.position.z() > BODY_TOP_Z + 1.0e-4) {
             const xy = std.math.sqrt(v.position.x() * v.position.x() +
                 v.position.y() * v.position.y());
-            try testing.expect(xy <= player.HEAD_RADIUS_M + 1.0e-5);
+            try testing.expect(xy <= figure.HEAD_RADIUS_M + 1.0e-5);
         }
     }
 }

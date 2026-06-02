@@ -11,7 +11,7 @@
 //!
 //! Why MSL is here as a string and not a precompiled metallib
 //! ----------------------------------------------------------
-//! `gooey3` ships a single executable with no external assets (PLAN
+//! `frag` ships a single executable with no external assets (PLAN
 //! decision 1). Compiling MSL at process init takes a handful of
 //! milliseconds (Apple's frontend is fast on small shaders) and lets
 //! us keep one source-of-truth for the GPU code visible right next

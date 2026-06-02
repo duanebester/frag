@@ -1,4 +1,4 @@
-//! v1 ECS components for gooey3 — Phase 4.
+//! v1 ECS components for frag — Phase 4.
 //!
 //! These are the *minimum* component set the Phase 4 "done when"
 //! gate needs (PLAN.md §7):
@@ -44,43 +44,28 @@ const assert = std.debug.assert;
 
 const archetype = @import("../ecs/archetype.zig");
 const math = @import("../core/math.zig");
+const transform = @import("../core/transform.zig");
 
 // =============================================================================
 // Component types
 // =============================================================================
 
-/// Position + orientation of an entity in world space. No scale —
-/// gooey3 v1 has no non-uniform scaling (PLAN.md §10 explicitly).
-/// Render reads this; physics writes it.
-pub const Transform = extern struct {
-    /// World-space position. `_pad` of `Vec3` keeps the trailing 4
-    /// bytes zero per CLAUDE rule 21.
-    position: math.Vec3,
-    /// Orientation. Identity = no rotation.
-    rotation: math.Quat,
-};
+/// Position + orientation, re-exported from `core/transform.zig`.
+///
+/// The canonical definition lives one layer down in `core` so the
+/// render/net wire contract (`core/snapshot.zig`) can embed the exact
+/// same type without importing `sim` — the edge that used to close the
+/// `sim ↔ audio` cycle. We re-export it here under its original name
+/// so every `components.Transform` call site (physics, movement,
+/// replay, the tests) is unchanged: one value, two namespaces, no
+/// runtime duplicate (CLAUDE rule 10). The component *registration*
+/// (and `Ids`/masks below) is the part that genuinely belongs to sim;
+/// the POD layout does not.
+pub const Transform = transform.Transform;
 
-comptime {
-    // 16 (Vec3, with the implicit `f32` `w` slot) + 16 (Quat) = 32.
-    // Pinning so a future Mat4 swap is a code-review event.
-    assert(@sizeOf(Transform) == 32);
-    assert(@alignOf(Transform) == 16);
-}
-
-/// Linear velocity. Angular velocity comes in Phase 7 with the
-/// rigid-body controllers; v1 entities are mostly axis-aligned.
-pub const Velocity = extern struct {
-    linear: math.Vec3,
-};
-
-comptime {
-    // Vec3's underlying `@Vector(4, f32)` is 16 B with a trailing
-    // padding lane; that's the size of `Velocity` too. Asserted so
-    // a future "let's pack two Vec3s into one cache line" never
-    // sneaks in.
-    assert(@sizeOf(Velocity) == 16);
-    assert(@alignOf(Velocity) == 16);
-}
+/// Linear velocity, re-exported from `core/transform.zig` (see
+/// `Transform` above for why the canonical definition lives in core).
+pub const Velocity = transform.Velocity;
 
 /// World-space axis-aligned bounding box. Stored as `(min, max)`
 /// pair rather than `(center, half_extent)` because the broadphase

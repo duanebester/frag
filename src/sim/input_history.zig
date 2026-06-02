@@ -15,7 +15,7 @@
 //!
 //! Why a separate ring (and not "rummage through the snapshot ring")
 //! ----------------------------------------------------------------
-//! The triple-buffered `Snapshots` ring (sim/snapshot.zig) holds at
+//! The triple-buffered `Snapshots` ring (core/snapshot.zig) holds at
 //! most 3 ticks — wildly insufficient for reconciliation, which can
 //! need 50+ ticks (server is ~50 ms behind client over a LAN; over
 //! the public internet, 100+ ms is common). Sizing the snapshot ring

@@ -1,4 +1,4 @@
-//! Math primitives for gooey3.
+//! Math primitives for frag.
 //!
 //! Conventions
 //! -----------
@@ -608,13 +608,13 @@ comptime {
 // Why it lives here
 // -----------------
 // Sits next to `Ray`, `Plane`, and `AABB` because it's a primitive
-// over those types (ray + two points + scalar). Sim's existing
-// `sim/capsule.zig` is the *capsule-vs-mesh* sweep used by player
+// over those types (ray + two points + scalar). The sibling
+// `core/capsule.zig` is the *capsule-vs-mesh* sweep used by player
 // movement — different shape (capsule against many triangles)
-// running in a different phase. Putting the ray-vs-capsule probe
-// in `core/math.zig` keeps `core` free of any sim-side dependency
-// and lets the lag-comp rewind (Pass 8.7.9) consume it from
-// `sim/weapons.zig` without crossing layers in the wrong direction.
+// running in a different phase. Both are pure geometric primitives
+// in `core`, so the lag-comp rewind (Pass 8.7.9) can consume this
+// probe from `sim/weapons.zig` by reaching *down* a layer — never
+// the wrong direction.
 //
 // Algorithm
 // ---------
@@ -800,6 +800,144 @@ pub fn rayIntersectCapsule(
                     best_t = t_entry;
                     found = true;
                 }
+            }
+        }
+    }
+
+    if (found) {
+        assert(best_t >= 0);
+        assert(best_t <= max_t);
+        return best_t;
+    }
+    return null;
+}
+
+// =============================================================================
+// rayIntersectVerticalCylinder — body/head hitbox (cylinder edition)
+// =============================================================================
+//
+// A *finite, axis-aligned* cylinder: a disc of `radius` swept along
+// +Z from `centre.z - half_height` to `centre.z + half_height`,
+// capped by two flat discs (NOT hemispheres — that's the capsule).
+// Returns the smallest non-negative `t` at which a unit-direction
+// ray meets the cylinder's surface (side wall or either end cap),
+// clamped to `[0, max_t]`, or `null` on miss.
+//
+// Why a cylinder and not a capsule (CLAUDE rule 16: say why)
+// ---------------------------------------------------------
+// The rendered bot/peer proxy (`geom/bot_proxy.zig`) is a stack of
+// two *capped cylinders* (body + head). A capsule *inscribed* in a
+// cylinder leaves the cylinder's rim corners uncovered, so a shot
+// that visually lands on the head's edge sails through the inscribed
+// sphere and misses — the "headshots don't always connect" report.
+// A capsule that *circumscribes* the cylinder instead bulges a full
+// radius past the silhouette and registers phantom hits beside the
+// head. Neither matches the render. Hit-testing the exact rendered
+// cylinder is the only shape that makes the hitbox equal the
+// silhouette: no gaps, no phantoms (CLAUDE rule 1: solve it right).
+//
+// Algorithm
+// ---------
+// Two independent sub-shapes; the smallest valid `t` wins:
+//   1. **Side wall** — infinite cylinder in xy: solve the 2-D
+//      quadratic for the ray's xy distance to the axis equalling
+//      `radius`. A root is valid only if its z lies within the
+//      finite band `[centre.z ± half_height]`.
+//   2. **End caps** — the two z-planes at `centre.z ± half_height`.
+//      A plane hit is valid only if its xy distance to the axis is
+//      `≤ radius` (inside the disc).
+//
+// Origin-inside (`t = 0`) and `max_t == 0` are handled exactly as
+// `rayIntersectCapsule` does, so the two probes compose identically
+// inside `traceShotWithCapsules`.
+//
+// Determinism (PLAN decision 11): only +,-,*,/,sqrt. No libm.
+// CLAUDE rule 20: primitive args; no `self`.
+pub fn rayIntersectVerticalCylinder(
+    ray: Ray,
+    centre: Vec3,
+    half_height: f32,
+    radius: f32,
+    max_t: f32,
+) ?f32 {
+    // CLAUDE rule 3 — split assertions. `max_t == 0` is legitimate
+    // (an earlier origin-inside target already pinned best.distance
+    // to 0); early-return rather than crash Debug, mirroring
+    // rayIntersectCapsule.
+    assert(radius > 0);
+    assert(half_height > 0);
+    assert(max_t >= 0);
+    if (max_t == 0) return null;
+
+    const r_sq: f32 = radius * radius;
+    const z_top: f32 = centre.z() + half_height;
+    const z_bot: f32 = centre.z() - half_height;
+
+    // Origin + direction relative to the cylinder axis (centre in
+    // xy, full z). Working relative to `centre` keeps the side
+    // quadratic centred on the axis.
+    const ox: f32 = ray.origin.x() - centre.x();
+    const oy: f32 = ray.origin.y() - centre.y();
+    const oz: f32 = ray.origin.z();
+    const dx: f32 = ray.direction.x();
+    const dy: f32 = ray.direction.y();
+    const dz: f32 = ray.direction.z();
+
+    // Origin-inside → t = 0 (point-blank). The firer's eye landing
+    // inside a target's volume is a hit at the origin, matching
+    // rayIntersectCapsule's contract. Handling it up front lets the
+    // sub-tests below assume an outside origin, so their entry roots
+    // are always non-negative.
+    const inside: bool = (oz >= z_bot) and (oz <= z_top) and
+        (ox * ox + oy * oy <= r_sq);
+    if (inside) return 0;
+
+    var best_t: f32 = max_t;
+    var found: bool = false;
+
+    // --- Side wall: infinite cylinder in xy --------------------------------
+    // (ox + t·dx)² + (oy + t·dy)² = r²  →  A·t² + 2B·t + C = 0.
+    {
+        const wall_a: f32 = dx * dx + dy * dy;
+        // `wall_a > 0` iff the ray isn't parallel to the axis. A
+        // pure-vertical ray can only enter through a cap, handled
+        // below.
+        if (wall_a > 1.0e-12) {
+            const wall_b: f32 = ox * dx + oy * dy; // half-B
+            const wall_c: f32 = ox * ox + oy * oy - r_sq;
+            const disc: f32 = wall_b * wall_b - wall_a * wall_c;
+            if (disc >= 0) {
+                const sqrt_disc: f32 = std.math.sqrt(disc);
+                // Entry root (smaller of the two). Origin is outside
+                // (the inside case returned above), so a real entry
+                // is non-negative.
+                const t_entry: f32 = (-wall_b - sqrt_disc) / wall_a;
+                if (t_entry >= 0 and t_entry <= best_t) {
+                    const z_hit: f32 = oz + t_entry * dz;
+                    if (z_hit >= z_bot and z_hit <= z_top) {
+                        best_t = t_entry;
+                        found = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // --- End caps: the two z-planes ----------------------------------------
+    // Only reachable when the ray has vertical travel. For each cap
+    // plane the hit is inside the disc iff its xy radius ≤ r. Test
+    // both and keep whichever yields the smaller valid `t`.
+    if (@abs(dz) > 1.0e-12) {
+        const cap_planes = [_]f32{ z_top, z_bot };
+        for (cap_planes) |z_plane| {
+            const t_cap: f32 = (z_plane - oz) / dz;
+            if (t_cap < 0) continue;
+            if (t_cap > best_t) continue;
+            const hx: f32 = ox + t_cap * dx;
+            const hy: f32 = oy + t_cap * dy;
+            if (hx * hx + hy * hy <= r_sq) {
+                best_t = t_cap;
+                found = true;
             }
         }
     }
@@ -1154,4 +1292,129 @@ test "rayIntersectCapsule: identity at the body-vs-cap seam" {
     const t = rayIntersectCapsule(ray, CAP_A, CAP_B, CAP_R, CAP_MAX_T);
     try std.testing.expect(t != null);
     try std.testing.expectApproxEqAbs(@as(f32, 9.0), t.?, 1e-4);
+}
+
+// =============================================================================
+// rayIntersectVerticalCylinder tests
+// =============================================================================
+//
+// Reference cylinder: centre at the origin, `half_height = 1`,
+// `radius = 1`. Bounding extents x ∈ [-1, 1], y ∈ [-1, 1], z ∈
+// [-1, 1]. The integers keep every analytic answer exact in IEEE
+// 754. Note the contrast with the capsule suite above: the same
+// vertical ray that hits the *capsule*'s hemisphere at z = ±2 hits
+// the *cylinder*'s flat cap at z = ±1 — a one-unit difference the
+// tests pin so a future regression that silently swaps the shapes
+// lights up.
+
+const CYL_C: Vec3 = .{ .v = .{ 0.0, 0.0, 0.0, 0.0 } };
+const CYL_HH: f32 = 1.0;
+const CYL_R: f32 = 1.0;
+const CYL_MAX_T: f32 = 100.0;
+
+test "rayIntersectVerticalCylinder: head-on hit through the side wall" {
+    // Ray from (10, 0, 0) heading -X. Side wall at x = 1, z = 0 in
+    // band, so entry at t = 9.
+    const ray = Ray.init(Vec3.init(10, 0, 0), Vec3.init(-1, 0, 0));
+    const t = rayIntersectVerticalCylinder(ray, CYL_C, CYL_HH, CYL_R, CYL_MAX_T);
+    try std.testing.expect(t != null);
+    try std.testing.expectApproxEqAbs(@as(f32, 9.0), t.?, 1e-5);
+}
+
+test "rayIntersectVerticalCylinder: top cap hit from straight above" {
+    // Ray from (0, 0, 10) heading -Z. Flat top cap at z = 1, so
+    // entry at t = 9 — NOT t = 8 (which a hemisphere cap would give).
+    const ray = Ray.init(Vec3.init(0, 0, 10), Vec3.init(0, 0, -1));
+    const t = rayIntersectVerticalCylinder(ray, CYL_C, CYL_HH, CYL_R, CYL_MAX_T);
+    try std.testing.expect(t != null);
+    try std.testing.expectApproxEqAbs(@as(f32, 9.0), t.?, 1e-5);
+}
+
+test "rayIntersectVerticalCylinder: bottom cap hit from straight below" {
+    const ray = Ray.init(Vec3.init(0, 0, -10), Vec3.init(0, 0, 1));
+    const t = rayIntersectVerticalCylinder(ray, CYL_C, CYL_HH, CYL_R, CYL_MAX_T);
+    try std.testing.expect(t != null);
+    try std.testing.expectApproxEqAbs(@as(f32, 9.0), t.?, 1e-5);
+}
+
+test "rayIntersectVerticalCylinder: rim-corner shot that an inscribed sphere would miss" {
+    // THE regression guard for "headshots don't always connect".
+    // Ray heading -X at z = 0.9 (just under the crown). The side
+    // wall at x = 1 with z = 0.9 is inside the band → HIT at t = 9.
+    // An inscribed sphere of radius 1 at the origin only reaches
+    // x = sqrt(1 - 0.81) ≈ 0.436 at z = 0.9, so the same shot would
+    // sail past the sphere and miss. The cylinder covers the rim.
+    const ray = Ray.init(Vec3.init(10, 0, 0.9), Vec3.init(-1, 0, 0));
+    const t = rayIntersectVerticalCylinder(ray, CYL_C, CYL_HH, CYL_R, CYL_MAX_T);
+    try std.testing.expect(t != null);
+    try std.testing.expectApproxEqAbs(@as(f32, 9.0), t.?, 1e-5);
+    // Confirm the inscribed sphere really would have missed.
+    const sphere_reach_at_z: f32 = std.math.sqrt(1.0 - 0.9 * 0.9);
+    try std.testing.expect(sphere_reach_at_z < 1.0);
+}
+
+test "rayIntersectVerticalCylinder: miss alongside outside the radius" {
+    // Vertical ray parallel to the axis at x = 5 (outside r = 1).
+    // No side entry (parallel); caps reject on the xy-radius test.
+    const ray = Ray.init(Vec3.init(5, 0, -10), Vec3.init(0, 0, 1));
+    const t = rayIntersectVerticalCylinder(ray, CYL_C, CYL_HH, CYL_R, CYL_MAX_T);
+    try std.testing.expect(t == null);
+}
+
+test "rayIntersectVerticalCylinder: miss flying over the top" {
+    // Ray heading -X at z = 5 (well above the top extent z = 1).
+    // Side entry's z is out of band; the horizontal ray never
+    // reaches a cap plane (dz = 0).
+    const ray = Ray.init(Vec3.init(10, 0, 5), Vec3.init(-1, 0, 0));
+    const t = rayIntersectVerticalCylinder(ray, CYL_C, CYL_HH, CYL_R, CYL_MAX_T);
+    try std.testing.expect(t == null);
+}
+
+test "rayIntersectVerticalCylinder: parallel-to-axis ray enters the flat cap" {
+    // Offset slightly in X (still within r = 1). A capsule would
+    // report the hemisphere entry (~8.13); the cylinder reports the
+    // flat bottom cap at z = -1, i.e. t = 9.
+    const ray = Ray.init(Vec3.init(0.5, 0, -10), Vec3.init(0, 0, 1));
+    const t = rayIntersectVerticalCylinder(ray, CYL_C, CYL_HH, CYL_R, CYL_MAX_T);
+    try std.testing.expect(t != null);
+    try std.testing.expectApproxEqAbs(@as(f32, 9.0), t.?, 1e-5);
+}
+
+test "rayIntersectVerticalCylinder: beyond max_t — hit clamped out" {
+    const ray = Ray.init(Vec3.init(10, 0, 0), Vec3.init(-1, 0, 0));
+    const t = rayIntersectVerticalCylinder(ray, CYL_C, CYL_HH, CYL_R, 5.0);
+    try std.testing.expect(t == null);
+}
+
+test "rayIntersectVerticalCylinder: origin inside the cylinder → t = 0" {
+    const ray = Ray.init(Vec3.zero, Vec3.init(1, 0, 0));
+    const t = rayIntersectVerticalCylinder(ray, CYL_C, CYL_HH, CYL_R, CYL_MAX_T);
+    try std.testing.expect(t != null);
+    try std.testing.expectEqual(@as(f32, 0), t.?);
+}
+
+test "rayIntersectVerticalCylinder: ray heading away — no hit" {
+    const ray = Ray.init(Vec3.init(10, 0, 0), Vec3.init(1, 0, 0));
+    const t = rayIntersectVerticalCylinder(ray, CYL_C, CYL_HH, CYL_R, CYL_MAX_T);
+    try std.testing.expect(t == null);
+}
+
+test "rayIntersectVerticalCylinder: head-sized cylinder covers its full silhouette" {
+    // Game-side head numbers: centre at z = 0.72, half_height =
+    // HEAD_HEIGHT_M/2 = 0.18, radius = HEAD_RADIUS_M = 0.18. Sweep
+    // a horizontal -X ray across the head's z-band and assert every
+    // height in [crown-base, crown] registers a hit at x = 0.18.
+    // The old inscribed sphere failed the top and bottom of this
+    // band; the cylinder covers all of it.
+    const head_centre = Vec3.init(0, 0, 0.72);
+    const half_h: f32 = 0.18;
+    const radius: f32 = 0.18;
+    const z_samples = [_]f32{ 0.55, 0.62, 0.72, 0.82, 0.89 };
+    for (z_samples) |z| {
+        const ray = Ray.init(Vec3.init(10, 0, z), Vec3.init(-1, 0, 0));
+        const t = rayIntersectVerticalCylinder(ray, head_centre, half_h, radius, CYL_MAX_T);
+        try std.testing.expect(t != null);
+        // Side wall at x = 0.18 → t = 10 - 0.18 = 9.82.
+        try std.testing.expectApproxEqAbs(@as(f32, 9.82), t.?, 1e-4);
+    }
 }

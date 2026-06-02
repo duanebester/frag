@@ -303,7 +303,7 @@ pub fn main() !void {
     clock.init();
 
     std.debug.print("\n", .{});
-    std.debug.print("gooey3 click-to-photon harness — PERF.md Tier 2 (deterministic)\n", .{});
+    std.debug.print("frag click-to-photon harness — PERF.md Tier 2 (deterministic)\n", .{});
     std.debug.print("optimisation:  {s}\n", .{@tagName(builtin.mode)});
     std.debug.print(
         "model: refresh {d:.0} Hz (T={d:.2} ms)  sim {d} Hz (tick={d:.2} ms)  MAX_DRAWABLES={d}\n",

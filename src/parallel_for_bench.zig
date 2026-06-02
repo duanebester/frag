@@ -461,7 +461,7 @@ pub fn main() !void {
     const gpa = gpa_state.allocator();
 
     std.debug.print("\n", .{});
-    std.debug.print("gooey3 benchmarks — Phase 3 + Phase 4 budget gates\n", .{});
+    std.debug.print("frag benchmarks — Phase 3 + Phase 4 budget gates\n", .{});
     std.debug.print("optimisation: {s}\n", .{@tagName(builtin.mode)});
     std.debug.print("MAX_WORKERS:  {d}\n", .{limits.MAX_WORKERS});
     std.debug.print("MAX_ENTITIES: {d}\n", .{limits.MAX_ENTITIES});

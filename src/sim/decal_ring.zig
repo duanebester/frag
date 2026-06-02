@@ -40,7 +40,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const limits = @import("../limits.zig");
-const snapshot = @import("snapshot.zig");
+const snapshot = @import("../core/snapshot.zig");
 
 // =============================================================================
 // DecalRing

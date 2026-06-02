@@ -40,7 +40,7 @@ const assert = std.debug.assert;
 
 const math = @import("../core/math.zig");
 const pawn = @import("../game/player.zig");
-const snapshot = @import("../sim/snapshot.zig");
+const snapshot = @import("../core/snapshot.zig");
 
 // =============================================================================
 // Camera

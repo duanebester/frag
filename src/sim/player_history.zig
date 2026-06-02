@@ -120,7 +120,7 @@ const assert = std.debug.assert;
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const pawn = @import("../game/player.zig");
-const snapshot = @import("snapshot.zig");
+const snapshot = @import("../core/snapshot.zig");
 
 // =============================================================================
 // Mask
