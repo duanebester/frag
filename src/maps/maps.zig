@@ -20,7 +20,7 @@ const assert = std.debug.assert;
 
 const geom = @import("../geom/comptime.zig");
 const map_bake = @import("../geom/bake.zig");
-const box_map = @import("box_map.zig");
+const arena = @import("arena.zig");
 
 /// The shape every map producer feeds into. An alias today
 /// (`geom.BakedMap`); kept as its own name so future producers can
@@ -28,14 +28,14 @@ const box_map = @import("box_map.zig");
 /// identity) without every call site importing `geom` directly.
 pub const Map = geom.BakedMap;
 
-/// The live map for this process. Starts at the comptime bake of the box
+/// The live map for this process. Starts at the comptime bake of the default
 /// arena so unit tests and tools have a map with zero setup; the engine
 /// replaces it exactly once at init with its startup bake (`activate`).
-pub var active: *const Map = &box_map.map;
+pub var active: *const Map = &arena.map;
 
 /// Description the engine bakes at init. One place to change when the
 /// map comes from a CLI flag, a file, or the handshake.
-pub const default_desc: *const map_bake.MapDesc = &box_map.desc;
+pub const default_desc: *const map_bake.MapDesc = &arena.desc;
 
 var activated: bool = false;
 

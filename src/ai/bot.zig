@@ -77,6 +77,7 @@ const maps = @import("../maps/maps.zig");
 const math = @import("../core/math.zig");
 const peers = @import("../sim/peer_players.zig");
 const pawn = @import("../game/player.zig");
+const figure = @import("../geom/figure.zig");
 const random = @import("../core/rng.zig");
 
 // =============================================================================
@@ -343,7 +344,23 @@ const BOT_SPAWN_MARGIN_M: f32 = 4.0;
 /// inside the min-distance ring (only likely with the host dead
 /// centre of a tiny arena), `botSpawnPose` keeps the farthest one
 /// sampled rather than looping forever.
-const BOT_SPAWN_MAX_ATTEMPTS: u32 = 8;
+const BOT_SPAWN_MAX_ATTEMPTS: u32 = 32;
+
+/// Bounded rejection-sampling budget for an open patrol waypoint. A map
+/// with cover rejects points inside brushes; after this many misses
+/// `pickPatrolTarget` falls back to a map spawn, which is open by design.
+const PATROL_PICK_MAX_ATTEMPTS: u32 = 16;
+
+/// Every `STUCK_CHECK_TICKS` (0.5 s) a patrolling bot compares its
+/// position with the last checkpoint. Less than `STUCK_MIN_PROGRESS_M`
+/// of movement means it is pinned against cover, so it re-rolls its
+/// target instead of pushing into the wall forever. Walking speed is
+/// ~7 m/s, so an unblocked bot covers ~3.5 m per check.
+const STUCK_CHECK_TICKS: u32 = 64;
+const STUCK_MIN_PROGRESS_M: f32 = 0.5;
+
+/// Clearance used by `hasStandingRoom`, beyond the player capsule.
+const STANDING_CLEARANCE_M: f32 = 0.3;
 
 comptime {
     assert(SIGHT_RANGE_M > 0.0);
@@ -430,6 +447,10 @@ pub const Bot = struct {
     /// bots' opening shots are spread across the interval rather
     /// than landing on the same tick.
     next_fire_tick: u32,
+
+    /// Stuck detection checkpoint (see `STUCK_CHECK_TICKS`).
+    stuck_check_tick: u32,
+    stuck_check_position: math.Vec3,
 };
 
 /// Initialise a bot in place. CLAUDE rule 13 — out-pointer.
@@ -447,6 +468,8 @@ pub fn botInitInPlace(self: *Bot, global_seed: u64, slot: u32) void {
     self.last_seen_player_tick = 0;
     self.sight_acquired_tick = 0;
     self.next_fire_tick = botFirstFireOffset(slot);
+    self.stuck_check_tick = 0;
+    self.stuck_check_position = math.Vec3.zero;
 
     // Post: subsequent botUpdate sees the "no target yet" branch
     // on its first invocation. CLAUDE rule 11: positive form.
@@ -495,6 +518,7 @@ pub fn botSpawnPose(
     global_seed: u64,
     slot: u32,
     host_xy: math.Vec3,
+    bvh: *const accel.Bvh,
 ) struct { xy: math.Vec3, yaw: f32 } {
     // Two preconditions per CLAUDE rule 3.
     assert(slot < MAX_BOTS);
@@ -526,16 +550,21 @@ pub fn botSpawnPose(
     assert(BOT_SPAWN_MIN_DISTANCE_M < @max(max_x - min_x, max_y - min_y));
     const min_dist_sq = BOT_SPAWN_MIN_DISTANCE_M * BOT_SPAWN_MIN_DISTANCE_M;
 
-    // Fallback seed: the host's own XY, distance 0, so the first
-    // sample always wins the `>` below.
-    var best_x: f32 = host_xy.x();
-    var best_y: f32 = host_xy.y();
+    // Fallback: the map spawn farthest from the host. Spawns are open
+    // floor by design, so even if every sample lands in cover the bot
+    // never starts embedded in a brush.
+    const fallback = farthestSpawn(host_xy);
+    var best_x: f32 = fallback.x();
+    var best_y: f32 = fallback.y();
+    // -1 so the first open sample always replaces the fallback; the
+    // fallback is only for when no sample has standing room.
     var best_dist_sq: f32 = -1.0;
 
     var attempt: u32 = 0;
     while (attempt < BOT_SPAWN_MAX_ATTEMPTS) : (attempt += 1) {
         const x = random.next_range_f32(&rng, min_x, max_x);
         const y = random.next_range_f32(&rng, min_y, max_y);
+        if (!hasStandingRoom(bvh, x, y)) continue;
         const dx = x - host_xy.x();
         const dy = y - host_xy.y();
         const dist_sq = dx * dx + dy * dy;
@@ -551,13 +580,94 @@ pub fn botSpawnPose(
     // Face the host from the chosen spot.
     const yaw = std.math.atan2(host_xy.y() - best_y, host_xy.x() - best_x);
     assert(std.math.isFinite(yaw));
-    // Post: inside the rectangle. Positive form (CLAUDE rule 11)
-    // instead of an `@abs(...) <=` symmetric-bounds comparison.
-    assert(best_x >= min_x);
-    assert(best_x <= max_x);
-    assert(best_y >= min_y);
-    assert(best_y <= max_y);
+    // Post: inside the map (a sample is inside the margin rectangle;
+    // the fallback is a validated spawn). Positive form, rule 11.
+    assert(best_x >= maps.active.bounds_min.x());
+    assert(best_x <= maps.active.bounds_max.x());
+    assert(best_y >= maps.active.bounds_min.y());
+    assert(best_y <= maps.active.bounds_max.y());
     return .{ .xy = math.Vec3.init(best_x, best_y, 0), .yaw = yaw };
+}
+
+/// True when a player could stand on the ground floor at `(x, y)`:
+/// nothing solid above the floor within a player's height (an upward
+/// ray from just above z = 0), and nothing within capsule radius plus
+/// clearance at waist height (four horizontal rays). Rays are
+/// two-sided, so a point inside a brush hits that brush from inside
+/// and is rejected. Points on raised surfaces (the catwalk) also fail,
+/// which only means bots never *target* them; they can still walk up.
+///
+/// Control plane, called a handful of times per waypoint pick — five
+/// short BVH rays, a few microseconds.
+pub fn hasStandingRoom(bvh: *const accel.Bvh, x: f32, y: f32) bool {
+    assert(std.math.isFinite(x));
+    assert(std.math.isFinite(y));
+
+    // One long upward ray answers two questions. Its first hit must be
+    // above head height, and must face *down* (toward the ray). A hit
+    // facing up means the ray started inside a solid and is leaving
+    // through its top: a point inside a pillar or block wider than the
+    // side rays below. Brush normals all point outward, so this is exact.
+    const floor_point = math.Vec3.init(x, y, 0.05);
+    const up_length = maps.active.bounds_max.z() + 1.0;
+    const up_hit = accel.traceRay(bvh, math.Ray.init(floor_point, math.Vec3.z_axis), up_length);
+    if (up_hit.hit) {
+        if (up_hit.t < figure.PLAYER_HEIGHT + STANDING_CLEARANCE_M) return false;
+        if (faceNormal(up_hit.tri_id).z() > 0) return false;
+    }
+
+    // Four long horizontal rays at waist height, with the same facing
+    // test: a wall within capsule reach rejects, and a first hit facing
+    // away from the point means the point is inside that solid. The
+    // upward test alone misses solids whose top is coplanar with the
+    // ceiling (floor-to-ceiling pillars), so both are needed.
+    const side_length = figure.PLAYER_RADIUS + STANDING_CLEARANCE_M;
+    const map_span = maps.active.bounds_max.sub(maps.active.bounds_min).length();
+    const waist = math.Vec3.init(x, y, figure.PLAYER_HEIGHT * 0.5);
+    const directions = [_]math.Vec3{
+        math.Vec3.init(1, 0, 0), math.Vec3.init(-1, 0, 0),
+        math.Vec3.init(0, 1, 0), math.Vec3.init(0, -1, 0),
+    };
+    for (directions) |direction| {
+        const hit = accel.traceRay(bvh, math.Ray.init(waist, direction), map_span);
+        if (!hit.hit) continue;
+        if (hit.t < side_length) return false;
+        if (faceNormal(hit.tri_id).dot(direction) > 0) return false;
+    }
+    return true;
+}
+
+/// Outward normal of baked triangle `tri_id` in `maps.active`. Brushes
+/// emit flat per-face normals, so the first vertex's normal is the
+/// face's (cylinder sides are radial, still outward).
+fn faceNormal(tri_id: u32) math.Vec3 {
+    const first_index = tri_id * 3;
+    assert(first_index + 2 < maps.active.indices.len); // BVH built from `maps.active`.
+    const normal = maps.active.vertices[maps.active.indices[first_index]].normal;
+    assert(std.math.isFinite(normal.x()));
+    return normal;
+}
+
+fn horizontalDistanceSquared(a: math.Vec3, b: math.Vec3) f32 {
+    const dx = a.x() - b.x();
+    const dy = a.y() - b.y();
+    const result = dx * dx + dy * dy;
+    assert(std.math.isFinite(result));
+    assert(result >= 0);
+    return result;
+}
+
+/// The map spawn farthest from `from` in XY. Spawns are validated to
+/// sit inside the map, and maps place them on open floor.
+fn farthestSpawn(from: math.Vec3) math.Vec3 {
+    const spawns = maps.active.spawns;
+    assert(spawns.len > 0);
+    var best = spawns[0];
+    for (spawns[1..]) |spawn| {
+        if (horizontalDistanceSquared(spawn, from) > horizontalDistanceSquared(best, from)) best = spawn;
+    }
+    assert(horizontalDistanceSquared(best, from) >= horizontalDistanceSquared(spawns[0], from));
+    return best;
 }
 
 /// Produce one `FrameCommand` for this bot at `tick`. Three
@@ -608,7 +718,7 @@ pub fn botUpdate(
 
         return throttleFire(&self.next_fire_tick, cmd, tick_index);
     }
-    return patrol(self, me);
+    return patrol(self, me, bvh, tick_index);
 }
 
 /// Gate `cmd.fire` through the per-bot tap cadence. `chaseAndShoot`
@@ -868,6 +978,21 @@ fn fireGate(yaw_err: f32, pitch_err: f32) bool {
         @abs(pitch_err) < FIRE_ANGLE_THRESHOLD_RAD;
 }
 
+/// Every `STUCK_CHECK_TICKS`, compare the bot's position with the last
+/// checkpoint and move the checkpoint. Returns true when the bot moved
+/// less than `STUCK_MIN_PROGRESS_M` since then. Tick-driven, so it is
+/// deterministic like the rest of the bot.
+fn patrolCheckStuck(self: *Bot, my_pos: math.Vec3, tick_index: u32) bool {
+    assert(std.math.isFinite(my_pos.x()));
+    assert(STUCK_CHECK_TICKS > 0);
+    if (tick_index -% self.stuck_check_tick < STUCK_CHECK_TICKS) return false;
+
+    const moved_sq = horizontalDistanceSquared(my_pos, self.stuck_check_position);
+    self.stuck_check_tick = tick_index;
+    self.stuck_check_position = my_pos;
+    return moved_sq < STUCK_MIN_PROGRESS_M * STUCK_MIN_PROGRESS_M;
+}
+
 /// Patrol mode. Pick a new random arena waypoint when none is
 /// set or the current one is reached; otherwise drive
 /// `move_forward` / `move_right` toward the target and slowly
@@ -877,6 +1002,8 @@ fn fireGate(yaw_err: f32, pitch_err: f32) bool {
 fn patrol(
     self: *Bot,
     me: *const pawn.Player,
+    bvh: *const accel.Bvh,
+    tick_index: u32,
 ) input_state.FrameCommand {
     // Finite-pose precondition (CLAUDE rule 3): the projections
     // and the aim rotation below assume finite inputs.
@@ -890,8 +1017,12 @@ fn patrol(
     // Re-roll if no target yet or arrived. Re-roll is the only
     // RNG consumption in the AI path — kept here so the
     // determinism story is "one re-roll per arrival".
-    if (!self.has_target or dist_sq < PATROL_ARRIVE_RADIUS_M * PATROL_ARRIVE_RADIUS_M) {
-        pickPatrolTarget(self, my_pos);
+    // A bot pinned against cover (no progress since the last
+    // checkpoint) re-rolls too, so it never pushes into a wall forever.
+    const arrived = dist_sq < PATROL_ARRIVE_RADIUS_M * PATROL_ARRIVE_RADIUS_M;
+    const stuck = patrolCheckStuck(self, my_pos, tick_index);
+    if (!self.has_target or arrived or stuck) {
+        pickPatrolTarget(self, my_pos, bvh);
     }
 
     // Re-read target after a possible re-roll, then compute the
@@ -943,7 +1074,7 @@ fn patrol(
 /// playable XY rectangle. Consumes RNG bits from the bot's
 /// driver — deterministic in `(global_seed, slot)` and the
 /// per-bot arrival history.
-fn pickPatrolTarget(self: *Bot, my_pos: math.Vec3) void {
+fn pickPatrolTarget(self: *Bot, my_pos: math.Vec3, bvh: *const accel.Bvh) void {
     // Per-axis, per-side sampling bounds (CLAUDE rule 11 — same
     // rationale as `botSpawnPose`: docs/MILESTONE_MAPS.md §6.1 retires
     // the square-and-centred `box_map.ARENA_HALF` scalar).
@@ -956,16 +1087,27 @@ fn pickPatrolTarget(self: *Bot, my_pos: math.Vec3) void {
     // a runtime pointer, so the check can't run at comptime.
     assert(min_x < max_x);
     assert(min_y < max_y);
-    const x = random.next_range_f32(&self.driver.rng, min_x, max_x);
-    const y = random.next_range_f32(&self.driver.rng, min_y, max_y);
-    self.patrol_target = math.Vec3.init(x, y, my_pos.z());
+    // Rejection-sample an open point (`hasStandingRoom`). The fallback
+    // is a map spawn, open by design, picked with the same RNG so the
+    // choice stays deterministic.
+    const spawns = maps.active.spawns;
+    var target = spawns[random.next_u32_below(&self.driver.rng, @intCast(spawns.len))];
+    var attempt: u32 = 0;
+    while (attempt < PATROL_PICK_MAX_ATTEMPTS) : (attempt += 1) {
+        const x = random.next_range_f32(&self.driver.rng, min_x, max_x);
+        const y = random.next_range_f32(&self.driver.rng, min_y, max_y);
+        if (hasStandingRoom(bvh, x, y)) {
+            target = math.Vec3.init(x, y, 0);
+            break;
+        }
+    }
+    self.patrol_target = math.Vec3.init(target.x(), target.y(), my_pos.z());
     self.has_target = true;
-    // Post: the new target is inside the playable rectangle. Positive
-    // form per CLAUDE rule 11.
-    assert(self.patrol_target.x() >= min_x);
-    assert(self.patrol_target.x() <= max_x);
-    assert(self.patrol_target.y() >= min_y);
-    assert(self.patrol_target.y() <= max_y);
+    // Post: the new target is inside the map. Positive form, rule 11.
+    assert(self.patrol_target.x() >= maps.active.bounds_min.x());
+    assert(self.patrol_target.x() <= maps.active.bounds_max.x());
+    assert(self.patrol_target.y() >= maps.active.bounds_min.y());
+    assert(self.patrol_target.y() <= maps.active.bounds_max.y());
 }
 
 /// Rate-limited aim-delta computation. Returns the
@@ -1154,6 +1296,15 @@ fn testArenaBvhForTest() !*accel.Bvh {
 
 /// Build an empty BVH for tests that don't need wall occlusion.
 /// Sweep / ray APIs short-circuit on `tri_count == 0`.
+/// BVH of `maps.active` (the default arena), for tests whose sampling
+/// must respect real cover.
+fn activeMapBvhForTest() !*accel.Bvh {
+    const bvh = try testing.allocator.create(accel.Bvh);
+    accel.initInPlace(bvh);
+    accel.buildFromMesh(bvh, maps.active.vertices, maps.active.indices);
+    return bvh;
+}
+
 fn emptyBvhForTest() !*accel.Bvh {
     const bvh = try testing.allocator.create(accel.Bvh);
     accel.initInPlace(bvh);
@@ -1457,6 +1608,8 @@ test "botFirstFireOffset: stays within one interval and staggers slots" {
 }
 
 test "botSpawnPose: every spawn lands inside the playable rectangle" {
+    const bvh = try activeMapBvhForTest();
+    defer testing.allocator.destroy(bvh);
     // Sampling is clamped to [min_x, max_x] x [min_y, max_y] against
     // the live map (§6.1), so this holds for every slot regardless
     // of the draw; yaw is always finite.
@@ -1467,7 +1620,7 @@ test "botSpawnPose: every spawn lands inside the playable rectangle" {
     const max_y = maps.active.bounds_max.y() - BOT_SPAWN_MARGIN_M;
     var slot: u32 = 0;
     while (slot < MAX_BOTS) : (slot += 1) {
-        const s = botSpawnPose(0xABCDEF, slot, host);
+        const s = botSpawnPose(0xABCDEF, slot, host, bvh);
         try testing.expect(s.xy.x() >= min_x - 1e-3);
         try testing.expect(s.xy.x() <= max_x + 1e-3);
         try testing.expect(s.xy.y() >= min_y - 1e-3);
@@ -1477,6 +1630,8 @@ test "botSpawnPose: every spawn lands inside the playable rectangle" {
 }
 
 test "botSpawnPose: keeps the standoff distance from the host" {
+    const bvh = try activeMapBvhForTest();
+    defer testing.allocator.destroy(bvh);
     // Host in a corner so the far region dominates the arena and the
     // 8-attempt budget reliably clears the 24 m ring — this pins the
     // standoff guarantee deterministically (fixed seed → fixed draw).
@@ -1488,7 +1643,7 @@ test "botSpawnPose: keeps the standoff distance from the host" {
     const min_sq = BOT_SPAWN_MIN_DISTANCE_M * BOT_SPAWN_MIN_DISTANCE_M;
     var slot: u32 = 0;
     while (slot < 8) : (slot += 1) {
-        const s = botSpawnPose(0x13579B, slot, host);
+        const s = botSpawnPose(0x13579B, slot, host, bvh);
         const dx = s.xy.x() - host.x();
         const dy = s.xy.y() - host.y();
         try testing.expect(dx * dx + dy * dy >= min_sq);
@@ -1496,15 +1651,17 @@ test "botSpawnPose: keeps the standoff distance from the host" {
 }
 
 test "botSpawnPose: deterministic in (seed, slot); distinct slots diverge" {
+    const bvh = try activeMapBvhForTest();
+    defer testing.allocator.destroy(bvh);
     const host = math.Vec3.init(-10, 0, 1);
-    const a = botSpawnPose(0x1234, 2, host);
-    const b = botSpawnPose(0x1234, 2, host);
+    const a = botSpawnPose(0x1234, 2, host, bvh);
+    const b = botSpawnPose(0x1234, 2, host, bvh);
     try testing.expectEqual(a.xy.x(), b.xy.x());
     try testing.expectEqual(a.xy.y(), b.xy.y());
     try testing.expectEqual(a.yaw, b.yaw);
 
     // A different slot draws an independent stream.
-    const c = botSpawnPose(0x1234, 3, host);
+    const c = botSpawnPose(0x1234, 3, host, bvh);
     try testing.expect(a.xy.x() != c.xy.x() or a.xy.y() != c.xy.y());
 }
 
@@ -1610,4 +1767,43 @@ test "Bot determinism: same seed + slot produces identical patrol target sequenc
         try testing.expectEqual(bot_a.patrol_target.x(), bot_b.patrol_target.x());
         try testing.expectEqual(bot_a.patrol_target.y(), bot_b.patrol_target.y());
     }
+}
+
+test "hasStandingRoom: rejects points inside or against arena geometry" {
+    // Known points on the default arena. The pillar case is the one a
+    // short-ray check gets wrong: it is wider than capsule reach and its
+    // top is coplanar with the ceiling.
+    const bvh = try activeMapBvhForTest();
+    defer testing.allocator.destroy(bvh);
+    try testing.expect(!hasStandingRoom(bvh, 0, 0)); // inside the mid pillar
+    try testing.expect(!hasStandingRoom(bvh, -7, 4)); // inside a mid cover box
+    try testing.expect(!hasStandingRoom(bvh, 0, 18)); // inside the catwalk block
+    try testing.expect(!hasStandingRoom(bvh, -31.8, 0)); // touching the west wall
+    try testing.expect(hasStandingRoom(bvh, 15, 0)); // open floor
+    try testing.expect(hasStandingRoom(bvh, 0, 10)); // between the ramps
+    for (maps.active.spawns) |spawn| try testing.expect(hasStandingRoom(bvh, spawn.x(), spawn.y()));
+}
+
+test "patrol: a bot that cannot move re-rolls its target" {
+    // The bot's position never changes (as if pinned against cover). It
+    // must pick new targets on the stuck checks instead of keeping one
+    // target forever. 4 s of ticks covers several 0.5 s checks.
+    const bvh = try emptyBvhForTest();
+    defer testing.allocator.destroy(bvh);
+    var me: pawn.Player = undefined;
+    var them: pawn.Player = undefined;
+    pawn.initInPlace(&me, math.Vec3.init(-20, 0, 1), 0);
+    pawn.initInPlace(&them, math.Vec3.init(1000, 0, 1), 0);
+    var bot: Bot = undefined;
+    botInitInPlace(&bot, 99, 0);
+
+    var changes: u32 = 0;
+    var last_target = math.Vec3.zero;
+    var tick: u32 = 1;
+    while (tick < 128 * 4) : (tick += 1) {
+        _ = botUpdate(&bot, &me, &them, bvh, tick);
+        if (bot.patrol_target.x() != last_target.x()) changes += 1;
+        last_target = bot.patrol_target;
+    }
+    try testing.expect(changes >= 4);
 }

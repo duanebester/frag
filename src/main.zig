@@ -215,6 +215,7 @@ comptime {
     // instead of the (now free-to-change) shipping map.
     _ = @import("maps/maps.zig");
     _ = @import("maps/test_arena.zig");
+    _ = @import("maps/arena.zig");
 
     // Phase 6.1 — lit static-mesh rendering. `shaders.zig` and
     // `camera.zig` carry pure tests (FrameUniforms ABI; view/proj

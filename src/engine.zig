@@ -1306,7 +1306,7 @@ fn activateBotPeerSlots(self: *Engine) void {
 
     var slot: u32 = 0;
     while (slot < self.bot_count) : (slot += 1) {
-        const spawn = ai_bot.botSpawnPose(BOT_SEED_V1, slot, host_xy);
+        const spawn = ai_bot.botSpawnPose(BOT_SEED_V1, slot, host_xy, self.bvh);
         peers.peerActivate(self.peer_players, slot, spawn.xy, spawn.yaw);
         // Mirror the per-slot HP reset the network path does
         // in `reconcilePeerPlayers` so a fresh bot spawn

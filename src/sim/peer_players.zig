@@ -335,11 +335,7 @@ pub inline fn peerSlotActive(self: *const PeerPlayers, slot: u32) bool {
 /// Spawn pose for a freshly-activated peer slot. Round-robins over
 /// `maps.active.spawns` so two peers connecting in close succession
 /// land at opposite ends of the arena. Yaw is picked to face the
-/// opposite spawn point (both spawns sit on the X axis in v1).
-///
-/// A future map with non-collinear spawns or per-spawn yaw will need
-/// the map blob to grow a `spawn_yaw: f32` per entry; for now the
-/// "face the opposite spawn" rule is hard-coded.
+/// map centre, so every spawn looks into the arena.
 ///
 /// CLAUDE rule 5: 14 lines.
 pub fn peerSpawnForSlot(slot: u32) struct { xy: math.Vec3, yaw: f32 } {
@@ -349,10 +345,11 @@ pub fn peerSpawnForSlot(slot: u32) struct { xy: math.Vec3, yaw: f32 } {
     // a real divide otherwise. Either way it's cheap and the intent
     // is explicit (CLAUDE rule 18).
     const idx: u32 = slot % @as(u32, @intCast(spawns.len));
-    // Two-spawn box map: spawn 0 (x = -10) faces +X (yaw = 0);
-    // spawn 1 (x = +10) faces -X (yaw = π). Both spawns thus look
-    // across the arena's centre.
-    const yaw: f32 = if (idx == 0) 0.0 else std.math.pi;
+    // Face the map centre from the spawn, which works for any number
+    // and layout of spawns. For two spawns on the X axis (the box map)
+    // this reproduces the old rule: yaw 0 at x < 0, π at x > 0.
+    const center = maps.active.bounds_min.add(maps.active.bounds_max).scale(0.5);
+    const yaw: f32 = std.math.atan2(center.y() - spawns[idx].y(), center.x() - spawns[idx].x());
     assert(std.math.isFinite(yaw));
     return .{ .xy = spawns[idx], .yaw = yaw };
 }
@@ -491,18 +488,22 @@ test "peerSlotActive: matches state[slot]" {
     try testing.expect(!peerSlotActive(&pp, 4));
 }
 
-test "peerSpawnForSlot: round-robins over box-map spawns" {
-    // The box map ships two spawns; slot 0 / 2 / 4 → spawn 0, slot
-    // 1 / 3 / 5 → spawn 1. Yaw flips between 0 and π. The exact
-    // values are baked into the box map; we assert the round-robin
-    // pattern rather than the values themselves.
-    const a = peerSpawnForSlot(0);
-    const b = peerSpawnForSlot(1);
-    const c = peerSpawnForSlot(2);
-    try testing.expectEqual(a.xy.x(), c.xy.x());
-    try testing.expectEqual(a.yaw, c.yaw);
-    try testing.expect(a.xy.x() != b.xy.x());
-    try testing.expect(a.yaw != b.yaw);
+test "peerSpawnForSlot: wraps over the map spawns and faces the centre" {
+    // Slot i and slot i + spawns.len share a spawn; consecutive slots
+    // alternate sides (the arena lists spawns west, east, west, east);
+    // and each spawn looks toward the map centre, so its facing vector
+    // points from the spawn toward x = 0.
+    const count: u32 = @intCast(maps.active.spawns.len);
+    var slot: u32 = 0;
+    while (slot < count) : (slot += 1) {
+        const a = peerSpawnForSlot(slot);
+        const wrapped = peerSpawnForSlot(slot + count);
+        try testing.expectEqual(a.xy.x(), wrapped.xy.x());
+        try testing.expectEqual(a.yaw, wrapped.yaw);
+        const next = peerSpawnForSlot(slot + 1);
+        try testing.expect((a.xy.x() < 0) != (next.xy.x() < 0));
+        try testing.expect(std.math.cos(a.yaw) * a.xy.x() < 0);
+    }
 }
 
 test "peerSpawnForSlot: yaw is always finite" {

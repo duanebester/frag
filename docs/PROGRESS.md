@@ -3,7 +3,8 @@
 The engine is complete through networking (PLAN Phases 1–8). Milestone 1
 (frag-limit deathmatch) is functionally done. Milestone 2 (maps) is in
 progress: maps are data, baked and validated at startup, with named zones.
-Next is a hand-built arena, then bots that take zone orders.
+The default map is now a hand-built competitive arena (`maps/arena.zig`).
+Next: bots that take zone orders.
 
 This page is the current state, not a log. Git history holds the old
 13,700-line pass-by-pass log (`git show HEAD:docs/PROGRESS.md`). Design lives
@@ -158,7 +159,8 @@ need one good map and bots worth directing, so the generator waits:
 
 1. Step 4 with **named zones** (labeled boxes such as `mid`, `b_ramp`): the
    vocabulary game-master orders refer to.
-2. One hand-built competitive arena (cover, a ramp, 3–5 zones).
+2. ✅ One hand-built competitive arena (`maps/arena.zig`): mirror-symmetric,
+   spawn walls, mid pillar and cover, a catwalk on two ramps, five zones.
 3. Goal-driven bots: "go to zone X and hold", "push"; cover use; real fire
    rate. Orders hard-coded first.
 4. Game master v1: summary out, validated orders in, applied on a tick.
@@ -185,12 +187,14 @@ Grouped by area, most game-relevant first. None blocks Milestone 2.
 
 ### Gameplay
 
-- Bots perceive only the host, not each other; no spawn-clash avoidance.
+- Bots perceive only the host, not each other.
+- Bots patrol to random open floor points (`hasStandingRoom`) and re-roll
+  when stuck; they have no pathfinding, so they never deliberately use
+  the catwalk.
 - Bots fire once per 10 s (a tuning placeholder), so they are not a fight.
 - Respawn invulnerability, friendly fire, kill-confirm feedback.
-- Spawn rotation only alternates two spawns; generated maps need a picker.
 - Weapon spread and recoil pattern.
-- Step-up and slope friction (needed once wedges appear in real maps).
+- Step-up for ledges (ramps work; a player cannot step onto a box edge).
 - Capsule-vs-capsule collision: players walk through each other.
 - Window-focus-aware mouse capture (pause on Cmd+Tab).
 
