@@ -261,7 +261,7 @@ pub fn fromSnapshotEyeWithViewAngles(
 /// the same result as `slerp` on a 1D circle but is cheaper (no
 /// trig). CLAUDE rule 7: a full slerp would burn an `acos`+`sin`+`sin`
 /// per frame for no visible improvement at 7.8 ms tick boundaries.
-fn lerpAngleShortest(a: f32, b: f32, alpha: f32) f32 {
+pub fn lerpAngleShortest(a: f32, b: f32, alpha: f32) f32 {
     assert(std.math.isFinite(a));
     assert(std.math.isFinite(b));
     assert(alpha >= 0.0);

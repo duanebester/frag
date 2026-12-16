@@ -50,6 +50,7 @@ const assert = std.debug.assert;
 const bot_proxy = @import("../geom/bot_proxy.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
+const gfx_camera = @import("camera.zig");
 const metal_api = @import("../platform/metal_api.zig");
 const objc = @import("../platform/objc.zig");
 const shaders = @import("shaders.zig");
@@ -249,7 +250,21 @@ pub fn peerBuffersUpload(
 /// already populates `players[i].health` from sim's live HP
 /// table every tick. CLAUDE rule 11: positive form -- render the
 /// alive set, not "render minus the dead set."
-pub fn produce(frame: *PeerFrame, snap: *const snapshot.WorldSnapshot) void {
+/// Peers are drawn between their pose in `prev` and `latest` by
+/// `alpha`, the same blend the local camera uses. Without it, peers
+/// jump by however many ticks ran this frame: at 60 Hz that alternates
+/// 2 and 3 ticks (128 / 60), so moving players visibly lurch. A peer is
+/// matched across snapshots by `player_ids`, because slot indices shift
+/// when players join or leave; one missing from `prev`, dead in `prev`,
+/// or teleported (respawn) is drawn at `latest` without blending.
+pub fn produce(
+    frame: *PeerFrame,
+    prev: *const snapshot.WorldSnapshot,
+    snap: *const snapshot.WorldSnapshot,
+    alpha: f32,
+) void {
+    assert(alpha >= 0.0);
+    assert(alpha <= 1.0);
     frame.instance_count = 0;
 
     // `player_count` includes the local player at slot 0. Walk
@@ -270,7 +285,7 @@ pub fn produce(frame: *PeerFrame, snap: *const snapshot.WorldSnapshot) void {
         // CLAUDE rule 11: positive form.
         if (p.health == 0) continue;
 
-        appendPeer(frame, p, id);
+        appendPeer(frame, blendedPose(prev, p, id, alpha), id);
     }
 
     assert(frame.instance_count <= MAX_PEER_INSTANCES);
@@ -280,17 +295,54 @@ pub fn produce(frame: *PeerFrame, snap: *const snapshot.WorldSnapshot) void {
 // Internals
 // =============================================================================
 
+/// A peer's drawn position and facing for this frame.
+const Pose = struct { position: math.Vec3, yaw: f32 };
+
+/// Farther than any player moves in one tick (walking is ~7 m/s, so
+/// ~5 cm per tick; a fall is well under 1 m). A larger jump between
+/// snapshots is a respawn or a correction, so it snaps instead of
+/// sliding across the map.
+const MAX_BLEND_DISTANCE_M: f32 = 2.0;
+
+/// Blend peer `id`'s pose from `prev` toward `latest_pose` by `alpha`.
+/// Linear scan of `prev` (≤ 32 slots): ~1k compares per frame worst
+/// case, far below any measurable cost, and no per-frame map to keep.
+fn blendedPose(
+    prev: *const snapshot.WorldSnapshot,
+    latest_pose: *const snapshot.PlayerSnapshot,
+    id: u8,
+    alpha: f32,
+) Pose {
+    assert(id != snapshot.PLAYER_ID_NONE);
+    assert(prev.player_count <= limits.MAX_PLAYERS);
+    const latest: Pose = .{ .position = latest_pose.transform.position, .yaw = latest_pose.look_yaw };
+
+    var i: u32 = 1;
+    while (i < prev.player_count) : (i += 1) {
+        if (prev.player_ids[i] != id) continue;
+        const before = &prev.players[i];
+        if (before.health == 0) return latest;
+        const from = before.transform.position;
+        if (from.sub(latest.position).length() > MAX_BLEND_DISTANCE_M) return latest;
+        return .{
+            .position = from.lerp(latest.position, alpha),
+            .yaw = gfx_camera.lerpAngleShortest(before.look_yaw, latest.yaw, alpha),
+        };
+    }
+    return latest;
+}
+
 /// Encode one peer's `PlayerSnapshot` + stable id into a
 /// `PeerInstance`. Pre-computes `cos`/`sin` of the yaw so the
 /// vertex shader runs the 2x2 rotation without trig.
 inline fn appendPeer(
     frame: *PeerFrame,
-    p: *const snapshot.PlayerSnapshot,
+    pose: Pose,
     id: u8,
 ) void {
     assert(frame.instance_count < MAX_PEER_INSTANCES);
 
-    const yaw = p.look_yaw;
+    const yaw = pose.yaw;
     const cos_yaw: f32 = @cos(yaw);
     const sin_yaw: f32 = @sin(yaw);
 
@@ -298,9 +350,9 @@ inline fn appendPeer(
 
     frame.instances[frame.instance_count] = .{
         .centre = math.Vec4.init(
-            p.transform.position.x(),
-            p.transform.position.y(),
-            p.transform.position.z(),
+            pose.position.x(),
+            pose.position.y(),
+            pose.position.z(),
             0.0, // CLAUDE rule 21 -- explicit zero on the unused lane.
         ),
         .params = math.Vec4.init(cos_yaw, sin_yaw, 0.0, 0.0),
@@ -356,7 +408,7 @@ test "produce on an empty snapshot emits zero instances" {
     var frame: PeerFrame = undefined;
     peerFrameInitInPlace(&frame);
     const snap = emptySnapshot();
-    produce(&frame, &snap);
+    produce(&frame, &snap, &snap, 0.0);
     try testing.expectEqual(@as(u32, 0), frame.instance_count);
 }
 
@@ -370,7 +422,7 @@ test "produce on a 1-player snapshot emits zero instances (slot 0 is local)" {
     var snap = emptySnapshot();
     snap.player_count = 1;
     snap.player_ids[0] = snapshot.PLAYER_ID_HOST;
-    produce(&frame, &snap);
+    produce(&frame, &snap, &snap, 0.0);
     try testing.expectEqual(@as(u32, 0), frame.instance_count);
 }
 
@@ -391,7 +443,7 @@ test "produce on a host + 1 peer snapshot emits one peer instance" {
     // mirror the live writer side's at-spawn value.
     snap.players[1].health = 100;
 
-    produce(&frame, &snap);
+    produce(&frame, &snap, &snap, 0.0);
     try testing.expectEqual(@as(u32, 1), frame.instance_count);
 
     const inst = frame.instances[0];
@@ -430,7 +482,7 @@ test "produce skips trailing PLAYER_ID_NONE slots even within player_count" {
     // PLAYER_ID_NONE check is what should skip it, NOT the
     // dead-peer gate. CLAUDE rule 11 -- isolate each invariant.
 
-    produce(&frame, &snap);
+    produce(&frame, &snap, &snap, 0.0);
     // Only slot 1 is rendered.
     try testing.expectEqual(@as(u32, 1), frame.instance_count);
 }
@@ -454,7 +506,7 @@ test "produce skips peers with health == 0 (Pass 7.7 follow-up)" {
     snap.players[2].transform.position = math.Vec3.init(-5, 0, 0.9);
     snap.players[2].health = 0; // just-killed bot
 
-    produce(&frame, &snap);
+    produce(&frame, &snap, &snap, 0.0);
 
     // Only the alive peer (slot 1, id 7) is rendered.
     try testing.expectEqual(@as(u32, 1), frame.instance_count);
@@ -481,7 +533,7 @@ test "produce with the maximum visible peers stays under the instance cap" {
         // test to exercise the instance-cap, not the HP gate.
         snap.players[i].health = 100;
     }
-    produce(&frame, &snap);
+    produce(&frame, &snap, &snap, 0.0);
     try testing.expectEqual(MAX_PEER_INSTANCES, frame.instance_count);
     // CLAUDE rule 11 -- positive form on the invariant.
     try testing.expect(frame.instance_count <= MAX_PEER_INSTANCES);
@@ -514,4 +566,37 @@ test "MAX_PEER_INSTANCES matches MAX_PLAYERS - 1" {
     // bump to MAX_PLAYERS that forgets to grow MAX_PEER_INSTANCES
     // would assert inside `produce`'s outer cap.
     try testing.expectEqual(@as(u32, limits.MAX_PLAYERS - 1), MAX_PEER_INSTANCES);
+}
+
+test "produce blends each peer by id, and snaps a respawn" {
+    // Peer 3 sits in slot 2 of `prev` and slot 1 of `latest` (a player
+    // with a lower slot left), so blending by slot would mix two
+    // different players. Peer 7 moved 30 m between snapshots, which is
+    // a respawn: it must appear at its new spot, not part-way across.
+    var prev = emptySnapshot();
+    prev.player_count = 3;
+    prev.player_ids[0] = snapshot.PLAYER_ID_HOST;
+    prev.player_ids[1] = 7;
+    prev.player_ids[2] = 3;
+    prev.players[1].transform.position = math.Vec3.init(-15, 0, 0.9);
+    prev.players[1].health = 100;
+    prev.players[2].transform.position = math.Vec3.init(4, 0, 0.9);
+    prev.players[2].health = 100;
+
+    var latest = emptySnapshot();
+    latest.player_count = 3;
+    latest.player_ids[0] = snapshot.PLAYER_ID_HOST;
+    latest.player_ids[1] = 3;
+    latest.player_ids[2] = 7;
+    latest.players[1].transform.position = math.Vec3.init(4.08, 0, 0.9);
+    latest.players[1].health = 100;
+    latest.players[2].transform.position = math.Vec3.init(15, 0, 0.9);
+    latest.players[2].health = 100;
+
+    var frame: PeerFrame = undefined;
+    peerFrameInitInPlace(&frame);
+    produce(&frame, &prev, &latest, 0.25);
+    try testing.expectEqual(@as(u32, 2), frame.instance_count);
+    try testing.expectApproxEqAbs(@as(f32, 4.02), frame.instances[0].centre.x(), 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 15.0), frame.instances[1].centre.x(), 1e-6);
 }

@@ -609,7 +609,7 @@ fn runRenderPhase(
     // upload is null when there are no peers, which the render
     // graph uses to skip the peer pass entirely (saves a Metal
     // command-encoder allocation in single-player frames).
-    producePeerFrame(self);
+    producePeerFrame(self, now_ns);
     const peer_buffer = gfx_peers.peerBuffersUpload(
         &self.peer_buffers,
         self.frame_index,
@@ -830,22 +830,9 @@ fn produceFxFrame(self: *Engine, now_ns: u64) void {
 /// initialised) or empty-snapshot frames produce an empty list,
 /// which the render graph uses to skip the peer pass entirely.
 ///
-/// Why we don't interpolate peer poses (Pass 7.7 v1 limitation)
-/// -------------------------------------------------------------
-/// The local camera is built via `gfx_camera.fromPlayerSnapshots`
-/// which lerps `prev` <-> `latest` by render-tick alpha. Peer
-/// capsules use `latest` only, so they snap to each authoritative
-/// tick boundary (7.8 ms at 128 Hz sim). At 120 Hz render this is
-/// invisible for stationary peers and barely noticeable on moving
-/// peers (≤ 1 frame of stutter at the tick boundary).
-///
-/// A future pass could add a `producePeerFrameLerped` that builds
-/// a per-peer slerp between `prev.players[i]` and `latest.players[i]`
-/// keyed by `player_ids[i]` (since slot index is *not* stable
-/// across snapshots when peers join/leave). v1 ships the simpler
-/// path. CLAUDE rule 7 — the visual delta is well under the noise
-/// floor that the back-of-envelope budget cares about.
-fn producePeerFrame(self: *Engine) void {
+/// Peer poses blend `prev` -> `latest` with the camera's alpha (see
+/// `gfx_peers.produce`), so bots move smoothly at any refresh rate.
+fn producePeerFrame(self: *Engine, now_ns: u64) void {
     if (!self.sim.initialised) {
         self.peer_frame.instance_count = 0;
         return;
@@ -855,7 +842,7 @@ fn producePeerFrame(self: *Engine) void {
         self.peer_frame.instance_count = 0;
         return;
     }
-    gfx_peers.produce(&self.peer_frame, view.latest);
+    gfx_peers.produce(&self.peer_frame, view.prev, view.latest, renderInterpAlpha(self, now_ns));
 }
 
 /// Compute the snapshot-interp alpha for the current render frame.
