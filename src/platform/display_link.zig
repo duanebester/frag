@@ -1,7 +1,5 @@
-//! CADisplayLink-driven frame pacing for frag (PERF.md lever 2 / §9).
+//! CADisplayLink-driven frame pacing for frag.
 //!
-//! Lever 2 replaces the hand-rolled poll loop (`while (runOneFrame) {}`
-//! plus `cocoa.pumpEvents`) with the compositor-native pacing signal.
 //! A `CADisplayLink` created from the content view fires a `step:`
 //! callback on the main run loop once per vsync; we run one whole frame
 //! per fire. `[NSApp run]` (see `cocoa.runMainLoop`) pumps AppKit events
@@ -16,7 +14,7 @@
 //! frame scheduler. frag renders on the main thread, so CVDisplayLink's
 //! one advantage (a dedicated render thread) doesn't apply — it would
 //! leave us with a deprecated primitive and a cross-thread bounce for no
-//! gain. See PERF_FINDINGS §9 for the full decision record.
+//! gain.
 //!
 //! Minimum OS
 //! ----------
@@ -37,7 +35,6 @@ const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
 
-const clock = @import("clock.zig");
 const objc = @import("objc.zig");
 const cocoa = @import("cocoa.zig");
 
@@ -67,8 +64,8 @@ extern "c" var NSRunLoopCommonModes: ?*anyopaque;
 pub const Owner = struct {
     /// Run one frame. Returns `true` to keep going, `false` to stop the
     /// run loop. Invoked once per vsync from `step:`. `target_timestamp_s`
-    /// is the scanout deadline of the frame this tick renders (lever 5a,
-    /// §11): a `CACurrentMediaTime()`-timebase instant the frame loop
+    /// is the scanout deadline of the frame this tick renders: a
+    /// `CACurrentMediaTime()`-timebase instant the frame loop
     /// threads down to `presentDrawable:atTime:`. The callback signature
     /// (rather than an `Owner` field) keeps the value flowing through the
     /// same opaque indirection that breaks the `engine.zig` import cycle.
@@ -86,9 +83,9 @@ pub const Owner = struct {
     /// is an idempotent no-op rather than a second stop + wake event.
     stopped: bool = false,
 
-    /// Newest scanout deadline forwarded so far (lever 5a). Seeds the
-    /// monotonic assertion in `dispatch`: `CACurrentMediaTime()` never
-    /// rewinds and a lever-3 link rebuild keeps the same timebase, so the
+    /// Newest scanout deadline forwarded so far. Seeds the monotonic
+    /// assertion in `dispatch`: `CACurrentMediaTime()` never rewinds and
+    /// a fullscreen link rebuild keeps the same timebase, so the
     /// deadline only ever advances. Starts at 0 — below any real
     /// boot-relative timestamp — so the first tick passes by construction.
     last_target_timestamp_s: f64 = 0,
@@ -117,21 +114,10 @@ pub fn registerTargetClass() void {
 
     // `step:` receives the CADisplayLink as its argument — encoding
     // "v@:@" (void return; self, _cmd, id sender).
-    addMethod(cls, "step:", @ptrCast(&step), "v@:@");
+    objc.addMethod(cls, "step:", @ptrCast(&step), "v@:@");
 
     objc.objc_registerClassPair(cls);
     target_class = cls;
-}
-
-inline fn addMethod(
-    cls: objc.Class,
-    name: [*:0]const u8,
-    imp: *const fn () callconv(.c) void,
-    types: [*:0]const u8,
-) void {
-    const sel = objc.sel(name);
-    const ok = objc.class_addMethod(cls, sel, @ptrCast(imp), types);
-    assert(ok == objc.YES);
 }
 
 /// Allocate, init, and bind a `FragDisplayLinkTarget` to `owner`. Caller
@@ -196,27 +182,12 @@ pub fn invalidate(link: objc.Id) void {
 // Ivar helpers
 // =============================================================================
 
-extern "c" fn object_setInstanceVariable(
-    obj: objc.Id,
-    name: [*:0]const u8,
-    value: ?*anyopaque,
-) ?*anyopaque;
-
-extern "c" fn object_getInstanceVariable(
-    obj: objc.Id,
-    name: [*:0]const u8,
-    out_value: *?*anyopaque,
-) ?*anyopaque;
-
 fn setOwnerIvar(target: objc.Id, owner: *Owner) void {
-    assert(target != null);
-    _ = object_setInstanceVariable(target, IVAR_OWNER_NAME, @ptrCast(owner));
+    objc.setIvar(target, IVAR_OWNER_NAME, @ptrCast(owner));
 }
 
 inline fn getOwner(target: objc.Id) ?*Owner {
-    var raw: ?*anyopaque = null;
-    _ = object_getInstanceVariable(target, IVAR_OWNER_NAME, &raw);
-    if (raw == null) return null;
+    const raw = objc.getIvar(target, IVAR_OWNER_NAME) orelse return null;
     return @ptrCast(@alignCast(raw));
 }
 
@@ -229,15 +200,14 @@ inline fn getOwner(target: objc.Id) ?*Owner {
 /// owner's callback (via `dispatch`); if it asks to stop (the quit path
 /// flipped `running` false), tears the run loop down exactly once.
 ///
-/// Lever 5a (§11): `sender.targetTimestamp` is the time the frame we render
+/// `sender.targetTimestamp` is the time the frame we render
 /// in this callback is scheduled to scan out, in the `CACurrentMediaTime()`
 /// timebase — the same mach-derived clock `clock.nowSeconds()` reads, so
 /// the two are directly comparable. We forward it down to
 /// `presentDrawable:atTime:` so the compositor schedules scanout against
 /// the deadline rather than "next vsync after commit." A null `sender`
 /// (defensive — the runtime always passes the live link) yields 0, which
-/// `presentDrawable:atTime:` treats as "present ASAP," exactly the
-/// pre-lever-5a behaviour.
+/// `presentDrawable:atTime:` treats as "present ASAP."
 ///
 /// The ObjC `targetTimestamp` read is the only part of this seam that
 /// cannot run in a unit test (it needs a live CADisplayLink); everything
@@ -257,12 +227,15 @@ fn step(
     else
         0;
 
-    // The deadline is the *next* frame's display time, so it sits ahead
-    // of now per Apple's CADisplayLink contract. Debug-only (device runs
-    // ReleaseFast, where `assert` is a no-op), so a late OS delivery can
-    // never crash a shipping session — it only catches a broken timebase
-    // assumption during development.
-    if (sender != null) assert(target_timestamp_s >= clock.nowSeconds());
+    // The deadline is the *next* frame's display time on the
+    // `CACurrentMediaTime` clock, so a live link always reports a positive
+    // finite value. We deliberately do not assert it is still ahead of
+    // now: the OS can deliver `step:` late (a slow Debug frame, a
+    // breakpoint, a busy run loop), and that is a timing fact to tolerate,
+    // not a program invariant. `presentDrawable:atTime:` with a past
+    // deadline presents at the next vsync.
+    if (sender != null) assert(std.math.isFinite(target_timestamp_s));
+    if (sender != null) assert(target_timestamp_s > 0);
 
     dispatch(owner, target_timestamp_s);
 }
@@ -271,7 +244,7 @@ fn step(
 /// `targetTimestamp` read. Forwards one tick (with its scanout deadline)
 /// through the owner's opaque callback and handles the one-shot stop.
 /// Split out so a unit test can drive the value path with synthetic
-/// deadlines without synthesizing a CADisplayLink (lever 5a, step 3).
+/// deadlines without synthesizing a CADisplayLink.
 fn dispatch(owner: *Owner, target_timestamp_s: f64) void {
     // A vsync tick can still fire between the stop request and `[NSApp
     // run]` actually unwinding; collapse that to a no-op.

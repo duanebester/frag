@@ -1,4 +1,4 @@
-//! Comptime PCM synth primitives — Phase 7 Pass 7.5.
+//! Comptime PCM synth primitives.
 //!
 //! Every function here is `comptime`-friendly. The result type is a
 //! fixed-size `[N]i16` array so the bytes land in `.rodata`, exactly
@@ -244,6 +244,12 @@ inline fn envelopeGain(
     decay_frames: u32,
     opts: EnvelopeOpts,
 ) f32 {
+    // `envelope` guarantees the attack ramp ends no later than the
+    // decay ramp begins; restate that ordering here so this leaf reads
+    // correctly in isolation. The gains stay non-negative so the
+    // envelope only ever attenuates, never inverts, the waveform.
+    assert(attack_frames <= decay_start);
+    assert(opts.peak_gain >= 0.0);
     if (i < attack_frames) {
         if (attack_frames == 0) return opts.peak_gain;
         const t: f32 = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(attack_frames));
@@ -257,22 +263,8 @@ inline fn envelopeGain(
 }
 
 // =============================================================================
-// Mixing helpers (comptime concatenation)
+// Mixing helpers
 // =============================================================================
-
-/// Concatenate two PCM blobs into a single `[N+M]i16`. Useful when
-/// layering a tonal click onto a noise tail (`square ++ noise`).
-/// Comptime only; runtime callers use the mixer instead.
-pub fn concat(comptime a: anytype, comptime b: anytype) [a.len + b.len]i16 {
-    comptime assert(a.len + b.len <= limits.MAX_SOUND_DURATION_SAMPLES);
-    var out: [a.len + b.len]i16 = @splat(0);
-    @setEvalBranchQuota(1_000_000);
-    var i: u32 = 0;
-    while (i < a.len) : (i += 1) out[i] = a[i];
-    var j: u32 = 0;
-    while (j < b.len) : (j += 1) out[a.len + j] = b[j];
-    return out;
-}
 
 /// Sum two equal-length PCM blobs sample-wise, saturating at
 /// ±32767. Use when one sound layers a tone *and* noise across the
@@ -390,15 +382,6 @@ test "envelope: clamps when attack + decay exceed total length" {
     const tail = w[w.len - 1];
     const tail_abs: i32 = if (tail < 0) -@as(i32, tail) else @as(i32, tail);
     try testing.expect(tail_abs < 16384); // < 50% of full scale.
-}
-
-test "concat: lengths add and contents preserved" {
-    const a = comptime square(1000.0, 0.001, 1.0); // 48 samples
-    const b = comptime square(2000.0, 0.001, 1.0); // 48 samples
-    const c = comptime concat(a, b);
-    try testing.expectEqual(@as(usize, 96), c.len);
-    try testing.expectEqual(a[0], c[0]);
-    try testing.expectEqual(b[0], c[a.len]);
 }
 
 test "mix: saturation prevents overflow" {

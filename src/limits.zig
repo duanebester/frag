@@ -28,6 +28,14 @@ pub const MAX_FIBERS: u32 = 256;
 
 pub const MAX_JOBS_PER_FRAME: u32 = 4096;
 
+/// Hard cap on rejection-sampling retries in `workers.pickVictim`. The
+/// rejection probability is 1/n per try (n = worker_count, at most
+/// MAX_WORKERS), so the odds of even a few consecutive rejections are
+/// vanishingly small; 64 is an enormous margin for a healthy rng and
+/// exists only so a corrupt or stuck rng fails fast instead of spinning
+/// forever (rule 4 — every loop needs a bound).
+pub const MAX_VICTIM_REJECTIONS: u32 = 64;
+
 // =============================================================================
 // ECS (Phase 4)
 // =============================================================================
@@ -82,6 +90,12 @@ pub const MAX_HIT_CAPSULES: u32 = MAX_NET_PLAYERS * 2;
 pub const MAX_PROJECTILES: u32 = 1024;
 pub const MAX_DECALS: u32 = 512;
 pub const MAX_TRACERS: u32 = 128;
+
+/// Muzzle-flash FX pool depth. Not yet wired (no `@import` consumer as
+/// of Phase 6) — declared up front with the rest of the FX caps so the
+/// set is captured in one place and never grown piecemeal. Wire it in
+/// or remove it when the muzzle-flash pass lands; until then a reader
+/// should treat it as a deliberate forward-decl, not dead code.
 pub const MAX_MUZZLE_FLASHES: u32 = 64;
 
 /// Hit-spark FX: the short-lived impact flash stamped on an
@@ -97,10 +111,16 @@ pub const MAX_HIT_SPARKS: u32 = 64;
 // =============================================================================
 
 pub const MAX_PASSES_PER_FRAME: u32 = 32;
+
+/// Cap on distinct resources (textures/buffers) a single frame's
+/// render graph may declare. Not yet wired (no `@import` consumer as
+/// of Phase 6) — `gfx/rg.zig` currently sizes its tables locally.
+/// Declared up front so the render-graph caps live together; treat as
+/// a forward-decl until the graph adopts it, not as dead code.
 pub const MAX_RG_RESOURCES: u32 = 64;
 
-/// Cap on render-graph passes that carry a *GPU timing slot* (PERF.md
-/// Tier 1b — per-pass GPU time via `MTLCounterSampleBuffer`). v1 times
+/// Cap on render-graph passes that carry a *GPU timing slot* (perf
+/// tier 1b — per-pass GPU time via `MTLCounterSampleBuffer`). v1 times
 /// the four named passes (`opaque`, `peers`, `fx`, `hud`); 8 leaves
 /// headroom for a Phase 6.3 shadow pass and a Phase 7 viewmodel pass
 /// without another bump. Distinct from `MAX_PASSES_PER_FRAME` because
@@ -118,6 +138,7 @@ comptime {
     // future bump that inverts the relationship lights up here.
     assert(MAX_TIMED_PASSES <= MAX_PASSES_PER_FRAME);
 }
+
 pub const MAX_DRAW_CALLS: u32 = 256;
 pub const MAX_INSTANCES_PER_DRAW: u32 = 4096;
 pub const MAX_VERTICES_TOTAL: u32 = 1 << 18; // 256k vertices resident
@@ -136,7 +157,7 @@ pub const MAX_BVH_NODES: u32 = 1 << 19;
 /// (`gfx/gpu_counters.zig`). They track it precisely because they are
 /// the same quantity (CLAUDE rule 10: one source of truth, no aliases).
 ///
-/// Why 2 and not the CAMetalLayer default of 3: PERF_FINDINGS measured
+/// Why 2 and not the CAMetalLayer default of 3: measured
 /// live click-to-photon at ~62 ms median against a 50 ms budget, and a
 /// triple-deep present queue is ~8.33 ms (one 120 Hz frame) of that —
 /// the CPU may run two frames ahead of scanout. We have that throughput
@@ -162,12 +183,69 @@ pub const SIM_HZ: u32 = 128;
 pub const MAX_SUBSTEPS_PER_FRAME: u32 = 4;
 
 // =============================================================================
+// Match — frag-limit deathmatch (Milestone 1)
+// =============================================================================
+
+/// Frags required to win a round. The classic deathmatch target; the
+/// match driver compares each slot's frag count against this and
+/// declares the first to reach it the winner. A code-review event to
+/// change (rule 4): it sets round length and therefore session pacing.
+pub const MATCH_FRAG_LIMIT_DEFAULT: u16 = 30;
+
+/// Pre-match countdown, in ticks. Input is live (players can move and
+/// look) but scoring is frozen, so everyone loads in before frags
+/// count. 5 s @ SIM_HZ.
+pub const MATCH_WARMUP_TICKS: u32 = SIM_HZ * 5;
+
+/// Post-victory scoreboard hold, in ticks. The winner is decided and
+/// the board is frozen for this long before the round resets to
+/// warmup. 8 s @ SIM_HZ.
+pub const MATCH_OVER_TICKS: u32 = SIM_HZ * 8;
+
+/// Wall-clock round cap, in ticks. 0 disables it (v1 default): a round
+/// ends only on the frag limit. A non-zero value would end `.live` on
+/// the clock as well — a deliberate follow-up (the win-by-frags
+/// tiebreak lives with it), so the cap exists now but stays off.
+pub const MATCH_TIME_LIMIT_TICKS: u32 = 0;
+
+comptime {
+    // A zero frag limit would make `victorySlot` fire on tick 0 before
+    // anyone has scored — the round would never be playable. Split from
+    // the duration checks (rule 3) so a bad bump lights the right line.
+    assert(MATCH_FRAG_LIMIT_DEFAULT > 0);
+    // Warmup and over phases must have real duration; a zero-tick phase
+    // would transition the same tick it was entered and the player would
+    // never see it.
+    assert(MATCH_WARMUP_TICKS > 0);
+    assert(MATCH_OVER_TICKS > 0);
+    // MATCH_TIME_LIMIT_TICKS is intentionally allowed to be 0 (disabled),
+    // so it gets no `> 0` assert — the negative space is the feature.
+}
+
+// =============================================================================
 // Networking (Phase 8)
 // =============================================================================
 
 pub const NETWORK_MTU: u32 = 1500;
 pub const MAX_NET_PLAYERS: u32 = 32;
-pub const SNAPSHOT_HISTORY_TICKS: u32 = 128; // 1 second @ 128 Hz
+
+/// Lag-compensation player-history depth: how many past ticks of
+/// per-player pose the server retains so a hitscan can be rewound to
+/// the firer's view. Consumed by `sim/player_history.zig`. 128 ticks
+/// ≈ 1 second @ 128 Hz. Distinct from `SNAPSHOT_DELTA_HISTORY_SLOTS`
+/// below — that ring holds whole published snapshots for delta-
+/// baseline lookup; this one holds per-player poses for rewind. The
+/// two are easy to conflate, so they sit side by side here.
+pub const SNAPSHOT_HISTORY_TICKS: u32 = 128;
+
+/// Snapshot delta-baseline ring depth: how many recently-published
+/// `WorldSnapshot` copies the server retains so an acked sequence can
+/// be resolved back to a baseline tick for delta encoding. Consumed
+/// by `net/snapshot_history.zig`. Power-of-two for a masked wrap; 32
+/// copies ≈ 500 ms at the 64 Hz send cadence — long enough to find any
+/// baseline a healthy peer would ack, bounded so the ~2.4 MiB
+/// footprint (32 × ~75 KiB) doesn't balloon.
+pub const SNAPSHOT_DELTA_HISTORY_SLOTS: u32 = 32;
 
 /// IPv4 + UDP overhead per datagram, in bytes. Pinned for the
 /// `MAX_PACKET_PAYLOAD_BYTES` derivation below: subtracting it
@@ -189,6 +267,14 @@ pub const MAX_PACKET_BYTES: u32 = 1400;
 /// MAX_PACKET_PAYLOAD_BYTES` and `MAX_PACKET_PAYLOAD_BYTES +
 /// HEADER_BYTES <= MAX_PACKET_BYTES` simultaneously. Phase 8.2's
 /// snapshot delta encoder caps every per-tick blob at this size.
+///
+/// The `24` here is the *in-payload* wire packet header
+/// (`net/packet.zig`'s `HEADER_BYTES = @sizeOf(Header) = 24`), NOT the
+/// `IP_UDP_HEADER_BYTES` (28) above — those two "header" sizes are
+/// unrelated and easy to conflate. We can't reference `HEADER_BYTES`
+/// directly without inverting the layer DAG (`net/packet.zig` imports
+/// this file), so the literal is mirrored here and the comptime assert
+/// in `net/packet.zig` keeps the two in lock-step.
 pub const MAX_PACKET_PAYLOAD_BYTES: u32 = MAX_PACKET_BYTES - 24;
 
 comptime {
@@ -236,6 +322,26 @@ comptime {
     // Split from the >0 check (CLAUDE rule 3) so a future bump to
     // 0 lights up the right assertion.
     assert((INPUT_RING_TICKS_PER_PEER & (INPUT_RING_TICKS_PER_PEER - 1)) == 0);
+}
+
+/// Per-connection baseline ring capacity (`net/baseline_ring.zig`):
+/// how many (outgoing sequence → snapshot tick) pairs the server
+/// retains per connection so a peer's ack can be resolved back to the
+/// baseline tick the delta encoder should diff against. 64 pairs ≈ 1
+/// second of sends at the 64 Hz snapshot cadence.
+///
+/// Coincidentally equal to `INPUT_RING_TICKS_PER_PEER` (also 64) but a
+/// distinct concept — that ring is keyed by *input tick*, this one by
+/// *outgoing sequence*. Kept separate so a change to one can't
+/// silently move the other. Power-of-two for the `index & MASK` wrap.
+pub const BASELINE_RING_SLOTS: u32 = 64;
+
+comptime {
+    assert(BASELINE_RING_SLOTS > 0);
+    // Power-of-two: enables `index & mask` wrap in `baseline_ring.zig`.
+    // Split from the >0 check (CLAUDE rule 3) so a future bump to 0
+    // lights up the right assertion.
+    assert((BASELINE_RING_SLOTS & (BASELINE_RING_SLOTS - 1)) == 0);
 }
 
 // =============================================================================
@@ -319,6 +425,13 @@ pub const MAX_SOUND_IDS: u32 = 8;
 /// invariant for v1 — do not parameterise it without a design discussion.
 pub const MAX_WINDOWS: u32 = 1;
 
+/// Upper bound (bytes) on the application name spliced into the
+/// "Quit <app_name>" menu item. `cocoa.installMinimalMainMenu` builds that
+/// title in a fixed stack buffer (rule 2: no post-init allocation), so the
+/// name must fit; an over-long name trips an assertion rather than
+/// truncating silently. 64 bytes is ample for any product name we ship.
+pub const MAX_APP_NAME_BYTES: u32 = 64;
+
 /// Cap on how many ObjC selectors we cache (rule 4: cap everything,
 /// even debug-only structures). 256 covers Cocoa + Metal + IOHID with
 /// room to spare.
@@ -327,15 +440,15 @@ pub const MAX_CACHED_SELECTORS: u32 = 256;
 /// Cap on how many ObjC classes we cache. 64 is generous for our use.
 pub const MAX_CACHED_CLASSES: u32 = 64;
 
-/// PERF.md lever 3 — compositor-frame removal. When `true`, the engine
+/// perf lever 3 — compositor-frame removal. When `true`, the engine
 /// enters native fullscreen (`-toggleFullScreen:`) once `[NSApp run]` is
-/// pumping (from the first display-link tick, never mid-`initInPlace` —
-/// see PERF_FINDINGS §11's "correct recipe"). A windowed `CAMetalLayer`
+/// pumping (from the first display-link tick, never mid-`initInPlace`).
+/// A windowed `CAMetalLayer`
 /// is composited by the WindowServer (+1 vsync, which `presentedTime`
 /// reflects); fullscreen direct-to-display scanout removes that frame
 /// (~25 → ~16.7 ms at 120 Hz, the Target tier).
 ///
-/// Verified on device (PERF_FINDINGS §11): a `[gfx] resize` to the
+/// Verified on device: a `[gfx] resize` to the
 /// panel's native pixels appears and continuous-aim click-to-photon
 /// dropped ~one frame to median ~19.7 ms / worst ~24.4 ms (windowed was
 /// ~24.8 ms), so `latency_bench.COMPOSITOR_FRAMES` is now 0 — a value
@@ -363,7 +476,7 @@ pub const DEFAULT_WINDOW_HEIGHT: u32 = 1440;
 /// (consumer, thread 0). Bounds how far the consumer can fall behind
 /// the producer: AppKit may dispatch many events into the ring before
 /// the `CADisplayLink` `step:` callback drains it once per frame
-/// (PERF.md lever 2 / §9). Must be a power of two — `EventRing` uses
+/// (perf lever 2). Must be a power of two — `EventRing` uses
 /// `& mask` for the wrap, so the assertions below are load-bearing,
 /// not cosmetic. 1024 is a generous DoS-style cap: real input rarely
 /// exceeds a couple dozen events per frame, so a producer that fills
@@ -378,7 +491,7 @@ comptime {
     assert((INPUT_RING_CAPACITY & (INPUT_RING_CAPACITY - 1)) == 0);
 }
 
-/// Hard cap on the late-latch event pump (PERF_FINDINGS lever 5b, §11).
+/// Hard cap on the late-latch event pump (lever 5b).
 /// After acquiring the drawable, `runOneFrame` bounded-pumps already-
 /// queued `NSEvent`s so the input drain sees the freshest hardware
 /// input the moment before sim runs — the just-in-time slot that shaves

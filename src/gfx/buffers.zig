@@ -90,7 +90,7 @@ comptime {
 /// inlined version would bloat the caller's frame.
 ///
 /// `device` is the `MTLDevice` from `platform/metal.zig`. The three
-/// slices come from `box_map.map.vertices`, `box_map.map.indices`,
+/// slices come from `maps.active.vertices`, `maps.active.indices`,
 /// and `engine.ao.slice()` respectively; this function does not
 /// retain pointers into them, so the source buffers can be freed
 /// or moved after `initInPlace` returns (in our codebase they are
@@ -112,7 +112,7 @@ pub noinline fn initInPlace(
     assert(indices.len <= limits.MAX_INDICES_TOTAL);
 
     const new_buffer_with_bytes = objc.sel("newBufferWithBytes:length:options:");
-    const shared: c_ulong = @intFromEnum(metal_api.MTLResourceOptions.storage_mode_shared);
+    const shared: c_ulong = @backingInt(metal_api.MTLResourceOptions.storage_mode_shared);
 
     const vertex_bytes: c_ulong = @intCast(vertices.len * @sizeOf(mesh.Vertex));
     self.vertex_buffer = objc.msg(objc.Id, device, new_buffer_with_bytes, .{

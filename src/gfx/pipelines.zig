@@ -56,8 +56,9 @@ const shaders = @import("shaders.zig");
 /// loop binding one and forgetting the other.
 pub const OpaquePso = struct {
     /// Compiled `MTLLibrary`. Held so re-querying functions in a
-    /// future hot-reload path is a single message send. Released by
-    /// `deinit` (today: never, until we add hot reload).
+    /// future hot-reload path is a single message send. Held for the
+    /// process lifetime; released by the runtime at exit (the bundle
+    /// has no teardown -- see the header's "what gets released" note).
     library: objc.Id,
     /// `MTLRenderPipelineState` -- the immutable, validated, complete
     /// pipeline. Bind via `setRenderPipelineState:` on the encoder.
@@ -96,7 +97,7 @@ pub const HudPso = struct {
 };
 
 // =============================================================================
-// FxPso (Phase 7 Pass 7.4)
+// PeerPso (Phase 7 Pass 7.7)
 // =============================================================================
 
 /// Compiled pipeline state for the peer-capsule pass (Pass 7.7).
@@ -122,6 +123,10 @@ pub const PeerPso = struct {
     /// PSO build time in nanoseconds, for the startup banner.
     build_ns: u64,
 };
+
+// =============================================================================
+// FxPso (Phase 7 Pass 7.4)
+// =============================================================================
 
 /// Compiled pipeline state for the FX pass (decals, tracers,
 /// muzzle flashes). Configuration deltas vs. `OpaquePso` /
@@ -276,12 +281,14 @@ pub noinline fn hudInitInPlace(
     self.build_ns = 0;
 }
 
-/// Compile MSL, build the FX pipeline state + depth-stencil state,
-/// and write the result into `self`. Mirrors `OpaquePso.initInPlace`
-/// but uses `shaders.fx_msl` and configures depth read-only +
-/// alpha blend. See `FxPso` for the configuration deltas.
+/// Compile MSL, build the peer-capsule pipeline state + depth-stencil
+/// state, and write the result into `self`. Mirrors
+/// `OpaquePso.initInPlace` but uses `shaders.peer_msl`; the peer PSO
+/// keeps depth-write **on** and blending **off** (it draws solid
+/// capsules), reusing the opaque builder. See `PeerPso` for why the
+/// split exists despite the identical depth/blend state.
 ///
-/// `color_format` and `depth_format` match the opaque pass; the FX
+/// `color_format` and `depth_format` match the opaque pass; the peer
 /// pass shares both attachments with opaque (loads, doesn't clear).
 pub noinline fn peerInitInPlace(
     self: *PeerPso,
@@ -429,6 +436,66 @@ fn newFunction(library: objc.Id, name: [:0]const u8) PsoError!objc.Id {
 // Internals -- pipeline state
 // =============================================================================
 
+/// Colour-attachment-0 configuration shared by every PSO builder:
+/// pixel format, blend enable, the four blend factors, and the write
+/// mask. Bundled into an options struct (CLAUDE rule 9) so the four
+/// blend factors can't be transposed at a call site. The opaque and
+/// peer passes disable blending but still pin the factors; the HUD
+/// and FX passes enable source-over premultiplied alpha.
+const ColorAttachmentConfig = struct {
+    pixel_format: metal_api.MTLPixelFormat,
+    blending_enabled: bool,
+    source_rgb_factor: metal_api.MTLBlendFactor,
+    destination_rgb_factor: metal_api.MTLBlendFactor,
+    source_alpha_factor: metal_api.MTLBlendFactor,
+    destination_alpha_factor: metal_api.MTLBlendFactor,
+    write_mask: metal_api.MTLColorWriteMask,
+};
+
+/// Set every field of a render pipeline descriptor's colour
+/// attachment 0 explicitly (CLAUDE rule 19): pixel format, blend
+/// enable, the four blend factors (set even when blending is disabled
+/// so a future enable can't inherit surprise defaults), and the write
+/// mask. Factored out of the opaque/HUD/FX/peer builders so the
+/// near-identical block lives in exactly one place (CLAUDE rule 5/10).
+fn configureColorAttachment(desc: objc.Id, config: ColorAttachmentConfig) void {
+    assert(desc != null);
+    assert(config.pixel_format != metal_api.MTLPixelFormat.invalid);
+
+    const attachments: objc.Id = objc.msg0(objc.Id, desc, objc.sel("colorAttachments"));
+    assert(attachments != null);
+    const attach0: objc.Id = objc.msg(
+        objc.Id,
+        attachments,
+        objc.sel("objectAtIndexedSubscript:"),
+        .{@as(c_ulong, 0)},
+    );
+    assert(attach0 != null);
+
+    objc.msg(void, attach0, objc.sel("setPixelFormat:"), .{
+        @as(c_ulong, @backingInt(config.pixel_format)),
+    });
+
+    objc.msg(void, attach0, objc.sel("setBlendingEnabled:"), .{config.blending_enabled});
+
+    objc.msg(void, attach0, objc.sel("setSourceRGBBlendFactor:"), .{
+        @as(c_ulong, @backingInt(config.source_rgb_factor)),
+    });
+    objc.msg(void, attach0, objc.sel("setDestinationRGBBlendFactor:"), .{
+        @as(c_ulong, @backingInt(config.destination_rgb_factor)),
+    });
+    objc.msg(void, attach0, objc.sel("setSourceAlphaBlendFactor:"), .{
+        @as(c_ulong, @backingInt(config.source_alpha_factor)),
+    });
+    objc.msg(void, attach0, objc.sel("setDestinationAlphaBlendFactor:"), .{
+        @as(c_ulong, @backingInt(config.destination_alpha_factor)),
+    });
+
+    objc.msg(void, attach0, objc.sel("setWriteMask:"), .{
+        @as(c_ulong, @backingInt(config.write_mask)),
+    });
+}
+
 fn buildPipelineState(
     device: objc.Id,
     vertex_fn: objc.Id,
@@ -441,73 +508,42 @@ fn buildPipelineState(
     assert(vertex_fn != null);
     assert(fragment_fn != null);
 
-    // Allocate + init the descriptor. We `release` it at the end of
-    // the function -- the pipeline state retains the parts it needs.
+    // Allocate + init the descriptor; `release` it at the end -- the
+    // pipeline state retains the parts it needs.
     const desc_cls = objc.cls("MTLRenderPipelineDescriptor");
-    const alloc_sel = objc.sel("alloc");
-    const init_sel = objc.sel("init");
-    const allocated: objc.Id = objc.msg0(objc.Id, desc_cls, alloc_sel);
+    const allocated: objc.Id = objc.msg0(objc.Id, desc_cls, objc.sel("alloc"));
     assert(allocated != null);
-    const desc: objc.Id = objc.msg0(objc.Id, allocated, init_sel);
+    const desc: objc.Id = objc.msg0(objc.Id, allocated, objc.sel("init"));
     assert(desc != null);
     defer release(desc);
 
-    // Vertex + fragment functions.
-    const set_vertex_fn = objc.sel("setVertexFunction:");
-    objc.msg(void, desc, set_vertex_fn, .{vertex_fn});
+    // Vertex + fragment functions + sample count (1 = no MSAA).
+    objc.msg(void, desc, objc.sel("setVertexFunction:"), .{vertex_fn});
+    objc.msg(void, desc, objc.sel("setFragmentFunction:"), .{fragment_fn});
+    objc.msg(void, desc, objc.sel("setSampleCount:"), .{@as(c_ulong, sample_count)});
 
-    const set_fragment_fn = objc.sel("setFragmentFunction:");
-    objc.msg(void, desc, set_fragment_fn, .{fragment_fn});
-
-    // Sample count -- 1 = no MSAA. Phase 6.3 may upgrade to 4x.
-    const set_sample_count = objc.sel("setSampleCount:");
-    objc.msg(void, desc, set_sample_count, .{@as(c_ulong, sample_count)});
-
-    // Color attachment 0 -- bgra8unorm_srgb, no blending, all channels
-    // written. Spelling out every state per CLAUDE rule 19.
-    const color_attachments_sel = objc.sel("colorAttachments");
-    const attachments: objc.Id = objc.msg0(objc.Id, desc, color_attachments_sel);
-    assert(attachments != null);
-
-    const subscript_sel = objc.sel("objectAtIndexedSubscript:");
-    const attach0: objc.Id = objc.msg(objc.Id, attachments, subscript_sel, .{@as(c_ulong, 0)});
-    assert(attach0 != null);
-
-    const set_pixel_format = objc.sel("setPixelFormat:");
-    objc.msg(void, attach0, set_pixel_format, .{@as(c_ulong, @intFromEnum(color_format))});
-
-    const set_blending_enabled = objc.sel("setBlendingEnabled:");
-    objc.msg(void, attach0, set_blending_enabled, .{@as(bool, false)});
-
-    // Even with blending disabled, set the factors explicitly so a
-    // future flip of `setBlendingEnabled:` to true doesn't pick up
-    // surprise defaults. CLAUDE rule 19.
-    const one: c_ulong = @intFromEnum(metal_api.MTLBlendFactor.one);
-    const zero: c_ulong = @intFromEnum(metal_api.MTLBlendFactor.zero);
-    objc.msg(void, attach0, objc.sel("setSourceRGBBlendFactor:"), .{one});
-    objc.msg(void, attach0, objc.sel("setDestinationRGBBlendFactor:"), .{zero});
-    objc.msg(void, attach0, objc.sel("setSourceAlphaBlendFactor:"), .{one});
-    objc.msg(void, attach0, objc.sel("setDestinationAlphaBlendFactor:"), .{zero});
-
-    const set_write_mask = objc.sel("setWriteMask:");
-    objc.msg(void, attach0, set_write_mask, .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLColorWriteMask.all)),
+    // Color attachment 0 -- no blending, all channels written. The
+    // shared leaf pins every blend factor even with blending off so a
+    // future enable can't inherit surprise defaults (CLAUDE rule 19).
+    configureColorAttachment(desc, .{
+        .pixel_format = color_format,
+        .blending_enabled = false,
+        .source_rgb_factor = .one,
+        .destination_rgb_factor = .zero,
+        .source_alpha_factor = .one,
+        .destination_alpha_factor = .zero,
+        .write_mask = .all,
     });
 
-    // Depth attachment format -- the PSO declares which depth format
-    // it can be used with. The actual depth texture is bound at draw
-    // time on the render-pass descriptor.
-    const set_depth_attachment_format = objc.sel("setDepthAttachmentPixelFormat:");
-    objc.msg(void, desc, set_depth_attachment_format, .{
-        @as(c_ulong, @intFromEnum(depth_format)),
+    // Depth attachment format -- the PSO declares which depth format it
+    // can be used with; the texture is bound at draw time. Stencil set
+    // to invalid explicitly so the PSO doesn't declare compatibility
+    // with a stencil format we haven't wired up (CLAUDE rule 19).
+    objc.msg(void, desc, objc.sel("setDepthAttachmentPixelFormat:"), .{
+        @as(c_ulong, @backingInt(depth_format)),
     });
-
-    // We don't use stencil. Set it to invalid explicitly so the PSO
-    // doesn't declare compatibility with a stencil format we haven't
-    // wired up.
-    const set_stencil_attachment_format = objc.sel("setStencilAttachmentPixelFormat:");
-    objc.msg(void, desc, set_stencil_attachment_format, .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLPixelFormat.invalid)),
+    objc.msg(void, desc, objc.sel("setStencilAttachmentPixelFormat:"), .{
+        @as(c_ulong, @backingInt(metal_api.MTLPixelFormat.invalid)),
     });
 
     // Build the pipeline state. The `error:` out-param mirrors
@@ -554,50 +590,29 @@ fn buildHudPipelineState(
     objc.msg(void, desc, objc.sel("setFragmentFunction:"), .{fragment_fn});
     objc.msg(void, desc, objc.sel("setSampleCount:"), .{@as(c_ulong, sample_count)});
 
-    // Color attachment 0 with source-over premultiplied alpha.
-    const attachments: objc.Id = objc.msg0(objc.Id, desc, objc.sel("colorAttachments"));
-    assert(attachments != null);
-    const attach0: objc.Id = objc.msg(
-        objc.Id,
-        attachments,
-        objc.sel("objectAtIndexedSubscript:"),
-        .{@as(c_ulong, 0)},
-    );
-    assert(attach0 != null);
-
-    objc.msg(void, attach0, objc.sel("setPixelFormat:"), .{
-        @as(c_ulong, @intFromEnum(color_format)),
-    });
-
-    // Blending on. Source-over premultiplied:
+    // Color attachment 0 with source-over premultiplied alpha:
     //   out.rgb = src.rgb * 1 + dst.rgb * (1 - src.a)
     //   out.a   = src.a   * 1 + dst.a   * (1 - src.a)
     // Producers should pre-multiply alpha; straight-alpha producers
     // can either pre-multiply themselves or accept the slight color
-    // shift on translucent overlays. CLAUDE rule 19 -- spell out
-    // every blend factor instead of relying on Apple's defaults.
-    objc.msg(void, attach0, objc.sel("setBlendingEnabled:"), .{@as(bool, true)});
-
-    const one: c_ulong = @intFromEnum(metal_api.MTLBlendFactor.one);
-    const inv_src_alpha: c_ulong = @intFromEnum(
-        metal_api.MTLBlendFactor.one_minus_source_alpha,
-    );
-
-    objc.msg(void, attach0, objc.sel("setSourceRGBBlendFactor:"), .{one});
-    objc.msg(void, attach0, objc.sel("setDestinationRGBBlendFactor:"), .{inv_src_alpha});
-    objc.msg(void, attach0, objc.sel("setSourceAlphaBlendFactor:"), .{one});
-    objc.msg(void, attach0, objc.sel("setDestinationAlphaBlendFactor:"), .{inv_src_alpha});
-
-    objc.msg(void, attach0, objc.sel("setWriteMask:"), .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLColorWriteMask.all)),
+    // shift on translucent overlays. The shared leaf spells out every
+    // blend factor instead of relying on Apple's defaults (rule 19).
+    configureColorAttachment(desc, .{
+        .pixel_format = color_format,
+        .blending_enabled = true,
+        .source_rgb_factor = .one,
+        .destination_rgb_factor = .one_minus_source_alpha,
+        .source_alpha_factor = .one,
+        .destination_alpha_factor = .one_minus_source_alpha,
+        .write_mask = .all,
     });
 
     // No depth + no stencil. CLAUDE rule 19 -- spell out the absence.
     objc.msg(void, desc, objc.sel("setDepthAttachmentPixelFormat:"), .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLPixelFormat.invalid)),
+        @as(c_ulong, @backingInt(metal_api.MTLPixelFormat.invalid)),
     });
     objc.msg(void, desc, objc.sel("setStencilAttachmentPixelFormat:"), .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLPixelFormat.invalid)),
+        @as(c_ulong, @backingInt(metal_api.MTLPixelFormat.invalid)),
     });
 
     var ns_error: objc.Id = null;
@@ -646,45 +661,24 @@ fn buildFxPipelineState(
     objc.msg(void, desc, objc.sel("setFragmentFunction:"), .{fragment_fn});
     objc.msg(void, desc, objc.sel("setSampleCount:"), .{@as(c_ulong, sample_count)});
 
-    // Color attachment 0 with source-over premultiplied alpha.
-    const attachments: objc.Id = objc.msg0(objc.Id, desc, objc.sel("colorAttachments"));
-    assert(attachments != null);
-    const attach0: objc.Id = objc.msg(
-        objc.Id,
-        attachments,
-        objc.sel("objectAtIndexedSubscript:"),
-        .{@as(c_ulong, 0)},
-    );
-    assert(attach0 != null);
-
-    objc.msg(void, attach0, objc.sel("setPixelFormat:"), .{
-        @as(c_ulong, @intFromEnum(color_format)),
-    });
-
-    // Source-over premultiplied alpha. CLAUDE rule 19 — spell out
-    // every blend factor.
-    objc.msg(void, attach0, objc.sel("setBlendingEnabled:"), .{@as(bool, true)});
-
-    const one: c_ulong = @intFromEnum(metal_api.MTLBlendFactor.one);
-    const inv_src_alpha: c_ulong = @intFromEnum(
-        metal_api.MTLBlendFactor.one_minus_source_alpha,
-    );
-
-    objc.msg(void, attach0, objc.sel("setSourceRGBBlendFactor:"), .{one});
-    objc.msg(void, attach0, objc.sel("setDestinationRGBBlendFactor:"), .{inv_src_alpha});
-    objc.msg(void, attach0, objc.sel("setSourceAlphaBlendFactor:"), .{one});
-    objc.msg(void, attach0, objc.sel("setDestinationAlphaBlendFactor:"), .{inv_src_alpha});
-
-    objc.msg(void, attach0, objc.sel("setWriteMask:"), .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLColorWriteMask.all)),
+    // Color attachment 0 with source-over premultiplied alpha. The
+    // shared leaf spells out every blend factor (CLAUDE rule 19).
+    configureColorAttachment(desc, .{
+        .pixel_format = color_format,
+        .blending_enabled = true,
+        .source_rgb_factor = .one,
+        .destination_rgb_factor = .one_minus_source_alpha,
+        .source_alpha_factor = .one,
+        .destination_alpha_factor = .one_minus_source_alpha,
+        .write_mask = .all,
     });
 
     // Depth attachment matches opaque; we *will* test against it.
     objc.msg(void, desc, objc.sel("setDepthAttachmentPixelFormat:"), .{
-        @as(c_ulong, @intFromEnum(depth_format)),
+        @as(c_ulong, @backingInt(depth_format)),
     });
     objc.msg(void, desc, objc.sel("setStencilAttachmentPixelFormat:"), .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLPixelFormat.invalid)),
+        @as(c_ulong, @backingInt(metal_api.MTLPixelFormat.invalid)),
     });
 
     var ns_error: objc.Id = null;
@@ -720,7 +714,7 @@ fn buildFxDepthStencilState(device: objc.Id) PsoError!objc.Id {
     // toward the camera by `FX_DECAL_DEPTH_BIAS_M`) passes; a
     // tracer behind a wall fails.
     objc.msg(void, desc, objc.sel("setDepthCompareFunction:"), .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLCompareFunction.less)),
+        @as(c_ulong, @backingInt(metal_api.MTLCompareFunction.less)),
     });
     // Write off — the entire reason this state is separate from the
     // opaque depth-stencil state.
@@ -753,7 +747,7 @@ fn buildDepthStencilState(device: objc.Id) PsoError!objc.Id {
     // testing" -- not what we want for any 3D scene.
     const set_compare = objc.sel("setDepthCompareFunction:");
     objc.msg(void, desc, set_compare, .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLCompareFunction.less)),
+        @as(c_ulong, @backingInt(metal_api.MTLCompareFunction.less)),
     });
 
     const set_write = objc.sel("setDepthWriteEnabled:");

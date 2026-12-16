@@ -115,7 +115,7 @@ pub const PassDesc = struct {
     cull_mode: metal_api.MTLCullMode,
     /// Winding order interpretation. The geom generators emit CCW.
     front_facing: metal_api.MTLWinding,
-    /// Optional GPU-timing id (PERF.md Tier 1b). When non-null,
+    /// Optional GPU-timing id (perf tier 1b). When non-null,
     /// `executeOne` decorates this pass's render-pass descriptor with
     /// stage-boundary timestamp samples (`gfx/gpu_counters.zig`) tagged
     /// with this id, and `telemetry/pass_stats.zig` folds the resolved
@@ -239,7 +239,7 @@ fn executeOne(pass: *const PassDesc, command_buffer: objc.Id) void {
     const desc = makeRenderPassDescriptor(pass);
     assert(desc != null);
 
-    // 1b. PERF.md Tier 1b: if this pass is timed, decorate the descriptor
+    // 1b. perf tier 1b: if this pass is timed, decorate the descriptor
     //    with stage-boundary timestamp samples *before* the encoder is
     //    created -- the sample-buffer attachment lives on the descriptor,
     //    not the encoder. No-op when GPU counters are unsupported.
@@ -273,10 +273,10 @@ fn executeOne(pass: *const PassDesc, command_buffer: objc.Id) void {
     //    default.
     objc.msg(void, encoder, objc.sel("setViewport:"), .{pass.viewport});
     objc.msg(void, encoder, objc.sel("setCullMode:"), .{
-        @as(c_ulong, @intFromEnum(pass.cull_mode)),
+        @as(c_ulong, @backingInt(pass.cull_mode)),
     });
     objc.msg(void, encoder, objc.sel("setFrontFacingWinding:"), .{
-        @as(c_ulong, @intFromEnum(pass.front_facing)),
+        @as(c_ulong, @backingInt(pass.front_facing)),
     });
 
     // 5. Hand off to the user's encode callback.
@@ -315,10 +315,10 @@ fn makeRenderPassDescriptor(pass: *const PassDesc) objc.Id {
 
     objc.msg(void, color, objc.sel("setTexture:"), .{pass.color.texture});
     objc.msg(void, color, objc.sel("setLoadAction:"), .{
-        @as(c_ulong, @intFromEnum(pass.color.load)),
+        @as(c_ulong, @backingInt(pass.color.load)),
     });
     objc.msg(void, color, objc.sel("setStoreAction:"), .{
-        @as(c_ulong, @intFromEnum(pass.color.store)),
+        @as(c_ulong, @backingInt(pass.color.store)),
     });
     objc.msg(void, color, objc.sel("setClearColor:"), .{pass.color.clear});
 
@@ -332,10 +332,10 @@ fn makeRenderPassDescriptor(pass: *const PassDesc) objc.Id {
         assert(depth_attachment != null);
         objc.msg(void, depth_attachment, objc.sel("setTexture:"), .{d.texture});
         objc.msg(void, depth_attachment, objc.sel("setLoadAction:"), .{
-            @as(c_ulong, @intFromEnum(d.load)),
+            @as(c_ulong, @backingInt(d.load)),
         });
         objc.msg(void, depth_attachment, objc.sel("setStoreAction:"), .{
-            @as(c_ulong, @intFromEnum(d.store)),
+            @as(c_ulong, @backingInt(d.store)),
         });
         objc.msg(void, depth_attachment, objc.sel("setClearDepth:"), .{
             @as(f64, d.clear_value),

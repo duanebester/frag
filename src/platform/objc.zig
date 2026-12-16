@@ -1,28 +1,15 @@
-//! Hand-rolled Objective-C runtime glue for frag.
-//!
-//! This is the pattern from `gooey/src/platform/macos/` (which uses
-//! `zig-objc`), reimplemented in-tree per CLAUDE rule 12 (zero
-//! dependencies). On arm64 Apple, every method dispatch — including
-//! struct returns and floating-point returns — goes through the single
-//! `objc_msgSend` entry point. There is no `_stret` or `_fpret` variant
-//! to worry about; the calling convention places struct returns into x8
+//! Hand-rolled Objective-C runtime glue for frag, reimplemented in-tree
+//! per CLAUDE rule 12 (zero dependencies). On arm64 Apple, every method
+//! dispatch — including struct and floating-point returns — goes through
+//! the single `objc_msgSend` entry point: there is no `_stret`/`_fpret`
+//! variant, since the calling convention places struct returns into x8
 //! and FP returns into v0/d0 just like a normal C call.
 //!
-//! Why we don't import `zig-objc`
-//! ------------------------------
-//! * One fewer supply-chain dependency to vet.
-//! * `zig-objc` is generic enough that its compile times bloat with
-//!   every call site. Our wrapper is ~150 lines and disappears under
-//!   `-Doptimize=ReleaseFast`.
-//! * Owning the binding gives us room to add Phase-1-specific safety:
-//!   a fixed-cap selector cache (CLAUDE rule 4), assertions on every
-//!   class/sel lookup (rule 3), and explicit FFI-safe types (rule 15).
-//!
-//! Reference
-//! ---------
-//! Apple's "Objective-C Runtime Programming Guide" (2014) and the
-//! `<objc/runtime.h>` and `<objc/message.h>` headers shipped with
-//! the macOS SDK are the canonical references.
+//! Owning the binding (rather than importing `zig-objc`) lets us add a
+//! fixed-cap selector/class cache (rule 4), assert every lookup (rule 3),
+//! and pin explicit FFI-safe types (rule 15). The canonical references
+//! are Apple's "Objective-C Runtime Programming Guide" and the SDK's
+//! `<objc/runtime.h>` / `<objc/message.h>` headers.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -31,9 +18,8 @@ const builtin = @import("builtin");
 const limits = @import("../limits.zig");
 
 comptime {
-    // We only support arm64 Apple. On x86_64 macOS, struct returns
-    // dispatch through `objc_msgSend_stret`, which we deliberately do
-    // not handle — see PLAN decision 1.
+    // arm64 Apple only. x86_64 macOS dispatches struct returns through
+    // `objc_msgSend_stret`, which we deliberately do not handle.
     assert(builtin.target.cpu.arch == .aarch64);
     assert(builtin.target.os.tag == .macos);
 }
@@ -51,11 +37,8 @@ pub const Class = ?*anyopaque;
 /// Opaque ObjC `SEL` — a registered selector.
 pub const Sel = ?*anyopaque;
 
-/// Opaque ObjC `Protocol*`.
-pub const Protocol = ?*anyopaque;
-
 /// Opaque ObjC `IMP` — a method implementation pointer.
-pub const Imp = ?*const fn () callconv(.c) void;
+const Imp = ?*const fn () callconv(.c) void;
 
 /// `BOOL` is `signed char` on arm64 macOS.
 pub const Bool = i8;
@@ -73,12 +56,9 @@ pub extern "c" fn objc_getClass(name: [*:0]const u8) Class;
 /// `sel_registerName(name)` — register (or look up) a selector by name.
 pub extern "c" fn sel_registerName(name: [*:0]const u8) Sel;
 
-/// `class_getName(cls)` — returns the C string name of a class.
-pub extern "c" fn class_getName(cls: Class) [*:0]const u8;
-
 /// `objc_allocateClassPair(super, name, extra_bytes)` — start defining a
-/// new class. Phase 1 doesn't need this; it's reserved for later phases
-/// (input view subclass).
+/// new class. Used to register the input view, display-link target, and
+/// app delegate subclasses.
 pub extern "c" fn objc_allocateClassPair(
     superclass: Class,
     name: [*:0]const u8,
@@ -89,7 +69,8 @@ pub extern "c" fn objc_allocateClassPair(
 pub extern "c" fn objc_registerClassPair(cls: Class) void;
 
 /// `class_addMethod(cls, sel, imp, types)` — install a method on a class.
-pub extern "c" fn class_addMethod(
+/// Call sites go through `addMethod` below.
+extern "c" fn class_addMethod(
     cls: Class,
     sel: Sel,
     imp: Imp,
@@ -105,11 +86,20 @@ pub extern "c" fn class_addIvar(
     types: [*:0]const u8,
 ) Bool;
 
-/// `objc_getProtocol(name)`.
-pub extern "c" fn objc_getProtocol(name: [*:0]const u8) Protocol;
+/// `object_{set,get}InstanceVariable` — pointer-ivar access used by every
+/// frag subclass to stash its `*Owner`. Call sites go through
+/// `setIvar`/`getIvar` below.
+extern "c" fn object_setInstanceVariable(
+    obj: Id,
+    name: [*:0]const u8,
+    value: ?*anyopaque,
+) ?*anyopaque;
 
-/// `class_addProtocol(cls, proto)`.
-pub extern "c" fn class_addProtocol(cls: Class, proto: Protocol) Bool;
+extern "c" fn object_getInstanceVariable(
+    obj: Id,
+    name: [*:0]const u8,
+    out_value: *?*anyopaque,
+) ?*anyopaque;
 
 /// Autorelease pool push/pop (modern non-NSAutoreleasePool API).
 pub extern "c" fn objc_autoreleasePoolPush() ?*anyopaque;
@@ -196,6 +186,42 @@ pub fn cls(name: [*:0]const u8) Class {
 }
 
 // =============================================================================
+// Class-building helpers
+// =============================================================================
+
+/// Install a C function `imp` as the `name` instance method on `cls`,
+/// with ObjC type encoding `types`. Shared by the three frag subclasses
+/// (input view, display-link target, app delegate).
+pub fn addMethod(
+    cls_to_extend: Class,
+    name: [*:0]const u8,
+    imp: *const fn () callconv(.c) void,
+    types: [*:0]const u8,
+) void {
+    assert(cls_to_extend != null);
+    assert(name[0] != 0); // a registered selector name is never empty
+    const s = sel(name);
+    const ok = class_addMethod(cls_to_extend, s, @ptrCast(imp), types);
+    assert(ok == YES);
+}
+
+/// Store a pointer-typed ivar (a `*Owner` in practice) on `obj`.
+pub fn setIvar(obj: Id, name: [*:0]const u8, value: ?*anyopaque) void {
+    assert(obj != null);
+    assert(name[0] != 0); // an ivar name is never empty
+    _ = object_setInstanceVariable(obj, name, value);
+}
+
+/// Read a pointer-typed ivar off `obj`; null if the ivar is unset.
+pub fn getIvar(obj: Id, name: [*:0]const u8) ?*anyopaque {
+    assert(obj != null);
+    assert(name[0] != 0); // an ivar name is never empty
+    var raw: ?*anyopaque = null;
+    _ = object_getInstanceVariable(obj, name, &raw);
+    return raw;
+}
+
+// =============================================================================
 // msgSend dispatch
 // =============================================================================
 //
@@ -240,19 +266,19 @@ fn FnType(comptime R: type, comptime Args: type) type {
     const args_info = @typeInfo(Args).@"struct";
     if (!args_info.is_tuple) @compileError("objc.msg expects a tuple of args");
 
-    const ParamAttrs = std.builtin.Type.Fn.Param.Attributes;
+    const ParamAttrs = std.builtin.Type.Fn.ParamAttributes;
 
     // Build the parameter type list at comptime: (Id, Sel, *Args...).
-    comptime var param_types: [2 + args_info.fields.len]type = undefined;
+    comptime var param_types: [2 + args_info.field_types.len]type = undefined;
     param_types[0] = Id;
     param_types[1] = Sel;
-    inline for (args_info.fields, 0..) |field, i| {
-        param_types[2 + i] = field.type;
+    inline for (args_info.field_types, 0..) |field_type, i| {
+        param_types[2 + i] = field_type;
     }
 
     // Default attributes (no `noalias`) for every parameter; we don't
     // pass restrict-style aliasing hints through `objc_msgSend`.
-    const param_attrs: [2 + args_info.fields.len]ParamAttrs = @splat(.{});
+    const param_attrs: [2 + args_info.field_types.len]ParamAttrs = @splat(.{});
 
     return *const @Fn(
         &param_types,

@@ -1,35 +1,35 @@
 //! UDP transport layer: one socket + a fixed-cap connection table.
 //!
-//! Pass 8.2 ships the **mechanism** only: bind a socket (server or
-//! client), drain incoming packets in a bounded loop, parse +
-//! validate them, update per-peer ack tracking, and dispatch to a
-//! caller-supplied handler. The send path wraps a payload with a
-//! header carrying the current outgoing sequence + the per-peer ack
-//! pair. Connection lifecycle is managed via explicit
-//! `transportCreateConnection` / `transportDisconnect` calls plus
-//! the `transportTimeoutSweep` helper.
+//! This is the **mechanism**: bind a socket (server or client),
+//! drain incoming packets in a bounded loop, parse + validate them,
+//! update per-peer ack tracking, and dispatch to a caller-supplied
+//! handler. The send path wraps a payload with a header carrying the
+//! current outgoing sequence + the per-peer ack pair. Connection
+//! lifecycle is managed via explicit `transportCreateConnection` /
+//! `transportDisconnect` calls plus the `transportTimeoutSweep`
+//! helper.
 //!
 //! What this layer deliberately does NOT decide:
 //!
-//!   * **Handshake policy.** "Should an unknown source endpoint
-//!     get a connection slot?" lives in Pass 8.3, alongside the
-//!     four-message handshake state machine. Today, `pollOnce`
-//!     hands the unknown-peer case (conn_index == null) to the
-//!     caller; the caller's handler decides whether to accept.
+//!   * **Handshake policy.** "Should an unknown source endpoint get
+//!     a connection slot?" lives in `net/handshake.zig`, alongside
+//!     the four-message handshake state machine. `pollOnce` hands
+//!     the unknown-peer case (conn_index == null) to the caller;
+//!     the caller's handler decides whether to accept.
 //!
-//!   * **Reliability / retransmit.** UDP is best-effort. Pass 8.4
-//!     adds reliable-input + delta-snapshot reconciliation on top.
-//!     This layer just ack-tracks for the encoder above.
+//!   * **Reliability / retransmit.** UDP is best-effort. The
+//!     reliable-input + delta-snapshot reconciliation lives above
+//!     in `net/snapshot_delta.zig` and `net/reconcile.zig`; this
+//!     layer just ack-tracks for the encoder above.
 //!
-//!   * **Engine wiring.** No call site touches `Transport` outside
-//!     of the test cases below. Pass 8.3 wires it into `Engine`
-//!     once the handshake exists.
+//! Engine wiring lives in `net/net.zig`'s `NetState`, which owns the
+//! transport and drives `pollOnce`/`sendTo` from the per-tick
+//! pipeline; `server.zig`/`client.zig` supply the packet handlers.
 //!
-//! Threading: a `Transport` is **not thread-safe**. The intended
-//! shape (Pass 8.3+) is one transport owned by the sim driver, with
-//! `pollOnce` called at the top of every sim tick and `sendTo` called
-//! during the tick. Cross-thread access requires external coordination
-//! that we don't pay for here.
+//! Threading: a `Transport` is **not thread-safe**. It is owned by
+//! the sim driver: `pollOnce` runs at the top of every sim tick and
+//! `sendTo` during the tick. Cross-thread access requires external
+//! coordination that we don't pay for here.
 //!
 //! Allocator: zero. The connection table is a fixed-cap inline array
 //! (`MAX_NET_CONNECTIONS = 32`), the parse buffer is stack-allocated
@@ -66,12 +66,11 @@ const connection = @import("connection.zig");
 /// If we ever hit this cap legitimately, the symptom is that the
 /// kernel's recv queue keeps growing across ticks. The remedy is
 /// to either bump the cap, raise the sim tick rate, or cull
-/// incoming traffic at the connection layer (Pass 8.6's
-/// rate-limiting work).
+/// incoming traffic at the connection layer (rate limiting).
 pub const MAX_DRAIN_PER_POLL: u32 = 256;
 
 // =============================================================================
-// Synthetic packet loss (Pass 8.8)
+// Synthetic packet loss
 // =============================================================================
 
 /// Configuration for synthetic packet loss on the **send** side.
@@ -209,12 +208,14 @@ pub const CreateConnectionError = error{
     AlreadyExists,
 };
 
-/// Re-export of `socket.SocketError` for convenience at the
-/// `transportInit*` boundary. Caller doesn't need to import
-/// `platform/socket.zig` directly to handle bind / open errors.
+/// The error set the `transportInit*` functions return — it *is*
+/// `socket.SocketError`, surfaced here as the declared return-error
+/// set of those public fns. (No external caller writes
+/// `transport.InitError`; `net.zig` declares its own `InitError`.)
 pub const InitError = socket.SocketError;
 
-/// Re-export of `socket.SendError`. Same rationale as `InitError`.
+/// The error set `transportSendTo` returns — `socket.SendError`,
+/// surfaced as that fn's declared return-error set.
 pub const SendError = socket.SendError;
 
 /// Callback shape for `transportPollOnce`. Receives:
@@ -337,6 +338,11 @@ fn initInPlace(self: *Transport, role: TransportRole) void {
     self.loss_config = NO_LOSS;
     rng.initInPlace(&self.loss_rng, LOSS_DEFAULT_SEED);
     self.synthetic_send_drops_total = 0;
+
+    // Post-init read-back (CLAUDE rule 3): the table starts empty
+    // and the role is the one requested.
+    assert(self.connection_high_water == 0);
+    assert(self.role == role);
 }
 
 /// Bind a server transport to `listen`. Caller passes the listen
@@ -386,7 +392,9 @@ pub fn transportDeinit(self: *Transport) void {
     // CLAUDE rule 22 (resource grouping): the socket close pairs
     // with `socket.open()` in init; no other resources need
     // unwinding because the connection table and counters are
-    // value-typed.
+    // value-typed. Paired read-back: the fd is released
+    // (CLAUDE rule 3).
+    assert(self.socket.fd == socket.Socket.invalid_fd);
 }
 
 /// Convenience: read back the local endpoint we're bound to.
@@ -413,6 +421,10 @@ pub fn transportLookupConnection(
     self: *const Transport,
     source: socket.Endpoint,
 ) ?u32 {
+    // The scan is bounded by the high-water mark, which never
+    // exceeds the table size — the same invariant
+    // `createConnection`/`timeoutSweep` assert (CLAUDE rule 4/11).
+    assert(self.connection_high_water <= limits.MAX_NET_CONNECTIONS);
     var i: u32 = 0;
     while (i < self.connection_high_water) : (i += 1) {
         const c = &self.connections[i];
@@ -662,7 +674,7 @@ pub fn transportSendTo(
         .ack = ack_pair.ack,
         .ack_bits = ack_pair.ack_bits,
         .tick = sim_tick,
-        .packet_type = @intFromEnum(packet_type),
+        .packet_type = @backingInt(packet_type),
         ._pad0 = 0,
         .payload_size = @intCast(payload.len),
     };
@@ -681,7 +693,7 @@ pub fn transportSendTo(
     if (drop) {
         self.synthetic_send_drops_total += 1;
     } else {
-        _ = try socket.send(&self.socket, wire_buf[0..wire_len], c.endpoint);
+        try socket.send(&self.socket, wire_buf[0..wire_len], c.endpoint);
     }
 
     // Wrap is intentional — `sequenceGreaterThan` handles the
@@ -1061,7 +1073,7 @@ test "transportPollOnce drops a malformed packet and bumps the right counter" {
     try socket.setNonBlocking(&attacker);
 
     const garbage = "tiny";
-    _ = try socket.send(&attacker, garbage, server_ep);
+    try socket.send(&attacker, garbage, server_ep);
 
     // Drain — handler must never be invoked because the parse
     // step failed. Bound the attempts to keep the test fast.
@@ -1090,7 +1102,7 @@ test "transportPollOnce drops a wrong-protocol packet" {
 
     // Build a 24-byte buffer with everything zeroed (protocol_id == 0).
     var buf: [24]u8 = std.mem.zeroes([24]u8);
-    _ = try socket.send(&attacker, &buf, server_ep);
+    try socket.send(&attacker, &buf, server_ep);
 
     var ctx: HandlerCtx = .{ .packets = undefined, .count = 0 };
     var attempts: u32 = 0;

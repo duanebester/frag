@@ -1,6 +1,6 @@
 //! Click-to-photon present timer — attaches an `addPresentedHandler:`
 //! block to each frame's `MTLDrawable` and feeds its `presentedTime`
-//! into a `telemetry/latency_stats.zig` ring. PERF.md Tier 2 (photon
+//! into a `telemetry/latency_stats.zig` ring. perf tier 2 (photon
 //! side).
 //!
 //! What this measures
@@ -139,7 +139,7 @@ pub fn unbind() void {
 /// header). `input_ns` is the newest (freshest) fresh fire/look input
 /// timestamp the frame acted on, or `0` when the frame carried no fresh
 /// input — the freshest because that's the input the frame's render
-/// reflects (PERF_FINDINGS §7 lever 1).
+/// reflects (lever 1).
 ///
 /// No-op-safe: if `bind` was never called (e.g. the headless stress
 /// bench, which never presents), the selector is null and we skip — the

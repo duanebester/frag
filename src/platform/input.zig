@@ -1,37 +1,25 @@
 //! NSView subclass that catches mouse + keyboard events and routes
 //! them to a fixed-cap event ring.
 //!
-//! Phase 1 keeps the input pipeline deliberately simple:
-//!
-//!   - We do NOT use `IOHIDManager` (raw HID) yet — PLAN.md §10 lists
-//!     it as a deferred optimisation.
-//!   - We do NOT implement `NSTextInputClient` IME — gooey1's input
-//!     view does, but for an FPS we don't need IME or marked text.
-//!   - Mouse motion is reported as `delta` (relative) using
-//!     `[NSEvent deltaX]` / `[NSEvent deltaY]`, which is what FPS
-//!     camera code wants.
+//! Mouse motion is reported as relative `delta` via `[NSEvent deltaX]` /
+//! `[NSEvent deltaY]`, which is what FPS camera code wants. We do not use
+//! `IOHIDManager` (raw HID) or `NSTextInputClient` (IME): neither is
+//! needed for an FPS.
 //!
 //! Why we install an `NSTrackingArea`
 //! ----------------------------------
 //! By default AppKit only delivers `mouseDragged:` events (a button is
 //! held). `mouseMoved:` requires either `setAcceptsMouseMovedEvents:YES`
 //! on the window *plus* the view being first responder, or an
-//! `NSTrackingArea` whose options include `NSTrackingMouseMoved`. We
-//! choose the tracking area because:
+//! `NSTrackingArea` whose options include `NSTrackingMouseMoved`. We use
+//! the tracking area because it keeps the responsibility on the view (not
+//! the window), and with `NSTrackingInVisibleRect` AppKit re-derives the
+//! tracking rect on every layout pass — so we never remove and re-add one
+//! on window resize.
 //!
-//!   1. It keeps the responsibility on the view, not the window. The
-//!      window doesn't have to know that the view wants motion events.
-//!   2. With `NSTrackingInVisibleRect`, AppKit re-derives the tracking
-//!      rect on every layout pass — we never have to remove and re-add
-//!      one when the window resizes.
-//!
-//! See `NSTrackingArea` documentation; `gooey/src/platform/macos/window.zig`
-//! does the same dance via `zig-objc`.
-//!
-//! Threading: every callback below runs on thread 0 via the AppKit
-//! event pump in `cocoa.zig`. We push events into a ring buffer that
-//! the engine drains once per frame; the ring is single-producer
-//! single-consumer because workers don't exist yet (Phase 3+).
+//! Threading: every callback below runs on thread 0 via the AppKit event
+//! pump in `cocoa.zig`. Events are pushed into a single-producer
+//! single-consumer ring the engine drains once per frame.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -60,9 +48,8 @@ pub const EventTag = enum(u8) {
 
 pub const KeyEvent = extern struct {
     /// Apple's `[NSEvent keyCode]` — a hardware-layout-keyed value
-    /// roughly corresponding to USB HID usage page 0x07. We do not
-    /// remap to a portable enum in Phase 1; that's Phase 7 input
-    /// abstraction work.
+    /// roughly corresponding to USB HID usage page 0x07. Not remapped to
+    /// a portable enum here; that belongs to a gameplay-bindings module.
     key_code: u16,
     is_repeat: bool,
     /// Modifier-flag bits (NSEventModifierFlags). Cmd+Q is detected
@@ -109,13 +96,13 @@ pub const Event = struct {
         scroll: ScrollEvent,
     },
     /// `NSEvent.timestamp` converted to nanoseconds (mach scale), stamped
-    /// when the event enters the ring. This is the *input side* of the
-    /// PERF.md Tier 2 click-to-photon measurement: the engine threads the
-    /// oldest fresh fire/look timestamp drained in a frame down to the
-    /// present, where `telemetry/latency_stats.zig` subtracts it from the
-    /// drawable's `presentedTime`. Defaults to 0 so the input_state test
-    /// helpers (which synthesise events without a real NSEvent) keep
-    /// compiling — 0 also reads as "no real timestamp" downstream.
+    /// when the event enters the ring. This is the input side of the
+    /// click-to-photon measurement: the engine threads the oldest fresh
+    /// fire/look timestamp drained in a frame down to the present, where
+    /// `telemetry/latency_stats.zig` subtracts it from the drawable's
+    /// `presentedTime`. Defaults to 0 so the input_state test helpers
+    /// (which synthesise events without a real NSEvent) keep compiling —
+    /// 0 also reads as "no real timestamp" downstream.
     timestamp_ns: u64 = 0,
 };
 
@@ -123,32 +110,28 @@ pub const Event = struct {
 // Event ring
 // =============================================================================
 
-/// Fixed-capacity ring of input events. Single producer (the event
-/// pump on thread 0) → single consumer (the engine frame loop, also
-/// thread 0 in Phase 1). When workers exist (Phase 3+), the ring is
-/// drained on thread 0 before sim runs and stays SPSC.
+/// Fixed-capacity ring of input events. Single producer (the event pump
+/// on thread 0) → single consumer (the engine frame loop, drained on
+/// thread 0 before sim runs).
 ///
-/// Sized by `limits.INPUT_RING_CAPACITY`, which is asserted
-/// power-of-two at comptime so we can use `& MASK` for the wrap
-/// instead of `%` (CLAUDE rule 20: avoid redundant computation in
-/// hot paths — input push/pop runs on every event).
+/// Sized by `limits.INPUT_RING_CAPACITY`, asserted power-of-two at
+/// comptime so the wrap is `& MASK` rather than `%` (rule 20: push/pop
+/// runs on every event).
 pub const EventRing = struct {
     buffer: [limits.INPUT_RING_CAPACITY]Event = undefined,
     write_index: u32 = 0,
     read_index: u32 = 0,
-    /// We track dropped events separately so we can assert / log if a
-    /// frame ever sees the cap. Real FPS gameplay will not.
+    /// Dropped events are counted separately so a frame can assert / log
+    /// if it ever sees the cap. Real FPS gameplay will not.
     dropped_count: u32 = 0,
 
-    /// Bitmask form of `INPUT_RING_CAPACITY - 1`. Power-of-two
-    /// invariant lives in `limits.zig`; computed locally so the
-    /// constant is alongside its use.
     const MASK: u32 = limits.INPUT_RING_CAPACITY - 1;
 
     pub fn push(self: *EventRing, event: Event) void {
+        assert(self.write_index < limits.INPUT_RING_CAPACITY);
+        assert(self.read_index < limits.INPUT_RING_CAPACITY);
         const next = (self.write_index + 1) & MASK;
         if (next == self.read_index) {
-            // Full — drop. Asserted-on-empty in dev so we notice.
             self.dropped_count += 1;
             return;
         }
@@ -157,6 +140,8 @@ pub const EventRing = struct {
     }
 
     pub fn pop(self: *EventRing) ?Event {
+        assert(self.write_index < limits.INPUT_RING_CAPACITY);
+        assert(self.read_index < limits.INPUT_RING_CAPACITY);
         if (self.read_index == self.write_index) return null;
         const event = self.buffer[self.read_index];
         self.read_index = (self.read_index + 1) & MASK;
@@ -168,22 +153,14 @@ pub const EventRing = struct {
 // View class registration
 // =============================================================================
 //
-// We register a single `FragInputView` class at startup. Each
-// instance carries an ivar pointing at a `*Owner` defined here.
-// The instance method implementations are plain C functions cast
-// to `Imp`.
+// We register a single `FragInputView` class at startup. Each instance
+// carries an ivar pointing at a `*Owner` defined here.
 
 /// Per-view "owner" state. The view's `_owner` ivar stores a `*Owner`,
-/// not an `id`; this lets us avoid bouncing through ObjC for state
-/// access on the hot path of mouse-moved events.
+/// not an `id`, so state access on the mouse-moved hot path avoids an
+/// extra ObjC bounce.
 pub const Owner = struct {
     ring: *EventRing,
-    /// Cached so `mouseMoved:` doesn't have to query AppKit for the
-    /// view's flipped flag on every event.
-    is_flipped: bool = true,
-    /// Reserved for future use — set true on Cmd+Q before we forward
-    /// to NSApp `terminate:`. Phase 1 lets AppKit handle Cmd+Q.
-    requested_close: bool = false,
 };
 
 var view_class: objc.Class = null;
@@ -199,30 +176,29 @@ pub fn registerInputViewClass() void {
     assert(cls != null);
 
     // Pointer-sized ivar holding the `*Owner`. Alignment 3 = 1 << 3 =
-    // 8 bytes (arm64 pointer size). The type encoding "^v" = pointer
-    // to void.
+    // 8 bytes (arm64 pointer); type encoding "^v" = pointer to void.
     const ok_ivar = objc.class_addIvar(cls, IVAR_OWNER_NAME, @sizeOf(*Owner), 3, "^v");
     assert(ok_ivar == objc.YES);
 
-    addMethod(cls, "acceptsFirstResponder", @ptrCast(&acceptsFirstResponder), "B@:");
-    addMethod(cls, "isFlipped", @ptrCast(&isFlipped), "B@:");
+    objc.addMethod(cls, "acceptsFirstResponder", @ptrCast(&acceptsFirstResponder), "B@:");
+    objc.addMethod(cls, "isFlipped", @ptrCast(&isFlipped), "B@:");
 
-    addMethod(cls, "keyDown:", @ptrCast(&keyDown), "v@:@");
-    addMethod(cls, "keyUp:", @ptrCast(&keyUp), "v@:@");
+    objc.addMethod(cls, "keyDown:", @ptrCast(&keyDown), "v@:@");
+    objc.addMethod(cls, "keyUp:", @ptrCast(&keyUp), "v@:@");
 
-    addMethod(cls, "mouseMoved:", @ptrCast(&mouseMoved), "v@:@");
-    addMethod(cls, "mouseDragged:", @ptrCast(&mouseMoved), "v@:@");
-    addMethod(cls, "rightMouseDragged:", @ptrCast(&mouseMoved), "v@:@");
-    addMethod(cls, "otherMouseDragged:", @ptrCast(&mouseMoved), "v@:@");
+    objc.addMethod(cls, "mouseMoved:", @ptrCast(&mouseMoved), "v@:@");
+    objc.addMethod(cls, "mouseDragged:", @ptrCast(&mouseMoved), "v@:@");
+    objc.addMethod(cls, "rightMouseDragged:", @ptrCast(&mouseMoved), "v@:@");
+    objc.addMethod(cls, "otherMouseDragged:", @ptrCast(&mouseMoved), "v@:@");
 
-    addMethod(cls, "mouseDown:", @ptrCast(&mouseDown), "v@:@");
-    addMethod(cls, "mouseUp:", @ptrCast(&mouseUp), "v@:@");
-    addMethod(cls, "rightMouseDown:", @ptrCast(&mouseDown), "v@:@");
-    addMethod(cls, "rightMouseUp:", @ptrCast(&mouseUp), "v@:@");
-    addMethod(cls, "otherMouseDown:", @ptrCast(&mouseDown), "v@:@");
-    addMethod(cls, "otherMouseUp:", @ptrCast(&mouseUp), "v@:@");
+    objc.addMethod(cls, "mouseDown:", @ptrCast(&mouseDown), "v@:@");
+    objc.addMethod(cls, "mouseUp:", @ptrCast(&mouseUp), "v@:@");
+    objc.addMethod(cls, "rightMouseDown:", @ptrCast(&mouseDown), "v@:@");
+    objc.addMethod(cls, "rightMouseUp:", @ptrCast(&mouseUp), "v@:@");
+    objc.addMethod(cls, "otherMouseDown:", @ptrCast(&mouseDown), "v@:@");
+    objc.addMethod(cls, "otherMouseUp:", @ptrCast(&mouseUp), "v@:@");
 
-    addMethod(cls, "scrollWheel:", @ptrCast(&scrollWheel), "v@:@");
+    objc.addMethod(cls, "scrollWheel:", @ptrCast(&scrollWheel), "v@:@");
 
     objc.objc_registerClassPair(cls);
     view_class = cls;
@@ -279,17 +255,6 @@ pub fn installTrackingArea(view: objc.Id) void {
     objc.msg(void, view, add_sel, .{tracking_area});
 }
 
-inline fn addMethod(
-    cls: objc.Class,
-    name: [*:0]const u8,
-    imp: *const fn () callconv(.c) void,
-    types: [*:0]const u8,
-) void {
-    const sel = objc.sel(name);
-    const ok = objc.class_addMethod(cls, sel, @ptrCast(imp), types);
-    assert(ok == objc.YES);
-}
-
 /// Instantiate the input view and bind it to `owner`. Caller retains
 /// `owner` ownership; the view holds a non-owning pointer. The view
 /// comes pre-wired with an `NSTrackingArea` so `mouseMoved:` fires
@@ -314,27 +279,12 @@ pub fn createInputView(owner: *Owner, frame: metal_api.CGRect) objc.Id {
 // Ivar helpers
 // =============================================================================
 
-extern "c" fn object_setInstanceVariable(
-    obj: objc.Id,
-    name: [*:0]const u8,
-    value: ?*anyopaque,
-) ?*anyopaque;
-
-extern "c" fn object_getInstanceVariable(
-    obj: objc.Id,
-    name: [*:0]const u8,
-    out_value: *?*anyopaque,
-) ?*anyopaque;
-
 fn setOwnerIvar(view: objc.Id, owner: *Owner) void {
-    assert(view != null);
-    _ = object_setInstanceVariable(view, IVAR_OWNER_NAME, @ptrCast(owner));
+    objc.setIvar(view, IVAR_OWNER_NAME, @ptrCast(owner));
 }
 
 inline fn getOwner(view: objc.Id) ?*Owner {
-    var raw: ?*anyopaque = null;
-    _ = object_getInstanceVariable(view, IVAR_OWNER_NAME, &raw);
-    if (raw == null) return null;
+    const raw = objc.getIvar(view, IVAR_OWNER_NAME) orelse return null;
     return @ptrCast(@alignCast(raw));
 }
 
@@ -351,9 +301,8 @@ fn acceptsFirstResponder(_: objc.Id, _: objc.Sel) callconv(.c) bool {
 }
 
 fn isFlipped(_: objc.Id, _: objc.Sel) callconv(.c) bool {
-    // Origin in the top-left, matching screen coordinates and most
-    // game/UI math. Without this, AppKit's bottom-left origin makes
-    // the y-axis confusing.
+    // Top-left origin, matching screen coordinates and most game/UI math
+    // rather than AppKit's bottom-left default.
     return true;
 }
 
@@ -362,7 +311,7 @@ fn isFlipped(_: objc.Id, _: objc.Sel) callconv(.c) bool {
 /// timebase ratio is already folded into the seconds value, so a bare
 /// `* 1e9` is the correct conversion (see `clock.zig`'s header). Returns
 /// 0 for the rare event that reports a non-positive timestamp, which the
-/// latency correlator treats as "no real timestamp". PERF.md Tier 2.
+/// latency correlator treats as "no real timestamp".
 fn eventTimestampNs(event: objc.Id) u64 {
     assert(event != null);
     const seconds: f64 = objc.msg0(f64, event, objc.sel("timestamp"));

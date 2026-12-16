@@ -1,57 +1,28 @@
-//! UDP / IPv4 BSD socket primitives — Phase 8 Pass 8.1.
+//! UDP / IPv4 BSD socket primitives.
 //!
-//! Hand-rolled per CLAUDE rule 12 (zero dependencies). The macOS
-//! socket API is plain C — `socket()`, `bind()`, `sendto()`,
-//! `recvfrom()`, `fcntl()`, `close()` all live in libSystem and
-//! are bound the same way `clock.zig` binds `mach_absolute_time`:
-//! a thin set of `extern "c" fn` declarations and FFI-safe structs
-//! that match Darwin's C ABI exactly.
+//! Hand-rolled per CLAUDE rule 12 (zero dependencies). The macOS socket
+//! API is plain C — `socket()`, `bind()`, `sendto()`, `recvfrom()`,
+//! `fcntl()`, `close()` all live in libSystem and are bound the same way
+//! `clock.zig` binds `mach_absolute_time`: a thin set of `extern "c" fn`
+//! declarations and FFI-safe structs matching Darwin's C ABI exactly. We
+//! hand-roll rather than reach for `std.posix` to keep `src/platform/`
+//! consistent and to pin macOS-specific values (e.g. `EAGAIN = 35`, not
+//! the Linux `11`) at their call sites.
 //!
-//! Why hand-rolled instead of `std.posix`
-//! --------------------------------------
-//! `std.posix` would work — and CLAUDE rule 12 explicitly excepts
-//! the standard library — but the rest of `src/platform/` (clock,
-//! coreaudio, cocoa, metal) is hand-rolled and the consistency is
-//! valuable. Every system call we depend on is documented at the
-//! call site, with macOS-specific values (e.g. `EAGAIN = 35`,
-//! not the Linux `11`) pinned in this file. A future port to
-//! Linux would have to revisit them all anyway, and a single
-//! `std.posix` call site would hide the dependency.
+//! UDP is the only acceptable transport for real-time deltas — TCP's
+//! head-of-line blocking is fatal. IPv4-only because v1 is LAN
+//! deathmatch; IPv6's larger address struct and dual-stack book-keeping
+//! buy nothing for LAN play. Sockets are made non-blocking via
+//! `fcntl(F_SETFL, O_NONBLOCK)` so the engine can drain everything
+//! available at the top of each tick without stalling the sim thread:
+//! an empty socket returns `EAGAIN`, which the caller maps to `null`.
 //!
-//! Why UDP, why IPv4, why blocking-by-default-but-set-non-blocking
-//! ---------------------------------------------------------------
-//! Phase 8 is Quake-style netcode (PLAN §7 Phase 8): authoritative
-//! server tick at 64 Hz, client renders at display rate with
-//! interpolation. UDP is the only acceptable transport — TCP's
-//! head-of-line blocking is fatal for real-time deltas.
-//!
-//! IPv4-only because v1 is LAN deathmatch (PLAN: "8-bot LAN
-//! deathmatch on the box map"). IPv6 adds a 28-byte address struct
-//! and dual-stack book-keeping that buys nothing for LAN play.
-//! Phase 8.x or beyond can revisit when WAN matchmaking is in
-//! scope.
-//!
-//! Non-blocking via `fcntl(F_SETFL, O_NONBLOCK)` because the
-//! engine's poll model is "drain everything available at the top
-//! of each tick, then send". Blocking `recvfrom` would stall the
-//! sim thread; `O_NONBLOCK` returns `EAGAIN` (== 35 on macOS) when
-//! the socket is empty, which the caller maps to `null`.
-//!
-//! Threading
-//! ---------
 //! These wrappers are thread-safe at the syscall level (the kernel
-//! serialises socket operations), but the *pattern* of use is not.
-//! Phase 8.2's transport layer pins one socket to the sim thread
-//! and never lets two threads touch the same fd. That's a higher-
-//! level invariant; this module only offers the primitives.
-//!
-//! Determinism
-//! -----------
-//! Network I/O is *not* part of the determinism boundary (PLAN
-//! decision 11). The replay harness (`sim/replay.zig`) does not
-//! talk to a socket. The wire format will be deterministic in
-//! Phase 8.2 (every byte derived from sim state), but that's a
-//! producer-side property, not a socket-layer one.
+//! serialises socket operations), but the *pattern* of use is not — the
+//! transport layer pins one socket to the sim thread and never lets two
+//! threads touch the same fd. Network I/O is not part of the determinism
+//! boundary (PLAN decision 11); the replay harness never talks to a
+//! socket.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -68,37 +39,28 @@ comptime {
 // Darwin C-ABI types and constants
 // =============================================================================
 
-/// `socklen_t` on Darwin is `__uint32_t`. Pinned to `u32` so a
-/// future SDK churn on this typedef lights up at the cast site.
-pub const socklen_t = u32;
+// Darwin typedefs. `sa_family_t` is `__uint8_t` (vs glibc's `__uint16_t`)
+// — load-bearing for `sockaddr_in`'s 16-byte size. Pinned so SDK churn
+// lights up at the cast sites. Port/address fields travel in network
+// byte order (big-endian) on the wire.
+const socklen_t = u32;
+const sa_family_t = u8;
+const in_port_t = u16;
+const in_addr_t = u32;
 
-/// `sa_family_t` on Darwin is `__uint8_t`. Different from glibc
-/// (which is `__uint16_t`) — load-bearing for `sockaddr_in`'s
-/// 16-byte size to come out right.
-pub const sa_family_t = u8;
-
-/// `in_port_t` is `__uint16_t` on every Unix; carried in network
-/// byte order (big-endian) on the wire.
-pub const in_port_t = u16;
-
-/// `in_addr_t` is `__uint32_t` on every Unix; carried in network
-/// byte order (big-endian) on the wire.
-pub const in_addr_t = u32;
-
-pub const AF_INET: i32 = 2;
-pub const SOCK_DGRAM: i32 = 2;
-pub const IPPROTO_UDP: i32 = 17;
+const AF_INET: i32 = 2;
+const SOCK_DGRAM: i32 = 2;
+const IPPROTO_UDP: i32 = 17;
 
 // `<fcntl.h>` on Darwin.
-pub const F_GETFL: i32 = 3;
-pub const F_SETFL: i32 = 4;
-pub const O_NONBLOCK: i32 = 0x0004;
+const F_GETFL: i32 = 3;
+const F_SETFL: i32 = 4;
+const O_NONBLOCK: i32 = 0x0004;
 
-// `<errno.h>` on Darwin. EAGAIN and EWOULDBLOCK are the same
-// value (35), unlike Linux where EWOULDBLOCK aliases EAGAIN at
-// 11. A future Linux port would have to re-pin these.
-pub const EAGAIN: c_int = 35;
-pub const EINTR: c_int = 4;
+// `<errno.h>` on Darwin. EAGAIN and EWOULDBLOCK share value 35, unlike
+// Linux where they alias EAGAIN at 11.
+const EAGAIN: c_int = 35;
+const EINTR: c_int = 4;
 
 /// `INADDR_LOOPBACK` = 127.0.0.1 in host byte order. We pin it
 /// here so test code can refer to it without re-deriving the
@@ -202,18 +164,12 @@ comptime {
 
 /// Build a `SockaddrIn` from an `Endpoint`. The two-byte port and
 /// four-byte address are converted to network byte order here.
-pub fn sockaddrFromEndpoint(ep: Endpoint) SockaddrIn {
-    // Two assertions per CLAUDE rule 3: the address must be valid
-    // unicast (we don't bind to multicast/broadcast in v1), and
-    // the port must be non-zero for `connect`/`sendto` (zero is
-    // only meaningful as "kernel pick" on `bind`, which is
-    // handled by the caller passing port = 0 deliberately).
-    assert(ep.host_addr != 0xFFFFFFFF); // Not 255.255.255.255.
-    // Port 0 is allowed (used by `bindAny` to ask the kernel for
-    // an ephemeral port); document the negative space.
-    if (ep.host_port == 0) {
-        // Bind-to-ephemeral path; legitimate.
-    }
+fn sockaddrFromEndpoint(ep: Endpoint) SockaddrIn {
+    // The address must be valid unicast (we never bind to broadcast in
+    // v1). Port 0 is legitimate: `bindAny` passes it to ask the kernel
+    // for an ephemeral port.
+    assert(ep.host_addr != 0xFFFFFFFF);
+    assert(ep._pad == 0);
     return .{
         .sin_len = @sizeOf(SockaddrIn),
         .sin_family = AF_INET,
@@ -227,11 +183,10 @@ pub fn sockaddrFromEndpoint(ep: Endpoint) SockaddrIn {
 /// `Endpoint`. Asserts the address family — a non-IPv4 reply is a
 /// kernel-level invariant violation in v1 (we never bind anything
 /// but `AF_INET`).
-pub fn endpointFromSockaddr(sa: SockaddrIn) Endpoint {
+fn endpointFromSockaddr(sa: SockaddrIn) Endpoint {
     assert(sa.sin_family == AF_INET);
-    // `sin_len` is informational on Darwin; assert it matches the
-    // struct size so a foreign packet can't slip in with a different
-    // layout claim.
+    // `sin_len` is informational on Darwin; assert it matches the struct
+    // size so a foreign packet can't claim a different layout.
     assert(sa.sin_len == 0 or sa.sin_len == @sizeOf(SockaddrIn));
     return .{
         .host_addr = ntohl(sa.sin_addr.s_addr),
@@ -275,13 +230,8 @@ pub const SendError = error{
     UnknownSyscallFailure,
 };
 
-/// UDP/IPv4 socket. One fd, owned. `close()` is called by `deinit`
-/// — the engine teardown order in Phase 8.2 will deinit sockets
-/// before workers so a still-running poll loop on a worker can't
-/// touch a closed fd.
-///
-/// CLAUDE rule 9: name carries the unit. `Socket` is unambiguous
-/// in this module's scope.
+/// UDP/IPv4 socket. One fd, owned; `close_` returns it to the
+/// invalid_fd sentinel and is idempotent.
 pub const Socket = struct {
     fd: c_int,
 
@@ -306,6 +256,7 @@ pub fn open() SocketError!Socket {
 }
 
 fn mapOpenErrno(err: c_int) SocketError {
+    assert(err != 0); // Only reached after the syscall set errno.
     return switch (err) {
         // EAFNOSUPPORT (47), EPROTONOSUPPORT (43)
         47, 43 => SocketError.Unsupported,
@@ -321,6 +272,7 @@ pub fn close_(self: *Socket) void {
     if (self.fd == Socket.invalid_fd) return;
     _ = close(self.fd);
     self.fd = Socket.invalid_fd;
+    assert(self.fd == Socket.invalid_fd);
 }
 
 /// Bind to a specific endpoint. `host_port = 0` asks the kernel
@@ -337,6 +289,7 @@ pub fn bindEndpoint(self: *Socket, ep: Endpoint) SocketError!void {
 }
 
 fn mapBindErrno(err: c_int) SocketError {
+    assert(err != 0); // Only reached after the syscall set errno.
     return switch (err) {
         48 => SocketError.AddressInUse, // EADDRINUSE
         49 => SocketError.AddressNotAvailable, // EADDRNOTAVAIL
@@ -397,8 +350,7 @@ pub fn localEndpoint(self: *const Socket) SocketError!Endpoint {
 /// Send a single UDP datagram. `bytes.len` must be ≤ the host's
 /// MTU minus the UDP+IP overhead, but we don't enforce that here —
 /// the kernel will return `EMSGSIZE` and we map to `MessageTooLarge`.
-/// Phase 8.2's transport layer caps at `MAX_PACKET_PAYLOAD_BYTES`.
-pub fn send(self: *Socket, bytes: []const u8, dest: Endpoint) SendError!u32 {
+pub fn send(self: *Socket, bytes: []const u8, dest: Endpoint) SendError!void {
     assert(self.fd != Socket.invalid_fd);
     assert(bytes.len > 0);
     assert(bytes.len <= limits.NETWORK_MTU);
@@ -415,14 +367,13 @@ pub fn send(self: *Socket, bytes: []const u8, dest: Endpoint) SendError!u32 {
     if (rc < 0) {
         return mapSendErrno(errno());
     }
-    // CLAUDE rule 11: positive invariant. `sendto` for UDP either
-    // sends the whole datagram or fails — partial sends are not
-    // a valid UDP outcome.
+    // Rule 11: positive invariant. UDP `sendto` either sends the whole
+    // datagram or fails — partial sends are not a valid outcome.
     assert(@as(usize, @intCast(rc)) == bytes.len);
-    return @intCast(rc);
 }
 
 fn mapSendErrno(err: c_int) SendError {
+    assert(err != 0); // Only reached after the syscall set errno.
     return switch (err) {
         EAGAIN => SendError.WouldBlock,
         9 => SendError.BadFileDescriptor, // EBADF
@@ -480,6 +431,7 @@ pub fn recv(self: *Socket, buffer: []u8) RecvError!RecvResult {
 }
 
 fn mapRecvErrno(err: c_int) RecvError {
+    assert(err != 0); // Only reached after the syscall set errno.
     return switch (err) {
         EAGAIN => RecvError.WouldBlock,
         EINTR => RecvError.Interrupted,
@@ -573,7 +525,7 @@ test "loopback round-trip: a -> b, b reads identical payload" {
     try testing.expectEqual(@as(u32, INADDR_LOOPBACK), b_ep.host_addr);
 
     const payload = "frag ping packet";
-    _ = try send(&a, payload, b_ep);
+    try send(&a, payload, b_ep);
 
     // Loopback delivery is fast but not synchronous; spin briefly
     // (bounded to keep the test deterministic — CLAUDE rule 4).
@@ -598,10 +550,9 @@ test "loopback round-trip: a -> b, b reads identical payload" {
 }
 
 test "send to unbound socket on loopback succeeds (kernel auto-binds source port)" {
-    // Documents the kernel behaviour: a UDP send on an unbound
-    // socket gets an implicit ephemeral source port. We bind
-    // explicitly in the engine's transport layer (Phase 8.2)
-    // because the implicit port is harder to log at startup.
+    // Documents the kernel behaviour: a UDP send on an unbound socket
+    // gets an implicit ephemeral source port. The transport layer binds
+    // explicitly because the implicit port is harder to log at startup.
     var sender = try open();
     defer close_(&sender);
     try setNonBlocking(&sender);
@@ -613,7 +564,7 @@ test "send to unbound socket on loopback succeeds (kernel auto-binds source port
 
     const r_ep = try localEndpoint(&receiver);
     const payload = "implicit-bind";
-    _ = try send(&sender, payload, r_ep);
+    try send(&sender, payload, r_ep);
 
     var buf: [64]u8 = undefined;
     var attempts: u32 = 0;

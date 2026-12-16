@@ -1,8 +1,8 @@
-//! v1 box-arena map — Phase 5 (PLAN.md §7).
+//! v1 box-arena map (PLAN.md §7).
 //!
 //! A 64×64×8 m enclosed arena built from six axis-aligned brushes
 //! (floor, ceiling, four walls), with two opposing spawn points and
-//! a fixed sun direction. Every byte of vertex/index/plane data is
+//! a fixed sun direction. Every byte of vertex/index data is
 //! `comptime`-baked into `.rodata`; the runtime cost of "loading"
 //! the map is zero.
 //!
@@ -21,15 +21,15 @@
 //! Sun direction
 //! -------------
 //! Roughly north-east overhead, pointing down-and-toward the world.
-//! Phase 6's shader does `lambert = max(dot(normal, -sun_dir), 0)`,
+//! The lit shader does `lambert = max(dot(normal, -sun_dir), 0)`,
 //! so this gives a left-leaning back-light on north-facing walls
 //! and a near-vertical lighting on the floor.
 //!
 //! Brush thickness rationale (CLAUDE rule 7 — back-of-envelope):
 //! at 60 fps with the player moving at 7 m/s, a single frame's
 //! worth of motion is 117 mm. A 50 mm wall would let the player
-//! tunnel through under packet loss in Phase 8; 500 mm gives 4×
-//! safety margin without changing the visible footprint.
+//! tunnel through under packet loss; 500 mm gives 4× safety margin
+//! without changing the visible footprint.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -38,27 +38,35 @@ const geom = @import("../geom/comptime.zig");
 const math = @import("../core/math.zig");
 
 // =============================================================================
-// Constants — exposed so Phase 7's spawn / camera code can read
-// them without re-deriving from the bake.
+// Arena dimensions — internal to this file's brush construction only.
+//
+// `ARENA_HALF` used to be `pub` so spawn/patrol/camera code elsewhere
+// could read it directly. docs/MILESTONE_MAPS.md §6.1 retired that:
+// a single scalar silently assumes a square arena centred at the
+// origin, which breaks for any non-square or off-centre map. External
+// consumers now read `maps.active.bounds_min`/`.bounds_max` (computed
+// by `bake()` from the actual brush geometry) via `maps/maps.zig`
+// instead — see `ai/bot.zig` for the migration. This constant stays
+// private: it's just this file's own convenience for laying out six
+// symmetric brushes.
 // =============================================================================
 
 /// Half-extent of the arena along X and Y (full extent = 64 m).
-pub const ARENA_HALF: f32 = 32.0;
+const ARENA_HALF: f32 = 32.0;
 
 /// Total height of the arena (floor at z=0, ceiling at z=8).
-pub const ARENA_HEIGHT: f32 = 8.0;
+const ARENA_HEIGHT: f32 = 8.0;
 
 /// Wall / floor / ceiling thickness in metres.
-pub const WALL_THICK: f32 = 0.5;
+const WALL_THICK: f32 = 0.5;
 
 // =============================================================================
 // Comptime bake
 // =============================================================================
 
-/// The baked map. `map.vertices`, `map.indices`, `map.brush_planes`,
-/// and `map.spawns` all live in `.rodata`. Phase 6's renderer reads
-/// vertices/indices; Phase 5's BVH and AO build off vertices/indices
-/// at init.
+/// The baked map. `map.vertices`, `map.indices`, and `map.spawns`
+/// all live in `.rodata`. The renderer reads vertices/indices; the
+/// BVH and AO build off vertices/indices at init.
 // `pub const` initialisers run at comptime by default in Zig 0.16,
 // so the `comptime` keyword is redundant here — dropping it suppresses
 // the "redundant comptime keyword" warning. The bake itself still
@@ -100,9 +108,8 @@ pub const map = geom.bake(.{
     },
     .spawns = &.{
         // Two CS-class opposing spawns, 20 m apart along X. 1 m above
-        // the floor — enough headroom that the player capsule (Phase 7
-        // = 1.8 m tall, 0.4 m radius) never starts intersecting the
-        // floor brush.
+        // the floor — enough headroom that the player capsule (1.8 m
+        // tall, 0.4 m radius) never starts intersecting the floor brush.
         math.Vec3.init(-10, 0, 1),
         math.Vec3.init(10, 0, 1),
     },
@@ -122,8 +129,6 @@ comptime {
     assert(map.vertices.len == 6 * 24);
     // 6 boxes × 36 indices/box = 216 indices.
     assert(map.indices.len == 6 * 36);
-    // 6 boxes × 6 planes/box = 36 planes.
-    assert(map.brush_planes.len == 6 * 6);
     // Two spawn points.
     assert(map.spawns.len == 2);
 }
@@ -134,10 +139,9 @@ comptime {
 
 const testing = std.testing;
 
-test "box_map: vertex / index / plane / spawn counts match the brushwork" {
+test "box_map: vertex / index / spawn counts match the brushwork" {
     try testing.expectEqual(@as(usize, 144), map.vertices.len);
     try testing.expectEqual(@as(usize, 216), map.indices.len);
-    try testing.expectEqual(@as(usize, 36), map.brush_planes.len);
     try testing.expectEqual(@as(usize, 2), map.spawns.len);
 }
 

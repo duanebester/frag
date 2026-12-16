@@ -7,8 +7,7 @@
 //! `net.zig`; the aliases below pull the production symbols into local
 //! scope so each test reads exactly as before. Server- and client-role
 //! functions now live in `server.zig` / `client.zig` and are
-//! re-exported by `net.zig`, except `findMySlotByClientId` (a
-//! test-only internal) which is imported straight from `client.zig`.
+//! re-exported by `net.zig`.
 
 const std = @import("std");
 
@@ -25,9 +24,6 @@ const reconcile = @import("reconcile.zig");
 const accel = @import("../core/bvh.zig");
 
 const net = @import("net.zig");
-// Imported as `net_client` so it doesn't shadow the `client`
-// local that nearly every end-to-end test binds to its NetState.
-const net_client = @import("client.zig");
 
 // Production symbols under test, aliased so the moved test bodies
 // match their original inline form verbatim.
@@ -37,10 +33,8 @@ const deinit = net.deinit;
 const netTick = net.netTick;
 const connectedPeerCount = net.connectedPeerCount;
 const clientSendInput = net.clientSendInput;
-const serverLookupInput = net.serverLookupInput;
 const netLookupInputForSim = net.netLookupInputForSim;
 const netReconcileLocal = net.netReconcileLocal;
-const findMySlotByClientId = net_client.findMySlotByClientId;
 
 const testing = std.testing;
 
@@ -333,7 +327,7 @@ test "NetState end-to-end: subsequent snapshots arrive as deltas (baseline hit)"
 test "NetState: tick==0 snapshot is skipped by serverPublishToPeers" {
     // Regression pin for the "tick==0 is the empty-slot
     // sentinel" invariant. The very first sim publish has
-    // tick==0; the server must not record it (snapshotHistoryRecord
+    // tick==0; the server must not record it (`record`
     // would assert) and must not send it. CLAUDE rule 11:
     // positive form — "publish iff tick > 0".
     const gpa = testing.allocator;
@@ -507,9 +501,10 @@ test "NetState input: end-to-end client send → server ring record" {
     }
     try testing.expect(saw_input);
 
-    // Look up the recorded input by tick. Server's peer index
-    // is 0 (the first and only client).
-    const got = serverLookupInput(server, 0, predicted_tick).?;
+    // Look up the recorded input by tick through the live sim
+    // apply path (`netLookupInputForSim`). Server's peer index is
+    // 0 (the first and only client).
+    const got = netLookupInputForSim(server, 0, @as(u64, predicted_tick)).?;
     try testing.expectEqual(cmd.move_forward, got.move_forward);
     try testing.expectEqual(cmd.fire, got.fire);
     try testing.expectEqual(cmd.mouse_delta_x, got.mouse_delta_x);
@@ -617,7 +612,7 @@ test "NetState input: multiple distinct ticks all land on the server" {
     var verify: u32 = 0;
     while (verify < 5) : (verify += 1) {
         const expected_forward: f32 = @as(f32, @floatFromInt(verify)) * 0.1;
-        const got = serverLookupInput(server, 0, result.final_tick + 1 + verify).?;
+        const got = netLookupInputForSim(server, 0, @as(u64, result.final_tick + 1 + verify)).?;
         try testing.expectEqual(expected_forward, got.move_forward);
     }
 }
@@ -741,7 +736,7 @@ test "netLookupInputForSim: routes a recorded input through the PeerInputLookupF
     // End-to-end: client sends an input for tick T, server
     // records it, sim queries via the adapter with tick == T and
     // gets the exact command back. Proves the
-    // `serverLookupInput` → `netLookupInputForSim` plumbing.
+    // `netLookupInputForSim` → `inputRingLookup` plumbing.
     const gpa = testing.allocator;
 
     const server = try gpa.create(NetState);
@@ -996,7 +991,7 @@ test "NetState input: client send stamps zero view_tick before any snapshot is d
 // The actual snap+replay maths is covered exhaustively by
 // `reconcile.zig`'s tests.
 
-const box_map = @import("../maps/box_map.zig");
+const test_arena = @import("../maps/test_arena.zig");
 const pawn = @import("../game/player.zig");
 const input_log = @import("../sim/input_history.zig");
 
@@ -1026,7 +1021,7 @@ fn makeClientForReconcile(
 fn makeBvhForReconcile(allocator: std.mem.Allocator) !*accel.Bvh {
     const b = try allocator.create(accel.Bvh);
     accel.initInPlace(b);
-    accel.buildFromMesh(b, box_map.map.vertices, box_map.map.indices);
+    accel.buildFromMesh(b, test_arena.map.vertices, test_arena.map.indices);
     return b;
 }
 
@@ -1213,8 +1208,11 @@ test "netReconcileLocal: fresh snapshot triggers snap+replay end-to-end" {
 // Pass 8.7.4 — multi-peer stable slot identity
 // =============================================================================
 //
-// These tests cover the new `findMySlotByClientId` helper and the
-// integration with `netReconcileLocal`. The key scenario is:
+// These tests cover peer-slot identity resolution during client
+// reconciliation (`netReconcileLocal`). They also exercise the
+// file-private `findMySlotByClientId` helper transitively — it has
+// no public surface and no direct unit tests of its own. The key
+// scenario is:
 //
 //   * Three peers connected (slots 1, 2, 3 on the wire); client
 //     has `client_id = 5`. Reconciler must locate slot 2 (the
@@ -1228,68 +1226,6 @@ test "netReconcileLocal: fresh snapshot triggers snap+replay end-to-end" {
 //
 //   * Missing id: our `client_id` isn't in the snapshot's
 //     `player_ids[]`. Surfaced as `slot_absent` without snapping.
-
-test "findMySlotByClientId: locates id in middle of array" {
-    // Direct unit test on the helper — the function is `fn` (not
-    // `pub`), but it's reachable from the same module.
-    //
-    // The helper is only called by `netReconcileLocal`, which
-    // gates on the client's own `client_id` (always a connection
-    // slot index < `MAX_NET_PLAYERS`). It is never called with
-    // `PLAYER_ID_HOST` — the host doesn't reconcile its own
-    // local player against the snapshot. The assertion inside
-    // `findMySlotByClientId` rejects out-of-range ids.
-    const gpa = testing.allocator;
-    const decoded = try gpa.create(snapshot.WorldSnapshot);
-    defer gpa.destroy(decoded);
-    decoded.* = std.mem.zeroes(snapshot.WorldSnapshot);
-
-    // Four players: host + three peers at connection slots 9, 5, 14.
-    decoded.player_count = 4;
-    decoded.player_ids[0] = snapshot.PLAYER_ID_HOST;
-    decoded.player_ids[1] = 9;
-    decoded.player_ids[2] = 5;
-    decoded.player_ids[3] = 14;
-
-    // A peer asking for "5" should land on slot 2 — regardless
-    // of where in the array its id sits.
-    try testing.expectEqual(@as(?u32, 2), findMySlotByClientId(decoded, 5));
-    try testing.expectEqual(@as(?u32, 1), findMySlotByClientId(decoded, 9));
-    try testing.expectEqual(@as(?u32, 3), findMySlotByClientId(decoded, 14));
-}
-
-test "findMySlotByClientId: returns null when id is absent" {
-    const gpa = testing.allocator;
-    const decoded = try gpa.create(snapshot.WorldSnapshot);
-    defer gpa.destroy(decoded);
-    decoded.* = std.mem.zeroes(snapshot.WorldSnapshot);
-
-    decoded.player_count = 2;
-    decoded.player_ids[0] = snapshot.PLAYER_ID_HOST;
-    decoded.player_ids[1] = 4;
-
-    try testing.expectEqual(@as(?u32, null), findMySlotByClientId(decoded, 7));
-}
-
-test "findMySlotByClientId: does not scan past player_count" {
-    // Pin the invariant that trailing slots are off-limits, even
-    // if a stray byte equals the searched id. The producer fills
-    // trailing entries with PLAYER_ID_NONE, but this test forces a
-    // colliding value to verify the bound is `player_count` — not
-    // a sentinel sweep.
-    const gpa = testing.allocator;
-    const decoded = try gpa.create(snapshot.WorldSnapshot);
-    defer gpa.destroy(decoded);
-    decoded.* = std.mem.zeroes(snapshot.WorldSnapshot);
-
-    decoded.player_count = 1;
-    decoded.player_ids[0] = snapshot.PLAYER_ID_HOST;
-    // Forced collision at a trailing slot.
-    decoded.player_ids[1] = 6;
-    decoded.player_ids[5] = 6;
-
-    try testing.expectEqual(@as(?u32, null), findMySlotByClientId(decoded, 6));
-}
 
 test "netReconcileLocal: peer at non-1 slot is located by id" {
     // Three peers connected; client owns `client_id = 11` and

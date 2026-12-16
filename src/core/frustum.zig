@@ -69,7 +69,7 @@ pub fn fromViewProjection(view_proj: math.Mat4) Frustum {
     const row2 = math.Vec4.init(c0[2], c1[2], c2[2], c3[2]);
     const row3 = math.Vec4.init(c0[3], c1[3], c2[3], c3[3]);
 
-    return .{
+    const frustum: Frustum = .{
         .planes = .{
             // left   = row3 + row0
             row3.add(row0),
@@ -85,6 +85,13 @@ pub fn fromViewProjection(view_proj: math.Mat4) Frustum {
             row3.sub(row2),
         },
     };
+
+    // A finite view-projection must yield finite plane coefficients. A NaN
+    // here means a degenerate or uninitialised matrix slipped in upstream —
+    // fail now rather than silently culling everything (CLAUDE rule 11).
+    assert(std.math.isFinite(frustum.planes[@backingInt(PlaneIndex.near)].x()));
+    assert(std.math.isFinite(frustum.planes[@backingInt(PlaneIndex.far)].w()));
+    return frustum;
 }
 
 /// True if any part of `box` is inside (or on the boundary of) the
@@ -92,6 +99,12 @@ pub fn fromViewProjection(view_proj: math.Mat4) Frustum {
 /// "yes" — that's the conservative half of the test); false negatives
 /// are not.
 pub fn containsAabb(self: *const Frustum, box: math.AABB) bool {
+    // A well-formed AABB has min <= max on every axis; the p-vertex trick
+    // below silently mis-selects corners on an inverted box (CLAUDE rule 11).
+    assert(box.min.x() <= box.max.x());
+    assert(box.min.y() <= box.max.y());
+    assert(box.min.z() <= box.max.z());
+
     const min_a: [4]f32 = box.min.v;
     const max_a: [4]f32 = box.max.v;
 

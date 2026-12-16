@@ -64,7 +64,7 @@ const assert = std.debug.assert;
 
 const archetype = @import("../ecs/archetype.zig");
 const audio_event = @import("../audio/event_ring.zig");
-const box_map = @import("../maps/box_map.zig");
+const test_arena = @import("../maps/test_arena.zig");
 const accel = @import("../core/bvh.zig");
 const clock = @import("../platform/clock.zig");
 const components = @import("../sim/components.zig");
@@ -82,7 +82,7 @@ const tick = @import("../sim/tick.zig");
 const tracer = @import("../sim/tracer_ring.zig");
 const transport = @import("../net/transport.zig");
 
-const bot_driver = @import("bot_driver.zig");
+const ai_bot = @import("../ai/bot.zig");
 
 // =============================================================================
 // Constants
@@ -156,7 +156,7 @@ pub const SoakPeer = struct {
     net: *network.NetState,
 
     // -- Bot input ------------------------------------------------------
-    driver: bot_driver.BotDriver,
+    driver: ai_bot.BotDriver,
 
     // -- Held for `deinit` ---------------------------------------------
     gpa: std.mem.Allocator,
@@ -230,9 +230,9 @@ pub noinline fn soakPeerInitInPlace(
     self.player_history = null;
     try soakPeerAllocHistories(self, gpa, cfg.mode);
 
-    // 5. Sim init. Spawns the local player at box-map spawn 0
+    // 5. Sim init. Spawns the local player at test-arena spawn 0
     // facing +Y — same convention as `engine.initInPlace`.
-    const spawn = box_map.map.spawns[0];
+    const spawn = test_arena.map.spawns[0];
     tick.simInitInPlace(
         &self.sim,
         self.world,
@@ -248,7 +248,7 @@ pub noinline fn soakPeerInitInPlace(
 
     // 6. Net + bot driver. Driver seeding is mixed with the slot
     // so each peer in the run produces an independent command
-    // stream from the same global seed (see `bot_driver.zig`).
+    // stream from the same global seed (see `ai/bot.zig`).
     try soakPeerInitNet(self, gpa, cfg);
     errdefer network.deinit(self.net);
 
@@ -258,7 +258,7 @@ pub noinline fn soakPeerInitInPlace(
     // engine path in `initInPlace` step 9c.
     soakPeerAttachSimSurfaces(self, cfg.mode);
 
-    bot_driver.botDriverInitInPlace(&self.driver, bot_seed, slot);
+    ai_bot.botDriverInitInPlace(&self.driver, bot_seed, slot);
 }
 
 /// Allocate the role-specific history ring. Pulled out of
@@ -379,6 +379,9 @@ pub fn soakPeerDrainAudio(self: *SoakPeer) u32 {
     while (drained < audio_event.Capacity) : (drained += 1) {
         if (audio_event.tryConsume(self.audio_event_ring) == null) break;
     }
+    // Bounded by the loop guard: a break leaves `drained < Capacity`,
+    // a full drain leaves it exactly `== Capacity`.
+    assert(drained <= audio_event.Capacity);
     return drained;
 }
 
@@ -498,7 +501,7 @@ const testing = std.testing;
 fn freshBvh(gpa: std.mem.Allocator) !*accel.Bvh {
     const b = try gpa.create(accel.Bvh);
     accel.initInPlace(b);
-    accel.buildFromMesh(b, box_map.map.vertices, box_map.map.indices);
+    accel.buildFromMesh(b, test_arena.map.vertices, test_arena.map.indices);
     return b;
 }
 
@@ -725,7 +728,7 @@ test "SoakPeer: 1 server + 1 client run 256 ticks of sim+net without crashing" {
         const t = hand.final_tick + i;
 
         // Client side.
-        const c_cmd = bot_driver.next(&client.driver, t);
+        const c_cmd = ai_bot.next(&client.driver, t);
         tick.tickOnce(&client.sim, tick.TICK_PERIOD_S, &c_cmd);
         const c_latest = soakPeerLatestPublished(client);
         network.netTick(client.net, t, c_latest);
@@ -735,7 +738,7 @@ test "SoakPeer: 1 server + 1 client run 256 ticks of sim+net without crashing" {
         _ = soakPeerDrainAudio(client);
 
         // Server side.
-        const s_cmd = bot_driver.next(&server.driver, t);
+        const s_cmd = ai_bot.next(&server.driver, t);
         tick.tickOnce(&server.sim, tick.TICK_PERIOD_S, &s_cmd);
         const s_latest = soakPeerLatestPublished(server);
         network.netTick(server.net, t, s_latest);

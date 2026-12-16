@@ -1,7 +1,7 @@
-//! Per-engine network orchestrator — Phase 8 Pass 8.6.
+//! Per-engine network orchestrator.
 //!
-//! Joins every piece shipped in Passes 8.1 → 8.5 into one struct
-//! the engine drives per sim tick:
+//! Joins the transport, handshake, and snapshot-delta pieces into
+//! one struct the engine drives per sim tick:
 //!
 //!   * `transport.Transport`        — UDP socket + connection table
 //!   * `handshake.ServerHandshake` or
@@ -19,7 +19,7 @@
 //! fields cost 8 KiB on the server side (the unused snapshot copy)
 //! and ~16 KiB on the client side (the unused snapshot history is
 //! actually allocated even on the client so the same code path can
-//! still call `snapshotHistoryRecord`/`Lookup` without conditional
+//! still call `record`/`lookup` without conditional
 //! branches). That's a deliberate simplicity-vs-memory tradeoff —
 //! CLAUDE rule 10 says shrink scope aggressively, but the struct
 //! itself only exists in modes where networking is active, so the
@@ -286,26 +286,21 @@ pub const NetState = struct {
     /// recent successful reconcile call. Updated per snapshot by
     /// `netReconcileLocal` after a successful `findMySlotByClientId`.
     ///
-    /// Pass 8.7.3 used this field as a cache ("my slot is always 1
-    /// in single-peer testing"). Pass 8.7.4 promoted slot lookup
-    /// to a per-snapshot scan over `WorldSnapshot.player_ids[]`,
-    /// so this field is now a *reporting* surface only — the
-    /// reconciler computes the slot fresh on each call. The
-    /// diagnostic line still surfaces it to give operators a
-    /// visible "where do I think I am" indicator without having
-    /// to dump the full snapshot.
+    /// This is a *reporting* surface only: the reconciler computes
+    /// the slot fresh on each call by scanning
+    /// `WorldSnapshot.player_ids[]`, so a stale value here never
+    /// influences correctness. The diagnostic line surfaces it to
+    /// give operators a visible "where do I think I am" indicator
+    /// without dumping the full snapshot.
     ///
     /// Initialised to `MAX_PLAYERS` as a sentinel "never located";
-    /// stays at that value until the first successful reconcile.
-    /// Stays at the last successfully-located slot if a later
-    /// snapshot doesn't contain the client (a brief transient
-    /// during a re-handshake) — the actual lookup still re-scans
-    /// each call, so the value being stale here doesn't influence
-    /// correctness.
+    /// stays at that value until the first successful reconcile, and
+    /// at the last located slot if a later snapshot doesn't contain
+    /// the client (a brief transient during a re-handshake).
     client_my_slot: u32,
 
-    /// Client only (Pass 8.7.3) — last snapshot tick that
-    /// `netReconcileLocal` ran against. 0 means "never reconciled";
+    /// Client only — last snapshot tick that `netReconcileLocal`
+    /// ran against. 0 means "never reconciled";
     /// updated by the engine's reconcile call so a subsequent
     /// call with the same snapshot is a no-op.
     ///
@@ -315,7 +310,7 @@ pub const NetState = struct {
     /// diagnostics. The dedup keeps reconcile_counters honest.
     client_last_reconciled_tick: u32,
 
-    /// Client only (Pass 8.7.3) — reconciliation diagnostic
+    /// Client only — reconciliation diagnostic
     /// counters. Owned by net (rather than `reconcile.zig`'s
     /// own ephemeral struct) so the `[net]` line can surface
     /// them every diagnostic interval without a parallel
@@ -341,7 +336,9 @@ pub const NetState = struct {
 /// reload can resume from a non-zero tick without violating the
 /// "tick == 0 is the empty-slot sentinel" invariant).
 ///
-/// CLAUDE rule 5: 48 lines.
+/// CLAUDE rule 5: the role-specific transport and handshake setup
+/// are extracted into `initTransport` / `initHandshake` leaves so
+/// this stays a flat sequence of allocation steps (rule 5/20).
 pub noinline fn initInPlace(
     self: *NetState,
     gpa: std.mem.Allocator,
@@ -359,51 +356,24 @@ pub noinline fn initInPlace(
     self.last_send_tick = 0;
     self.counters = std.mem.zeroes(Counters);
 
-    // 1. Transport. Server binds the configured endpoint; client
-    //    binds 0.0.0.0:0 (kernel-assigned ephemeral source port).
-    switch (config.mode) {
-        .server => {
-            transport.transportInitServer(&self.transport, config.listen_endpoint) catch
-                return InitError.TransportFailed;
-        },
-        .client => {
-            transport.transportInitClient(&self.transport) catch
-                return InitError.TransportFailed;
-        },
-        .offline => unreachable,
-    }
+    // 1. Transport: bind the socket for the role and install any
+    //    synthetic packet loss.
+    try initTransport(self, config);
     errdefer transport.transportDeinit(&self.transport);
-
-    // Pass 8.8 — install synthetic packet loss if the CLI
-    // configured a non-zero rate. The transport defaults to
-    // `NO_LOSS` in `initInPlace`, so a zero fraction skips this
-    // call. Each role seeds with `LOSS_DEFAULT_SEED + mode_bit`
-    // so server and client running on the same machine produce
-    // *different* drop patterns — a same-seed pair would drop
-    // the same N-th packet in each direction, biasing the
-    // statistical assertions in tests that ping both ends.
-    if (config.loss_fraction > 0.0) {
-        const mode_bit: u64 = if (config.mode == .server) 1 else 0;
-        const cfg = transport.lossConfigFromFraction(
-            config.loss_fraction,
-            transport.LOSS_DEFAULT_SEED ^ mode_bit,
-        );
-        transport.transportSetLoss(&self.transport, cfg);
-    }
 
     // 2. Reset every per-peer baseline ring up-front so a freshly
     //    accepted slot inherits a clean state without us having
     //    to remember to reset it at accept time.
     var i: u32 = 0;
     while (i < limits.MAX_NET_CONNECTIONS) : (i += 1) {
-        baseline_ring.baselineRingInit(&self.baseline_rings[i]);
+        baseline_ring.init(&self.baseline_rings[i]);
     }
 
     // 3. SnapshotHistory — heap-allocated on both server and client
     //    (see field doc).
     self.history = try gpa.create(snapshot_history.SnapshotHistory);
     errdefer gpa.destroy(self.history);
-    snapshot_history.snapshotHistoryInitInPlace(self.history);
+    snapshot_history.initInPlace(self.history);
 
     // 4. Client only: scratch buffer for decoded deltas.
     self.latest_decoded = null;
@@ -429,37 +399,78 @@ pub noinline fn initInPlace(
     }
     self.last_input_send_tick = 0;
 
-    // Pass 8.7.3 / 8.7.4 — client reconciliation surface. The
-    // sentinel `MAX_PLAYERS` is set explicitly so a buggy code
-    // path that reads `client_my_slot` before the first
-    // successful reconcile sees "slot never located" rather than
-    // a misleading 0 (which would alias slot 0 — the server's
-    // local player). Pass 8.7.4: the field is now a diagnostic
-    // mirror only; the reconciler re-scans `player_ids[]` per
-    // snapshot, so a stale value here is harmless.
+    // Client reconciliation surface. The sentinel `MAX_PLAYERS` is
+    // set explicitly so a buggy code path that reads
+    // `client_my_slot` before the first successful reconcile sees
+    // "slot never located" rather than a misleading 0 (which would
+    // alias slot 0 — the server's local player). The field is a
+    // diagnostic mirror only; the reconciler re-scans `player_ids[]`
+    // per snapshot, so a stale value here is harmless.
     self.client_my_slot = limits.MAX_PLAYERS;
     self.client_last_reconciled_tick = 0;
     self.reconcile_counters = .{};
 
-    // 5. Handshake. Server: pin the config. Client: also allocate
-    //    the server's connection slot and send the first request.
+    // 5. Handshake: pin the server config, or allocate the server
+    //    slot and send the client's first request.
+    try initHandshake(self, config, now_tick);
+
+    // Post-init read-back (CLAUDE rule 3): networking is active and
+    // the reconciliation sentinel is at "slot never located".
+    assert(self.mode != .offline);
+    assert(self.client_my_slot == limits.MAX_PLAYERS);
+}
+
+/// Bind the transport for the configured role and install synthetic
+/// packet loss if the CLI requested it. Leaf extracted from
+/// `initInPlace` (CLAUDE rule 5/20) so the parent stays a flat list
+/// of steps and the `.offline => unreachable` arm lives in one place.
+fn initTransport(self: *NetState, config: cli.Config) InitError!void {
+    assert(config.mode != .offline);
+    // Server binds the configured endpoint; client binds 0.0.0.0:0
+    // (kernel-assigned ephemeral source port).
     switch (config.mode) {
-        .server => {
-            handshake.serverInit(
-                &self.server_handshake,
-                &self.transport,
-                handshake.DEFAULT_CONFIG,
-            );
-        },
-        .client => {
-            handshake.clientInit(
-                &self.client_handshake,
-                &self.transport,
-                config.connect_endpoint,
-                handshake.DEFAULT_CONFIG,
-                now_tick,
-            ) catch return InitError.ClientSlotAllocFailed;
-        },
+        .server => transport.transportInitServer(&self.transport, config.listen_endpoint) catch
+            return InitError.TransportFailed,
+        .client => transport.transportInitClient(&self.transport) catch
+            return InitError.TransportFailed,
+        .offline => unreachable,
+    }
+
+    // Install synthetic packet loss if the CLI configured a non-zero
+    // rate. The transport defaults to `NO_LOSS`, so a zero fraction
+    // skips this. Each role seeds with `LOSS_DEFAULT_SEED ^ mode_bit`
+    // so server and client on the same machine produce *different*
+    // drop patterns — a same-seed pair would drop the same N-th
+    // packet in each direction, biasing tests that ping both ends.
+    if (config.loss_fraction > 0.0) {
+        const mode_bit: u64 = if (config.mode == .server) 1 else 0;
+        const cfg = transport.lossConfigFromFraction(
+            config.loss_fraction,
+            transport.LOSS_DEFAULT_SEED ^ mode_bit,
+        );
+        transport.transportSetLoss(&self.transport, cfg);
+    }
+}
+
+/// Initialise the role-specific handshake context. Leaf extracted
+/// from `initInPlace` (CLAUDE rule 5/20). Server pins the config;
+/// client also allocates the server's connection slot and queues
+/// the first `handshake_request`.
+fn initHandshake(self: *NetState, config: cli.Config, now_tick: u32) InitError!void {
+    assert(config.mode != .offline);
+    switch (config.mode) {
+        .server => handshake.serverInit(
+            &self.server_handshake,
+            &self.transport,
+            handshake.DEFAULT_CONFIG,
+        ),
+        .client => handshake.clientInit(
+            &self.client_handshake,
+            &self.transport,
+            config.connect_endpoint,
+            handshake.DEFAULT_CONFIG,
+            now_tick,
+        ) catch return InitError.ClientSlotAllocFailed,
         .offline => unreachable,
     }
 }
@@ -467,6 +478,9 @@ pub noinline fn initInPlace(
 /// Tear down a `NetState`. Closes the socket, frees the heap
 /// allocations.
 pub fn deinit(self: *NetState) void {
+    // `deinit` only runs on an instantiated (non-offline) state —
+    // the offline path never allocates a `NetState` (CLAUDE rule 3).
+    assert(self.mode != .offline);
     transport.transportDeinit(&self.transport);
     if (self.latest_decoded) |buf| {
         self.gpa.destroy(buf);
@@ -561,7 +575,6 @@ pub fn netTick(
 // `net` module and calling `net.<fn>`.
 
 pub const serverPublishToPeers = server.serverPublishToPeers;
-pub const serverLookupInput = server.serverLookupInput;
 pub const netLookupInputForSim = server.netLookupInputForSim;
 
 pub const clientSendInput = client.clientSendInput;

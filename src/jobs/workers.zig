@@ -407,6 +407,14 @@ pub fn waitForCounter(counter: *Counter, target: u32) void {
     // so the failure points at the call site, not deep in counter.
     assert(target == 0);
 
+    // Unbounded spin by design. This is the sanctioned, tracked
+    // exception to rule 4 ("put a limit on everything"): the worker
+    // helps drain work until the counter crosses target, and there is
+    // no meaningful upper bound on how long an awaited job graph
+    // legitimately runs. Phase 6 replaces this busy-wait with a
+    // display-link semaphore park (see module header "Why not park
+    // between frames in v1") — until then the spin is intentional,
+    // not an oversight.
     while (counter.load() > target) runOneOrSteal(w);
 
     // After return, the counter is at-or-below target. The
@@ -474,10 +482,19 @@ fn stealOne(w: *Worker) ?Job {
 /// cheaper than a modular adjustment for the 1-in-N case.
 fn pickVictim(w: *Worker, n: u32) u32 {
     assert(n > 1);
-    while (true) {
+    // Bounded loop (rule 4): the normal path returns on the first or
+    // second try and the deterministic selection is unchanged — we
+    // still return the first non-self draw. The cap only guards against
+    // a corrupt rng that keeps returning our own index forever.
+    var rejections: u32 = 0;
+    while (rejections < limits.MAX_VICTIM_REJECTIONS) : (rejections += 1) {
         const r = random.next_u32_below(&w.rng, n);
+        assert(r < n); // next_u32_below contract; pairs with stealOne's bound check.
         if (r != w.worker_index) return r;
     }
+    // Unreachable for any healthy rng (see limits.MAX_VICTIM_REJECTIONS); a
+    // stuck rng lands here, so fail fast rather than spin (rule 4).
+    @panic("pickVictim: rng failed to yield a non-self victim within the retry cap");
 }
 
 /// Run one job on a fiber. Steady state: re-use the cached fiber
@@ -498,7 +515,14 @@ fn runJob(w: *Worker, job: Job) void {
         if (job.counter) |c| c.decrement();
         return;
     };
+    // `obtainFiber` only ever hands back normal-pool fibers (v1's job
+    // graph is flat — module header). Set the scheduler context the
+    // trampoline switches back to, then assert it: this is the write
+    // half paired with the trampoline's
+    // `assert(self.scheduler_context != null)` read (rule 3 / rule 11).
+    assert(fiber.kind == .normal);
     fiber.scheduler_context = &w.scheduler_context;
+    assert(fiber.scheduler_context != null);
 
     var sw: fibers.Switch = .{
         .old = &w.scheduler_context,
@@ -518,8 +542,16 @@ fn runJob(w: *Worker, job: Job) void {
 /// cache is single-slot, single-owner (this worker's thread), so
 /// no atomics needed.
 fn obtainFiber(w: *Worker, job: Job) ?*fibers.Fiber {
+    // The cache is single-owner: only the worker's own thread touches
+    // it, and `runJob` always runs on `current_worker`. Assert that
+    // invariant so a stray cross-thread call trips here (rule 11).
+    assert(w == current_worker);
     if (w.fiber_cache) |fiber| {
         w.fiber_cache = null;
+        // Only normal-kind fibers are ever parked in the cache
+        // (`parkFiberInCache` asserts the same), so recycling as
+        // `.normal` is sound — the kinds cannot get crossed.
+        assert(fiber.kind == .normal);
         w.set.pools.recycle(fiber, .normal, job.func, job.payload, job.counter);
         return fiber;
     }
@@ -611,6 +643,16 @@ fn helperEntry(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
 /// `waitForCounter`, but the termination condition is the global
 /// shutdown flag instead of a per-counter target.
 fn workerLoop(w: *Worker) void {
+    // Only helper workers (index 1..N-1) run this loop; worker 0 is the
+    // attached thread and drives `waitForCounter` instead. Both bounds
+    // are established at init (rule 11).
+    assert(w.worker_index >= 1);
+    assert(w.worker_index < w.set.worker_count);
+    // Unbounded spin by design — the same sanctioned, tracked exception
+    // to rule 4 as `waitForCounter`. A helper steals until
+    // `shutdown_flag` flips; the pool's lifetime is the bound, so there
+    // is no iteration cap. Phase 6's display-link park (module header)
+    // will replace this busy-wait.
     while (w.set.shutdown_flag.load(.acquire) == 0) runOneOrSteal(w);
 }
 
@@ -654,6 +696,11 @@ fn detectPCoreCount() u32 {
     return @intCast(p_cores);
 }
 
+/// Deliberate defensive fallback (not dead code): reached only if
+/// `hw.perflevel0.physicalcpu` fails to resolve. That cannot happen on
+/// the aarch64-macOS targets we support, but we keep a correct P-core
+/// answer via `hw.physicalcpu` rather than trust a single sysctl name
+/// (rule 1 — solve it correctly the first time).
 fn detectPCoreFallback() u32 {
     var n_cores: c_int = 0;
     var size: usize = @sizeOf(c_int);

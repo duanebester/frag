@@ -1,26 +1,21 @@
-//! Input packet wire format — Phase 8 Pass 8.7.1.
+//! Input packet wire format.
 //!
 //! Encodes a client's per-tick `FrameCommand` (`game/input_state.zig`)
 //! into the 32-byte payload of a `PacketType.input` UDP datagram.
 //! The header's `tick` field carries the *predicted* client tick the
 //! input applies to; this module owns only the body.
 //!
-//! What this pass covers
-//! ---------------------
-//! **In scope (8.7.1)**:
-//!
-//!   * Wire format for `FrameCommand`: 8 × f32, little-endian.
+//! Scope
+//! -----
+//!   * Wire format for `FrameCommand`: 6 × f32 + 2 × u32, little-endian.
 //!   * Pure functions — no allocator, no I/O, no state.
 //!
-//! **Deferred (8.7.2+)**:
+//! The decoded command drives server-side input application, client
+//! prediction + reconciliation, and lag-compensated hitscan rewind
+//! (the `view_tick` field below feeds the rewind).
 //!
-//!   * Server-side input application (sim integrates remote
-//!     player commands).
-//!   * Client prediction + reconciliation.
-//!   * Lag-compensated hitscan rewind.
-//!
-//! Wire format (v1.1 — Pass 8.7.7)
-//! -------------------------------
+//! Wire format (v1.1)
+//! ------------------
 //!
 //! ```
 //!   [ Header (24 B, packet.zig) ]
@@ -90,8 +85,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const builtin = @import("builtin");
 
+const limits = @import("../limits.zig");
+const packet = @import("packet.zig");
 const input_state = @import("../game/input_state.zig");
 
 // =============================================================================
@@ -112,10 +108,11 @@ comptime {
     // @sizeOf check so a future layout change that adds padding
     // doesn't silently pass.
     assert(INPUT_PAYLOAD_BYTES == 6 * @sizeOf(f32) + 2 * @sizeOf(u32));
-    // Body fits comfortably inside any plausible MTU once the
-    // 24-byte header is added on top. Asserted positively
-    // (CLAUDE rule 11).
-    assert(INPUT_PAYLOAD_BYTES + 24 <= 1400);
+    // Body fits inside the per-datagram budget once the wire
+    // packet header is accounted for. Sourced from `limits.zig`
+    // and `packet.zig` rather than bare literals so an MTU or
+    // header-size change lights this up (CLAUDE rule 4/11).
+    assert(INPUT_PAYLOAD_BYTES + packet.HEADER_BYTES <= limits.MAX_PACKET_BYTES);
 }
 
 // =============================================================================
@@ -157,7 +154,7 @@ pub const EncodeInputError = error{
 /// delta encoder (`snapshot_delta.encodeDelta` does the same).
 ///
 /// Field order is locked: forward, right, jump, fire, mouse_x,
-/// mouse_y, _pad0, _pad1. Changing the order would silently
+/// mouse_y, view_tick, _pad1. Changing the order would silently
 /// break every deployed client — pinned by the test
 /// `encode/decode round-trip` below plus the offset assertions
 /// inside `writeFloat32`.
@@ -179,11 +176,11 @@ pub fn encodeInput(cmd: input_state.FrameCommand, out: []u8) EncodeInputError!u3
     // snapshot writes 0 here, which the server interprets as
     // "no rewind requested."
     writeU32(out, 24, cmd.view_tick);
-    // Trailing pad — encoded explicitly so a peer that later
-    // grows the FrameCommand without bumping the version sees
-    // a deterministic zero in those bytes (CLAUDE rule 21).
-    // Type changed from f32 to u32 in Pass 8.7.7 (see module doc).
-    writeU32(out, 28, cmd._pad1);
+    // Trailing pad — always zero on the wire so a peer that later
+    // grows the FrameCommand without bumping the version sees a
+    // deterministic zero in those bytes, independent of how the
+    // caller initialised `cmd._pad1` (CLAUDE rule 21).
+    writeU32(out, 28, 0);
 
     return INPUT_PAYLOAD_BYTES;
 }

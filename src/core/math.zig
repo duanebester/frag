@@ -34,21 +34,49 @@
 //! ----------------------------------
 //! Vector inputs to `normalize` etc. are checked for non-zero length;
 //! `Mat4.invert` asserts `det != 0`; AABB `min <= max` on construction.
-//! These are not free \u2014 `ReleaseFast` strips them \u2014 but in `Debug`
+//! These are not free — `ReleaseFast` strips them — but in `Debug`
 //! they catch the bugs that would otherwise reach the GPU.
+//!
+//! Policy for the wide flat surface of small value ops: the trivial
+//! arithmetic and accessor methods (`Vec3.add`/`sub`/`dot`, the
+//! `.x()`/`.y()`/`.z()` accessors, etc.) are **formally exempt** from
+//! the two-asserts-per-function rule — they are rule-20 hot primitives
+//! with no preconditions to state, and a NaN that reaches them is
+//! always produced upstream. The asserts live instead on the
+//! *composite* ops that assemble a value the GPU will consume
+//! (`Mat4.mul`, `Quat.mul`, `Quat.toMat4`): those check finiteness so
+//! a poisoned matrix trips here in `Debug` rather than rendering as
+//! garbage. Callers that take raw bake/network `Vec3`s validate with
+//! `Vec3.isFinite` before doing composite work.
 
 const std = @import("std");
 const assert = std.debug.assert;
+
+/// True if every lane of a raw 4-wide vector is finite (no NaN/Inf).
+/// Private helper backing the finiteness asserts on `Vec4`/`Quat`/
+/// `Mat4` composite ops — see the assertion-density note above.
+fn lanesFinite(v: @Vector(4, f32)) bool {
+    const a: [4]f32 = v;
+    return std.math.isFinite(a[0]) and std.math.isFinite(a[1]) and
+        std.math.isFinite(a[2]) and std.math.isFinite(a[3]);
+}
 
 // =============================================================================
 // Vec3
 // =============================================================================
 
-/// 3-component vector backed by `@Vector(4, f32)` so it lands in a
-/// single 16-byte SIMD register. The `.w` slot is always 0; we keep
+/// 3-component vector stored as a 16-byte-aligned `[4]f32` (viewed as
+/// `@Vector(4, f32)` via `vec()`) so it lands in a single SIMD register. The `.w` slot is always 0; we keep
 /// it explicit so that `as_vec4(v, w)` is free.
 pub const Vec3 = extern struct {
-    v: @Vector(4, f32),
+    v: [4]f32 align(16),
+
+    /// SIMD view of the lanes. Zig 0.17 forbids `@Vector` fields in
+    /// `extern struct`s, so storage is an aligned array and arithmetic
+    /// goes through this value-level coercion (a single register load).
+    pub inline fn vec(self: @This()) @Vector(4, f32) {
+        return self.v;
+    }
 
     pub const zero: Vec3 = .{ .v = @splat(0.0) };
     pub const one: Vec3 = .{ .v = .{ 1.0, 1.0, 1.0, 0.0 } };
@@ -74,24 +102,24 @@ pub const Vec3 = extern struct {
     }
 
     pub fn add(a: Vec3, b: Vec3) Vec3 {
-        return .{ .v = a.v + b.v };
+        return .{ .v = a.vec() + b.vec() };
     }
     pub fn sub(a: Vec3, b: Vec3) Vec3 {
-        return .{ .v = a.v - b.v };
+        return .{ .v = a.vec() - b.vec() };
     }
     pub fn neg(a: Vec3) Vec3 {
-        return .{ .v = -a.v };
+        return .{ .v = -a.vec() };
     }
     pub fn mul(a: Vec3, b: Vec3) Vec3 {
-        return .{ .v = a.v * b.v };
+        return .{ .v = a.vec() * b.vec() };
     }
     pub fn scale(a: Vec3, s: f32) Vec3 {
         const ss: @Vector(4, f32) = @splat(s);
-        return .{ .v = a.v * ss };
+        return .{ .v = a.vec() * ss };
     }
 
     pub fn dot(a: Vec3, b: Vec3) f32 {
-        const p = a.v * b.v;
+        const p = a.vec() * b.vec();
         const arr: [4]f32 = p;
         return arr[0] + arr[1] + arr[2];
     }
@@ -127,14 +155,14 @@ pub const Vec3 = extern struct {
 
     pub fn lerp(a: Vec3, b: Vec3, t: f32) Vec3 {
         assert(std.math.isFinite(t));
-        return .{ .v = a.v + (b.v - a.v) * @as(@Vector(4, f32), @splat(t)) };
+        return .{ .v = a.vec() + (b.vec() - a.vec()) * @as(@Vector(4, f32), @splat(t)) };
     }
 
     pub fn min(a: Vec3, b: Vec3) Vec3 {
-        return .{ .v = @min(a.v, b.v) };
+        return .{ .v = @min(a.vec(), b.vec()) };
     }
     pub fn max(a: Vec3, b: Vec3) Vec3 {
-        return .{ .v = @max(a.v, b.v) };
+        return .{ .v = @max(a.vec(), b.vec()) };
     }
 
     pub fn approxEq(a: Vec3, b: Vec3, eps: f32) bool {
@@ -142,6 +170,16 @@ pub const Vec3 = extern struct {
         return @abs(a.x() - b.x()) <= eps and
             @abs(a.y() - b.y()) <= eps and
             @abs(a.z() - b.z()) <= eps;
+    }
+
+    /// True if all three components are finite (no NaN/Inf). The `.w`
+    /// lane is always 0 by construction, so it is not checked. Used by
+    /// callers that take `Vec3` from bake or network data before
+    /// feeding it into composite ops (see the assertion-density note).
+    pub fn isFinite(self: Vec3) bool {
+        return std.math.isFinite(self.x()) and
+            std.math.isFinite(self.y()) and
+            std.math.isFinite(self.z());
     }
 };
 
@@ -155,7 +193,14 @@ comptime {
 // =============================================================================
 
 pub const Vec4 = extern struct {
-    v: @Vector(4, f32),
+    v: [4]f32 align(16),
+
+    /// SIMD view of the lanes. Zig 0.17 forbids `@Vector` fields in
+    /// `extern struct`s, so storage is an aligned array and arithmetic
+    /// goes through this value-level coercion (a single register load).
+    pub inline fn vec(self: @This()) @Vector(4, f32) {
+        return self.v;
+    }
 
     pub const zero: Vec4 = .{ .v = @splat(0.0) };
 
@@ -191,17 +236,17 @@ pub const Vec4 = extern struct {
     }
 
     pub fn add(a: Vec4, b: Vec4) Vec4 {
-        return .{ .v = a.v + b.v };
+        return .{ .v = a.vec() + b.vec() };
     }
     pub fn sub(a: Vec4, b: Vec4) Vec4 {
-        return .{ .v = a.v - b.v };
+        return .{ .v = a.vec() - b.vec() };
     }
     pub fn scale(a: Vec4, s: f32) Vec4 {
         const ss: @Vector(4, f32) = @splat(s);
-        return .{ .v = a.v * ss };
+        return .{ .v = a.vec() * ss };
     }
     pub fn dot(a: Vec4, b: Vec4) f32 {
-        const p = a.v * b.v;
+        const p = a.vec() * b.vec();
         const arr: [4]f32 = p;
         return arr[0] + arr[1] + arr[2] + arr[3];
     }
@@ -238,11 +283,16 @@ pub const Mat4 = extern struct {
         var out: Mat4 = undefined;
         inline for (0..4) |c| {
             const r: [4]f32 = rhs.cols[c].v;
-            const c0 = lhs.cols[0].v * @as(@Vector(4, f32), @splat(r[0]));
-            const c1 = lhs.cols[1].v * @as(@Vector(4, f32), @splat(r[1]));
-            const c2 = lhs.cols[2].v * @as(@Vector(4, f32), @splat(r[2]));
-            const c3 = lhs.cols[3].v * @as(@Vector(4, f32), @splat(r[3]));
+            const c0 = lhs.cols[0].vec() * @as(@Vector(4, f32), @splat(r[0]));
+            const c1 = lhs.cols[1].vec() * @as(@Vector(4, f32), @splat(r[1]));
+            const c2 = lhs.cols[2].vec() * @as(@Vector(4, f32), @splat(r[2]));
+            const c3 = lhs.cols[3].vec() * @as(@Vector(4, f32), @splat(r[3]));
             out.cols[c] = .{ .v = c0 + c1 + c2 + c3 };
+            // Post-condition (rule 3, positive space per rule 11): a
+            // finite product column. One assert in the unrolled loop
+            // covers all four — a NaN in either input matrix surfaces
+            // here instead of as a corrupt uniform on the GPU.
+            assert(lanesFinite(out.cols[c].v));
         }
         return out;
     }
@@ -250,10 +300,10 @@ pub const Mat4 = extern struct {
     /// Transform a 4-component vector. `m * v` semantics.
     pub fn mulVec4(m: Mat4, v: Vec4) Vec4 {
         const r: [4]f32 = v.v;
-        const c0 = m.cols[0].v * @as(@Vector(4, f32), @splat(r[0]));
-        const c1 = m.cols[1].v * @as(@Vector(4, f32), @splat(r[1]));
-        const c2 = m.cols[2].v * @as(@Vector(4, f32), @splat(r[2]));
-        const c3 = m.cols[3].v * @as(@Vector(4, f32), @splat(r[3]));
+        const c0 = m.cols[0].vec() * @as(@Vector(4, f32), @splat(r[0]));
+        const c1 = m.cols[1].vec() * @as(@Vector(4, f32), @splat(r[1]));
+        const c2 = m.cols[2].vec() * @as(@Vector(4, f32), @splat(r[2]));
+        const c3 = m.cols[3].vec() * @as(@Vector(4, f32), @splat(r[3]));
         return .{ .v = c0 + c1 + c2 + c3 };
     }
 
@@ -325,7 +375,12 @@ pub const Mat4 = extern struct {
         } };
     }
 
-    /// Transpose. Cheap; used by `invertAffine` below.
+    /// Transpose. Standalone utility — `invertAffine` inlines its own
+    /// 3x3 transpose rather than calling this, so the two stay
+    /// independent. Retained as legitimate public `Mat4` API even
+    /// though it currently has no in-tree caller (a normal-matrix or
+    /// general-inverse path is the expected future consumer); it is
+    /// not dead code awaiting removal.
     pub fn transpose(m: Mat4) Mat4 {
         const a: [4]f32 = m.cols[0].v;
         const b: [4]f32 = m.cols[1].v;
@@ -350,7 +405,7 @@ pub const Mat4 = extern struct {
         const c3: [4]f32 = m.cols[3].v;
 
         // Verify columns are unit length within a generous epsilon so
-        // a callers that accidentally include a scale tripsthe assert.
+        // a caller that accidentally includes a scale trips the assert.
         const len0 = c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2];
         const len1 = c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2];
         const len2 = c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2];
@@ -388,7 +443,14 @@ comptime {
 
 /// Unit quaternion. Stored as `(x, y, z, w)` with identity `(0, 0, 0, 1)`.
 pub const Quat = extern struct {
-    v: @Vector(4, f32),
+    v: [4]f32 align(16),
+
+    /// SIMD view of the lanes. Zig 0.17 forbids `@Vector` fields in
+    /// `extern struct`s, so storage is an aligned array and arithmetic
+    /// goes through this value-level coercion (a single register load).
+    pub inline fn vec(self: @This()) @Vector(4, f32) {
+        return self.v;
+    }
 
     pub const identity: Quat = .{ .v = .{ 0.0, 0.0, 0.0, 1.0 } };
 
@@ -431,6 +493,10 @@ pub const Quat = extern struct {
 
     /// Hamilton product: `a * b` is "rotate by b, then a".
     pub fn mul(a: Quat, b: Quat) Quat {
+        // Pre-conditions (rule 3, split per assert): both operands
+        // finite before we feed the product into a model matrix.
+        assert(lanesFinite(a.v));
+        assert(lanesFinite(b.v));
         const ax = a.x();
         const ay = a.y();
         const az = a.z();
@@ -462,8 +528,15 @@ pub const Quat = extern struct {
         return v.add(u.cross(t).scale(2.0));
     }
 
-    /// Convert to a column-major 4×4 rotation matrix.
+    /// Convert to a column-major 4×4 rotation matrix. The caller is
+    /// responsible for passing a unit-length quaternion — a non-unit
+    /// `q` yields a matrix with scale baked in, which is a caller bug,
+    /// not something this leaf corrects.
     pub fn toMat4(q: Quat) Mat4 {
+        // Pre-condition (rule 3): finite input. Unit-length is the
+        // caller's contract (see doc above) and is asserted at the
+        // construction sites, not re-checked here.
+        assert(lanesFinite(q.v));
         const xx = q.x() * q.x();
         const yy = q.y() * q.y();
         const zz = q.z() * q.z();

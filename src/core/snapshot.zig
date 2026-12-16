@@ -83,8 +83,16 @@ const transform = @import("transform.zig");
 // =============================================================================
 
 /// 12-byte fixed-layout audio event written by sim, drained by the
-/// CoreAudio callback. Quantised positions (q15 = signed 15-bit
-/// fractional, i.e. ±32 m world coverage at 1 mm precision).
+/// CoreAudio callback. Quantised positions use a signed 16-bit
+/// Q5.10 fixed point (scale 1024 = 2^10, i.e. 10 fractional bits):
+/// ±32 m world coverage at ~1 mm precision.
+///
+/// Field-name caveat: the `position_*_q15` fields are a *misnomer* —
+/// the scale is 2^10, not 2^15, so they are really `_q10`. Renaming
+/// the fields is a cross-layer change (consumers in `audio/mixer.zig`,
+/// `audio/event_ring.zig`, `sim/weapons.zig`); it is deferred to a
+/// dedicated rename so this audit stays scoped to `core/`. The scale
+/// constant below is the single source of truth.
 ///
 /// `extern struct` (not `packed`) because every field is already
 /// byte-aligned and `extern` gives us a stable cross-process layout
@@ -107,17 +115,31 @@ comptime {
     assert(@alignOf(AudioEvent) == 4);
 }
 
+/// World-position fixed-point scale: 2^10 = 1024 LSB per metre (Q5.10
+/// in a signed 16-bit field). Single source of truth for the
+/// quantiser pair below — see the `AudioEvent` doc for the `_q15`
+/// field-name caveat.
+const POS_SCALE: f32 = 1024.0;
+
 /// Decode the 16-bit fixed-point world position back to f32 metres.
-/// Range: ±32 m at 1 mm precision — enough for the v1 box map. Phase
+/// Range: ±32 m at ~1 mm precision — enough for the v1 box map. Phase
 /// 7 may widen if a larger map needs more headroom.
 pub inline fn unquantizePos(q: i16) f32 {
-    return @as(f32, @floatFromInt(q)) * (1.0 / 1024.0);
+    const metres = @as(f32, @floatFromInt(q)) * (1.0 / POS_SCALE);
+    // Post-condition (rule 3/11): an `i16` over a finite scale is
+    // always finite — a blatantly-true assert that documents the
+    // contract callers (the mixer's pan/distance math) rely on.
+    assert(std.math.isFinite(metres));
+    return metres;
 }
 
 /// Encode an f32 world position into i16 fixed-point. Saturates
 /// at ±32 m. Out-of-range positions are clamped, not wrapped.
 pub fn quantizePos(p: f32) i16 {
-    const scaled = p * 1024.0;
+    // Pre-condition (rule 3): finite input. A NaN compares false to
+    // both bounds below and would reach `@intFromFloat(NaN)` — UB.
+    assert(std.math.isFinite(p));
+    const scaled = p * POS_SCALE;
     if (scaled <= @as(f32, std.math.minInt(i16))) return std.math.minInt(i16);
     if (scaled >= @as(f32, std.math.maxInt(i16))) return std.math.maxInt(i16);
     return @intFromFloat(scaled);
@@ -363,6 +385,20 @@ comptime {
 /// are bounded by their respective `limits.*`; iteration is always
 /// `for i in 0..count`.
 ///
+/// Tail-slot contract (CLAUDE rule 21 — read before adding a
+/// consumer): the three ring buffers are zero-filled exactly once in
+/// `snapshotsInitInPlace`, then reused round-robin. A per-tick write
+/// fills only `<array>[0..<array>_count)`; the trailing entries keep
+/// the bytes of whatever occupant used this buffer three ticks ago.
+/// We deliberately do NOT re-zero the tails every tick — zeroing
+/// ~75 KiB per tick at `SIM_HZ` would burn sim budget for slots
+/// nobody reads. Therefore every consumer MUST be strictly
+/// count-bounded; reading `players[count..]` (or any tail) yields
+/// stale, non-deterministic data and would corrupt a wire delta.
+/// The one sanctioned exception is `player_ids`: the producer keeps
+/// its trailing slots at `PLAYER_ID_NONE`, so the net encoder may
+/// copy the whole fixed 32-byte block (see `net/snapshot_delta.zig`).
+///
 /// Layout discipline: every field is `extern`-friendly so a Phase 8
 /// memcpy over the wire is one operation. The struct is large
 /// (~75 KiB) — instances live inline in `Snapshots.buffers` (which
@@ -506,10 +542,16 @@ fn zeroSnapshot(s: *WorldSnapshot) void {
 }
 
 inline fn decodePair(packed_pair: u32) PublishedPair {
-    return .{
+    const pair: PublishedPair = .{
         .prev = @intCast(packed_pair & 0xFF),
         .latest = @intCast((packed_pair >> 16) & 0xFF),
     };
+    // Centralise the bounds invariant here (rule 3) — every stored
+    // pair came from `encodePair`/init, both of which guarantee
+    // in-range indices, so any out-of-range decode means corruption.
+    assert(pair.prev < N_SNAPSHOTS);
+    assert(pair.latest < N_SNAPSHOTS);
+    return pair;
 }
 
 inline fn encodePair(prev: u8, latest: u8) u32 {
@@ -552,6 +594,18 @@ pub fn simAcquireWriteIndex(self: *const Snapshots) u8 {
 /// player/projectile/decal/tracer arrays need filling.
 pub fn simWriteBuffer(self: *Snapshots, write_index: u8) *WorldSnapshot {
     assert(write_index < N_SNAPSHOTS);
+    // The slot handed back must be the free one — never part of the
+    // currently-published pair (rule 11). Sim is the only writer, so
+    // the pair can't have moved since `simAcquireWriteIndex`. Gated on
+    // `runtime_safety` so the verifying atomic load is debug-only and
+    // never costs the release sim path (rule 1) — the asserts it feeds
+    // are stripped in `ReleaseFast` anyway, but the `.acquire` load
+    // would otherwise survive for its ordering side effect.
+    if (std.debug.runtime_safety) {
+        const pair = decodePair(self.published_pair.load(.acquire));
+        assert(write_index != pair.prev);
+        assert(write_index != pair.latest);
+    }
     return &self.buffers[write_index];
 }
 
@@ -597,7 +651,12 @@ pub const RenderView = struct {
 /// `acquire` load — sim's publish synchronises-with this read.
 pub fn renderClaim(self: *const Snapshots) RenderView {
     const pair = decodePair(self.published_pair.load(.acquire));
+    // `decodePair` already asserts each index < N_SNAPSHOTS; here we
+    // add the pair-distinctness invariant before indexing both slots
+    // (rule 11): render must see two *different* buffers to lerp.
     assert(pair.prev != pair.latest);
+    assert(pair.prev < N_SNAPSHOTS);
+    assert(pair.latest < N_SNAPSHOTS);
     return .{
         .prev = &self.buffers[pair.prev],
         .latest = &self.buffers[pair.latest],

@@ -1,13 +1,23 @@
-//! MSL shader strings + matching Zig uniform ABI -- Phase 6.1.
+//! MSL shader strings + matching Zig uniform ABI.
 //!
 //! What's in here
 //! --------------
-//! 1. `opaque_msl` -- a single null-terminated MSL source containing
-//!    both the vertex (`opaque_vertex`) and fragment (`opaque_fragment`)
-//!    entry points for the static-lit opaque pass.
-//! 2. `FrameUniforms` -- the Zig extern struct that mirrors the MSL
-//!    `FrameUniforms` struct byte-for-byte. The renderer fills one of
-//!    these per frame and binds it at buffer slot 2.
+//! Four null-terminated MSL sources, each carrying its own vertex +
+//! fragment entry points, and the Zig `extern struct` ABIs that mirror
+//! the MSL structs byte-for-byte (each pinned by a comptime
+//! `@sizeOf`/`@alignOf`/`@offsetOf` block):
+//!
+//! 1. `opaque_msl` (`opaque_vertex`/`opaque_fragment`) -- the
+//!    static-lit opaque pass; ABI `FrameUniforms`.
+//! 2. `hud_msl` (`hud_vertex`/`hud_fragment`) -- the HUD overlay
+//!    pass; ABIs `HudInstance` + `HudUniforms`.
+//! 3. `fx_msl` (`fx_vertex`/`fx_fragment`) -- the FX pass (decals,
+//!    tracers, hit sparks); ABIs `FxInstance` + `FxUniforms`.
+//! 4. `peer_msl` (`peer_vertex`/`peer_fragment`) -- the peer-capsule
+//!    pass; ABIs `PeerInstance` + `PeerUniforms`.
+//!
+//! Each producer fills its uniforms/instances per frame and binds
+//! them at the buffer slots documented next to each MSL source.
 //!
 //! Why MSL is here as a string and not a precompiled metallib
 //! ----------------------------------------------------------
@@ -44,7 +54,7 @@
 //! --------------
 //! `final = albedo * mix(1, ao, ao_strength) * (ambient + (1 - ambient) * lambert)`
 //! where `lambert = max(dot(n, -sun_dir), 0)`. The geom generators
-//! emit outward-facing normals; `box_map.map.sun_dir` points *from*
+//! emit outward-facing normals; `maps.active.sun_dir` points *from*
 //! the sun *toward* the world (Phase 5 convention). Output is in
 //! linear space; sRGB encoding happens implicitly via the layer's
 //! `bgra8unorm_srgb` pixel format.

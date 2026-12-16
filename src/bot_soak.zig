@@ -78,8 +78,8 @@ const assert = std.debug.assert;
 const builtin = @import("builtin");
 
 const bench_util = @import("bench/util.zig");
-const bot_driver = @import("bench/bot_driver.zig");
-const box_map = @import("maps/box_map.zig");
+const ai_bot = @import("ai/bot.zig");
+const test_arena = @import("maps/test_arena.zig");
 const accel = @import("core/bvh.zig");
 const clock = @import("platform/clock.zig");
 const limits = @import("limits.zig");
@@ -198,7 +198,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("duration:     {d} s × {d} Hz = {d} ticks per pass\n", .{ SOAK_SECONDS, SIM_HZ, SOAK_TICKS });
     std.debug.print("seed:         0x{X}\n", .{BOT_SEED});
 
-    if (builtin.mode == .Debug) {
+    if (builtin.mode == .debug) {
         std.debug.print(
             "\nWARNING: running under Debug. Numbers will be 5–10× slower\n" ++
                 "than ReleaseFast. Re-run with `zig build bot-soak -Doptimize=ReleaseFast`\n" ++
@@ -214,7 +214,7 @@ pub fn main(init: std.process.Init) !void {
     const bvh = try gpa.create(accel.Bvh);
     defer gpa.destroy(bvh);
     accel.initInPlace(bvh);
-    accel.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
+    accel.buildFromMesh(bvh, test_arena.map.vertices, test_arena.map.indices);
     const bvh_ns = clock.nowNanoseconds() - t_bvh_start;
     {
         const m = bench_util.fmtNs(bvh_ns);
@@ -229,7 +229,7 @@ pub fn main(init: std.process.Init) !void {
     const records_8bot = try gpa.create(TickRecords);
     defer gpa.destroy(records_8bot);
 
-    // PERF.md Tier 5: tally every gated row (each pass's `total` row
+    // perf tier 5: tally every gated row (each pass's `total` row
     // plus the scaling-ratio gate) so the process exits non-zero on a
     // regression and fails `zig build perf-gate`.
     var verdict: bench_util.Verdict = .{};
@@ -258,7 +258,7 @@ pub fn main(init: std.process.Init) !void {
     // already flowed through the per-pass calls above.
     _ = total_median_5pct;
 
-    // Exit non-zero if any gated row regressed (PERF.md `perf-gate`).
+    // Exit non-zero if any gated row regressed (`perf-gate`).
     // The soak invariants already fail via `try` error returns; this
     // adds the timing-target verdicts to the same exit-code gate.
     verdict.exitOnFailure();
@@ -400,7 +400,7 @@ fn drainSoakTicks(
         // clean encode timing. `t_total_start` is here, not
         // earlier, so `total` measures server-only work.
         const t_total_start = clock.nowNanoseconds();
-        const s_cmd = bot_driver.next(&server.driver, t);
+        const s_cmd = ai_bot.next(&server.driver, t);
         const t_sim_start = clock.nowNanoseconds();
         tick.tickOnce(&server.sim, tick.TICK_PERIOD_S, &s_cmd);
         const t_sim_end = clock.nowNanoseconds();
@@ -446,7 +446,7 @@ fn drainSoakTicks(
 /// tickOnce → netTick → clientSendInput → drainAudio.
 fn runClientsOneTick(clients: []*soak_peer.SoakPeer, t: u32) void {
     for (clients) |c| {
-        const c_cmd = bot_driver.next(&c.driver, t);
+        const c_cmd = ai_bot.next(&c.driver, t);
         tick.tickOnce(&c.sim, tick.TICK_PERIOD_S, &c_cmd);
         const c_latest = soak_peer.soakPeerLatestPublished(c);
         network.netTick(c.net, t, c_latest);
@@ -520,8 +520,8 @@ fn summariseAndPrint(
     const enc = bench_util.medianAndP99(enc_samples);
     const other = bench_util.medianAndP99(other_samples);
 
-    // Verdict row. Folded into the Tier 5 gate accumulator so a
-    // regression here exits the process non-zero (PERF.md `perf-gate`).
+    // Verdict row. Folded into the perf tier 5 gate accumulator so a
+    // regression here exits the process non-zero (`perf-gate`).
     const total_name = try std.fmt.allocPrint(arena, "{s}", .{tag});
     verdict.record(bench_util.printRow(total_name, total.median, total.p99, TARGET_TOTAL_MEDIAN_NS, TARGET_TOTAL_P99_NS));
 
@@ -596,7 +596,7 @@ fn writeCsv(records: *const TickRecords, io: std.Io, csv_path: []const u8) !void
 }
 
 /// Print the 8-bot / 1-bot per-tick scaling-ratio gate and fold its
-/// PASS/FAIL into `verdict` (PERF.md Tier 5). The verdict surfaces in
+/// PASS/FAIL into `verdict` (perf tier 5). The verdict surfaces in
 /// the row text and, via the accumulator, in the process exit code —
 /// not via an error return. CLAUDE rule 5: 18 lines.
 fn printScalingGate(

@@ -28,10 +28,13 @@
 //!
 //! Threading
 //! ---------
-//! Phase 1 has a single thread, so the stats are owned by the engine
-//! struct directly. Phase 6 will split sim/render across workers; each
-//! thread gets its own `FrameStats` and the engine logs the union once
-//! per second on thread 0. Never share a `FrameStats` between threads.
+//! Single-threaded, main-thread only. The engine owns one `FrameStats`
+//! directly and `recordFrame` runs once per frame on the main thread.
+//! A `FrameStats` carries no atomics, so it is never shared between
+//! threads — concurrent `recordFrame` calls would race the shared ring
+//! index and the window aggregates. The cross-thread instrument is
+//! `gpu_stats.zig`, which needs an SPSC ring for its off-thread
+//! producer.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -51,7 +54,10 @@ comptime {
 const CAPACITY_MASK: u32 = CAPACITY - 1;
 
 /// Default flush cadence — log a `min / avg / max` line every second.
-pub const DEFAULT_REPORT_INTERVAL_NS: u64 = 1_000_000_000;
+/// Module-private: the cadence is not a caller-tuned surface, and only
+/// `CAPACITY` crosses the module boundary (read by `gfx/hud.zig` to
+/// index the ring) — CLAUDE rule 10.
+const DEFAULT_REPORT_INTERVAL_NS: u64 = 1_000_000_000;
 
 pub const FrameStats = struct {
     // Ring of recent frame durations in nanoseconds. `samples_ns` is
@@ -97,6 +103,13 @@ pub fn initInPlace(self: *FrameStats) void {
 
     self.total_frames = 0;
 
+    // Post-init read-back (CLAUDE rule 3): the ring index, fill count,
+    // and lifetime total start zeroed — matches `gpu_stats`/`latency_stats`
+    // and pins the shared-index invariant from frame zero.
+    assert(self.samples_len == 0);
+    assert(self.write_index == 0);
+    assert(self.total_frames == 0);
+
     const now_ns = clock.nowNanoseconds();
     self.last_tick_ns = now_ns;
     self.last_report_ns = now_ns;
@@ -139,6 +152,12 @@ pub fn recordFrame(self: *FrameStats, work_ns: u64) void {
     const dt_ns: u64 = now_ns - self.last_tick_ns;
     self.last_tick_ns = now_ns;
     self.total_frames += 1;
+
+    // Shared-index invariant (CLAUDE rule 3): the single write cursor
+    // stays in range and the fill count never passes the ring depth, so
+    // both rings index the same valid slot below.
+    assert(self.write_index < CAPACITY);
+    assert(self.samples_len <= CAPACITY);
 
     // Insert into both rings at the same slot — they share the
     // write index so a HUD reader sees consistent (cadence, work)

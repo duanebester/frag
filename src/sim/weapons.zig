@@ -907,49 +907,72 @@ fn tryFireShot(
     out.last_shot_capsule_id = shot.capsule_id;
     out.last_shot_region = shot.region;
 
-    // Tracer for *every* shot (hit or miss) — the streak terminates
-    // at the BVH contact on hit, or at the ray's max-range terminus
-    // on miss. `shot.position` is finite in both cases (CLAUDE rule
-    // 21: no NaN/inf bleeds into render).
+    // Emission stages. Each is split into a pure-ish leaf (CLAUDE
+    // rule 5 / rule 20) so this function stays the fire control-flow:
+    // a tracer for every shot, an impact FX (decal or spark) on a
+    // hit, and the fire/impact audio pair. The `& 0xFFFF_FFFF`
+    // narrows the tick index to the `u32` the FX rings stamp.
     const tick_u32: u32 = @intCast(inputs.tick_index & 0xFFFF_FFFF);
-    // The streak originates at the visual gun muzzle (offset from the
-    // eye), NOT the eye — a tracer collinear with the view direction
-    // collapses to a point at screen centre. Gameplay is unaffected:
-    // only the rendered start moves; `shot.position` (the hit) is the
-    // same. See `muzzlePosition` + the `MUZZLE_*_M` constants.
-    const muzzle = muzzlePosition(inputs.player.yaw, eye, dir);
-    tracer.push(rings.tracers, .{
+    emitShotTracer(rings.tracers, inputs.player.yaw, eye, dir, shot, tick_u32);
+    emitShotImpactFx(weapon, rings, shot, tick_u32);
+    emitShotAudio(out, eye, shot, inputs.tick_index);
+}
+
+/// Push the shot's tracer streak from the visual gun muzzle to the
+/// contact point. Every shot — hit or miss — emits exactly one: the
+/// streak ends at the BVH contact on a hit, or at the ray's
+/// max-range terminus on a miss, and `shot.position` is finite in
+/// both cases (CLAUDE rule 21: no NaN/inf bleeds into render). The
+/// streak originates at the muzzle, NOT the eye — an eye-collinear
+/// tracer collapses to a point at screen centre. Gameplay is
+/// unaffected: only the rendered start moves; `shot.position` (the
+/// hit) is the same. See `muzzlePosition` + the `MUZZLE_*_M`
+/// constants. CLAUDE rule 20: primitive args, the ring is the only
+/// pointer.
+fn emitShotTracer(
+    tracers: *tracer.TracerRing,
+    yaw: f32,
+    eye: math.Vec3,
+    dir: math.Vec3,
+    shot: ShotHit,
+    tick_u32: u32,
+) void {
+    assert(std.math.isFinite(shot.position.x()));
+    assert(std.math.isFinite(yaw));
+    const muzzle = muzzlePosition(yaw, eye, dir);
+    tracer.push(tracers, .{
         .origin = muzzle,
         .end = shot.position,
         .color = TRACER_COLOR_RGBA,
         .radius_metres = TRACER_RADIUS_M,
         .tick_spawned = tick_u32,
     });
+}
 
-    // Decal on hit. The decal ring's `push` overwrites the oldest
-    // entry when full, which is the exact policy we want for a CS
-    // arena: oldest holes fade out as new ones come in.
-    //
-    // Pass 7.7 follow-up — decals are emitted ONLY for `.world`
-    // hits. `.capsule` hits skip the decal push because:
-    //   1. The decal lives in world-space and doesn't track the
-    //      moving capsule — so a bullet hole stamped at the
-    //      capsule hit point hangs in mid-air the moment the
-    //      peer (or host) walks forward, which the player reads
-    //      as a rendering glitch (the original bug report:
-    //      "bullet holes against my HUD").
-    //   2. When the bot kills the host, the capsule hit point is
-    //      ≈0.5 m in front of the host's eye — the decal appears
-    //      stuck to the camera for one frame before the host
-    //      moves and reveals the float.
-    // `EVENT_HIT_THIS_TICK` is still set on capsule hits so the
-    // weapon-side "this shot connected" signal remains accurate
-    // for any future HUD hit-marker or audio cue keyed off it.
-    // A future "blood spurt" particle would belong in the FX
-    // ring (`tracers` / a new ring), not the decal ring — it
-    // needs a different lifetime (~200 ms) and rendering path
-    // (alpha-additive, not stamped on geometry).
-    // CLAUDE rule 11: positive invariant on the world-hit branch.
+/// Resolve a shot's impact FX. A miss emits nothing. On a hit we
+/// flag `EVENT_HIT_THIS_TICK` and then either stamp a world decal
+/// (`.world`) or push an opponent hit spark (`.capsule`).
+///
+/// Why the two kinds diverge: a world decal lives in world-space and
+/// does not track a moving capsule, so a hole stamped at a capsule
+/// hit point hangs in mid-air the instant the target steps forward
+/// (the original "bullet holes against my HUD" bug — and worse when
+/// the kill point is ~0.5 m off the host's eye). A `.capsule` hit
+/// instead uses a short-lived camera-facing spark that is gone before
+/// the target drifts, pushed only when a ring is attached (the
+/// local-player fire path). `EVENT_HIT_THIS_TICK` is set on both
+/// kinds so the "this shot connected" signal stays accurate for any
+/// future HUD hit-marker. CLAUDE rule 11: positive form on the hit,
+/// explicit `else` on the kind (CLAUDE rule 6).
+fn emitShotImpactFx(
+    weapon: *Weapon,
+    rings: UpdateRings,
+    shot: ShotHit,
+    tick_u32: u32,
+) void {
+    assert(shot.hit == (shot.kind != .miss));
+    if (shot.hit) assert(std.math.isFinite(shot.position.x()));
+
     if (shot.hit) {
         weapon.event_flags |= EVENT_HIT_THIS_TICK;
         if (shot.kind == .world) {
@@ -961,35 +984,33 @@ fn tryFireShot(
                 .tick_spawned = tick_u32,
             });
         } else {
-            // `.capsule` — we struck an opponent's body/head volume.
-            // World decals were the wrong tool here (they hang in
-            // mid-air the instant the target moves — see the decal
-            // module doc); a hit spark is the right one: a short-
-            // lived camera-facing flash that's gone before the
-            // target drifts. Emitted only when a ring is attached,
-            // which is the local-player fire path only. CLAUDE rule
-            // 11: positive form on the kind, and an explicit
-            // `else` so both the world and player cases are
-            // handled (CLAUDE rule 6).
             assert(shot.kind == .capsule);
             if (rings.hit_sparks) |sparks| {
                 pushHitSpark(sparks, shot, tick_u32);
             }
         }
     }
+}
 
-    // Audio event(s). Fire-event at the eye position (the listener
-    // is co-located with the eye, so this is effectively at-ear);
-    // impact-event at the contact point (positional cue for the
-    // mixer). Both stamped with `tick_index & 0xFFFFFFFF` because
-    // `AudioEvent.tick_emitted` is `u32` — at 128 Hz that's ~388
-    // days of monotonic ticks before wrap, way past v1's
-    // session length.
+/// Emit the shot's audio events into `out`: a fire event at the eye
+/// position always (the listener is co-located with the eye, so this
+/// is effectively at-ear), plus an impact event at the contact point
+/// on a hit (a positional cue for the mixer). Both are stamped with
+/// `tick_index & 0xFFFFFFFF` because `AudioEvent.tick_emitted` is
+/// `u32` — at 128 Hz that is ~388 days of monotonic ticks before
+/// wrap, way past v1's session length. CLAUDE rule 11: positive form
+/// on the hit for the second event.
+fn emitShotAudio(
+    out: *UpdateOutputs,
+    eye: math.Vec3,
+    shot: ShotHit,
+    tick_index: u64,
+) void {
     out.audio_events_out[0] = makeAudioEvent(
         SOUND_ID_FIRE,
         FIRE_VOICE_PRIORITY,
         eye,
-        inputs.tick_index,
+        tick_index,
     );
     out.audio_event_count = 1;
     if (shot.hit) {
@@ -997,10 +1018,11 @@ fn tryFireShot(
             SOUND_ID_IMPACT,
             IMPACT_VOICE_PRIORITY,
             shot.position,
-            inputs.tick_index,
+            tick_index,
         );
         out.audio_event_count = 2;
     }
+    assert(out.audio_event_count >= 1);
     assert(out.audio_event_count <= limits.MAX_AUDIO_EVENTS_PER_TICK);
 }
 
@@ -1112,12 +1134,12 @@ pub fn retargetHostHitConfirm(
 // =============================================================================
 
 const testing = std.testing;
-const box_map = @import("../maps/box_map.zig");
+const test_arena = @import("../maps/test_arena.zig");
 
 fn boxMapBvh() !*accel.Bvh {
     const bvh = try testing.allocator.create(accel.Bvh);
     accel.initInPlace(bvh);
-    accel.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
+    accel.buildFromMesh(bvh, test_arena.map.vertices, test_arena.map.indices);
     return bvh;
 }
 

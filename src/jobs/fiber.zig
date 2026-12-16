@@ -60,15 +60,14 @@
 //! A fiber can also yield mid-execution (e.g. inside
 //! `waitForCounter`); that path is `swap(&fiber.context,
 //! scheduler_ctx)` from the fiber side. The implementation lives in
-//! `workers.zig` (next slice) — this module exposes the primitives.
+//! `workers.zig` — this module exposes the primitives.
 //!
 //! Determinism
 //! -----------
-//! Stack pools are allocated once and reused FIFO. A test mode
-//! (`Pools.deterministic_acquire = true`) makes `acquire` walk the
-//! free list in a fixed order so a replay-style test can be reproducible.
-//! Real workloads use the default (most-recently-released first, which
-//! keeps the same stack hot in cache).
+//! Stack pools are allocated once and reused; `acquire` hands out the
+//! most-recently-released fiber first (the free list is a LIFO stack),
+//! which keeps the same stack hot in cache. A fresh pool hands out
+//! slot 0 first because `initInPlace` links the free list back-to-front.
 //!
 //! [PLAN]: ../../docs/PLAN.md
 //! [ZIG]:  ../../docs/ZIG_0_16_NOTES.md
@@ -226,9 +225,12 @@ comptime {
     // Both pools fit inside MAX_FIBERS (limits.zig). The pools are
     // disjoint, so the cap is the sum.
     assert(NORMAL_FIBER_COUNT + LARGE_FIBER_COUNT == limits.MAX_FIBERS);
-    // 16 KiB pages on aarch64 macOS: stacks must be page-aligned both
-    // for guard-page setup later (Phase 3 follow-up) and for clean
-    // mmap'd allocation if we ever switch off the GPA.
+    // 16 KiB pages on aarch64 macOS: stacks must be page-aligned for
+    // clean mmap'd allocation if we ever switch off the GPA. The same
+    // alignment leaves the door open for guard pages, but guard-page
+    // (`mprotect`) protection is a deliberately-deferred, tracked item
+    // (PLAN.md §7) — not shipped, and kept page-aligned so adding it
+    // later needs no layout change here.
     assert(NORMAL_STACK_BYTES % (16 * 1024) == 0);
     assert(LARGE_STACK_BYTES % (16 * 1024) == 0);
 }
@@ -376,7 +378,7 @@ fn trampolineCall(self: *Fiber) callconv(.c) noreturn {
     // Run the job. CLAUDE rule 6 — the job is a normal Zig function
     // that runs to completion on this fiber's stack. Mid-execution
     // suspension (waitForCounter inside the job) goes through
-    // `swapOut`, which is a worker-side primitive (next slice).
+    // `swapOut`, a worker-side primitive in `workers.zig`.
     const job_fn = self.job_fn.?;
     const payload = self.job_payload.?;
     job_fn(payload);
@@ -435,8 +437,10 @@ fn StackPool(comptime stack_bytes: u32, comptime fiber_count: u32) type {
         const Self = @This();
 
         /// Backing stacks. 16-KiB aligned (page-sized) so each stack
-        /// starts on a page boundary — required for any future
-        /// `mprotect`-based guard-page setup (Phase 3 follow-up).
+        /// starts on a page boundary. Guard-page (`mprotect`) setup is
+        /// a deliberately-deferred, tracked item (PLAN.md §7); the page
+        /// alignment is kept now so wiring it in later needs no layout
+        /// change here.
         stacks: [fiber_count][stack_bytes]u8 align(16 * 1024),
 
         /// Fiber records. Index parallel to `stacks`.
@@ -538,6 +542,14 @@ pub const Pools = struct {
     pub noinline fn initInPlace(self: *Pools) void {
         self.normal.initInPlace(.normal);
         self.large.initInPlace(.large);
+        // Post-conditions of a fresh build (rule 3): nothing is in
+        // flight yet, and because each pool has a non-zero fiber count
+        // every free list head is populated. Stated positively per
+        // rule 11.
+        assert(self.normal.in_flight == 0);
+        assert(self.large.in_flight == 0);
+        assert(self.normal.free_head != null);
+        assert(self.large.free_head != null);
     }
 
     /// Acquire a free fiber from the requested pool, prepared to run
@@ -556,6 +568,15 @@ pub const Pools = struct {
             .normal => self.normal.acquire() orelse return null,
             .large => self.large.acquire() orelse return null,
         };
+        // Paired-read (rule 11): the inner pool just handed back one of
+        // its own slots, so the kind must match what we asked for and
+        // the slot must index that pool. `stackTopFor` re-checks the
+        // same bound when it derives the stack base just below.
+        assert(fiber.kind == kind);
+        switch (kind) {
+            .normal => assert(fiber.slot_index < NORMAL_FIBER_COUNT),
+            .large => assert(fiber.slot_index < LARGE_FIBER_COUNT),
+        }
         const stack_top = switch (kind) {
             .normal => self.normal.stackTopFor(fiber),
             .large => self.large.stackTopFor(fiber),
@@ -567,9 +588,21 @@ pub const Pools = struct {
     /// Return `fiber` to its pool. Worker calls this once the fiber
     /// has run to completion (i.e. the trampoline switched back).
     pub fn release(self: *Pools, fiber: *Fiber) void {
+        // Boundary check at the Pools seam (rule 3): a fiber only
+        // reaches release after `acquire`/`recycle` set its job_fn, so
+        // it must still be populated here — this pairs with the
+        // trampoline's `assert(self.job_fn != null)` entry check. The
+        // per-kind slot assert mirrors the inner pool's own bound.
+        assert(fiber.job_fn != null);
         switch (fiber.kind) {
-            .normal => self.normal.release(fiber),
-            .large => self.large.release(fiber),
+            .normal => {
+                assert(fiber.slot_index < NORMAL_FIBER_COUNT);
+                self.normal.release(fiber);
+            },
+            .large => {
+                assert(fiber.slot_index < LARGE_FIBER_COUNT);
+                self.large.release(fiber);
+            },
         }
     }
 
@@ -608,13 +641,6 @@ pub const Pools = struct {
         };
         fiber.prepare(stack_top, job_fn, job_payload, job_counter);
     }
-
-    /// Diagnostic: how many fibers are currently in flight, summed
-    /// across both pools. Racy under contention; only safe between
-    /// frames or in single-thread tests.
-    pub fn inFlight(self: *const Pools) u32 {
-        return self.normal.in_flight + self.large.in_flight;
-    }
 };
 
 comptime {
@@ -638,16 +664,17 @@ comptime {
 //      run a job, decrement a counter, switch back.
 //
 // (3) is the "did we wire `std.Io.fiber.contextSwitch` into our
-// trampoline correctly" test. It runs on the test thread (no pthread
-// pool yet — that's the next slice) by treating the test thread as
-// "worker thread 0."
+// trampoline correctly" test. It runs on the test thread by treating
+// it as "worker thread 0" — these fiber-level tests exercise the
+// primitives directly without standing up the `workers.zig` pthread
+// pool.
 
 test "Pools: initInPlace yields all fibers free, none in flight" {
     const pools = try std.testing.allocator.create(Pools);
     defer std.testing.allocator.destroy(pools);
     pools.initInPlace();
 
-    try std.testing.expectEqual(@as(u32, 0), pools.inFlight());
+    try std.testing.expectEqual(@as(u32, 0), pools.normal.in_flight + pools.large.in_flight);
     try std.testing.expectEqual(@as(u32, NORMAL_FIBER_COUNT), pools.normal.in_flight + countFreeNormal(pools));
     try std.testing.expectEqual(@as(u32, LARGE_FIBER_COUNT), pools.large.in_flight + countFreeLarge(pools));
 }
@@ -677,12 +704,12 @@ test "Pools: acquire bumps in_flight and release returns the fiber" {
     const fiber = pools.acquire(.normal, &noopJob, &dummy, null) orelse {
         return error.UnexpectedAcquireFailure;
     };
-    try std.testing.expectEqual(@as(u32, 1), pools.inFlight());
+    try std.testing.expectEqual(@as(u32, 1), pools.normal.in_flight + pools.large.in_flight);
     try std.testing.expect(fiber.job_fn != null);
     try std.testing.expect(fiber.next_free == null);
 
     pools.release(fiber);
-    try std.testing.expectEqual(@as(u32, 0), pools.inFlight());
+    try std.testing.expectEqual(@as(u32, 0), pools.normal.in_flight + pools.large.in_flight);
     // Released fiber: its job state is wiped.
     try std.testing.expectEqual(@as(?JobFn, null), fiber.job_fn);
 }
@@ -724,7 +751,7 @@ test "Pools: exhaustion returns null without panicking" {
     pools.release(f);
 
     for (held) |fiber| pools.release(fiber);
-    try std.testing.expectEqual(@as(u32, 0), pools.inFlight());
+    try std.testing.expectEqual(@as(u32, 0), pools.normal.in_flight + pools.large.in_flight);
 }
 
 test "Fiber: prepare() lays down a 16-byte-aligned sp pointing at stack top" {

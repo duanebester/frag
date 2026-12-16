@@ -1,6 +1,6 @@
 //! Sim system — capsule-hit damage application (Pass 8.7.10).
 //!
-//! Extracted from `sim/tick.zig` (Architecture Cleanup item 3): the
+//! Extracted from `sim/tick.zig`: the
 //! single function that turns a resolved `.capsule` shot into an HP
 //! deduction on the target's health-table slot. Called from both
 //! fire paths — `tickOnce` (host fire) and
@@ -59,10 +59,32 @@ pub fn applyDamageFromCapsuleHit(
     };
 
     const tick_u32: u32 = @intCast(self.tick_index & 0xFFFF_FFFF);
-    _ = vitals.applyDamage(
+    const outcome = vitals.applyDamage(
         &self.health,
         target_id,
         damage,
         tick_u32,
     );
+
+    // Milestone 1 — kill attribution. This single chokepoint covers
+    // host, peer, and bot fire (all three converge here), so capturing
+    // the outcome once credits every kill in the game. Two nested gates
+    // (CLAUDE rule 6: split compound conditions):
+    //
+    //   * `.killed` — the deterministic kill *event*; `.alive` and
+    //     `.already_dead` never score.
+    //   * `phase == .live` — scoring is frozen during the warmup
+    //     countdown and the post-victory scoreboard (`.over`). A kill
+    //     in those phases still deducts HP and triggers a respawn (the
+    //     `applyDamage` above already ran), it just never moves the
+    //     frag table. Gating here rather than at the fire paths keeps
+    //     the freeze uniform across host / peer / bot (rule 8: assert
+    //     and decide on the control plane).
+    if (outcome == .killed) {
+        if (self.match.phase == .live) {
+            const firer_slot = vitals.healthIndexForId(firer_id);
+            const victim_slot = vitals.healthIndexForId(target_id);
+            self.match.recordFrag(firer_slot, victim_slot);
+        }
+    }
 }

@@ -11,9 +11,9 @@
 //! It used to live in `sim/`, where it was the lone back-edge tying
 //! `game → sim` (and so the `sim ↔ game` cycle); no `sim` file ever
 //! imported it. Moving it down cut that edge (see build.zig's
-//! layer-DAG header and ARCHITECTURE_CLEANUP item 8). Production
+//! layer-DAG header). Production
 //! `core` stays runtime-pure: only the *tests* reach up to
-//! `maps/box_map.zig` for a fixture arena, an allow-listed test-only
+//! `maps/test_arena.zig` for a fixture arena, an allow-listed test-only
 //! edge mirroring `core/bvh.zig`'s fixture-mesh edge.
 //!
 //! What this is and what it isn't
@@ -100,10 +100,15 @@ pub const MAX_PUSH_ITERATIONS: u32 = 4;
 /// as a fresh penetration and oscillate.
 pub const SKIN_M: f32 = 1.0e-4;
 
-/// Inner-iteration cap for `capsuleSegTriClosest`'s alternating
-/// projection. For axis-aligned triangles this converges in 1–2;
-/// for arbitrary geometry 4 is a safe upper bound. Asserted live —
-/// if a future map produces non-convergence the assertion fires.
+/// Inner-iteration count for `capsuleSegTriClosest`'s alternating
+/// projection. For axis-aligned triangles the fixed point is reached
+/// in 1–2 passes; 4 is a safe upper bound for arbitrary geometry.
+/// The loop runs a *fixed* `INNER_ITERATIONS` passes with no
+/// early-out — a deterministic bound (CLAUDE rule 4), not a live
+/// convergence test. Extra passes past the fixed point are
+/// idempotent (projecting an already-closest point onto the same
+/// primitive returns it unchanged), so over-iterating costs a few
+/// flops and never moves the answer.
 pub const INNER_ITERATIONS: u32 = 4;
 
 /// Ground threshold: a contact normal with `n.z > GROUND_NORMAL_Z`
@@ -140,7 +145,11 @@ pub const MoveResult = struct {
 ///
 /// Hot loop: pure function, primitive args. Three vector ops + one
 /// scalar divide. No branches except the degenerate fall-through.
-pub fn closestPointOnSegment(p: math.Vec3, a: math.Vec3, b: math.Vec3) math.Vec3 {
+///
+/// Not `pub`: only this module (and its tests) consume it. Keeping
+/// the surface private per CLAUDE rule 10 — `moveAndSlide` is the one
+/// exported entry point.
+fn closestPointOnSegment(p: math.Vec3, a: math.Vec3, b: math.Vec3) math.Vec3 {
     const ab = b.sub(a);
     const denom = ab.dot(ab);
     // Two assertions per CLAUDE rule 3.
@@ -160,13 +169,21 @@ pub fn closestPointOnSegment(p: math.Vec3, a: math.Vec3, b: math.Vec3) math.Vec3
 ///
 /// CLAUDE rule 5 (70-line limit): the body is right at the limit.
 /// Splitting it would obscure the seven-region case analysis that's
-/// already as tight as the algorithm allows.
-pub fn closestPointOnTriangle(
+/// already as tight as the algorithm allows; the two precondition
+/// asserts are counted in that accepted exception.
+///
+/// Not `pub`: internal to this module + its tests (rule 10).
+fn closestPointOnTriangle(
     p: math.Vec3,
     a: math.Vec3,
     b: math.Vec3,
     c: math.Vec3,
 ) math.Vec3 {
+    // Pre-conditions (rule 3): finite query + triangle. `a` stands in
+    // for the whole triangle — its three vertices arrive together
+    // from one mesh read, so a NaN in `b`/`c` implies a NaN here too.
+    assert(p.isFinite());
+    assert(a.isFinite());
     const ab = b.sub(a);
     const ac = c.sub(a);
     const ap = p.sub(a);
@@ -239,26 +256,41 @@ pub fn closestPointOnTriangle(
 ///
 /// Algorithm: alternating projection. Start with the segment midpoint,
 /// project to the closest point on the triangle, project back to the
-/// closest point on the segment, repeat until convergence (or
-/// `INNER_ITERATIONS`). For axis-aligned geometry this converges in
-/// 1–2 iterations; the cap is a defensive bound (CLAUDE rule 4).
-pub const ClosestPair = struct {
+/// closest point on the segment, and repeat for a fixed
+/// `INNER_ITERATIONS` passes. For axis-aligned geometry the fixed
+/// point is reached in 1–2 iterations; the fixed pass count is a
+/// deterministic bound (CLAUDE rule 4), not a convergence test — see
+/// `INNER_ITERATIONS`.
+///
+/// `ClosestPair`/`capsuleSegTriClosest` are not `pub`: only
+/// `testLeaf` (and the inline tests) consume them (rule 10).
+const ClosestPair = struct {
     seg: math.Vec3,
     tri: math.Vec3,
 };
 
-pub fn capsuleSegTriClosest(
+fn capsuleSegTriClosest(
     seg_a: math.Vec3,
     seg_b: math.Vec3,
     p0: math.Vec3,
     p1: math.Vec3,
     p2: math.Vec3,
 ) ClosestPair {
+    // Pre-conditions (rule 3, split per assert): finite segment +
+    // triangle before the alternating projection runs.
+    assert(seg_a.isFinite());
+    assert(seg_b.isFinite());
+    assert(p0.isFinite());
+    assert(p1.isFinite());
+    assert(p2.isFinite());
+
     // Seed with the segment midpoint — symmetric, no bias toward
     // either endpoint.
     var seg_pt = seg_a.add(seg_b).scale(0.5);
     var tri_pt = p0;
 
+    // Fixed pass count, no early-out (deterministic; see the
+    // `INNER_ITERATIONS` doc for why over-iterating is harmless).
     var iter: u32 = 0;
     while (iter < INNER_ITERATIONS) : (iter += 1) {
         tri_pt = closestPointOnTriangle(seg_pt, p0, p1, p2);
@@ -352,6 +384,13 @@ fn findDeepestContact(
     radius: f32,
     bvh: *const accel.Bvh,
 ) Contact {
+    // Pre-conditions (rule 3, split per assert): a non-degenerate
+    // capsule at a finite position. `moveAndSlide` already checks
+    // these, but restate them at the leaf that dereferences `pos`.
+    assert(height > 0);
+    assert(radius > 0);
+    assert(pos.isFinite());
+
     // Capsule segment endpoints.
     const half_seg = (height * 0.5) - radius;
     const seg_a = math.Vec3.init(pos.x(), pos.y(), pos.z() + half_seg);
@@ -377,9 +416,18 @@ fn findDeepestContact(
     var depth: u32 = 1;
     stack[0] = 0;
 
+    // Total-pop cap (rule 4). `depth + 2 <= MAX_TRAVERSE_DEPTH` below
+    // bounds the stack *size*, but not the number of pops — a cyclic
+    // or self-referential BVH could revisit nodes forever within a
+    // shallow stack. A well-formed tree visits each node at most
+    // once, so `pops <= node_count`; assert it so a malformed BVH
+    // fails fast instead of hanging the move.
+    var pops: u32 = 0;
     while (depth > 0) {
+        pops += 1;
+        assert(pops <= bvh.node_count);
         depth -= 1;
-        const node = bvh.nodes[stack[depth]];
+        const node = &bvh.nodes[stack[depth]];
 
         if (!aabbsOverlap(node.aabb_min, node.aabb_max, cap_min, cap_max)) continue;
 
@@ -401,17 +449,23 @@ fn findDeepestContact(
 /// seen so far.
 fn testLeaf(
     bvh: *const accel.Bvh,
-    node: accel.Node,
+    node: *const accel.Node,
     seg_a: math.Vec3,
     seg_b: math.Vec3,
     radius: f32,
     out_deepest: *Contact,
 ) void {
+    // Pre-conditions (rule 3): a real leaf and a non-degenerate
+    // radius before we read the mesh. `node` is borrowed by pointer
+    // (rule 13) — a `Node` is ≥48 B and copying it per BVH-walk pop
+    // is pure waste in this hot loop.
     assert(node.isLeaf());
+    assert(radius > 0);
     const radius_sq = radius * radius;
 
     const first = node.data;
     const last = first + node.tri_count;
+    assert(last <= bvh.tri_count);
     var i: u32 = first;
     while (i < last) : (i += 1) {
         const tri_id = bvh.tri_indices[i];
@@ -465,6 +519,11 @@ fn triangleNormalToward(
     c: math.Vec3,
     query: math.Vec3,
 ) math.Vec3 {
+    // Pre-condition (rule 3): finite inputs — a NaN vertex would make
+    // `len_sq` NaN and silently take the degenerate fall-through.
+    assert(a.isFinite());
+    assert(query.isFinite());
+
     const ab = b.sub(a);
     const ac = c.sub(a);
     var n = ab.cross(ac);
@@ -476,6 +535,9 @@ fn triangleNormalToward(
 
     // Flip if the normal points away from the query point.
     if (n.dot(query.sub(a)) < 0) n = n.neg();
+    // Post-condition (rule 11): a unit-length, finite direction — the
+    // push-out math downstream assumes `normal` is normalised.
+    assert(n.isFinite());
     return n;
 }
 
@@ -505,10 +567,10 @@ inline fn aabbsOverlap(
 // The capsule sweep is the foundation of player movement, so every
 // branch of `closestPointOnTriangle`'s seven-region case analysis is
 // covered here, plus the move-and-slide integration tests against a
-// real BVH built from the box map.
+// real BVH built from the frozen test arena.
 
 const testing = std.testing;
-const box_map = @import("../maps/box_map.zig");
+const test_arena = @import("../maps/test_arena.zig");
 
 test "closestPointOnSegment: midpoint when query is equidistant to both endpoints" {
     const a = math.Vec3.init(0, 0, 0);
@@ -631,7 +693,7 @@ test "moveAndSlide: empty BVH returns position + motion unchanged" {
 }
 
 test "moveAndSlide: capsule resting on the floor stays grounded" {
-    // Build a real BVH from the box map. Player capsule centre at
+    // Build a real BVH from the frozen test arena. Player capsule centre at
     // z = HEIGHT/2 = 0.9 places the bottom segment endpoint at
     // z = 0.4 and the lower hemisphere bottom at z = 0 (touching
     // the floor surface). Move down by 1 mm; expect push-out to
@@ -639,7 +701,7 @@ test "moveAndSlide: capsule resting on the floor stays grounded" {
     const bvh = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh);
     accel.initInPlace(bvh);
-    accel.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
+    accel.buildFromMesh(bvh, test_arena.map.vertices, test_arena.map.indices);
 
     const result = moveAndSlide(
         math.Vec3.init(0, 0, 0.9),
@@ -669,7 +731,7 @@ test "moveAndSlide: capsule walking into a wall is stopped" {
     const bvh = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh);
     accel.initInPlace(bvh);
-    accel.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
+    accel.buildFromMesh(bvh, test_arena.map.vertices, test_arena.map.indices);
 
     const start = math.Vec3.init(31.5, 0, 0.9);
     const result = moveAndSlide(
@@ -689,7 +751,7 @@ test "moveAndSlide: capsule trying to fall through the floor is stopped" {
     const bvh = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh);
     accel.initInPlace(bvh);
-    accel.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
+    accel.buildFromMesh(bvh, test_arena.map.vertices, test_arena.map.indices);
 
     // Centre starts at 0.7 m — lower segment endpoint at 0.2 m,
     // 0.2 m above the floor surface (under-radius, so already
@@ -727,7 +789,7 @@ test "moveAndSlide: walking into a corner converges within MAX_PUSH_ITERATIONS" 
     const bvh = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh);
     accel.initInPlace(bvh);
-    accel.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
+    accel.buildFromMesh(bvh, test_arena.map.vertices, test_arena.map.indices);
 
     const start = math.Vec3.init(31.5, 31.5, 0.9);
     const result = moveAndSlide(

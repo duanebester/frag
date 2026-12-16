@@ -174,11 +174,18 @@ pub fn Pool(comptime T: type, comptime N: u32) type {
         // `*align(@alignOf(T)) [4]u8` aliasing pattern to avoid UB.
 
         fn writeNextFree(slot: *T, value: u32) void {
+            // CLAUDE rule 3: a blatantly-true comptime assert documents
+            // the surprising precondition that makes this byte
+            // reinterpretation sound — `T` must hold a `u32` in its
+            // first bytes. Guaranteed at type construction, restated
+            // here at the only place that depends on it.
+            comptime assert(@sizeOf(T) >= @sizeOf(u32));
             const ptr: *align(@alignOf(T)) u32 = @ptrCast(@alignCast(slot));
             ptr.* = value;
         }
 
         fn readNextFree(slot: *T) u32 {
+            comptime assert(@sizeOf(T) >= @sizeOf(u32));
             const ptr: *align(@alignOf(T)) u32 = @ptrCast(@alignCast(slot));
             return ptr.*;
         }

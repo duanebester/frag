@@ -1,4 +1,4 @@
-//! Held-state input snapshot — Phase 7 Pass 7.1.
+//! Held-state input snapshot.
 //!
 //! `platform/input.zig` produces a stream of discrete `Event`s on
 //! the AppKit pump. The sim doesn't want events — it wants the
@@ -14,10 +14,10 @@
 //!                       `InputState` (i.e. zeroed there) so the
 //!                       next frame starts with a fresh delta.
 //!
-//! Threading: both lives on thread 0 (the AppKit pump's thread,
-//! which is also where the sim runs in Phase 7). Phase 4's
-//! per-snapshot SPSC ring is the boundary that crosses the sim →
-//! audio thread; this struct stays main-thread-only.
+//! Threading: both live on thread 0 (the AppKit pump's thread,
+//! which is also where the sim runs). The per-snapshot SPSC ring is
+//! the boundary that crosses the sim → audio thread; this struct
+//! stays main-thread-only.
 //!
 //! Why mouse delta accumulates instead of being read live
 //! ------------------------------------------------------
@@ -67,8 +67,8 @@ comptime {
 // These are the values `[NSEvent keyCode]` returns on Apple Silicon.
 // Stable across macOS releases — the layout-keyed mapping is keyed
 // to the physical key position, not the layout's character. We
-// remap a small set here; full keymap belongs to a future Phase 7
-// gameplay-bindings module if/when remapping lands.
+// remap a small set here; a full keymap belongs to a gameplay-
+// bindings module if/when remapping lands.
 
 const KEY_A: u16 = 0x00;
 const KEY_S: u16 = 0x01;
@@ -93,9 +93,9 @@ pub const InputState = struct {
     held_d: bool,
     held_space: bool,
 
-    // Mouse buttons. `held_mouse_left` will drive Phase 7.2's fire
-    // input; reserved here so the held-state path is symmetrical
-    // with the keys (one event-applier branch per input).
+    // Mouse buttons. `held_mouse_left` drives the fire input:
+    // `takeFrame` maps it onto `FrameCommand.fire`, which the weapon
+    // sim reads as the trigger-pull each tick.
     held_mouse_left: bool,
 
     /// Accumulated mouse delta since the last `takeFrame`, in points
@@ -111,10 +111,9 @@ pub const InputState = struct {
     quit_requested: bool,
 };
 
-/// Initialise `InputState` in place. Out-pointer per CLAUDE rule 13.
-/// Every field is set explicitly — no struct literal on the stack
-/// (CLAUDE rule 14, even for this small struct, because we follow
-/// the same shape as the larger engine structs).
+/// Initialise `InputState` in place. Out-pointer and field-by-field
+/// init (no stack struct literal) so it shares the shape of the
+/// larger engine structs (CLAUDE rules 13 and 14).
 pub fn initInPlace(self: *InputState) void {
     self.held_w = false;
     self.held_a = false;
@@ -125,6 +124,14 @@ pub fn initInPlace(self: *InputState) void {
     self.mouse_delta_x = 0;
     self.mouse_delta_y = 0;
     self.quit_requested = false;
+
+    // Post-init invariant: the snapshot starts fully neutral so the
+    // first `takeFrame` reports no held keys and a zero mouse delta.
+    assert(self.held_w == false);
+    assert(self.held_mouse_left == false);
+    assert(self.mouse_delta_x == 0);
+    assert(self.mouse_delta_y == 0);
+    assert(self.quit_requested == false);
 }
 
 /// Apply one input event to the held state. Mouse motion accumulates
@@ -136,6 +143,12 @@ pub fn initInPlace(self: *InputState) void {
 /// is "held" between its first non-repeat down and the next up,
 /// regardless of how many `is_repeat` events arrive in between.
 pub fn applyEvent(self: *InputState, ev: input.Event) void {
+    // The tag indexes the dispatch below; assert it is inside the
+    // `EventTag` domain before we switch on it, so a corrupt or
+    // uninitialised event aborts here rather than landing in an
+    // unhandled branch. The tags are contiguous from 0 (`key_down`), so
+    // an out-of-range value can only exceed the top member (`scroll`).
+    assert(@backingInt(ev.tag) <= @backingInt(input.EventTag.scroll));
     switch (ev.tag) {
         .key_down => applyKeyDown(self, ev.data.key),
         .key_up => applyKeyUp(self, ev.data.key),
@@ -149,18 +162,21 @@ pub fn applyEvent(self: *InputState, ev: input.Event) void {
         .mouse_button_up => {
             if (ev.data.mouse_button.button == .left) self.held_mouse_left = false;
         },
-        // Scroll is unused for FPS movement; reserved for weapon
-        // switch in a future pass.
+        // Scroll is unused for FPS movement.
         .scroll => {},
     }
 }
 
-/// Inner switch for key_down. Split out per CLAUDE rule 5 (70-line
-/// limit) and rule 6 (push ifs up — `applyEvent` is the dispatch,
-/// `applyKeyDown` is the leaf).
+/// Leaf of the `applyEvent` dispatch for `key_down` (split out to
+/// keep the parent a pure switch — CLAUDE rules 5 and 6).
 fn applyKeyDown(self: *InputState, ke: input.KeyEvent) void {
     // Repeats don't change held-state (the key was already down).
     if (ke.is_repeat) return;
+    // Past the guard every event is a fresh press edge, and the
+    // keycode is a hardware key index in the Carbon kVK_* range
+    // (`[NSEvent keyCode]` never reports above 0x7F).
+    assert(ke.is_repeat == false);
+    assert(ke.key_code <= 0x7F);
     switch (ke.key_code) {
         KEY_W => self.held_w = true,
         KEY_A => self.held_a = true,
@@ -170,9 +186,15 @@ fn applyKeyDown(self: *InputState, ke: input.KeyEvent) void {
         KEY_ESC => self.quit_requested = true,
         else => {},
     }
+    // A recognised movement key must now read as held.
+    if (ke.key_code == KEY_W) assert(self.held_w == true);
+    if (ke.key_code == KEY_SPACE) assert(self.held_space == true);
 }
 
 fn applyKeyUp(self: *InputState, ke: input.KeyEvent) void {
+    // Same hardware-index domain as key-down; a value outside it
+    // means a corrupt event reached the held-state path.
+    assert(ke.key_code <= 0x7F);
     switch (ke.key_code) {
         KEY_W => self.held_w = false,
         KEY_A => self.held_a = false,
@@ -181,6 +203,9 @@ fn applyKeyUp(self: *InputState, ke: input.KeyEvent) void {
         KEY_SPACE => self.held_space = false,
         else => {},
     }
+    // A recognised movement key must now read as released.
+    if (ke.key_code == KEY_W) assert(self.held_w == false);
+    if (ke.key_code == KEY_SPACE) assert(self.held_space == false);
 }
 
 // =============================================================================
@@ -205,11 +230,10 @@ pub const FrameCommand = extern struct {
     /// Right axis: +1 D, -1 A, 0 idle. Always in [-1, +1].
     move_right: f32,
     /// Jump bit: 0 or 1. Sim treats it as a one-shot impulse on
-    /// the rising edge of `on_ground` & jump (Pass 7.1 has gravity
-    /// but no proper sweep; jump simply flips `on_ground = false`
-    /// and gives an upward velocity).
+    /// the rising edge of `on_ground` & jump.
     jump: f32,
-    /// Fire bit: 0 or 1. Reserved for Pass 7.2's hitscan fire.
+    /// Fire bit: 0 or 1. `takeFrame` sets it from `held_mouse_left`;
+    /// the weapon sim reads it as the per-tick trigger-pull.
     fire: f32,
 
     /// Mouse delta accumulated since the last frame, in points.
@@ -292,7 +316,6 @@ pub fn takeFrame(self: *InputState) FrameCommand {
     };
     self.mouse_delta_x = 0;
     self.mouse_delta_y = 0;
-    // Two assertions per CLAUDE rule 3.
     assert(cmd.move_forward >= -1.0);
     assert(cmd.move_forward <= 1.0);
     assert(cmd.move_right >= -1.0);

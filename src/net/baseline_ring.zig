@@ -51,7 +51,7 @@
 //!   pairs at 64-bit fan-in). Negligible.
 //!
 //! Allocator: zero. The ring is a fixed-cap inline struct, init'd
-//! in place via `baselineRingInit`. CLAUDE rule 2.
+//! in place via `init`. CLAUDE rule 2.
 //!
 //! Threading: not thread-safe. Each ring belongs to one connection,
 //! which in turn belongs to one transport, which is owned by the
@@ -69,7 +69,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const builtin = @import("builtin");
+
+const limits = @import("../limits.zig");
 
 // =============================================================================
 // Capacity
@@ -80,9 +81,12 @@ const builtin = @import("builtin");
 ///
 /// 64 covers ~1 second of outgoing snapshots at the server's 64 Hz
 /// send cadence — sufficient for any plausible LAN/NAT RTT
-/// (typical 1–100 ms; worst-case ≤500 ms). Pinned via the
-/// power-of-two assertion below.
-pub const BASELINE_RING_CAPACITY: u32 = 64;
+/// (typical 1–100 ms; worst-case ≤500 ms). The depth lives in
+/// `limits.zig` (`BASELINE_RING_SLOTS`) per CLAUDE rule 4 — all caps
+/// in one place; re-exported here under the module-local name the
+/// ring internals already use. Pinned via the power-of-two assertion
+/// below.
+pub const BASELINE_RING_CAPACITY: u32 = limits.BASELINE_RING_SLOTS;
 
 /// Bit mask for index wrap. Equals `BASELINE_RING_CAPACITY - 1`
 /// because the capacity is a power of two. Computed once and pinned
@@ -168,20 +172,19 @@ comptime {
 }
 
 // =============================================================================
-// Init / reset
+// Init
 // =============================================================================
 
 /// Initialise a ring to the empty state. Idempotent — safe to call
 /// on an already-initialised ring (semantics: every entry's
 /// `tick = 0`, so every lookup misses).
 ///
-/// Called once during transport init for each pre-allocated ring;
-/// also called by `connectionReset` (Pass 8.6 wiring) when a slot
-/// gets recycled, so a new peer at the same conn_index doesn't
-/// inherit the previous peer's pairs.
+/// Called once during transport init for each pre-allocated ring,
+/// and again when a connection slot is recycled so a new peer at the
+/// same conn_index doesn't inherit the previous peer's pairs.
 ///
 /// CLAUDE rule 5: 8 lines.
-pub fn baselineRingInit(self: *BaselineRing) void {
+pub fn init(self: *BaselineRing) void {
     var i: u32 = 0;
     while (i < BASELINE_RING_CAPACITY) : (i += 1) {
         self.entries[i] = .{ .sequence = 0, .tick = 0 };
@@ -192,14 +195,6 @@ pub fn baselineRingInit(self: *BaselineRing) void {
     // cursor is at the origin.
     assert(self.write_index == 0);
     assert(self.total_writes == 0);
-}
-
-/// Alias for `baselineRingInit`. Provided so call sites can use
-/// the verb that fits their context (CLAUDE rule 9: nouns/verbs
-/// read as English): `init` reads cleanly during transport setup,
-/// `reset` reads cleanly during connection recycling.
-pub fn baselineRingReset(self: *BaselineRing) void {
-    baselineRingInit(self);
 }
 
 // =============================================================================
@@ -223,7 +218,7 @@ pub fn baselineRingReset(self: *BaselineRing) void {
 /// the negative outcome is handled, not silently ignored.
 ///
 /// CLAUDE rule 5: 12 lines.
-pub fn baselineRingRecord(
+pub fn record(
     self: *BaselineRing,
     sequence: u32,
     tick: u32,
@@ -263,10 +258,13 @@ pub fn baselineRingRecord(
 /// and a u32; no per-iteration access to other state.
 ///
 /// CLAUDE rule 5: 14 lines.
-pub fn baselineRingLookup(
+pub fn lookup(
     self: *const BaselineRing,
     sequence: u32,
 ) ?u32 {
+    // The write cursor never leaves the ring — paired with the
+    // write side's bound assert (CLAUDE rule 3/11).
+    assert(self.write_index < BASELINE_RING_CAPACITY);
     var i: u32 = 0;
     while (i < BASELINE_RING_CAPACITY) : (i += 1) {
         const e = self.entries[i];
@@ -275,6 +273,9 @@ pub fn baselineRingLookup(
         // "did we ever record exactly this sequence?", not
         // "what's the most recent sequence ≤ this one?"
         if (e.tick != 0 and e.sequence == sequence) {
+            // Paired read-back: the matched entry carries exactly
+            // the sequence we asked for (CLAUDE rule 3/11).
+            assert(e.sequence == sequence);
             return e.tick;
         }
     }
@@ -282,17 +283,19 @@ pub fn baselineRingLookup(
 }
 
 // =============================================================================
-// Diagnostics
+// Tests
 // =============================================================================
 
-/// Number of populated (`tick != 0`) entries. O(N) walk; intended
-/// for tests and a future debug HUD, not for the hot path.
-///
-/// Provided as a separate helper so the read-only test surface
-/// doesn't depend on `total_writes`, which can grow past
-/// `CAPACITY` and stop reflecting populated-slot count after the
-/// first wraparound.
-pub fn baselineRingPopulatedCount(self: *const BaselineRing) u32 {
+const testing = std.testing;
+
+/// Count populated (`tick != 0`) entries — a test-only probe of
+/// `record`/`init` behaviour. Production never needs it: the delta
+/// encoder treats a lookup *miss* (not a count) as its full-snapshot
+/// fallback trigger, so this lives among the tests rather than on the
+/// module surface (CLAUDE rule 1 / §5 deletion policy). Kept separate
+/// from `total_writes`, which grows past `CAPACITY` and stops
+/// reflecting populated-slot count after the first wraparound.
+fn populatedCount(self: *const BaselineRing) u32 {
     var n: u32 = 0;
     var i: u32 = 0;
     while (i < BASELINE_RING_CAPACITY) : (i += 1) {
@@ -301,12 +304,6 @@ pub fn baselineRingPopulatedCount(self: *const BaselineRing) u32 {
     assert(n <= BASELINE_RING_CAPACITY);
     return n;
 }
-
-// =============================================================================
-// Tests
-// =============================================================================
-
-const testing = std.testing;
 
 test "BaselineRing size pinned at CAPACITY*8 + 16 bytes" {
     // Exposed at runtime so a future field addition (or a layout
@@ -318,16 +315,16 @@ test "BaselineRing size pinned at CAPACITY*8 + 16 bytes" {
     );
 }
 
-test "baselineRingInit zeros every slot and resets the write cursor" {
+test "init zeros every slot and resets the write cursor" {
     var ring: BaselineRing = undefined;
     // Seed with garbage to make the zero check meaningful.
     @memset(std.mem.asBytes(&ring), 0xAA);
 
-    baselineRingInit(&ring);
+    init(&ring);
 
     try testing.expectEqual(@as(u32, 0), ring.write_index);
     try testing.expectEqual(@as(u64, 0), ring.total_writes);
-    try testing.expectEqual(@as(u32, 0), baselineRingPopulatedCount(&ring));
+    try testing.expectEqual(@as(u32, 0), populatedCount(&ring));
 
     var i: u32 = 0;
     while (i < BASELINE_RING_CAPACITY) : (i += 1) {
@@ -336,117 +333,105 @@ test "baselineRingInit zeros every slot and resets the write cursor" {
     }
 }
 
-test "baselineRingReset is an alias for init (idempotent on a fresh ring)" {
-    var ring: BaselineRing = undefined;
-    baselineRingInit(&ring);
-    const before = ring;
-    baselineRingReset(&ring);
-    try testing.expectEqualSlices(
-        u8,
-        std.mem.asBytes(&before),
-        std.mem.asBytes(&ring),
-    );
-}
-
 test "record + lookup: single insert is found by the same sequence" {
     var ring: BaselineRing = undefined;
-    baselineRingInit(&ring);
+    init(&ring);
 
-    baselineRingRecord(&ring, 42, 100);
+    record(&ring, 42, 100);
 
-    try testing.expectEqual(@as(?u32, 100), baselineRingLookup(&ring, 42));
+    try testing.expectEqual(@as(?u32, 100), lookup(&ring, 42));
     try testing.expectEqual(@as(u64, 1), ring.total_writes);
-    try testing.expectEqual(@as(u32, 1), baselineRingPopulatedCount(&ring));
+    try testing.expectEqual(@as(u32, 1), populatedCount(&ring));
 }
 
 test "lookup miss returns null on a fresh ring and on unknown sequences" {
     var ring: BaselineRing = undefined;
-    baselineRingInit(&ring);
+    init(&ring);
 
-    try testing.expectEqual(@as(?u32, null), baselineRingLookup(&ring, 0));
-    try testing.expectEqual(@as(?u32, null), baselineRingLookup(&ring, 999));
+    try testing.expectEqual(@as(?u32, null), lookup(&ring, 0));
+    try testing.expectEqual(@as(?u32, null), lookup(&ring, 999));
 
-    baselineRingRecord(&ring, 5, 50);
-    try testing.expectEqual(@as(?u32, null), baselineRingLookup(&ring, 6));
+    record(&ring, 5, 50);
+    try testing.expectEqual(@as(?u32, null), lookup(&ring, 6));
 }
 
 test "record fills ring in order and lookup finds every entry until wrap" {
     var ring: BaselineRing = undefined;
-    baselineRingInit(&ring);
+    init(&ring);
 
     var i: u32 = 0;
     while (i < BASELINE_RING_CAPACITY) : (i += 1) {
         // sequence and tick are both i+1; using i+1 (not i) lets us
         // assert lookup(0) is unambiguously a miss.
-        baselineRingRecord(&ring, i + 1, i + 1);
+        record(&ring, i + 1, i + 1);
     }
 
     try testing.expectEqual(@as(u64, BASELINE_RING_CAPACITY), ring.total_writes);
-    try testing.expectEqual(BASELINE_RING_CAPACITY, baselineRingPopulatedCount(&ring));
+    try testing.expectEqual(BASELINE_RING_CAPACITY, populatedCount(&ring));
     try testing.expectEqual(@as(u32, 0), ring.write_index); // wrapped to 0
 
     i = 0;
     while (i < BASELINE_RING_CAPACITY) : (i += 1) {
-        try testing.expectEqual(@as(?u32, i + 1), baselineRingLookup(&ring, i + 1));
+        try testing.expectEqual(@as(?u32, i + 1), lookup(&ring, i + 1));
     }
     // Nothing else exists.
-    try testing.expectEqual(@as(?u32, null), baselineRingLookup(&ring, 0));
-    try testing.expectEqual(@as(?u32, null), baselineRingLookup(&ring, BASELINE_RING_CAPACITY + 1));
+    try testing.expectEqual(@as(?u32, null), lookup(&ring, 0));
+    try testing.expectEqual(@as(?u32, null), lookup(&ring, BASELINE_RING_CAPACITY + 1));
 }
 
 test "wraparound: oldest entry is evicted when capacity is exceeded" {
     var ring: BaselineRing = undefined;
-    baselineRingInit(&ring);
+    init(&ring);
 
     // Fill the ring exactly.
     var i: u32 = 0;
     while (i < BASELINE_RING_CAPACITY) : (i += 1) {
-        baselineRingRecord(&ring, i + 1, i + 1);
+        record(&ring, i + 1, i + 1);
     }
     // Confirm sequence=1 is present before the eviction.
-    try testing.expectEqual(@as(?u32, 1), baselineRingLookup(&ring, 1));
+    try testing.expectEqual(@as(?u32, 1), lookup(&ring, 1));
 
     // One more write evicts entry 0 (sequence=1) and replaces it
     // with the new pair.
-    baselineRingRecord(&ring, 999, 2000);
-    try testing.expectEqual(@as(?u32, null), baselineRingLookup(&ring, 1));
-    try testing.expectEqual(@as(?u32, 2000), baselineRingLookup(&ring, 999));
+    record(&ring, 999, 2000);
+    try testing.expectEqual(@as(?u32, null), lookup(&ring, 1));
+    try testing.expectEqual(@as(?u32, 2000), lookup(&ring, 999));
     // Other entries still present.
-    try testing.expectEqual(@as(?u32, 2), baselineRingLookup(&ring, 2));
+    try testing.expectEqual(@as(?u32, 2), lookup(&ring, 2));
     try testing.expectEqual(
         @as(?u32, BASELINE_RING_CAPACITY),
-        baselineRingLookup(&ring, BASELINE_RING_CAPACITY),
+        lookup(&ring, BASELINE_RING_CAPACITY),
     );
     try testing.expectEqual(@as(u64, BASELINE_RING_CAPACITY + 1), ring.total_writes);
     try testing.expectEqual(@as(u32, 1), ring.write_index); // wrapped, advanced once
-    try testing.expectEqual(BASELINE_RING_CAPACITY, baselineRingPopulatedCount(&ring));
+    try testing.expectEqual(BASELINE_RING_CAPACITY, populatedCount(&ring));
 }
 
 test "long run: 4× capacity of inserts keeps only the most recent CAPACITY" {
     var ring: BaselineRing = undefined;
-    baselineRingInit(&ring);
+    init(&ring);
 
     const total: u32 = BASELINE_RING_CAPACITY * 4;
     var i: u32 = 0;
     while (i < total) : (i += 1) {
         // sequence = tick = i+1 again, so the most recent entries
         // have the highest values.
-        baselineRingRecord(&ring, i + 1, i + 1);
+        record(&ring, i + 1, i + 1);
     }
 
     try testing.expectEqual(@as(u64, total), ring.total_writes);
     // Recent CAPACITY entries are present; older ones are evicted.
     var seq: u32 = total - BASELINE_RING_CAPACITY + 1;
     while (seq <= total) : (seq += 1) {
-        try testing.expectEqual(@as(?u32, seq), baselineRingLookup(&ring, seq));
+        try testing.expectEqual(@as(?u32, seq), lookup(&ring, seq));
     }
     // The first non-recent sequence is gone.
     try testing.expectEqual(
         @as(?u32, null),
-        baselineRingLookup(&ring, total - BASELINE_RING_CAPACITY),
+        lookup(&ring, total - BASELINE_RING_CAPACITY),
     );
     // sequence=1 long gone.
-    try testing.expectEqual(@as(?u32, null), baselineRingLookup(&ring, 1));
+    try testing.expectEqual(@as(?u32, null), lookup(&ring, 1));
 }
 
 test "duplicate sequence (which shouldn't happen in practice) is not specially-cased" {
@@ -457,16 +442,16 @@ test "duplicate sequence (which shouldn't happen in practice) is not specially-c
     // pin this behaviour so a future "dedupe in record" change
     // is a code-review event, not a silent regression.
     var ring: BaselineRing = undefined;
-    baselineRingInit(&ring);
+    init(&ring);
 
-    baselineRingRecord(&ring, 7, 100);
-    baselineRingRecord(&ring, 7, 200); // same sequence, different tick
+    record(&ring, 7, 100);
+    record(&ring, 7, 200); // same sequence, different tick
 
     // Both entries exist; the linear scan finds the first one
     // (slot 0) before the second (slot 1).
-    try testing.expectEqual(@as(?u32, 100), baselineRingLookup(&ring, 7));
+    try testing.expectEqual(@as(?u32, 100), lookup(&ring, 7));
     try testing.expectEqual(@as(u64, 2), ring.total_writes);
-    try testing.expectEqual(@as(u32, 2), baselineRingPopulatedCount(&ring));
+    try testing.expectEqual(@as(u32, 2), populatedCount(&ring));
 }
 
 test "sequence value 0 (legitimate after u32 wrap) is recorded and found" {
@@ -475,40 +460,32 @@ test "sequence value 0 (legitimate after u32 wrap) is recorded and found" {
     // wrap to 0 — the ring must handle that. Only `tick == 0` is
     // the empty sentinel; `sequence == 0` is a legal value.
     var ring: BaselineRing = undefined;
-    baselineRingInit(&ring);
+    init(&ring);
 
-    baselineRingRecord(&ring, 0, 42);
-    try testing.expectEqual(@as(?u32, 42), baselineRingLookup(&ring, 0));
+    record(&ring, 0, 42);
+    try testing.expectEqual(@as(?u32, 42), lookup(&ring, 0));
 }
 
 test "populated count reflects insertions while ring is warming up" {
     var ring: BaselineRing = undefined;
-    baselineRingInit(&ring);
-    try testing.expectEqual(@as(u32, 0), baselineRingPopulatedCount(&ring));
+    init(&ring);
+    try testing.expectEqual(@as(u32, 0), populatedCount(&ring));
 
     var i: u32 = 0;
     while (i < BASELINE_RING_CAPACITY / 2) : (i += 1) {
-        baselineRingRecord(&ring, i + 1, i + 1);
+        record(&ring, i + 1, i + 1);
     }
-    try testing.expectEqual(BASELINE_RING_CAPACITY / 2, baselineRingPopulatedCount(&ring));
+    try testing.expectEqual(BASELINE_RING_CAPACITY / 2, populatedCount(&ring));
 
     // Saturate.
     while (i < BASELINE_RING_CAPACITY) : (i += 1) {
-        baselineRingRecord(&ring, i + 1, i + 1);
+        record(&ring, i + 1, i + 1);
     }
-    try testing.expectEqual(BASELINE_RING_CAPACITY, baselineRingPopulatedCount(&ring));
+    try testing.expectEqual(BASELINE_RING_CAPACITY, populatedCount(&ring));
 
     // After wrap, populated count saturates at CAPACITY (every
     // slot has a real entry; the wraparound just overwrites the
     // tick value, never makes a slot "less populated").
-    baselineRingRecord(&ring, 999, 999);
-    try testing.expectEqual(BASELINE_RING_CAPACITY, baselineRingPopulatedCount(&ring));
-}
-
-// Force `builtin` to be referenced in test builds where its only
-// use would be a compile-time check we don't currently need;
-// keeping it imported avoids an "unused import" lint when a future
-// Zig-version assertion lands here.
-comptime {
-    _ = builtin;
+    record(&ring, 999, 999);
+    try testing.expectEqual(BASELINE_RING_CAPACITY, populatedCount(&ring));
 }

@@ -208,6 +208,13 @@ pub fn runReplay(
     while (t < REPLAY_TICKS) : (t += 1) {
         tick.tickOnce(&sim_state, tick.TICK_PERIOD_S, &input_state.zero_command);
         capture.tick_hashes[t] = fingerprintTick(world, ids, snapshots);
+        // Determinism tripwire (CLAUDE rule 11): `tickOnce` writes
+        // `tick_index` (pre-increment) into the snapshot, so after the
+        // t-th call the latest published snapshot carries tick == t. A
+        // stuck or skipping tick index would silently desync the two
+        // runs' fingerprints; assert the lockstep here where both
+        // counters are live.
+        assert(snapshot.renderClaim(snapshots).latest.tick == t);
     }
 
     // Final-snapshot bytes for the belt-and-braces compare. Copy
@@ -289,6 +296,15 @@ fn seedOneEntity(world: *archetype.World, e: archetype.Entity, ids: components.I
 /// per its docs; CLAUDE rule 12 ("zero deps … standard library
 /// excepted").
 fn fingerprintTick(world: *archetype.World, ids: components.Ids, snapshots: *snapshot.Snapshots) u64 {
+    // A mis-seeded harness with zero entities would hash an empty
+    // world; the two-runs-identical check would then pass trivially
+    // without exercising anything. Assert the seeded population is
+    // present and lives in a real archetype (CLAUDE rule 11: positive
+    // form). `REPLAY_ENTITIES` is the exact count `seedEntities`
+    // installed and never changes mid-run.
+    assert(world.entity_live_count == REPLAY_ENTITIES);
+    assert(world.archetype_count > 0);
+
     var h: std.hash.XxHash3 = .init(0);
 
     // Snapshot bytes. We claim through render's API so the read
@@ -331,6 +347,10 @@ const HashCtx = struct {
 fn hashChunkCallback(ctx_opaque: *anyopaque, view: *const archetype.ChunkView) void {
     const ctx: *HashCtx = @ptrCast(@alignCast(ctx_opaque));
     const count: u32 = view.entity_count;
+    // The slices below run `[0..count)` across each SoA section; a
+    // count past the chunk cap would hash into the next archetype's
+    // memory (CLAUDE rule 3, pairs with the writer's cap asserts).
+    assert(count <= limits.ENTITIES_PER_CHUNK);
     if (count == 0) return;
 
     // Entity back-pointers — the chunk's own bookkeeping. A
@@ -353,6 +373,8 @@ fn hashComponentSection(
     count: u32,
     h: *std.hash.XxHash3,
 ) void {
+    assert(comp_id < limits.MAX_COMPONENT_TYPES);
+    assert(count <= limits.ENTITIES_PER_CHUNK);
     const stride: u32 = view.component_strides[comp_id];
     if (stride == 0) return; // archetype lacks this component
     const base = view.component_arrays[comp_id] orelse unreachable;

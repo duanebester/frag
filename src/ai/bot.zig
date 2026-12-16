@@ -1,15 +1,12 @@
-//! AI bot module — Phase 7 Pass 7.6.
+//! AI bot module.
 //!
 //! Two surfaces under one roof:
 //!
-//!   1. **`BotDriver`** — deterministic synthetic input generator,
-//!      lifted from the old `bench/bot_driver.zig` as part of
-//!      Pass 7.6's de-duplication. The Pass 8.9 soak harness still
-//!      drives its peers off this; `bench/bot_driver.zig` survives
-//!      as a thin re-export shim so nothing in the harness moves.
-//!      The driver's purpose is to exercise the sim+net surface
-//!      with a reproducible random walk through `FrameCommand`
-//!      space — it is *not* an AI.
+//!   1. **`BotDriver`** — deterministic synthetic input generator.
+//!      The soak harness (`bench/soak_peer.zig`, `bot_soak.zig`)
+//!      drives its peers off this. The driver's purpose is to
+//!      exercise the sim+net surface with a reproducible random
+//!      walk through `FrameCommand` space — it is *not* an AI.
 //!
 //!   2. **`Bot`** — actual gameplay AI: perception (BVH ray to the
 //!      observer's eye), aim (yaw/pitch snap rate-limited so the
@@ -40,8 +37,7 @@
 //!     so a sibling directory keeps the two surfaces from
 //!     bleeding into each other's headers.
 //!   * The PLAN.md §4 source tree calls out `src/ai/bot.zig` by
-//!     name as Phase 7's home for this code; Pass 7.6 just
-//!     closes the previously-deferred placeholder.
+//!     name as the home for this code.
 //!
 //! Spawn / lifecycle
 //! -----------------
@@ -74,17 +70,17 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const box_map = @import("../maps/box_map.zig");
 const accel = @import("../core/bvh.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
+const maps = @import("../maps/maps.zig");
 const math = @import("../core/math.zig");
 const peers = @import("../sim/peer_players.zig");
 const pawn = @import("../game/player.zig");
 const random = @import("../core/rng.zig");
 
 // =============================================================================
-// BotDriver tunables (was bench/bot_driver.zig, lifted in Pass 7.6)
+// BotDriver tunables
 // =============================================================================
 
 /// Fire duty-cycle period in ticks. ~2 s at 128 Hz; the bot
@@ -93,10 +89,10 @@ const random = @import("../core/rng.zig");
 /// so peers don't all fire on the same tick (which would amplify
 /// peak per-tick cost in a way that's unrepresentative of a real
 /// match).
-pub const FIRE_PERIOD_TICKS: u32 = 256;
+const FIRE_PERIOD_TICKS: u32 = 256;
 
 /// Half of `FIRE_PERIOD_TICKS`. Asserted to stay synchronised.
-pub const FIRE_HOLD_TICKS: u32 = FIRE_PERIOD_TICKS / 2;
+const FIRE_HOLD_TICKS: u32 = FIRE_PERIOD_TICKS / 2;
 
 comptime {
     assert(FIRE_PERIOD_TICKS == FIRE_HOLD_TICKS * 2);
@@ -115,20 +111,20 @@ comptime {
 /// bound that keeps the bot's view stable enough for the
 /// lag-comp rewind to consistently find peer capsules in its
 /// field of view.
-pub const MAX_MOUSE_DELTA_POINTS: f32 = 2.0;
+const MAX_MOUSE_DELTA_POINTS: f32 = 2.0;
 
 /// IIR low-pass coefficient on the per-tick mouse delta. Each
 /// tick: `delta_next = lerp(rng_raw, prev_delta, alpha)`. With
 /// `alpha = 0.85` the corner is around `(1 - alpha) * 128 ≈
 /// 19 Hz` — slow enough to feel like a human's wrist motion
 /// rather than a Brownian-noise scrub.
-pub const MOUSE_DELTA_LP_ALPHA: f32 = 0.85;
+const MOUSE_DELTA_LP_ALPHA: f32 = 0.85;
 
 /// Movement axis change period in ticks. The driver re-rolls
 /// `move_forward` and `move_right` from `{-1, 0, +1}` every
 /// `MOVE_CHANGE_PERIOD_TICKS` ticks; in between the held axis
 /// values are constant. ~0.5 s at 128 Hz.
-pub const MOVE_CHANGE_PERIOD_TICKS: u32 = 64;
+const MOVE_CHANGE_PERIOD_TICKS: u32 = 64;
 
 // =============================================================================
 // BotDriver
@@ -246,7 +242,7 @@ pub fn next(self: *BotDriver, tick: u32) input_state.FrameCommand {
 }
 
 // =============================================================================
-// Bot AI tunables (Pass 7.6)
+// Bot AI tunables
 // =============================================================================
 
 /// Hard cap on the number of bots in offline mode. Equal to
@@ -267,13 +263,13 @@ pub const SIGHT_RANGE_M: f32 = 60.0;
 /// Tight enough that the bot doesn't dawdle near a corner; loose
 /// enough that capsule sweep slop doesn't trap it in a perpetual
 /// re-roll loop.
-pub const PATROL_ARRIVE_RADIUS_M: f32 = 1.5;
+const PATROL_ARRIVE_RADIUS_M: f32 = 1.5;
 
 /// Margin from arena wall for patrol target picking. The capsule
 /// radius is 0.4 m and the BVH sweep handles wall contact, but
 /// keeping targets a couple metres inside avoids the bot
 /// constantly pathing into the wall.
-pub const PATROL_MARGIN_M: f32 = 4.0;
+const PATROL_MARGIN_M: f32 = 4.0;
 
 /// Bot fires when the angle between aim and target is below this
 /// threshold. ~3° total (yaw + pitch combined), tight enough that
@@ -285,7 +281,7 @@ pub const FIRE_ANGLE_THRESHOLD_RAD: f32 = 0.05;
 /// Approach distance when chasing. Bot advances when target is
 /// farther than this; holds position when closer. Stops the bot
 /// from walking into the host's capsule on point-blank engagements.
-pub const APPROACH_DISTANCE_M: f32 = 6.0;
+const APPROACH_DISTANCE_M: f32 = 6.0;
 
 /// Hard cap on per-tick mouse delta the AI emits. Equivalent to
 /// 60 points × 0.0025 rad/point = 0.15 rad/tick = 19.2 rad/s,
@@ -301,7 +297,7 @@ pub const MAX_AIM_DELTA_POINTS_PER_TICK: f32 = 60.0;
 /// damping the bot would spin to face every patrol re-roll, which
 /// looks twitchy. CLAUDE rule 11: positive form of "patrol is
 /// 30% as fast as chase".
-pub const PATROL_AIM_RATE_FRACTION: f32 = 0.30;
+const PATROL_AIM_RATE_FRACTION: f32 = 0.30;
 
 /// Minimum ticks between two bot shots. `SIM_HZ * 10 = 1280` →
 /// one bullet every 10 seconds. The host's weapon is full-auto
@@ -340,20 +336,26 @@ pub const BOT_SPAWN_MIN_DISTANCE_M: f32 = 24.0;
 /// Keep bot spawns this far inside the arena walls so the capsule
 /// sweep never starts embedded in a wall brush. Mirrors
 /// `PATROL_MARGIN_M`.
-pub const BOT_SPAWN_MARGIN_M: f32 = 4.0;
+const BOT_SPAWN_MARGIN_M: f32 = 4.0;
 
 /// Bounded rejection-sampling budget for a far-enough spawn.
 /// CLAUDE rule 4: every loop is capped. If every candidate lands
 /// inside the min-distance ring (only likely with the host dead
 /// centre of a tiny arena), `botSpawnPose` keeps the farthest one
 /// sampled rather than looping forever.
-pub const BOT_SPAWN_MAX_ATTEMPTS: u32 = 8;
+const BOT_SPAWN_MAX_ATTEMPTS: u32 = 8;
 
 comptime {
     assert(SIGHT_RANGE_M > 0.0);
     assert(PATROL_ARRIVE_RADIUS_M > 0.0);
     assert(PATROL_MARGIN_M > 0.0);
-    assert(PATROL_MARGIN_M < box_map.ARENA_HALF);
+    // `PATROL_MARGIN_M < (playable width)` used to be checked here
+    // against `box_map.ARENA_HALF`, but docs/MILESTONE_MAPS.md §6.1
+    // retires that scalar: the live map is `maps.active`, a runtime
+    // pointer, so this isn't comptime-known even though today's box
+    // map happens to bake at comptime. The equivalent check now runs
+    // at the top of `pickPatrolTarget`, the one place that has both
+    // the tunable and the live map in scope.
     assert(FIRE_ANGLE_THRESHOLD_RAD > 0.0);
     assert(APPROACH_DISTANCE_M > 0.0);
     assert(MAX_AIM_DELTA_POINTS_PER_TICK > 0.0);
@@ -366,10 +368,12 @@ comptime {
     assert(BOT_SIGHT_ACQUIRE_TICKS > 0);
     assert(BOT_SPAWN_MIN_DISTANCE_M > 0.0);
     assert(BOT_SPAWN_MARGIN_M > 0.0);
-    assert(BOT_SPAWN_MARGIN_M < box_map.ARENA_HALF);
-    // A standoff that fits inside the playable rectangle — otherwise
-    // no sampled point could ever clear it. CLAUDE rule 11.
-    assert(BOT_SPAWN_MIN_DISTANCE_M < 2.0 * (box_map.ARENA_HALF - BOT_SPAWN_MARGIN_M));
+    // `BOT_SPAWN_MARGIN_M < (playable width)` and "the standoff fits
+    // inside the playable rectangle" used to be checked here against
+    // `box_map.ARENA_HALF`. Same reason as `PATROL_MARGIN_M` above:
+    // `maps.active` is a runtime pointer, not comptime-known. Both
+    // checks now run at the top of `botSpawnPose`, against the live
+    // per-axis bounds.
     assert(BOT_SPAWN_MAX_ATTEMPTS > 0);
 }
 
@@ -462,8 +466,12 @@ pub fn botInitInPlace(self: *Bot, global_seed: u64, slot: u32) void {
 /// `slot` (CLAUDE rule 20); deterministic, so a replay re-derives
 /// the same opening cadence from the bot count alone.
 fn botFirstFireOffset(slot: u32) u32 {
+    assert(slot < MAX_BOTS);
     const scattered = slot *% 0x9E3779B1;
-    return scattered % BOT_FIRE_INTERVAL_TICKS;
+    const offset = scattered % BOT_FIRE_INTERVAL_TICKS;
+    // Post: the offset stays inside one fire interval (CLAUDE rule 3).
+    assert(offset < BOT_FIRE_INTERVAL_TICKS);
+    return offset;
 }
 
 /// Pick a deterministic-random spawn pose for an offline bot,
@@ -503,8 +511,19 @@ pub fn botSpawnPose(
     var rng: random.Rng = undefined;
     random.initInPlace(&rng, seed);
 
-    const max_xy = box_map.ARENA_HALF - BOT_SPAWN_MARGIN_M;
-    assert(max_xy > 0.0);
+    // Per-axis, per-side sampling bounds — §6.1 retires the old
+    // square-and-centred `ARENA_HALF` scalar (CLAUDE rule 11).
+    const min_x = maps.active.bounds_min.x() + BOT_SPAWN_MARGIN_M;
+    const max_x = maps.active.bounds_max.x() - BOT_SPAWN_MARGIN_M;
+    const min_y = maps.active.bounds_min.y() + BOT_SPAWN_MARGIN_M;
+    const max_y = maps.active.bounds_max.y() - BOT_SPAWN_MARGIN_M;
+    // Pair assertion (CLAUDE rule 3) replacing the old `max_xy > 0.0`.
+    assert(min_x < max_x);
+    assert(min_y < max_y);
+    // Moved from the top-of-file comptime block: `maps.active` is a
+    // runtime pointer, so this can't run at comptime (CLAUDE rule 16
+    // — the check still exists, it just moved).
+    assert(BOT_SPAWN_MIN_DISTANCE_M < @max(max_x - min_x, max_y - min_y));
     const min_dist_sq = BOT_SPAWN_MIN_DISTANCE_M * BOT_SPAWN_MIN_DISTANCE_M;
 
     // Fallback seed: the host's own XY, distance 0, so the first
@@ -515,8 +534,8 @@ pub fn botSpawnPose(
 
     var attempt: u32 = 0;
     while (attempt < BOT_SPAWN_MAX_ATTEMPTS) : (attempt += 1) {
-        const x = random.next_range_f32(&rng, -max_xy, max_xy);
-        const y = random.next_range_f32(&rng, -max_xy, max_xy);
+        const x = random.next_range_f32(&rng, min_x, max_x);
+        const y = random.next_range_f32(&rng, min_y, max_y);
         const dx = x - host_xy.x();
         const dy = y - host_xy.y();
         const dist_sq = dx * dx + dy * dy;
@@ -532,9 +551,12 @@ pub fn botSpawnPose(
     // Face the host from the chosen spot.
     const yaw = std.math.atan2(host_xy.y() - best_y, host_xy.x() - best_x);
     assert(std.math.isFinite(yaw));
-    // Post: inside the playable rectangle (sampling is clamped to it).
-    assert(@abs(best_x) <= box_map.ARENA_HALF);
-    assert(@abs(best_y) <= box_map.ARENA_HALF);
+    // Post: inside the rectangle. Positive form (CLAUDE rule 11)
+    // instead of an `@abs(...) <=` symmetric-bounds comparison.
+    assert(best_x >= min_x);
+    assert(best_x <= max_x);
+    assert(best_y >= min_y);
+    assert(best_y <= max_y);
     return .{ .xy = math.Vec3.init(best_x, best_y, 0), .yaw = yaw };
 }
 
@@ -799,31 +821,13 @@ fn chaseAndShoot(
         MAX_AIM_DELTA_POINTS_PER_TICK,
     );
 
-    // Fire gate: bot pulls the trigger once both yaw and pitch
-    // errors fall inside `FIRE_ANGLE_THRESHOLD_RAD`. The check
-    // runs against the *pre-rotation* error (i.e. before this
-    // tick's `aim.dx`/`aim.dy` is applied next tick by
-    // `player.update`), so the bot fires the tick it first lines
-    // up on the host — same semantic as a real player squeezing
-    // the trigger the moment the reticle settles. CLAUDE rule 11:
-    // positive form ("aim is on target").
-    //
-    // Why this gate matters beyond "bots can shoot": a missed
-    // shot stamps a decal on whatever wall it hits, and decals
-    // are how the level visually accumulates the firefight
-    // (Pass 7.3 / Pass 7.4). With the gate disabled bots became
-    // target dummies and the box-map walls stayed pristine —
-    // "we lost bullet holes" was the symptom. The Pass 7.7
-    // follow-up that suppresses decals on `.capsule` hits is
-    // still in force, so this re-enable only restores wall
-    // decals from missed bot shots, not floating ones against
-    // the host capsule.
-    var yaw_err = desired_yaw - me.yaw;
-    yaw_err = wrapToPi(yaw_err);
+    // Fire gate (see `fireGate`): the trigger is pulled the tick
+    // the *pre-rotation* aim error first falls inside the
+    // threshold, the same semantic as a player squeezing the
+    // moment the reticle settles. CLAUDE rule 11: positive form.
+    const yaw_err = wrapToPi(desired_yaw - me.yaw);
     const pitch_err = desired_pitch - me.pitch;
-    const aimed = @abs(yaw_err) < FIRE_ANGLE_THRESHOLD_RAD and
-        @abs(pitch_err) < FIRE_ANGLE_THRESHOLD_RAD;
-    const fire: f32 = if (aimed) 1.0 else 0.0;
+    const fire: f32 = if (fireGate(yaw_err, pitch_err)) 1.0 else 0.0;
     // Two assertions per CLAUDE rule 3.
     assert(fire == 0.0 or fire == 1.0);
     assert(std.math.isFinite(yaw_err));
@@ -844,6 +848,26 @@ fn chaseAndShoot(
     };
 }
 
+/// Fire-gate decision: true once both yaw and pitch errors fall
+/// inside `FIRE_ANGLE_THRESHOLD_RAD`. Evaluated on the pre-rotation
+/// error so the bot fires the tick it first lines up.
+///
+/// Why this gate matters beyond "bots can shoot": a missed shot
+/// stamps a decal on whatever wall it hits, and decals are how the
+/// level visually accumulates the firefight. With the gate disabled
+/// bots became target dummies and the box-map walls stayed pristine
+/// — "we lost bullet holes" was the symptom. Decals on `.capsule`
+/// hits are suppressed elsewhere, so this only produces wall decals
+/// from missed bot shots, never floating ones on the host capsule.
+///
+/// CLAUDE rule 20: primitive args, no `*Bot`.
+fn fireGate(yaw_err: f32, pitch_err: f32) bool {
+    assert(std.math.isFinite(yaw_err));
+    assert(std.math.isFinite(pitch_err));
+    return @abs(yaw_err) < FIRE_ANGLE_THRESHOLD_RAD and
+        @abs(pitch_err) < FIRE_ANGLE_THRESHOLD_RAD;
+}
+
 /// Patrol mode. Pick a new random arena waypoint when none is
 /// set or the current one is reached; otherwise drive
 /// `move_forward` / `move_right` toward the target and slowly
@@ -854,6 +878,10 @@ fn patrol(
     self: *Bot,
     me: *const pawn.Player,
 ) input_state.FrameCommand {
+    // Finite-pose precondition (CLAUDE rule 3): the projections
+    // and the aim rotation below assume finite inputs.
+    assert(std.math.isFinite(me.yaw));
+    assert(std.math.isFinite(me.position.x()));
     const my_pos = me.position;
     const dx_t = self.patrol_target.x() - my_pos.x();
     const dy_t = self.patrol_target.y() - my_pos.y();
@@ -916,15 +944,28 @@ fn patrol(
 /// driver — deterministic in `(global_seed, slot)` and the
 /// per-bot arrival history.
 fn pickPatrolTarget(self: *Bot, my_pos: math.Vec3) void {
-    const max_xy = box_map.ARENA_HALF - PATROL_MARGIN_M;
-    assert(max_xy > 0.0);
-    const x = random.next_range_f32(&self.driver.rng, -max_xy, max_xy);
-    const y = random.next_range_f32(&self.driver.rng, -max_xy, max_xy);
+    // Per-axis, per-side sampling bounds (CLAUDE rule 11 — same
+    // rationale as `botSpawnPose`: docs/MILESTONE_MAPS.md §6.1 retires
+    // the square-and-centred `box_map.ARENA_HALF` scalar).
+    const min_x = maps.active.bounds_min.x() + PATROL_MARGIN_M;
+    const max_x = maps.active.bounds_max.x() - PATROL_MARGIN_M;
+    const min_y = maps.active.bounds_min.y() + PATROL_MARGIN_M;
+    const max_y = maps.active.bounds_max.y() - PATROL_MARGIN_M;
+    // Pair assertion (CLAUDE rule 3) replacing the old `max_xy > 0.0`,
+    // and moved from the top-of-file comptime block: `maps.active` is
+    // a runtime pointer, so the check can't run at comptime.
+    assert(min_x < max_x);
+    assert(min_y < max_y);
+    const x = random.next_range_f32(&self.driver.rng, min_x, max_x);
+    const y = random.next_range_f32(&self.driver.rng, min_y, max_y);
     self.patrol_target = math.Vec3.init(x, y, my_pos.z());
     self.has_target = true;
-    // Post: the new target is inside the playable rectangle.
-    assert(@abs(self.patrol_target.x()) <= box_map.ARENA_HALF);
-    assert(@abs(self.patrol_target.y()) <= box_map.ARENA_HALF);
+    // Post: the new target is inside the playable rectangle. Positive
+    // form per CLAUDE rule 11.
+    assert(self.patrol_target.x() >= min_x);
+    assert(self.patrol_target.x() <= max_x);
+    assert(self.patrol_target.y() >= min_y);
+    assert(self.patrol_target.y() <= max_y);
 }
 
 /// Rate-limited aim-delta computation. Returns the
@@ -964,30 +1005,46 @@ fn computeAimDeltas(
 /// the shortest rotation is actually -π + ε. CLAUDE rule 20:
 /// primitive in, primitive out.
 fn wrapToPi(a: f32) f32 {
-    var x = a;
-    while (x > std.math.pi) x -= 2.0 * std.math.pi;
-    while (x < -std.math.pi) x += 2.0 * std.math.pi;
+    // Callers pass finite angle *differences*; a NaN/inf would make
+    // the reduction below meaningless (CLAUDE rule 3).
+    assert(std.math.isFinite(a));
+    // O(1) reduction into [-π, π] via round-to-nearest, replacing
+    // the old unbounded `while` subtract loops (CLAUDE rule 4: every
+    // loop — here, none — has a hard bound). `@round` is
+    // round-half-away-from-zero, deterministic across builds.
+    const two_pi = 2.0 * std.math.pi;
+    const x = a - two_pi * @round(a / two_pi);
+    // Allow a hair of float slack at the rails (CLAUDE rule 3).
+    assert(x >= -std.math.pi - 1e-4 and x <= std.math.pi + 1e-4);
     return x;
 }
 
 // =============================================================================
-// BotDriver internal helpers (lifted from bench/bot_driver.zig)
+// BotDriver internal helpers
 // =============================================================================
 
 /// Pick one of {-1.0, 0.0, +1.0} uniformly at random.
 fn nextAxis(r: *random.Rng) f32 {
     const v = random.next_u32_below(r, 3);
-    return switch (v) {
+    assert(v < 3);
+    const axis: f32 = switch (v) {
         0 => -1.0,
         1 => 0.0,
         2 => 1.0,
         else => unreachable, // `next_u32_below(_, 3)` returns 0..3.
     };
+    // Post: exactly one of the three discrete axis values (rule 3).
+    assert(axis == -1.0 or axis == 0.0 or axis == 1.0);
+    return axis;
 }
 
 /// One-pole IIR low-pass: `y[n] = alpha * y[n-1] + (1 - alpha)
 /// * x[n]`. Used to smooth the bench driver's mouse delta stream.
 inline fn lowPass(prev: f32, raw: f32, alpha: f32) f32 {
+    // A one-pole IIR coefficient is a convex weight (CLAUDE rule 3,
+    // split per the one-assert-per-property guidance).
+    assert(alpha >= 0.0);
+    assert(alpha <= 1.0);
     return alpha * prev + (1.0 - alpha) * raw;
 }
 
@@ -996,8 +1053,9 @@ inline fn lowPass(prev: f32, raw: f32, alpha: f32) f32 {
 // =============================================================================
 
 const testing = std.testing;
+const test_arena = @import("../maps/test_arena.zig");
 
-// ---- BotDriver determinism tests (lifted from bench/bot_driver.zig) ----
+// ---- BotDriver determinism tests ----
 
 test "BotDriver: determinism over 1024 ticks" {
     var a: BotDriver = undefined;
@@ -1083,13 +1141,14 @@ test "BotDriver: movement axes change at most once per MOVE_CHANGE_PERIOD ticks"
 
 // ---- Bot AI tests (Pass 7.6) ----
 
-/// Build a BVH from the box map for tests that need real
-/// line-of-sight occlusion. Test allocator is fine — the BVH
-/// is heap-allocated and freed in the same scope.
-fn boxMapBvhForTest() !*accel.Bvh {
+/// Build a BVH from the frozen test fixture (docs/MILESTONE_MAPS.md
+/// §6.2) for tests that need real line-of-sight occlusion. Test
+/// allocator is fine — the BVH is heap-allocated and freed in the
+/// same scope.
+fn testArenaBvhForTest() !*accel.Bvh {
     const bvh = try testing.allocator.create(accel.Bvh);
     accel.initInPlace(bvh);
-    accel.buildFromMesh(bvh, box_map.map.vertices, box_map.map.indices);
+    accel.buildFromMesh(bvh, test_arena.map.vertices, test_arena.map.indices);
     return bvh;
 }
 
@@ -1253,7 +1312,7 @@ test "botUpdate: when LOS clear but aim off, fire bit is zero" {
 }
 
 test "botUpdate: when LOS blocked, falls into patrol mode" {
-    const bvh = try boxMapBvhForTest();
+    const bvh = try testArenaBvhForTest();
     defer testing.allocator.destroy(bvh);
 
     // Bot outside the arena (no LOS to anywhere — ray escapes
@@ -1398,15 +1457,21 @@ test "botFirstFireOffset: stays within one interval and staggers slots" {
 }
 
 test "botSpawnPose: every spawn lands inside the playable rectangle" {
-    // Sampling is clamped to [-max_xy, max_xy]^2, so this holds for
-    // every slot regardless of the draw; yaw is always finite.
+    // Sampling is clamped to [min_x, max_x] x [min_y, max_y] against
+    // the live map (§6.1), so this holds for every slot regardless
+    // of the draw; yaw is always finite.
     const host = math.Vec3.init(-10, 0, 1);
-    const max_xy = box_map.ARENA_HALF - BOT_SPAWN_MARGIN_M;
+    const min_x = maps.active.bounds_min.x() + BOT_SPAWN_MARGIN_M;
+    const max_x = maps.active.bounds_max.x() - BOT_SPAWN_MARGIN_M;
+    const min_y = maps.active.bounds_min.y() + BOT_SPAWN_MARGIN_M;
+    const max_y = maps.active.bounds_max.y() - BOT_SPAWN_MARGIN_M;
     var slot: u32 = 0;
     while (slot < MAX_BOTS) : (slot += 1) {
         const s = botSpawnPose(0xABCDEF, slot, host);
-        try testing.expect(@abs(s.xy.x()) <= max_xy + 1e-3);
-        try testing.expect(@abs(s.xy.y()) <= max_xy + 1e-3);
+        try testing.expect(s.xy.x() >= min_x - 1e-3);
+        try testing.expect(s.xy.x() <= max_x + 1e-3);
+        try testing.expect(s.xy.y() >= min_y - 1e-3);
+        try testing.expect(s.xy.y() <= max_y + 1e-3);
         try testing.expect(std.math.isFinite(s.yaw));
     }
 }
@@ -1415,8 +1480,11 @@ test "botSpawnPose: keeps the standoff distance from the host" {
     // Host in a corner so the far region dominates the arena and the
     // 8-attempt budget reliably clears the 24 m ring — this pins the
     // standoff guarantee deterministically (fixed seed → fixed draw).
-    const corner = box_map.ARENA_HALF - BOT_SPAWN_MARGIN_M;
-    const host = math.Vec3.init(-corner, -corner, 1);
+    const host = math.Vec3.init(
+        maps.active.bounds_min.x() + BOT_SPAWN_MARGIN_M,
+        maps.active.bounds_min.y() + BOT_SPAWN_MARGIN_M,
+        1,
+    );
     const min_sq = BOT_SPAWN_MIN_DISTANCE_M * BOT_SPAWN_MIN_DISTANCE_M;
     var slot: u32 = 0;
     while (slot < 8) : (slot += 1) {
@@ -1458,8 +1526,10 @@ test "botUpdate: patrol target stays inside the arena" {
     while (i < 32) : (i += 1) {
         _ = botUpdate(&bot, &me, &them, bvh, i);
         if (bot.has_target) {
-            try testing.expect(@abs(bot.patrol_target.x()) < box_map.ARENA_HALF);
-            try testing.expect(@abs(bot.patrol_target.y()) < box_map.ARENA_HALF);
+            try testing.expect(bot.patrol_target.x() > maps.active.bounds_min.x());
+            try testing.expect(bot.patrol_target.x() < maps.active.bounds_max.x());
+            try testing.expect(bot.patrol_target.y() > maps.active.bounds_min.y());
+            try testing.expect(bot.patrol_target.y() < maps.active.bounds_max.y());
         }
     }
 }

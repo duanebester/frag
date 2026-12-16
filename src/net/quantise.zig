@@ -1,4 +1,4 @@
-//! Wire-format quantisation primitives — Phase 8 Pass 8.4.
+//! Wire-format quantisation primitives.
 //!
 //! All frag network payloads use fixed-point integer encodings,
 //! not raw f32, for three reasons:
@@ -16,8 +16,9 @@
 //!      f32 fma vs add can silently change a value; an i32 with
 //!      explicit scale cannot.
 //!
-//! All scales live as `pub const` so a regression that bumps one of
-//! them is a code-review event, not a silently re-quantised payload.
+//! All scales are pinned module constants so a regression that bumps
+//! one of them is a code-review event, not a silently re-quantised
+//! payload.
 //!
 //! Range / precision summary (sized for the v1 box-map game, see
 //! PLAN.md §7 Phase 8):
@@ -47,9 +48,13 @@
 //! the other three at 15 bits each.
 //!
 //! CLAUDE rule 12: zero dependencies. The math primitives are
-//! self-contained; the only `std` use is `std.testing` in the tests
-//! and `std.math.sqrt` in the comptime scale derivation (the runtime
-//! decode uses pre-computed scales as plain constants).
+//! self-contained; the only `std` uses are `std.testing` in the
+//! tests and `std.math.sqrt` in the *comptime* `QUAT_COMPONENT_SCALE`
+//! derivation. The runtime scalar decodes multiply by the
+//! pre-computed scales; `decodeQuat` additionally uses the `@sqrt`
+//! builtin to reconstruct the dropped component, but that is the
+//! IEEE-754 hardware sqrt (bit-deterministic), not a libm
+//! transcendental — so determinism (reason 2 above) still holds.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -63,19 +68,19 @@ const math = @import("../core/math.zig");
 
 /// Position quantum: 1/4096 m ≈ 0.244 mm. Pinned by PLAN.md §7
 /// Phase 8. A bump here is a wire-format break and a code-review
-/// event.
-pub const POSITION_QUANTUM_DENOM: i32 = 4096;
+/// event. Module-private: no external consumer (CLAUDE rule 10).
+const POSITION_QUANTUM_DENOM: i32 = 4096;
 
 /// Velocity quantum: 1/256 m/s ≈ 3.9 mm/s. Sized so ±128 m/s fits
 /// in i16 with finer precision than any plausible visual difference
-/// between two 128 Hz integration steps.
-pub const VELOCITY_QUANTUM_DENOM: i32 = 256;
+/// between two 128 Hz integration steps. Module-private (rule 10).
+const VELOCITY_QUANTUM_DENOM: i32 = 256;
 
 /// Angle quantum: π/32768 rad ≈ 0.0055°. The full i16 range
 /// covers exactly one revolution (−π .. +π), with the wrap matching
 /// integer overflow — convenient for shortest-arc lerp on the
-/// receiver.
-pub const ANGLE_QUANTUM_RAD: f32 = std.math.pi / 32768.0;
+/// receiver. Module-private: no external consumer (CLAUDE rule 10).
+const ANGLE_QUANTUM_RAD: f32 = std.math.pi / 32768.0;
 
 /// Quaternion smallest-three component scale. Each of the three
 /// non-largest components fits in [-1/√2, +1/√2]; map that to a
@@ -88,12 +93,12 @@ pub const ANGLE_QUANTUM_RAD: f32 = std.math.pi / 32768.0;
 /// resulting f32 constant is bit-identical across builds (the f32
 /// `@sqrt(@as(f32, 2.0))` LLVM lowers differently across optimisation
 /// levels and that has been observed to flip the LSB of the result).
-pub const QUAT_COMPONENT_SCALE: f32 =
+const QUAT_COMPONENT_SCALE: f32 =
     @floatCast(16383.0 * @sqrt(@as(f64, 2.0)));
 
 /// `1 / QUAT_COMPONENT_SCALE`, pre-computed so the runtime decoder
-/// is one multiply instead of a divide.
-pub const QUAT_COMPONENT_INV_SCALE: f32 = 1.0 / QUAT_COMPONENT_SCALE;
+/// is one multiply instead of a divide. Module-private (rule 10).
+const QUAT_COMPONENT_INV_SCALE: f32 = 1.0 / QUAT_COMPONENT_SCALE;
 
 comptime {
     // QUAT_COMPONENT_SCALE ≈ 23170.475. Pin a sanity range so a
@@ -120,6 +125,10 @@ comptime {
 /// `scaled` reaches the f32 just *below* the rail — well past any
 /// world-position the engine would ever encode.
 pub fn encodePos(p: f32) i32 {
+    // A NaN input would slip past both saturation rails and hit an
+    // illegal `@intFromFloat(NaN)` below; assert it out (CLAUDE
+    // rule 3/11). Sim never produces NaN positions.
+    assert(!std.math.isNan(p));
     const scaled = p * @as(f32, @floatFromInt(POSITION_QUANTUM_DENOM));
     const i32_min_f: f32 = @floatFromInt(std.math.minInt(i32));
     const i32_max_f: f32 = @floatFromInt(std.math.maxInt(i32));
@@ -142,6 +151,9 @@ pub inline fn decodePos(q: i32) f32 {
 ///
 /// Saturates on overflow at ±128 m/s.
 pub fn encodeVel(v: f32) i16 {
+    // NaN would bypass the rails and reach an illegal `@intFromFloat`
+    // (CLAUDE rule 3/11).
+    assert(!std.math.isNan(v));
     const scaled = v * @as(f32, @floatFromInt(VELOCITY_QUANTUM_DENOM));
     const i16_min_f: f32 = @floatFromInt(std.math.minInt(i16));
     const i16_max_f: f32 = @floatFromInt(std.math.maxInt(i16));
@@ -167,6 +179,9 @@ pub inline fn decodeVel(q: i16) f32 {
 /// to ±MAX_PITCH (pitch). The encoder saturates anything outside
 /// the i16 range at the rails; that's a bug-detector, not a feature.
 pub fn encodeAngle(a: f32) i16 {
+    // NaN would bypass the rails and reach an illegal `@intFromFloat`
+    // (CLAUDE rule 3/11).
+    assert(!std.math.isNan(a));
     const scaled = a / ANGLE_QUANTUM_RAD;
     const i16_min_f: f32 = @floatFromInt(std.math.minInt(i16));
     const i16_max_f: f32 = @floatFromInt(std.math.maxInt(i16));
@@ -223,7 +238,7 @@ pub fn encodeQuat(q: math.Quat) u64 {
     // 1e-6 of unit length, but a Phase 8 path may renormalise via
     // an integer-ish path that loses a few LSBs. We never *correct*
     // for this; the encoder honours its precondition.
-    if (builtin.mode == .Debug) {
+    if (builtin.mode == .debug) {
         const len_sq = qx * qx + qy * qy + qz * qz + qw * qw;
         assert(len_sq > 0.99 and len_sq < 1.01);
     }
@@ -293,29 +308,37 @@ pub fn encodeQuat(q: math.Quat) u64 {
     // a negative i32 to u15 / u64 would panic on the sign-loss
     // check in Debug; the bit-cast is the correct primitive here
     // because we *want* the wire bits, not the numeric value.
-    var i: u32 = 0;
-    var packed_components: u64 = 0;
-    while (i < 3) : (i += 1) {
-        const scaled = c[i] * QUAT_COMPONENT_SCALE;
-        const rounded_i32: i32 = @intFromFloat(@round(scaled));
-        // Pre: |rounded_i32| <= 16383 for unit quats; the i15 cast
-        // would panic on outliers, so the assertion documents the
-        // precondition.
-        assert(rounded_i32 >= -16383 and rounded_i32 <= 16383);
-        const rounded_i15: i15 = @intCast(rounded_i32);
-        const rounded_u15: u15 = @bitCast(rounded_i15);
-        const slot: u64 = rounded_u15; // zero-extends; never sign-extends
-        packed_components |= slot << @as(u6, @intCast(i * COMPONENT_BITS));
-    }
-
     const result: u64 =
-        packed_components |
+        packSmallestThree(c) |
         (@as(u64, largest_idx) << (3 * COMPONENT_BITS));
 
     // Upper 17 bits must be zero so a future bit-budget expansion
     // can be detected by an old decoder. CLAUDE rule 21.
     assert((result >> 47) == 0);
     return result;
+}
+
+/// Scale the three smallest-three components into 15-bit signed
+/// slots and pack them into the low 45 bits. CLAUDE rule 20: a
+/// primitive-arg leaf so the bit-twiddling reads in isolation while
+/// `encodeQuat` keeps the control flow.
+fn packSmallestThree(c: [3]f32) u64 {
+    var packed_components: u64 = 0;
+    var i: u32 = 0;
+    while (i < 3) : (i += 1) {
+        const scaled = c[i] * QUAT_COMPONENT_SCALE;
+        const rounded_i32: i32 = @intFromFloat(@round(scaled));
+        // Pre: |rounded_i32| <= 16383 for unit quats; the i15 cast
+        // would panic on outliers, so these document the
+        // precondition (CLAUDE rule 3: split compound asserts).
+        assert(rounded_i32 >= -16383);
+        assert(rounded_i32 <= 16383);
+        const rounded_i15: i15 = @intCast(rounded_i32);
+        const rounded_u15: u15 = @bitCast(rounded_i15);
+        const slot: u64 = rounded_u15; // zero-extends; never sign-extends
+        packed_components |= slot << @as(u6, @intCast(i * COMPONENT_BITS));
+    }
+    return packed_components;
 }
 
 /// Decode a u64 (packed by `encodeQuat`) back to a unit quaternion.

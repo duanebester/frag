@@ -1,18 +1,18 @@
-//! Metal device + layer + clear-pass for Phase 1.
+//! Owner of `Renderer` state: the Metal device, command queue, and
+//! `CAMetalLayer`, plus the depth texture, cached drawable size, and the
+//! one-shot display refresh-rate probe. This module stands that state up
+//! (`initInPlace`) and keeps it in step with the window
+//! (`syncDrawableSize`, `ensureDepthTexture`). The per-frame render path
+//! -- acquire drawable, encode passes, present -- lives in
+//! `gfx/frame.zig`, not here.
 //!
-//! Goal: open a `CAMetalLayer`, attach it to an `NSView`, and submit a
-//! single render pass per frame that clears the drawable to hot pink.
-//! Everything else (PSOs, vertex buffers, MSAA, render graph, ...) is
-//! deferred to Phase 6.
-//!
-//! Why we ship vsync via `setDisplaySyncEnabled:true` in Phase 1
-//! --------------------------------------------------------------
+//! Why vsync via `setDisplaySyncEnabled:true`
+//! -------------------------------------------
 //! `nextDrawable` blocks until the system is willing to hand us a
 //! drawable. With display sync enabled and a shallow drawable pool
 //! (`MAX_DRAWABLES`), this gives us free 120 Hz pacing on a ProMotion
-//! panel without needing a CVDisplayLink yet. Phase 6 will swap to a
-//! display-link-driven render thread (PLAN architecture diagram §3),
-//! but Phase 1 trades that complexity for one less moving part.
+//! panel without a CVDisplayLink. Phase 6 will swap to a
+//! display-link-driven render thread (PLAN architecture diagram §3).
 //!
 //! Pixel format
 //! ------------
@@ -21,15 +21,14 @@
 //! the `MTLPixelFormat` enum in `metal_api.zig` already exposes the
 //! value.
 //!
-//! Depth attachment (Phase 6.1)
-//! ----------------------------
+//! Depth attachment
+//! ----------------
 //! `Renderer` owns a single `depth32float` texture sized to the
 //! drawable in pixels. It's `StorageModePrivate` (GPU-only) because
 //! we never read it from the CPU and `RenderTarget`-only because we
 //! never sample it from a shader (Phase 6.3's shadow cascade will
-//! grow a separate depth texture for the light view). On resize the
-//! texture must be recreated -- Phase 1's window is fixed-size, so
-//! we create the texture once at init and live with it.
+//! grow a separate depth texture for the light view). It is recreated
+//! on resize -- see `ensureDepthTexture`.
 //!
 //! Reference
 //! ---------
@@ -67,10 +66,8 @@ pub const Renderer = struct {
     /// query AppKit on the hot path.
     drawable_pixels: metal_api.CGSize,
 
-    /// Clear color for the color attachment. Phase 1 used hot pink so
-    /// an unrendered frame was unmistakable; Phase 6.1 keeps it as a
-    /// fallback if the lit pass gets short-circuited (`drawClearFrame`
-    /// is still callable). Linear-space; the layer's `bgra8unorm_srgb`
+    /// Clear color for the color attachment, read by the opaque pass in
+    /// `gfx/frame.zig`. Linear-space; the layer's `bgra8unorm_srgb`
     /// pixel format gamma-encodes on write.
     clear_color: metal_api.MTLClearColor,
 
@@ -126,9 +123,17 @@ fn probeDisplayRefreshHz() f64 {
     const period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(link);
     if (period.time_value <= 0 or period.time_scale <= 0) return 60.0;
 
+    // The guard above returns early on non-positive values; assert the
+    // invariant so the divide below can't produce inf/NaN. `time_value`
+    // is the denominator (Hz = time_scale / time_value), so it is the
+    // critical non-zero check (rule 18).
+    assert(period.time_value != 0);
+    assert(period.time_scale > 0);
+
     const value: f64 = @floatFromInt(period.time_value);
     const scale: f64 = @floatFromInt(period.time_scale);
-    // Period is `time_value / time_scale` seconds per frame.
+    // Period is `time_value / time_scale` seconds per frame; Hz is its
+    // reciprocal.
     return scale / value;
 }
 
@@ -150,62 +155,23 @@ pub noinline fn initInPlace(
     assert(content_size.height > 0);
     assert(scale_factor > 0);
 
-    // Device — Apple Silicon always returns one. We assert non-null
-    // because every other call below would crash on a null device.
-    const device_ptr = metal_api.MTLCreateSystemDefaultDevice();
-    assert(device_ptr != null);
-    self.device = device_ptr;
+    // Apple Silicon always returns a device; assert it because every
+    // call below would crash on null.
+    self.device = metal_api.MTLCreateSystemDefaultDevice();
+    assert(self.device != null);
 
-    // Command queue. One per frame's worth of submissions; Phase 6 may
-    // grow to multiple if we want to commit shadow + main concurrently,
-    // but Phase 1 needs exactly one.
-    const new_command_queue = objc.sel("newCommandQueue");
-    self.command_queue = objc.msg0(objc.Id, self.device, new_command_queue);
-    assert(self.command_queue != null);
+    createCommandQueueAndLayer(self, ns_view, content_size, scale_factor);
 
-    // CAMetalLayer — `+[CAMetalLayer layer]` returns an autoreleased
-    // instance. We retain it (or rather, AppKit retains it when we
-    // attach it via setLayer:) so we don't need to manage its
-    // lifecycle explicitly here.
-    const ca_metal_layer_cls = objc.cls("CAMetalLayer");
-    const layer_sel = objc.sel("layer");
-    self.layer = objc.msg0(objc.Id, ca_metal_layer_cls, layer_sel);
-    assert(self.layer != null);
-
-    // Configure the layer.
-    configureLayer(self.layer, self.device, content_size, scale_factor);
-
-    // Wire the layer into the view. The order matters:
-    //   1. setWantsLayer:YES — opt the view into Core Animation.
-    //   2. setLayer: — replace the default backing layer with ours.
-    // Reversing them silently leaves the view layer-backed by the
-    // default `CALayer`, which then composes our CAMetalLayer as a
-    // sublayer; it works but adds a wasted compositor pass.
-    const set_wants_layer = objc.sel("setWantsLayer:");
-    objc.msg(void, ns_view, set_wants_layer, .{@as(bool, true)});
-
-    const set_layer = objc.sel("setLayer:");
-    objc.msg(void, ns_view, set_layer, .{self.layer});
-
-    // Cache pixel-space size for viewport setup.
     self.drawable_pixels = .{
         .width = content_size.width * scale_factor,
         .height = content_size.height * scale_factor,
     };
 
-    // Hot pink (sRGB-encoded). Phase 1 does no shading so the layer's
-    // sRGB-encoded format means we hand it sRGB values directly. The
-    // values below are 1.0 / 0.078 / 0.576 in linear, which AppKit
-    // tools commonly call "shocking pink".
+    // Scene clear color (hot pink); see the `clear_color` field doc.
     self.clear_color = metal_api.MTLClearColor.init(1.0, 0.078, 0.576, 1.0);
-
-    // Pixel formats. Color matches the layer; depth is `depth32float`
-    // (Phase 6.1's PSO declares the same).
     self.color_format = metal_api.MTLPixelFormat.bgra8unorm_srgb;
     self.depth_format = metal_api.MTLPixelFormat.depth32float;
 
-    // Depth texture matching the drawable size. Phase 6.1's window
-    // is fixed-size; resize handling will recreate this texture.
     self.depth_texture = createDepthTexture(
         self.device,
         self.depth_format,
@@ -214,11 +180,41 @@ pub noinline fn initInPlace(
     );
     assert(self.depth_texture != null);
 
-    // Probe the panel's refresh rate so the startup banner can
-    // distinguish ProMotion (120 Hz) from vanilla (60 Hz). Phase 6
-    // will replace this with a live callback-driven loop.
+    // Probed once so the startup banner can distinguish ProMotion
+    // (120 Hz) from vanilla (60 Hz). Phase 6 graduates this to a live
+    // callback-driven loop.
     self.display_refresh_hz = probeDisplayRefreshHz();
     assert(self.display_refresh_hz > 0);
+}
+
+/// Create the command queue, build the `CAMetalLayer`, configure it, and
+/// wire it into `ns_view`. Split out of `initInPlace` to keep that
+/// function under the 70-line limit (CLAUDE rule 5).
+fn createCommandQueueAndLayer(
+    self: *Renderer,
+    ns_view: objc.Id,
+    content_size: metal_api.CGSize,
+    scale_factor: f64,
+) void {
+    assert(self.device != null);
+    assert(ns_view != null);
+
+    self.command_queue = objc.msg0(objc.Id, self.device, objc.sel("newCommandQueue"));
+    assert(self.command_queue != null);
+
+    // `+[CAMetalLayer layer]` returns an autoreleased instance; AppKit
+    // retains it when we attach it via `setLayer:`, so we don't manage
+    // its lifecycle here.
+    self.layer = objc.msg0(objc.Id, objc.cls("CAMetalLayer"), objc.sel("layer"));
+    assert(self.layer != null);
+    configureLayer(self.layer, self.device, content_size, scale_factor);
+
+    // Order matters: `setWantsLayer:YES` first opts the view into Core
+    // Animation, then `setLayer:` replaces the default backing layer.
+    // Reversed, the view stays backed by the default `CALayer` and
+    // composes ours as a sublayer -- a wasted compositor pass.
+    objc.msg(void, ns_view, objc.sel("setWantsLayer:"), .{@as(bool, true)});
+    objc.msg(void, ns_view, objc.sel("setLayer:"), .{self.layer});
 }
 
 // =============================================================================
@@ -301,7 +297,7 @@ pub fn ensureDepthTexture(self: *Renderer) bool {
 /// in pixels (= bounds points x `scale_factor`). Returns the new pixel
 /// size so the caller can assert it changed.
 ///
-/// Why this exists (PERF.md lever 3). In windowed mode AppKit keeps a
+/// Why this exists (perf lever 3). In windowed mode AppKit keeps a
 /// layer-backed view's `CAMetalLayer.drawableSize` in step with the
 /// view bounds, so the per-frame `ensureDepthTexture` poll alone catches
 /// resizes. The native-fullscreen reparent breaks that coupling — the
@@ -359,7 +355,7 @@ fn createDepthTexture(
     const desc_cls = objc.cls("MTLTextureDescriptor");
     const desc_factory = objc.sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
     const desc: objc.Id = objc.msg(objc.Id, desc_cls, desc_factory, .{
-        @as(c_ulong, @intFromEnum(format)),
+        @as(c_ulong, @backingInt(format)),
         width,
         height,
         @as(bool, false),
@@ -371,12 +367,12 @@ fn createDepthTexture(
     // CLAUDE rule 19 (explicit options at call sites).
     const set_usage = objc.sel("setUsage:");
     objc.msg(void, desc, set_usage, .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLTextureUsage.render_target)),
+        @as(c_ulong, @backingInt(metal_api.MTLTextureUsage.render_target)),
     });
 
     const set_storage_mode = objc.sel("setStorageMode:");
     objc.msg(void, desc, set_storage_mode, .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLStorageMode.private)),
+        @as(c_ulong, @backingInt(metal_api.MTLStorageMode.private)),
     });
 
     const set_sample_count = objc.sel("setSampleCount:");
@@ -384,7 +380,7 @@ fn createDepthTexture(
 
     const set_texture_type = objc.sel("setTextureType:");
     objc.msg(void, desc, set_texture_type, .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLTextureType.type_2d)),
+        @as(c_ulong, @backingInt(metal_api.MTLTextureType.type_2d)),
     });
 
     const new_texture_with_desc = objc.sel("newTextureWithDescriptor:");
@@ -407,7 +403,7 @@ fn configureLayer(
 
     const set_pixel_format = objc.sel("setPixelFormat:");
     objc.msg(void, layer, set_pixel_format, .{
-        @intFromEnum(metal_api.MTLPixelFormat.bgra8unorm_srgb),
+        @backingInt(metal_api.MTLPixelFormat.bgra8unorm_srgb),
     });
 
     // Match the panel's pixel density. Without this, the layer renders
@@ -423,7 +419,7 @@ fn configureLayer(
     // Drawable-pool depth. One shallower than the CAMetalLayer default
     // of 3: we trade throughput headroom we never use (GPU ~1 ms of an
     // 8.33 ms frame) for ~1 frame less present-queue latency. See
-    // `limits.MAX_DRAWABLES` for the full rationale (PERF_FINDINGS).
+    // `limits.MAX_DRAWABLES` for the full rationale.
     const set_max_drawables = objc.sel("setMaximumDrawableCount:");
     objc.msg(void, layer, set_max_drawables, .{@as(c_ulong, limits.MAX_DRAWABLES)});
 
@@ -440,103 +436,4 @@ fn configureLayer(
     // compositor an alpha pass.
     const set_opaque = objc.sel("setOpaque:");
     objc.msg(void, layer, set_opaque, .{@as(bool, true)});
-}
-
-// =============================================================================
-// Per-frame: clear-only render pass
-// =============================================================================
-
-/// Submit one frame: acquire next drawable, encode a clear pass, present.
-/// Returns false if `nextDrawable` returned nil (the system can do this
-/// during display reconfiguration); the caller should skip the frame.
-///
-/// This is intentionally allocation-free: every ObjC call is a method
-/// dispatch on an existing object and the only autorelease pressure
-/// is from `nextDrawable` itself, which the per-event pool in
-/// `cocoa.zig` cannot catch (we run after the event pump). Callers
-/// must wrap the frame in their own pool — `engine.zig` does so.
-pub fn drawClearFrame(self: *const Renderer) bool {
-    assert(self.device != null);
-    assert(self.command_queue != null);
-    assert(self.layer != null);
-
-    // 1. Grab a drawable. Blocks under display sync until one is free.
-    const next_drawable = objc.sel("nextDrawable");
-    const drawable: objc.Id = objc.msg0(objc.Id, self.layer, next_drawable);
-    if (drawable == null) return false;
-
-    const texture_sel = objc.sel("texture");
-    const texture: objc.Id = objc.msg0(objc.Id, drawable, texture_sel);
-    assert(texture != null);
-
-    // 2. Build the render-pass descriptor for a single color attachment.
-    const pass = makeClearRenderPass(texture, self.clear_color);
-    assert(pass != null);
-
-    // 3. Command buffer + encoder.
-    const command_buffer_sel = objc.sel("commandBuffer");
-    const command_buffer: objc.Id = objc.msg0(objc.Id, self.command_queue, command_buffer_sel);
-    assert(command_buffer != null);
-
-    const encoder_sel = objc.sel("renderCommandEncoderWithDescriptor:");
-    const encoder: objc.Id = objc.msg(objc.Id, command_buffer, encoder_sel, .{pass});
-    assert(encoder != null);
-
-    // No draws in Phase 1; the load-action `clear` already wrote the
-    // attachment, so we can immediately end encoding.
-    const end_encoding = objc.sel("endEncoding");
-    objc.msg0(void, encoder, end_encoding);
-
-    // 4. Present + commit. Order matters: schedule the present *before*
-    // commit so the command buffer carries the present command. Calling
-    // them in reverse is a Metal validation-layer error.
-    const present_drawable = objc.sel("presentDrawable:");
-    objc.msg(void, command_buffer, present_drawable, .{drawable});
-
-    const commit = objc.sel("commit");
-    objc.msg0(void, command_buffer, commit);
-
-    return true;
-}
-
-fn makeClearRenderPass(
-    color_texture: objc.Id,
-    clear_color: metal_api.MTLClearColor,
-) objc.Id {
-    assert(color_texture != null);
-
-    const descriptor_cls = objc.cls("MTLRenderPassDescriptor");
-    const descriptor_sel = objc.sel("renderPassDescriptor");
-    const pass: objc.Id = objc.msg0(objc.Id, descriptor_cls, descriptor_sel);
-    assert(pass != null);
-
-    // Color attachment 0 — `[pass colorAttachments]` returns an
-    // `MTLRenderPassColorAttachmentDescriptorArray`; we subscript at 0.
-    const color_attachments_sel = objc.sel("colorAttachments");
-    const color_attachments: objc.Id = objc.msg0(objc.Id, pass, color_attachments_sel);
-    assert(color_attachments != null);
-
-    const subscript_sel = objc.sel("objectAtIndexedSubscript:");
-    const attachment0: objc.Id = objc.msg(objc.Id, color_attachments, subscript_sel, .{
-        @as(c_ulong, 0),
-    });
-    assert(attachment0 != null);
-
-    const set_texture = objc.sel("setTexture:");
-    objc.msg(void, attachment0, set_texture, .{color_texture});
-
-    const set_load_action = objc.sel("setLoadAction:");
-    objc.msg(void, attachment0, set_load_action, .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLLoadAction.clear)),
-    });
-
-    const set_store_action = objc.sel("setStoreAction:");
-    objc.msg(void, attachment0, set_store_action, .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLStoreAction.store)),
-    });
-
-    const set_clear_color = objc.sel("setClearColor:");
-    objc.msg(void, attachment0, set_clear_color, .{clear_color});
-
-    return pass;
 }

@@ -33,10 +33,10 @@
 //!
 //! Engine integration
 //! ------------------
-//! Phase 1 didn't use this module. The Phase 3 wiring is:
+//! The engine wires the job system like this:
 //!
 //! ```zig
-//! const jobs = @import("jobs/mod.zig");
+//! const jobs = @import("jobs/jobs.zig");
 //!
 //! // At engine init (after gpa is set up):
 //! var js: *jobs.JobSystem = try gpa.create(jobs.JobSystem);
@@ -58,8 +58,10 @@
 //! `JobSystem` owns the heap-allocated `Pools` (30 MiB of fiber
 //! stacks) inline-by-pointer and a heap-allocated `WorkerSet`
 //! (~256 KiB of deques + bookkeeping). It does **not** touch the
-//! gpa after `initInPlace` returns — every later call walks
-//! pre-allocated state, satisfying CLAUDE rule 2.
+//! gpa on the frame/tick path — every per-frame call walks
+//! pre-allocated state, satisfying CLAUDE rule 2. The gpa is used
+//! only by `initInPlace` (the one-shot setup) and `deinit`
+//! (teardown, which `destroy`s the two allocations).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -143,6 +145,12 @@ pub const JobSystem = struct {
         self.workers = ws;
         self.gpa = gpa;
         self.attached = false;
+
+        // Paired post-condition (rule 11): the handle is wired but no
+        // thread is attached yet — the caller must follow up with
+        // `attachCallingThread`.
+        assert(self.attached == false);
+        assert(self.pools == pools);
     }
 
     /// Attach the calling thread as worker[0]. Must be called once

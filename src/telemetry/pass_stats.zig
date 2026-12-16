@@ -1,12 +1,12 @@
 //! Per-pass GPU timing — windowed min / avg / max for each render-graph
 //! pass, flushed once per second to stderr as a `[pass]` line. The
 //! per-pass counterpart to `gpu_stats.zig` and the second instrument
-//! from PERF.md Tier 1b.
+//! from perf tier 1b.
 //!
 //! What this measures
 //! ------------------
 //! `gpu_stats.zig` answers "how long did the whole frame take on the
-//! GPU?". This module answers the follow-up PERF.md Tier 1b poses:
+//! GPU?". This module answers the follow-up perf tier 1b poses:
 //! *which pass* owns that time — turning "the GPU is 1.2 ms" into
 //! "opaque 0.3 + peers 0.1 + fx 0.7 + hud 0.1". The samples come from
 //! `gfx/gpu_counters.zig`, which sets stage-boundary timestamps on an
@@ -65,8 +65,9 @@ pub const PASS_HUD: u32 = 3;
 /// v1 passes are null and skipped by the reporter (CLAUDE rule 11: the
 /// unused high slots are handled, not ignored). The labels match the
 /// `rg.PassDesc.name` strings so a dev correlating the `[pass]` line
-/// with an Xcode GPU capture sees the same words.
-pub const PASS_NAMES: [limits.MAX_TIMED_PASSES]?[:0]const u8 = blk: {
+/// with an Xcode GPU capture sees the same words. Module-private: only
+/// `flushReport` reads it (CLAUDE rule 10).
+const PASS_NAMES: [limits.MAX_TIMED_PASSES]?[:0]const u8 = blk: {
     var names: [limits.MAX_TIMED_PASSES]?[:0]const u8 = @splat(null);
     names[PASS_OPAQUE] = "opaque";
     names[PASS_PEERS] = "peers";
@@ -93,8 +94,9 @@ comptime {
 /// 256 samples is the same window `gpu_stats.zig` uses. At v1's four
 /// timed passes per frame the consumer drains ~4 samples each frame, so
 /// the ring never holds more than a frame or two of slack; power-of-two
-/// turns the wrap into an `& mask`.
-pub const CAPACITY: u32 = 256;
+/// turns the wrap into an `& mask`. Module-private: no consumer outside
+/// this file needs the ring depth (CLAUDE rule 10).
+const CAPACITY: u32 = 256;
 
 comptime {
     assert(CAPACITY > 0);
@@ -105,7 +107,9 @@ const CAPACITY_MASK: u32 = CAPACITY - 1;
 
 /// Flush cadence — one `[pass]` line per second, in step with the
 /// `[fps]` and `[gpu]` lines so all three sit side-by-side on stderr.
-pub const DEFAULT_REPORT_INTERVAL_NS: u64 = 1_000_000_000;
+/// Module-private: the cadence is not a caller-tuned surface (CLAUDE
+/// rule 10).
+const DEFAULT_REPORT_INTERVAL_NS: u64 = 1_000_000_000;
 
 // =============================================================================
 // State
@@ -277,6 +281,10 @@ inline fn foldSample(self: *PassStats, pass_id: u32, ns: u64) void {
     const win = &self.windows[pass_id];
     win.total += 1;
     win.frames += 1;
+    // The per-window count is a subset of the lifetime total (it resets
+    // each report window while `total` is cumulative), so it can never
+    // run ahead (CLAUDE rule 3/11).
+    assert(win.frames <= win.total);
     win.sum_ns += ns;
     if (ns < win.min_ns) win.min_ns = ns;
     if (ns > win.max_ns) win.max_ns = ns;
@@ -285,6 +293,9 @@ inline fn foldSample(self: *PassStats, pass_id: u32, ns: u64) void {
 inline fn anyPassRan(self: *const PassStats) bool {
     var p: u32 = 0;
     while (p < limits.MAX_TIMED_PASSES) : (p += 1) {
+        // Scan-time invariant: each window's count stays within its
+        // lifetime total (CLAUDE rule 3/11).
+        assert(self.windows[p].frames <= self.windows[p].total);
         if (self.windows[p].frames > 0) return true;
     }
     return false;
@@ -292,7 +303,12 @@ inline fn anyPassRan(self: *const PassStats) bool {
 
 inline fn resetAllWindows(self: *PassStats) void {
     var p: u32 = 0;
-    while (p < limits.MAX_TIMED_PASSES) : (p += 1) resetWindowOne(&self.windows[p]);
+    while (p < limits.MAX_TIMED_PASSES) : (p += 1) {
+        resetWindowOne(&self.windows[p]);
+        // Post-reset read-back (CLAUDE rule 3): the window count is
+        // cleared, paired with the next window's first fold.
+        assert(self.windows[p].frames == 0);
+    }
 }
 
 fn flushReport(self: *const PassStats) void {
@@ -303,6 +319,11 @@ fn flushReport(self: *const PassStats) void {
     // stays on the stable `fmt` API. The buffer is sized for the
     // worst case: `MAX_TIMED_PASSES` columns of `" name 12.34"` plus
     // the prefix/suffix, comfortably under 256 B at the v1 cap.
+    // Precondition: the caller only flushes a window that collected at
+    // least one sample, so the line carries real numbers (CLAUDE
+    // rule 3 — pairs the `anyPassRan` gate in `drainAndReport`).
+    assert(anyPassRan(self));
+
     var buf: [256]u8 = undefined;
     var len: usize = 0;
 
@@ -326,6 +347,9 @@ fn flushReport(self: *const PassStats) void {
     }
     len += appendStr(&buf, len, " ms (avg)\n");
 
+    // Every append returns 0 rather than overrun, so the running length
+    // never escapes the buffer bound (CLAUDE rule 3, pairs the writes).
+    assert(len <= buf.len);
     std.debug.print("{s}", .{buf[0..len]});
 }
 

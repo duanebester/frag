@@ -1,6 +1,6 @@
 //! Sim system — moving-collidable integration (PLAN.md §7).
 //!
-//! Extracted from `sim/tick.zig` (Architecture Cleanup item 3): the
+//! Extracted from `sim/tick.zig`: the
 //! per-tick physics dispatch that walks every "moving collidable"
 //! archetype and integrates motion + AABBs. A true leaf — it takes
 //! primitive args (`world`, `ids`, `dt`), not `*SimState`, so it has
@@ -33,6 +33,12 @@ pub fn integrateMovingCollidables(
 ) void {
     const required: archetype.ComponentMask =
         components.movingCollidableMask(ids);
+    // The moving-collidable mask selects three components, so it is
+    // never empty; the scan is bounded by the archetype table's hard
+    // cap. CLAUDE rule 3/11: assert both before the loop so a corrupt
+    // `archetype_count` fails here rather than walking past the array.
+    assert(required != 0);
+    assert(world.archetype_count <= limits.MAX_ARCHETYPES);
 
     var ctx: IntegrateCtx = .{ .ids = ids, .dt_seconds = dt_seconds };
 
@@ -61,6 +67,14 @@ fn integrateChunk(ctx_opaque: *anyopaque, view: *const archetype.ChunkView) void
     const transforms = archetype.componentArrayT(view, components.Transform, ctx.ids.transform);
     const velocities = archetype.componentArrayT(view, components.Velocity, ctx.ids.velocity);
     const bounds = archetype.componentArrayT(view, components.BoxBounds, ctx.ids.box_bounds);
+    // The resolved SoA bases must be live before the hot loops walk
+    // them. `componentArrayT` resolves each from this chunk's column
+    // table, so a zero address would mean a chunk handed us an
+    // unmapped component — pair the read here with the cap asserts
+    // inside `physics.integrate_*` (CLAUDE rule 3).
+    assert(@intFromPtr(transforms) != 0);
+    assert(@intFromPtr(velocities) != 0);
+    assert(@intFromPtr(bounds) != 0);
 
     physics.integrate_motion(transforms, velocities, view.entity_count, ctx.dt_seconds);
     physics.integrate_aabbs(bounds, velocities, view.entity_count, ctx.dt_seconds);

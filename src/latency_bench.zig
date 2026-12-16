@@ -1,6 +1,6 @@
 //! Deterministic click-to-photon harness — `zig build latency`.
 //!
-//! PERF.md Tier 2 (item #5 in §9's order): "the latency story." The
+//! perf tier 2: "the latency story." The
 //! live engine measures click-to-photon for real — `NSEvent.timestamp`
 //! → `MTLDrawable.presentedTime` through `telemetry/latency_stats.zig`,
 //! reported at shutdown by `zig build run`. But that path needs a
@@ -38,11 +38,11 @@
 //!
 //!   input_wait (≤ 1 T)  — an input can arrive just after a frame's
 //!                          input poll and waits a frame to be read.
-//!                          PERF.md lever 5b late-latches input after the
+//!                          perf lever 5b late-latches input after the
 //!                          drawable is acquired, so this term is gone
 //!                          (`INPUT_WAIT_FRAMES` = 0);
 //!   sim_quantize (≤ 1 sim tick) — the input is consumed on the next
-//!                          sim tick boundary. PERF.md lever 4 rotates
+//!                          sim tick boundary. perf lever 4 rotates
 //!                          the camera at render rate, so this term is
 //!                          gone from *perceived aim* (`SIM_QUANTIZE_TICKS`
 //!                          = 0); it remains only for firing, which
@@ -58,28 +58,28 @@
 //! median sits between. At the 120 Hz design target with
 //! `MAX_DRAWABLES = 2` the worst case is now ~16.7 ms (2 T, no sim-tick
 //! or input-wait term) — well under the 50 ms gate. The ladder that got
-//! here: PERF.md lever 3 (native fullscreen, direct scanout) removed the
-//! compositor frame (`COMPOSITOR_FRAMES` 1→0, ~41 → ~32.8 ms); lever 4
+//! here: perf lever 3 (native fullscreen, direct scanout) removed the
+//! compositor frame (`COMPOSITOR_FRAMES` 1→0, ~41 → ~32.8 ms); perf lever 4
 //! (view-angle decoupling) removed the 7.81 ms sim-quantize term from
-//! perceived aim (`SIM_QUANTIZE_TICKS` 1→0, ~32.8 → ~25.0 ms); lever 5b
+//! perceived aim (`SIM_QUANTIZE_TICKS` 1→0, ~32.8 → ~25.0 ms); perf lever 5b
 //! (just-in-time late-latch) removed the input-wait frame
 //! (`INPUT_WAIT_FRAMES` 1→0, ~25.0 → ~16.7 ms), device-verified at
 //! median 11.95 ms / worst 16.68 ms (see the `INPUT_WAIT_FRAMES` knob).
 //!
-//! Reconciling with the live device (PERF_FINDINGS)
+//! Reconciling with the live device
 //! ------------------------------------------------
 //! The first real-device run measured ~62 ms median / ~64 ms worst —
 //! ~23 ms over this model's previous (compositor-free, 3-drawable)
 //! ~41 ms worst. Two of those frames are now accounted for: the engine
 //! shed one by dropping `MAX_DRAWABLES` 3→2 (real present-queue
-//! latency, PERF_FINDINGS #2), and the model gained the `compositor`
+//! latency), and the model gained the `compositor`
 //! term it had been ignoring. The *residual* (~15 ms ≈ 1.8 frames)
 //! looks like deeper WindowServer queue depth that a headless harness
 //! cannot observe — it lived only on the live `[latency]` witness, which
 //! is therefore the real gate (this model gates the constants + the
 //! correlation math, the device gates the truth).
 //!
-//! Lever 3 closed that residual. Native fullscreen (direct-to-display
+//! Perf lever 3 closed that residual. Native fullscreen (direct-to-display
 //! scanout) was verified on device: continuous-aim click-to-photon
 //! dropped to median ~19.7 ms / worst ~24.4 ms (best windows ~11.3 ms),
 //! from the windowed ~24.8 ms floor — about one frame, the compositor
@@ -88,7 +88,7 @@
 //! when the hardware would), at the cost of pinning the gate to one
 //! machine's compositor behaviour.
 //!
-//! Lever 4 (view-angle decoupling, PERF_FINDINGS §11) is the companion
+//! Perf lever 4 (view-angle decoupling) is the companion
 //! step on the model's sim-quantize term. The renderer integrates the
 //! camera yaw/pitch from the live mouse delta every presented frame
 //! (`frame_loop.updateViewAngle`), off the 128 Hz tick, so the
@@ -99,7 +99,7 @@
 //! refresh-independent (it scales with `SIM_HZ`, not `T`), so removing
 //! it matters most on faster panels — the headline fast-panel win.
 //!
-//! Lever 5b (just-in-time late-latch, PERF_FINDINGS §11) is the
+//! Perf lever 5b (just-in-time late-latch) is the
 //! model's input-wait step. The frame now acquires the drawable first,
 //! bounded-pumps pending `NSEvent`s (`cocoa.pumpPendingEvents`), then
 //! drains + sims — so the sim runs against input latched moments before
@@ -149,7 +149,7 @@ const SIM_TICK_NS: u64 = @intFromFloat(1.0e9 / @as(f64, @floatFromInt(limits.SIM
 /// fullscreen build); the sim quantization adds `SIM_QUANTIZE_TICKS` sim
 /// ticks on top. See the file header.
 ///
-/// PERF_FINDINGS lever 5b (just-in-time late-latch, §11) drove this
+/// Perf lever 5b (just-in-time late-latch) drove this
 /// `1→0`. Before 5b the frame drained input, *then* blocked on
 /// `nextDrawable`, so the freshest hardware input always waited one
 /// present interval for the next frame — the `input_wait` term. 5b
@@ -174,7 +174,7 @@ const PRESENT_DEPTH_FRAMES: u64 = limits.MAX_DRAWABLES;
 /// WindowServer compositor depth, in present intervals. A windowed
 /// (non-direct-to-display) `CAMetalLayer` is composited, so its
 /// `presentedTime` lands one vsync past the app's present at minimum.
-/// PERF.md lever 3 enters native fullscreen for direct-to-display
+/// perf lever 3 enters native fullscreen for direct-to-display
 /// scanout, which removes that frame — verified on device (file header)
 /// — so this is 0 for the shipped fullscreen build. It stays a
 /// calibration knob: set it to 1 to model a windowed build. The engine
@@ -183,11 +183,11 @@ const COMPOSITOR_FRAMES: u64 = 0;
 
 /// Sim-quantization depth, in sim ticks. An input is consumed on the
 /// next 128 Hz tick boundary, so the *authoritative* pipeline carries
-/// one sim tick (7.81 ms) here. PERF.md lever 4 (view-angle decoupling,
-/// PERF_FINDINGS §11) rotates the camera at render rate off the live
+/// one sim tick (7.81 ms) here. perf lever 4 (view-angle decoupling)
+/// rotates the camera at render rate off the live
 /// mouse delta, so *perceived aim* no longer waits for the tick — hence
 /// this is 0 for the shipped build, which models the continuous-aim
-/// witness the gate optimises (PERF_FINDINGS §10–§11). It stays a
+/// witness the gate optimises. It stays a
 /// calibration knob: set it to 1 to model *firing* latency (firing
 /// still resolves on the tick) or a pre-lever-4 build. The engine must
 /// keep the render-rate view angle wired (`frame_loop.updateViewAngle`)
@@ -236,7 +236,11 @@ fn sampleLatencyNs(k: u32) u64 {
     // k / (SAMPLE_COUNT - 1) of the span, integer math, no overflow:
     // span < 1e8 and k < 512, so span * k < 6e10, well within u64.
     const numerator: u64 = span * @as(u64, k);
-    return BEST_NS + numerator / @as(u64, SAMPLE_COUNT - 1);
+    const result: u64 = BEST_NS + numerator / @as(u64, SAMPLE_COUNT - 1);
+    // Linear interp over [BEST_NS, WORST_NS]: a non-negative offset off
+    // the best case, so the result never dips below it.
+    assert(result >= BEST_NS);
+    return result;
 }
 
 // =============================================================================
@@ -303,7 +307,7 @@ pub fn main() !void {
     clock.init();
 
     std.debug.print("\n", .{});
-    std.debug.print("frag click-to-photon harness — PERF.md Tier 2 (deterministic)\n", .{});
+    std.debug.print("frag click-to-photon harness — perf tier 2 (deterministic)\n", .{});
     std.debug.print("optimisation:  {s}\n", .{@tagName(builtin.mode)});
     std.debug.print(
         "model: refresh {d:.0} Hz (T={d:.2} ms)  sim {d} Hz (tick={d:.2} ms)  MAX_DRAWABLES={d}\n",
@@ -344,7 +348,7 @@ pub fn main() !void {
 
     // The gate: worst-case click-to-photon under the 50 ms NSEvent
     // budget. We pass the worst into both the median and p99 columns so
-    // a single row gates the headline number PERF.md names ("< 50 ms
+    // a single row gates the headline number ("< 50 ms
     // worst-case"); both targets are the same budget.
     verdict.record(bench_util.printRow(
         "click-to-photon worst-case (NSEvent v1)",
@@ -355,7 +359,7 @@ pub fn main() !void {
     ));
 
     // The distribution's median / p99 are reported, not gated: the
-    // budget PERF.md commits to is the worst case, and the median/p99
+    // budget we commit to is the worst case, and the median/p99
     // are a function of the synthetic spread we chose, so gating them
     // would gate the test's own shape rather than the engine.
     bench_util.printInfoRow("click-to-photon median / p99", pct.median, pct.p99);

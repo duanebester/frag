@@ -1,6 +1,6 @@
 //! Sim system — lag-compensation capsule packing (Pass 8.7.6–8.7.10).
 //!
-//! Extracted from `sim/tick.zig` (Architecture Cleanup item 3): the
+//! Extracted from `sim/tick.zig`: the
 //! functions that build the `CapsuleTarget` arrays a fire is hit-
 //! tested against. Two public entry points:
 //!

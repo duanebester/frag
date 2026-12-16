@@ -91,6 +91,10 @@ pub fn medianAndP99(samples: []Sample) struct { median: u64, p99: u64 } {
     // that's index 253, which is the 254th-smallest of 256.
     const p99_idx_raw = (samples.len * 99 + 99) / 100;
     const p99_idx = @min(p99_idx_raw -| 1, samples.len - 1);
+    // Both indices are in range for any non-empty slice: `len / 2 < len`,
+    // and `p99_idx` is clamped to `len - 1` above.
+    assert(median_idx < samples.len);
+    assert(p99_idx < samples.len);
     return .{ .median = samples[median_idx], .p99 = samples[p99_idx] };
 }
 
@@ -110,7 +114,7 @@ pub fn fmtNs(ns: u64) struct { value: f64, unit: []const u8 } {
 /// `[PASS]` / `[FAIL]` verdict (both targets must be met for
 /// `PASS`). Returns `true` on PASS so the caller can fold the
 /// verdict into a `Verdict` accumulator and thread it to the
-/// process exit code (PERF.md Tier 5 `perf-gate`). The return is
+/// process exit code (perf tier 5 `perf-gate`). The return is
 /// the whole point of a gated row, not gratuitous dimensionality
 /// (CLAUDE rule 10) — a row whose verdict no one reads can't gate.
 ///
@@ -147,7 +151,7 @@ pub fn printRow(
 /// `main` the bench calls `exitOnFailure`, which prints a one-line
 /// summary and exits the process non-zero if any gated row failed.
 /// That non-zero exit is what makes `zig build perf-gate` fail the
-/// build (PERF.md Tier 5) — `addRunArtifact` treats a non-zero exit
+/// build (perf tier 5) — `addRunArtifact` treats a non-zero exit
 /// as a step failure.
 ///
 /// Why an explicit accumulator and not a hidden module-global: the

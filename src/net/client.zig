@@ -4,8 +4,8 @@
 //! `PacketHandler` (`clientHandler`), the snapshot decoder
 //! (`clientDecodeSnapshot`), the predicted-input sender
 //! (`clientSendInput`), and the prediction-reconciliation entry
-//! point (`netReconcileLocal`) plus its slot-resolution helper
-//! (`findMySlotByClientId`).
+//! point (`netReconcileLocal`) plus its file-private slot-resolution
+//! helper (`findMySlotByClientId`).
 //!
 //! Why a separate file
 //! -------------------
@@ -62,6 +62,9 @@ pub fn clientHandler(
     payload: []const u8,
 ) void {
     const self: *NetState = @ptrCast(@alignCast(ctx.?));
+    // This handler is only ever registered for a client-mode
+    // `NetState` (CLAUDE rule 3: pair the dispatch precondition).
+    assert(self.mode == .client);
     if (conn_index == null) return; // Strangers; not a v1 case.
     const ptype = packet.typeOf(header);
 
@@ -111,7 +114,7 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
     const baseline_opt: ?*const snapshot.WorldSnapshot = if (baseline_tick == 0)
         null
     else
-        snapshot_history.snapshotHistoryLookup(self.history, baseline_tick);
+        snapshot_history.lookup(self.history, baseline_tick);
 
     // `decodeDelta` validates baseline_tick against baseline_opt;
     // on mismatch we'd get `BaselineTickMismatch`. Mismatch
@@ -131,7 +134,7 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
     // tick==0 (the empty-slot sentinel) — should never happen
     // because the server gates on the same rule, but defensive.
     if (dst.tick != 0) {
-        snapshot_history.snapshotHistoryRecord(self.history, dst);
+        snapshot_history.record(self.history, dst);
     }
 }
 
@@ -338,12 +341,14 @@ pub fn netReconcileLocal(
 /// but only ever holds values < `MAX_NET_PLAYERS = 32`. The cast
 /// to u8 is asserted safe.
 ///
-/// Exposed `pub` for the direct unit tests in `net_test.zig`;
-/// the only production caller is `netReconcileLocal` above.
+/// File-private: the only caller is `netReconcileLocal` above. Its
+/// behaviour is covered transitively by the `netReconcileLocal`
+/// integration tests in `net_test.zig` (CLAUDE rule 10 / §5:
+/// no public surface for a single in-file caller).
 ///
 /// CLAUDE rule 20 (hot-loop extraction): primitives only, no
 /// `self`. CLAUDE rule 5: 22 lines.
-pub fn findMySlotByClientId(
+fn findMySlotByClientId(
     decoded: *const snapshot.WorldSnapshot,
     client_id: u32,
 ) ?u32 {

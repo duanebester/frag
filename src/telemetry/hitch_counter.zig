@@ -1,4 +1,4 @@
-//! Frame-time stability counter — the PERF.md Tier 5 hitch gate.
+//! Frame-time stability counter — the perf tier 5 hitch gate.
 //!
 //! A "hitch" is a frame whose per-frame CPU work overran the present
 //! budget (`1 / display_refresh_hz`). AAA studios care about the 1% /
@@ -16,8 +16,8 @@
 //! next vsync edge, so the wall-clock cadence is pinned to the refresh
 //! period — every frame reads ~8.33 ms at 120 Hz regardless of load
 //! (see `frame_stats.zig`). Counting cadence `> budget` would flag
-//! roughly half the frames on boundary jitter alone, and `PERF.md §2`
-//! already says cadence "tells us nothing about headroom". The signal
+//! roughly half the frames on boundary jitter alone, and cadence
+//! already "tells us nothing about headroom". The signal
 //! that actually predicts a dropped frame is the engine's per-frame
 //! *work*: when work exceeds the budget, the present deadline is
 //! missed and the player sees a stutter. So we feed `cpu_work_ns`
@@ -47,16 +47,19 @@ const assert = std.debug.assert;
 
 const clock = @import("../platform/clock.zig");
 
-/// Default present budget — one frame at 120 Hz, in nanoseconds.
-/// 1 / 120 s = 8.333… ms. Used by tests and as the fallback when a
-/// caller has no live `display_refresh_hz` to convert. The engine
-/// passes the real per-display budget via `budgetNanosecondsFromHz`.
-pub const DEFAULT_BUDGET_NS: u64 = 8_333_333;
+/// Reference present budget — one frame at 120 Hz, in nanoseconds
+/// (1 / 120 s = 8.333… ms). Module-private: only this file's tests
+/// read it (CLAUDE rule 10). The engine always converts the live
+/// `display_refresh_hz` via `budgetNanosecondsFromHz`, so there is no
+/// runtime fallback path through this constant.
+const DEFAULT_BUDGET_NS: u64 = 8_333_333;
 
 /// Default flush cadence — log a `[hitch]` line every second, in step
 /// with `frame_stats.zig`'s `[fps]` line and `gpu_stats.zig`'s `[gpu]`
 /// line so a dev scanning stderr sees all three together.
-pub const DEFAULT_REPORT_INTERVAL_NS: u64 = 1_000_000_000;
+/// Module-private: the cadence is not a caller-tuned surface (CLAUDE
+/// rule 10).
+const DEFAULT_REPORT_INTERVAL_NS: u64 = 1_000_000_000;
 
 comptime {
     // A 120 Hz budget must be a hair under 8.34 ms and a hair over
@@ -191,13 +194,20 @@ fn flushReport(self: *const HitchCounter) void {
 
 /// End-of-run gate. Prints a one-line PASS/FAIL summary and returns
 /// `true` when zero frames exceeded the budget across the whole run
-/// (PERF.md Tier 5: "0 frames over budget across a 30 s run").
+/// (perf tier 5: "0 frames over budget across a 30 s run").
 ///
 /// Returns `bool` (not `void`) so a caller can thread the verdict to a
 /// process exit code — the same shape `bench/util.zig`'s `printRow`
 /// uses for the headless gates. A run that recorded no frames at all
 /// (e.g. init failed before the first frame) trivially passes.
 pub fn flushSummary(self: *const HitchCounter) bool {
+    // Gate invariant: the over-budget count is a subset of the frames
+    // recorded, so it can never exceed the total (CLAUDE rule 3/11).
+    assert(self.frames_over_budget <= self.frames_total);
+    // `max_work_ns` consistency, as an implication (CLAUDE rule 3): if
+    // any frame overran, the worst frame must itself exceed the budget.
+    if (self.frames_over_budget > 0) assert(self.max_work_ns > self.budget_ns);
+
     const passed = self.frames_over_budget == 0;
     const verdict = if (passed) "PASS" else "FAIL";
 

@@ -7,10 +7,11 @@
 //!
 //!   * One **static two-cylinder mesh** uploaded once at init
 //!     (the vertex + index buffers live inside `PeerBuffers`).
-//!   * One **triple-buffered ring** of per-frame `MTLBuffer`s
+//!   * One **ring with one `MTLBuffer` per in-flight frame**
 //!     holding `PeerInstance[]` -- one slot per inflight drawable so
 //!     the GPU can be reading slot N while the CPU writes slot N+1
-//!     (mirrors `gfx/fx.zig:FxBuffers`).
+//!     (mirrors `gfx/fx.zig:FxBuffers`). `PEER_INFLIGHT_SLOTS =
+//!     MAX_DRAWABLES = 2`, so the ring is double-buffered.
 //!   * One **CPU-side staging frame** (`PeerFrame`) that `produce`
 //!     populates each frame from the latest published snapshot.
 //!
@@ -31,7 +32,8 @@
 //! The producer never allocates and never touches the GPU -- it
 //! writes into `PeerFrame.instances[0..instance_count]` only.
 //! `peerBuffersUpload` is the second half of the upload: it picks
-//! a triple-buffer slot and memcpies the staged instances in.
+//! the frame's in-flight buffer slot and memcpies the staged
+//! instances in.
 //!
 //! Allocation discipline
 //! ---------------------
@@ -147,7 +149,7 @@ pub noinline fn peerBuffersInitInPlace(self: *PeerBuffers, device: objc.Id) void
 
     const new_buffer_with_bytes = objc.sel("newBufferWithBytes:length:options:");
     const new_buffer_with_length = objc.sel("newBufferWithLength:options:");
-    const shared: c_ulong = @intFromEnum(metal_api.MTLResourceOptions.storage_mode_shared);
+    const shared: c_ulong = @backingInt(metal_api.MTLResourceOptions.storage_mode_shared);
 
     const vertex_bytes: c_ulong = @intCast(
         mesh_data.vertices.len * @sizeOf(@TypeOf(mesh_data.vertices[0])),

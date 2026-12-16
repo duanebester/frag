@@ -1,20 +1,20 @@
 //! Render stress-scene sweep harness — `zig build stress`.
 //!
-//! PERF.md Tier 3 (item #3 in §9's implementation order): "finds the
+//! perf tier 3: "finds the
 //! actual render cliffs." The CPU benches (`zig build bench`,
 //! `zig build bot-soak`) run tiny scenes; bottlenecks hide at scale.
 //! This harness sweeps one render axis at a time toward its
 //! `limits.zig` cap and reports CPU-encode + GPU time per step, so the
-//! knee in the curve is visible (PERF.md §6: "the cliff *is* the
+//! knee in the curve is visible ("the cliff *is* the
 //! bottleneck").
 //!
-//! Offscreen, not windowed (PERF.md §12 open question)
+//! Offscreen, not windowed (open question)
 //! ---------------------------------------------------
 //! We render into an offscreen `MTLTexture` color+depth pair rather
 //! than a `CAMetalLayer` drawable. This keeps the harness headless —
 //! it runs in CI next to `bot-soak`, needs no `NSWindow`, no event
 //! pump, no display. The documented trade-off is that we do **not**
-//! capture `nextDrawable` / present cost (that is Tier 2's
+//! capture `nextDrawable` / present cost (that is perf tier 2's
 //! click-to-photon job); we measure the encode + GPU-execute cost of
 //! the scene, which is exactly what the render-scaling cliffs live in.
 //!
@@ -31,7 +31,7 @@
 //! GPU timing: synchronous, not the live ring
 //! -------------------------------------------
 //! The live engine reads GPU time off a completion-handler ring
-//! (`gfx/gpu_timer.zig` → `telemetry/gpu_stats.zig`, Tier 1a) because
+//! (`gfx/gpu_timer.zig` → `telemetry/gpu_stats.zig`, perf tier 1a) because
 //! it must not block the frame. A bench has no such constraint, so we
 //! take the simpler, exact path: `commit`, `waitUntilCompleted`, then
 //! read `GPUEndTime - GPUStartTime` straight off the command buffer.
@@ -41,12 +41,12 @@
 //!
 //! Axes covered (and what is deferred)
 //! -----------------------------------
-//! Four of the five PERF.md §6 axes: draw calls, instances/draw, and
+//! Four of the five axes: draw calls, instances/draw, and
 //! triangles drive the *opaque* pipeline; overdraw drives the
 //! *production HUD* PSO (`gfx/pipelines.zig` `HudPso`) — blend-enabled,
 //! depth-less — compositing N identical fullscreen translucent layers
 //! in a single instanced draw. One draw, not N, so the number isolates
-//! fill rate / TBDR-tile read-modify-write (PERF.md §6's stated
+//! fill rate / TBDR-tile read-modify-write (the stated
 //! overdraw bottleneck) from draw-submission cost, which the draw-call
 //! axis already owns. Only the entity sweep is deferred: it is
 //! CPU/ECS-bound, not a render-path axis (it overlaps the Phase-4 sim
@@ -105,7 +105,7 @@ comptime {
 
 /// Small mesh for the draw-call and instance sweeps: a 2×2 grid = 8
 /// triangles. Small on purpose — we want per-draw / per-instance
-/// overhead to dominate, not raw triangle volume (PERF.md §6: the
+/// overhead to dominate, not raw triangle volume (the
 /// draw-call axis exposes "Metal encoder / PSO-bind cost per call").
 const SMALL_CELLS_X: u32 = 2;
 const SMALL_CELLS_Y: u32 = 2;
@@ -234,7 +234,7 @@ fn buildGrid(
 /// 1.5× the count ratio: doubling the draw count and seeing time grow
 /// past 3× is a cliff; seeing it grow ~2× is healthy scaling.
 ///
-/// PERF.md §6's worked example — 128→0.9 ms, 256→2.8 ms — lands at a
+/// The worked example — 128→0.9 ms, 256→2.8 ms — lands at a
 /// time ratio of 3.1× against a count ratio of 2.0× (threshold 3.0×),
 /// so 256 is flagged; 64→128 at 2.25× against 3.0× is not. The test
 /// below pins exactly that example.
@@ -346,8 +346,8 @@ fn encodeDrawLoop(
     const draw_indexed = objc.sel(
         "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:",
     );
-    const prim: c_ulong = @intFromEnum(metal_api.MTLPrimitiveType.triangle);
-    const itype: c_ulong = @intFromEnum(metal_api.MTLIndexType.uint32);
+    const prim: c_ulong = @backingInt(metal_api.MTLPrimitiveType.triangle);
+    const itype: c_ulong = @backingInt(metal_api.MTLIndexType.uint32);
 
     var i: u32 = 0;
     while (i < draw_count) : (i += 1) {
@@ -417,7 +417,7 @@ fn encodeOverdraw(encoder: objc.Id, ctx: ?*const anyopaque) void {
     // from `vid % 6`, so no vertex/index buffer is bound.
     const draw_primitives = objc.sel("drawPrimitives:vertexStart:vertexCount:instanceCount:");
     objc.msg(void, encoder, draw_primitives, .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLPrimitiveType.triangle)),
+        @as(c_ulong, @backingInt(metal_api.MTLPrimitiveType.triangle)),
         @as(c_ulong, 0),
         @as(c_ulong, 6),
         @as(c_ulong, @intCast(oc.instances.len)),
@@ -505,7 +505,7 @@ fn makeRenderTargetTexture(
         desc_cls,
         objc.sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
         .{
-            @as(c_ulong, @intFromEnum(format)),
+            @as(c_ulong, @backingInt(format)),
             @as(c_ulong, width),
             @as(c_ulong, height),
             @as(bool, false),
@@ -514,14 +514,14 @@ fn makeRenderTargetTexture(
     assert(desc != null);
 
     objc.msg(void, desc, objc.sel("setUsage:"), .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLTextureUsage.render_target)),
+        @as(c_ulong, @backingInt(metal_api.MTLTextureUsage.render_target)),
     });
     objc.msg(void, desc, objc.sel("setStorageMode:"), .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLStorageMode.private)),
+        @as(c_ulong, @backingInt(metal_api.MTLStorageMode.private)),
     });
     objc.msg(void, desc, objc.sel("setSampleCount:"), .{@as(c_ulong, 1)});
     objc.msg(void, desc, objc.sel("setTextureType:"), .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLTextureType.type_2d)),
+        @as(c_ulong, @backingInt(metal_api.MTLTextureType.type_2d)),
     });
 
     const texture: objc.Id = objc.msg(
@@ -770,7 +770,7 @@ noinline fn runSweep(
 ///
 /// No PLAN §6 gate: there is no published per-layer fill budget, and the
 /// whole-frame GPU budget is already gated by the triangle sweep. This
-/// axis is exploratory — it finds the fill-rate knee (PERF.md §6: "the
+/// axis is exploratory — it finds the fill-rate knee ("the
 /// cliff *is* the bottleneck"), like the ungated instance sweep.
 noinline fn runOverdrawSweep(
     gpu: *const Gpu,
@@ -995,13 +995,13 @@ pub fn main() !void {
     const gpa = gpa_state.allocator();
 
     std.debug.print("\n", .{});
-    std.debug.print("frag render stress sweep — PERF.md Tier 3\n", .{});
+    std.debug.print("frag render stress sweep — perf tier 3\n", .{});
     std.debug.print("optimisation:  {s}\n", .{@tagName(builtin.mode)});
     std.debug.print("render target: {d}x{d} offscreen (bgra8unorm_srgb + depth32float)\n", .{ WIDTH_PX, HEIGHT_PX });
     std.debug.print("MAX_DRAW_CALLS={d}  MAX_INSTANCES_PER_DRAW={d}  OVERDRAW_MAX_LAYERS={d}\n", .{ limits.MAX_DRAW_CALLS, limits.MAX_INSTANCES_PER_DRAW, OVERDRAW_MAX_LAYERS });
     std.debug.print("\n", .{});
 
-    if (builtin.mode == .Debug) {
+    if (builtin.mode == .debug) {
         std.debug.print(
             "WARNING: running under Debug. Numbers will be 5-10x slower than ReleaseFast.\n" ++
                 "Re-run with `zig build stress -Doptimize=ReleaseFast` for the budget gates.\n\n",
@@ -1074,12 +1074,12 @@ pub fn main() !void {
         assert(overdraw_steps[overdraw_steps.len - 1] == OVERDRAW_MAX_LAYERS);
     }
 
-    // Gates tie the in-budget step to PLAN §6 (PERF.md §3):
+    // Gates tie the in-budget step to PLAN §6:
     //   * draw calls 128 (mid of the 50-150 band) → CPU render
     //     submission < 0.5 ms / < 1 ms.
     //   * triangles 80k (top of the 30k-80k band) → GPU per frame
     //     < 2 ms / < 4 ms.
-    // PERF.md Tier 5: fold the two gated rows (CPU-encode @128 draws,
+    // perf tier 5: fold the two gated rows (CPU-encode @128 draws,
     // GPU @80k tris) into one verdict and exit non-zero on regression
     // so `zig build perf-gate` fails the build.
     var verdict: bench_util.Verdict = .{};
@@ -1178,7 +1178,7 @@ test "buildGrid fills exactly, spans [-1,1], and references only real verts" {
     for (ao) |a| try testing.expectEqual(@as(f32, 1.0), a);
 }
 
-test "isCliff flags PERF.md's 256-draw example but not the 128 step" {
+test "isCliff flags the 256-draw example but not the 128 step" {
     // 64->128: count 2x, time 0.4->0.9 ms = 2.25x < 3.0x threshold.
     try testing.expect(!isCliff(64, 400_000, 128, 900_000));
     // 128->256: count 2x, time 0.9->2.8 ms = 3.11x > 3.0x threshold.

@@ -1,13 +1,13 @@
 //! Sim system — respawn loop (Pass 8.7.10).
 //!
-//! Extracted from `sim/tick.zig` (Architecture Cleanup item 3): the
+//! Extracted from `sim/tick.zig`: the
 //! top-of-tick walk that revives every dead slot whose death-tick +
 //! delay has elapsed. `applyRespawns` is the public entry point
 //! `tickOnce` calls *first* each tick, so this tick's input applies
 //! to the freshly-respawned pose. The two leaf helpers reset a peer
 //! slot or the host respectively.
 //!
-//! Spawn picker: round-robins over the box-map spawns keyed by
+//! Spawn picker: round-robins over `maps.active.spawns` keyed by
 //! `slot + respawn_count[slot]` so two players dying at the same
 //! instant don't pile up on one spawn (CLAUDE rule 16: say why).
 
@@ -29,7 +29,7 @@ const SimState = tick.SimState;
 /// `player.initInPlace` (host) so the respawned player starts
 /// at full HP, zero velocity, on the ground.
 ///
-/// Spawn picker: round-robins over `box_map.map.spawns` keyed
+/// Spawn picker: round-robins over `maps.active.spawns` keyed
 /// by `slot + respawn_count[slot]`, so a peer that dies twice
 /// alternates between the two box-map spawns. CLAUDE rule 16:
 /// the rotation matters because two peers respawning at the
@@ -60,6 +60,38 @@ pub fn applyRespawns(self: *SimState) void {
         respawnHost(self);
         vitals.completeRespawn(&self.health, vitals.HOST_INDEX);
     }
+}
+
+/// Milestone 1 round reset — unconditionally re-pose + re-arm every
+/// slot and restore full HP, regardless of current alive/dead state.
+/// The match referee calls this on the `.over → .warmup` edge to start
+/// a fresh round; it is the same per-slot machinery `applyRespawns`
+/// uses, applied to *all* slots at once instead of only the
+/// delay-elapsed dead ones.
+///
+/// Why `healthResetSlot`, not `completeRespawn`: a round reset revives
+/// the *living* too (they're mid-fight when the limit is hit), and
+/// `completeRespawn` asserts the slot is dead and bumps the monotonic
+/// `respawns_total` counter — neither of which should fire for a
+/// player who never died. `healthResetSlot` restores full HP and
+/// clears the death tick without touching the counters, and it
+/// preserves each slot's `respawn_count` so the spawn-picker rotation
+/// carries across rounds (no two-round spawn-camp).
+///
+/// CLAUDE rule 5: 20 lines.
+pub fn respawnAllSlots(self: *SimState) void {
+    var i: u32 = 0;
+    while (i < limits.MAX_NET_PLAYERS) : (i += 1) {
+        respawnPeerSlot(self, i); // no-op for inactive / no-peers slots.
+        vitals.healthResetSlot(&self.health, i);
+    }
+    respawnHost(self);
+    vitals.healthResetSlot(&self.health, vitals.HOST_INDEX);
+
+    // Post: full HP at both ends of the table (CLAUDE rule 3 — sample
+    // a peer slot and the host slot, the two distinct index regions).
+    assert(self.health.hp[0] == vitals.MAX_HP);
+    assert(self.health.hp[vitals.HOST_INDEX] == vitals.MAX_HP);
 }
 
 /// Reset peer slot `slot` to a fresh spawn pose + weapon. Only

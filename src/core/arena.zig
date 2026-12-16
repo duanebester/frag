@@ -1,19 +1,19 @@
 //! Allocator scaffolding for frag.
 //!
-//! Three roles, distinguished by name and lifetime per CLAUDE rule 9:
+//! This file exports two pieces of the allocation story (the other
+//! roles — the process `gpa` and the per-map `level_arena` — are owned
+//! by `main.zig` / `engine.zig`, not here):
 //!
-//!   * `gpa`          — process-wide general allocator. Used **only**
-//!                      during init (heap-allocating the `Engine`,
-//!                      one-shot scratch). Wrapped in `Sentinel` after
-//!                      init so post-init misuse aborts.
-//!   * `level_arena`  — long-lived arena scoped to a map. Phase 5 will
-//!                      populate it (BVH nodes, AO data, geometry
-//!                      pools). Reset on map change; never per frame.
-//!   * `frame_arena`  — two arenas reset on alternating frames. Used
-//!                      for transient per-frame scratch (debug
-//!                      strings, command-list staging) when the cost
-//!                      of keeping a permanent fixed-cap pool isn't
-//!                      worth it. Phase 6 / 7 will exercise this.
+//!   * `Sentinel`       — wraps a backing allocator and traps every
+//!                        alloc/resize/remap/free once `arm()` is
+//!                        called. `main.zig` arms it around the process
+//!                        `gpa` at the end of init so any post-init
+//!                        misuse aborts.
+//!   * `FrameArenaPair` — two arenas reset on alternating frames, for
+//!                        transient per-frame scratch (debug strings,
+//!                        command-list staging) when a permanent
+//!                        fixed-cap pool isn't worth it. Phase 6 / 7
+//!                        scaffolding; no production consumer yet.
 //!
 //! The Phase 2 deliverable is the `Sentinel` allocator: PLAN's "done
 //! when" gate for Phase 1 was "zero allocations after init verified by

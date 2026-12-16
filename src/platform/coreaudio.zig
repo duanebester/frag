@@ -1,4 +1,4 @@
-//! CoreAudio AudioUnit (HAL output) bindings for frag — Pass 7.5.
+//! CoreAudio AudioUnit (DefaultOutput) bindings for frag.
 //!
 //! Hand-rolled per CLAUDE rule 12 (zero dependencies). The macOS
 //! audio API is C-only — `AudioUnit` is a typedef for `void*` —
@@ -6,16 +6,17 @@
 //! a thin set of `extern "c" fn` declarations and FFI-safe structs
 //! that match the C ABI exactly.
 //!
-//! Why HAL output (`kAudioUnitSubType_HALOutput`)
-//! ----------------------------------------------
-//! It's the only output AU on modern macOS that supports a
-//! callback-driven format we choose. `kAudioUnitSubType_DefaultOutput`
-//! also works but reads device-default sample rate / format which
-//! varies across hardware (USB DACs at 96 kHz, AirPods at 44.1 kHz).
-//! HAL output lets us pin to 48 kHz / 256-frame buffers / interleaved
-//! stereo f32 — and CoreAudio handles the on-the-fly conversion to
-//! whatever the actual device wants. Phase 7 needs predictability;
-//! Phase 8+ can revisit if a different output AU lowers latency.
+//! Why DefaultOutput (`kAudioUnitSubType_DefaultOutput`)
+//! -----------------------------------------------------
+//! DefaultOutput auto-binds to the system's default output device
+//! and auto-enables its output bus, so no explicit HAL device
+//! routing or `EnableIO` configuration is required — the unit pulls
+//! on our callback as soon as it is started. We still pin the AU's
+//! input-scope stream format to 48 kHz interleaved stereo f32 in
+//! `configureFormat`, and CoreAudio converts on the fly to whatever
+//! the actual device wants (USB DACs at 96 kHz, AirPods at
+//! 44.1 kHz). That keeps the mixer's format predictable regardless
+//! of the hardware.
 //!
 //! Threading model
 //! ---------------
@@ -75,15 +76,11 @@ inline fn fourcc(comptime s: *const [4:0]u8) FourCC {
 }
 
 const kAudioUnitType_Output: FourCC = fourcc("auou");
-const kAudioUnitSubType_HALOutput: FourCC = fourcc("ahal");
 const kAudioUnitSubType_DefaultOutput: FourCC = fourcc("def ");
 const kAudioUnitManufacturer_Apple: FourCC = fourcc("appl");
 
-const kAudioOutputUnitProperty_EnableIO: u32 = 2003;
-const kAudioOutputUnitProperty_CurrentDevice: u32 = 2000;
 const kAudioUnitProperty_StreamFormat: u32 = 8;
 const kAudioUnitProperty_SetRenderCallback: u32 = 23;
-const kAudioUnitProperty_MaximumFramesPerSlice: u32 = 14;
 
 const kAudioUnitScope_Global: u32 = 0;
 const kAudioUnitScope_Input: u32 = 1;
@@ -91,35 +88,6 @@ const kAudioUnitScope_Output: u32 = 2;
 
 const kOutputBus: u32 = 0;
 const kInputBus: u32 = 1;
-
-// HAL system-object properties used to discover the default output
-// device. HALOutput is *not* auto-routed (unlike DefaultOutput);
-// without a `CurrentDevice` set, `AudioOutputUnitStart` returns
-// `noErr` but no thread is ever attached and our render callback
-// never fires — the silent-failure mode that produced this fix.
-//
-// `kAudioObjectSystemObject` is a magic AudioObjectID (== 1) that
-// owns process-wide HAL settings. The `Default Output Device`
-// property on it is the system-default output, which is what the
-// user expects "play sound" to mean.
-const kAudioObjectSystemObject: u32 = 1;
-const kAudioHardwarePropertyDefaultOutputDevice: FourCC = fourcc("dOut");
-const kAudioObjectPropertyScopeGlobal: FourCC = fourcc("glob");
-// `kAudioObjectPropertyElementMain` (== 0) was renamed from
-// `kAudioObjectPropertyElementMaster` in macOS 12; both have value
-// 0, so plain `0` is forward+backward compatible.
-const kAudioObjectPropertyElementMain: u32 = 0;
-
-const AudioDeviceID = u32;
-
-/// `AudioObjectPropertyAddress` — the (selector, scope, element)
-/// triple that names a HAL property. Layout pinned by the C ABI;
-/// `AudioObjectGetPropertyData` reads four bytes for each field.
-const AudioObjectPropertyAddress = extern struct {
-    mSelector: FourCC,
-    mScope: FourCC,
-    mElement: u32,
-};
 
 /// `AudioComponentDescription` — the lookup key for `AudioComponentFindNext`.
 const AudioComponentDescription = extern struct {
@@ -229,15 +197,6 @@ extern "c" fn AudioUnitSetProperty(
 extern "c" fn AudioOutputUnitStart(ci: AudioUnit) OSStatus;
 extern "c" fn AudioOutputUnitStop(ci: AudioUnit) OSStatus;
 
-extern "c" fn AudioObjectGetPropertyData(
-    inObjectID: u32,
-    inAddress: *const AudioObjectPropertyAddress,
-    inQualifierDataSize: u32,
-    inQualifierData: ?*const anyopaque,
-    ioDataSize: *u32,
-    outData: *anyopaque,
-) OSStatus;
-
 // =============================================================================
 // Backend
 // =============================================================================
@@ -289,13 +248,6 @@ pub fn initInPlace(self: *AudioBackend, mixer: *audio_mixer.Mixer) void {
         .callback_invocations = 0,
     };
 
-    // BISECT: temporarily using DefaultOutput instead of HALOutput
-    // to pin down whether the AU pipeline is silent because of HAL
-    // routing/EnableIO requirements or something deeper. DefaultOutput
-    // auto-binds to the system's default device and auto-enables its
-    // single output bus — simpler and known to "just work". If audio
-    // plays under DefaultOutput we'll re-introduce HAL with the
-    // missing EnableIO + ordering fix.
     var desc: AudioComponentDescription = .{
         .componentType = kAudioUnitType_Output,
         .componentSubType = kAudioUnitSubType_DefaultOutput,
@@ -319,68 +271,9 @@ pub fn initInPlace(self: *AudioBackend, mixer: *audio_mixer.Mixer) void {
     }
     self.audio_unit = au;
 
-    // BISECT step 2: re-enable StreamFormat (interleaved stereo f32),
-    // still skip MaxFramesPerSlice. If the callback stops firing
-    // again, StreamFormat itself is the problem and we need to
-    // either query the device format and adapt, or set the format
-    // differently.
     if (!configureFormat(self)) return;
     if (!installCallback(self)) return;
     if (!startUnit(self)) return;
-}
-
-/// Query the HAL for the system's default output device, then
-/// bind our AU to it via `kAudioOutputUnitProperty_CurrentDevice`.
-/// Required for `kAudioUnitSubType_HALOutput`; not required for
-/// `DefaultOutput` (which auto-binds at the cost of format control).
-///
-/// Failures are non-fatal — they bump `init_errors` and leave the
-/// backend disarmed (silence), per CLAUDE rule 17.
-fn routeToDefaultOutputDevice(self: *AudioBackend) bool {
-    assert(self.audio_unit != null);
-
-    var device_id: AudioDeviceID = 0;
-    var data_size: u32 = @sizeOf(AudioDeviceID);
-    const addr: AudioObjectPropertyAddress = .{
-        .mSelector = kAudioHardwarePropertyDefaultOutputDevice,
-        .mScope = kAudioObjectPropertyScopeGlobal,
-        .mElement = kAudioObjectPropertyElementMain,
-    };
-    self.last_status = AudioObjectGetPropertyData(
-        kAudioObjectSystemObject,
-        &addr,
-        0,
-        null,
-        &data_size,
-        &device_id,
-    );
-    if (self.last_status != noErr) {
-        std.debug.print("[audio] GetPropertyData(DefaultOutputDevice) failed (status={d}); audio disabled.\n", .{self.last_status});
-        self.init_errors += 1;
-        return false;
-    }
-    // A zero device ID means "no default output configured" — a
-    // legitimate state on a headless server with no audio HW. Treat
-    // it as silence rather than an error.
-    if (device_id == 0) {
-        std.debug.print("[audio] no default output device on this system; audio disabled.\n", .{});
-        return false;
-    }
-
-    self.last_status = AudioUnitSetProperty(
-        self.audio_unit,
-        kAudioOutputUnitProperty_CurrentDevice,
-        kAudioUnitScope_Global,
-        0,
-        &device_id,
-        @sizeOf(AudioDeviceID),
-    );
-    if (self.last_status != noErr) {
-        std.debug.print("[audio] SetProperty(CurrentDevice) failed (status={d}); audio disabled.\n", .{self.last_status});
-        self.init_errors += 1;
-        return false;
-    }
-    return true;
 }
 
 /// Configure the AU's stream format on the input scope of the
@@ -418,9 +311,6 @@ fn configureFormat(self: *AudioBackend) bool {
         return false;
     }
 
-    // BISECT: skip MaxFramesPerSlice for now. We'll re-add it
-    // after the callback is verified to fire — then verify it
-    // still fires with the cap in place.
     return true;
 }
 

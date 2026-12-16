@@ -42,7 +42,7 @@
 //!
 //! Vector lane discipline
 //! ----------------------
-//! `Vec3` is a `@Vector(4, f32)` with a w lane that we keep at 0
+//! `Vec3` is an aligned `[4]f32` (SIMD via `vec()`) with a w lane that we keep at 0
 //! (see `core/math.zig` Vec3.init). Every operation below is
 //! whole-vector arithmetic on the underlying `.v` field, which means
 //! the w lane participates — but `0 + 0*dt = 0`, so it stays a zero
@@ -87,6 +87,12 @@ pub fn integrate_motion(
 ) void {
     assert(dt_seconds >= 0.0);
     assert(std.math.isFinite(dt_seconds));
+    // Pair with the writer in `movement.integrateChunk`, which sources
+    // `count` from `view.entity_count` (`<= ENTITIES_PER_CHUNK`). A
+    // bad count would walk past the chunk's SoA section into the next
+    // archetype's memory; catch it here before the loop (CLAUDE rule
+    // 3/11). One SoA chunk holds at most `ENTITIES_PER_CHUNK` entities.
+    assert(count <= limits.ENTITIES_PER_CHUNK);
 
     const dt_splat: @Vector(4, f32) = @splat(dt_seconds);
     var i: u32 = 0;
@@ -96,7 +102,7 @@ pub fn integrate_motion(
         // emit a single FMLA on aarch64 (one instruction per entity)
         // when ReleaseFast is on; Debug emits a load/store pair
         // around a vector multiply.
-        transforms[i].position.v += velocities[i].linear.v * dt_splat;
+        transforms[i].position.v = transforms[i].position.vec() + velocities[i].linear.vec() * dt_splat;
     }
 }
 
@@ -118,13 +124,17 @@ pub fn integrate_aabbs(
 ) void {
     assert(dt_seconds >= 0.0);
     assert(std.math.isFinite(dt_seconds));
+    // Same paired cap as `integrate_motion`: `count` comes from a
+    // single chunk's `entity_count`, never above `ENTITIES_PER_CHUNK`.
+    // Catches a bad count before the SoA walk (CLAUDE rule 3/11).
+    assert(count <= limits.ENTITIES_PER_CHUNK);
 
     const dt_splat: @Vector(4, f32) = @splat(dt_seconds);
     var i: u32 = 0;
     while (i < count) : (i += 1) {
-        const delta = velocities[i].linear.v * dt_splat;
-        bounds[i].min.v += delta;
-        bounds[i].max.v += delta;
+        const delta = velocities[i].linear.vec() * dt_splat;
+        bounds[i].min.v = bounds[i].min.vec() + delta;
+        bounds[i].max.v = bounds[i].max.vec() + delta;
     }
 }
 

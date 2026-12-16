@@ -1,4 +1,4 @@
-//! CLI parsing for the Phase 8 Pass 8.6 net plumbing.
+//! CLI parsing for the net plumbing.
 //!
 //! Three modes, mutually exclusive:
 //!
@@ -57,8 +57,8 @@ pub const DEFAULT_PORT: u16 = 24816;
 // =============================================================================
 
 /// Top-level network role. `offline` is the only mode that runs
-/// the pre-Phase-8 engine bit-for-bit; the other two install a
-/// transport and start the handshake state machine.
+/// the engine with no socket; the other two install a transport
+/// and start the handshake state machine.
 pub const Mode = enum(u8) {
     offline,
     server,
@@ -83,7 +83,7 @@ pub const Config = struct {
     /// `sockaddr_in` boundary.
     connect_endpoint: socket.Endpoint,
 
-    /// `--loss FRACTION` (Pass 8.8). Synthetic send-side packet
+    /// `--loss FRACTION`. Synthetic send-side packet
     /// loss in `[0.0, 1.0]`. `0.0` disables loss (the transport's
     /// hot path branches on this being non-zero and stays at zero
     /// cost). `0.05` simulates 5% LAN drop — the PLAN §7 Phase 8
@@ -95,16 +95,15 @@ pub const Config = struct {
     /// an optional. The transport's `lossConfigFromFraction`
     /// helper handles the 0.0 case efficiently.
     ///
-    /// Default is `0.0` so struct literals predating Pass 8.8
-    /// continue to compile without an explicit field. This is
+    /// Default is `0.0` so struct literals that omit the field
+    /// continue to compile without an explicit value. This is
     /// load-bearing for `net/net.zig`'s test fixtures — 19 call
     /// sites construct `Config{...}` inline and we'd rather not
     /// touch every one for a backward-compatible CLI addition.
     loss_fraction: f32 = 0.0,
 
-    /// `--bots N` (Pass 7.6). Number of AI-driven peer players
-    /// to spawn in offline mode. Default 0 (single-player —
-    /// behaviour bit-for-bit identical to Pass 7.5.1). Valid
+    /// `--bots N`. Number of AI-driven peer players to spawn in
+    /// offline mode. Default 0 (single-player). Valid
     /// only with `--offline`; combined with `--server` or
     /// `--client` is rejected with `ConflictingModes` because
     /// v1 doesn't support bots inside the networked match
@@ -173,8 +172,9 @@ pub const ParseError = error{
 ///
 /// `PORT` must be a decimal integer in `1..=65535`.
 ///
-/// CLAUDE rule 5: 24 lines.
-pub fn parseEndpoint(text: []const u8) ParseError!socket.Endpoint {
+/// File-private: the only caller is `parseArgs` below (and this
+/// module's own tests). CLAUDE rule 10.
+fn parseEndpoint(text: []const u8) ParseError!socket.Endpoint {
     // Split on the last colon so a future IPv6-bracketed literal
     // (`[::1]:24816`) is straightforward to add without touching
     // the IPv4 path.
@@ -205,9 +205,7 @@ pub fn parseEndpoint(text: []const u8) ParseError!socket.Endpoint {
 ///
 /// Why hand-rolled (vs. `std.net.Address.parseIp4`): the std lib
 /// version returns a `net.Ip4Address` we'd have to transcode; this
-/// returns the bare u32 in our chosen byte order. ~20 lines.
-///
-/// CLAUDE rule 5: 24 lines.
+/// returns the bare u32 in our chosen byte order.
 fn parseIpv4(text: []const u8) error{BadFormat}!u32 {
     var octets: [4]u8 = .{ 0, 0, 0, 0 };
     var written: u32 = 0;
@@ -225,6 +223,10 @@ fn parseIpv4(text: []const u8) error{BadFormat}!u32 {
         written += 1;
     }
     if (written != 4) return error.BadFormat;
+    // Post: exactly four octets were written — the loop's
+    // `written >= 4` guard plus this check bracket the count
+    // (CLAUDE rule 3/11).
+    assert(written == 4);
     // Pack as host-order u32: octet[0] is the most significant
     // byte (e.g. 127.0.0.1 → 0x7F000001).
     return (@as(u32, octets[0]) << 24) |
@@ -242,8 +244,6 @@ fn parseIpv4(text: []const u8) error{BadFormat}!u32 {
 /// are scanned left-to-right.
 ///
 /// Empty argv → `DEFAULT_CONFIG` (offline).
-///
-/// CLAUDE rule 5: 38 lines.
 pub fn parseArgs(args: []const []const u8) ParseError!Config {
     var cfg: Config = DEFAULT_CONFIG;
     // Bit per mode flag seen, used to detect `--server --client`
@@ -254,6 +254,10 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
 
     var i: u32 = if (args.len > 0) 1 else 0;
     while (i < args.len) : (i += 1) {
+        // Loop invariant: the cursor never passes the argv length
+        // (CLAUDE rule 3/11), even when a flag consumes its value
+        // arg via the `i += 1` arms below.
+        assert(i <= args.len);
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--offline")) {
             // Explicit `--offline` is allowed but adds nothing on
@@ -302,7 +306,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
             continue;
         }
         if (std.mem.eql(u8, arg, "--bots")) {
-            // `--bots N` (Pass 7.6). Mode validation is
+            // `--bots N`. Mode validation is
             // deferred to a post-loop check so the user can
             // type `--bots 4 --offline` or `--offline --bots 4`
             // in either order without the parser caring.
@@ -313,7 +317,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
         }
         return ParseError.UnknownFlag;
     }
-    // Pass 7.6 — bots are only meaningful in offline mode.
+    // Bots are only meaningful in offline mode.
     // Reject `--bots N` combined with `--server` / `--client`
     // at the same place we'd reject `--server --client` so the
     // failure mode is a single class of CLI error rather than

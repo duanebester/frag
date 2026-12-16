@@ -1,6 +1,6 @@
 //! Whole-frame GPU timing — windowed min / avg / max over a fixed
 //! window, flushed once per second to stderr. The GPU counterpart to
-//! `frame_stats.zig` and the first instrument from PERF.md Tier 1a.
+//! `frame_stats.zig` and the first instrument from perf tier 1a.
 //!
 //! What this measures
 //! ------------------
@@ -34,7 +34,7 @@
 //! Why min / avg / max and not p99 here
 //! ------------------------------------
 //! We mirror `frame_stats.zig`'s live report exactly: a windowed
-//! min / avg / max line on stderr. p99 is a *gate* metric (PERF §3)
+//! min / avg / max line on stderr. p99 is a *gate* metric
 //! computed by the bench harness via `bench/util.zig`'s
 //! `medianAndP99` over a captured sample array — that lives in the
 //! offscreen GPU bench, not in this live ring (and `bench/util.zig`
@@ -56,7 +56,9 @@ const clock = @import("../platform/clock.zig");
 /// 256 samples covers >1 s at 240 Hz; the report cadence is 1 s by
 /// default so the ring is drained well within one wrap. Power-of-two
 /// turns the modulo into an `& mask` (mirrors `frame_stats.zig`).
-pub const CAPACITY: u32 = 256;
+/// Module-private: no consumer outside this file needs the ring depth
+/// (CLAUDE rule 10).
+const CAPACITY: u32 = 256;
 
 comptime {
     assert(CAPACITY > 0);
@@ -67,8 +69,9 @@ const CAPACITY_MASK: u32 = CAPACITY - 1;
 
 /// Default flush cadence — log a `[gpu]` line every second, in step
 /// with `frame_stats.zig`'s `[fps]` line so a dev scanning stderr
-/// sees both side-by-side.
-pub const DEFAULT_REPORT_INTERVAL_NS: u64 = 1_000_000_000;
+/// sees both side-by-side. Module-private: the cadence is not a
+/// caller-tuned surface (CLAUDE rule 10).
+const DEFAULT_REPORT_INTERVAL_NS: u64 = 1_000_000_000;
 
 pub const GpuStats = struct {
     // -------------------------------------------------------------------------
@@ -177,6 +180,10 @@ pub fn pushSampleNs(self: *GpuStats, ns: u64) bool {
     }
 
     self.samples_ns[@intCast(w & CAPACITY_MASK)] = ns;
+    // Post-store read-back (CLAUDE rule 3): the slot holds exactly what
+    // we wrote, paired with the consumer's read in `foldSample`, before
+    // the `.release` publishes it.
+    assert(self.samples_ns[@intCast(w & CAPACITY_MASK)] == ns);
     // `.release` publishes the slot write before the counter bump.
     self.write_seq.store(w + 1, .release);
     return true;
@@ -233,13 +240,22 @@ pub fn drainAndReport(self: *GpuStats) void {
 inline fn foldSample(self: *GpuStats, ns: u64) void {
     self.total_frames += 1;
     self.window_frames += 1;
+    // The window count is a subset of the lifetime total (it resets each
+    // flush while `total_frames` is cumulative), so it never runs ahead.
+    assert(self.window_frames <= self.total_frames);
     self.window_sum_ns += ns;
     if (ns < self.window_min_ns) self.window_min_ns = ns;
     if (ns > self.window_max_ns) self.window_max_ns = ns;
+    // With at least one sample folded, min and max are both real and
+    // ordered (CLAUDE rule 3, pairs the read in `flushReport`).
+    assert(self.window_min_ns <= self.window_max_ns);
 }
 
 fn flushReport(self: *const GpuStats, elapsed_ns: u64) void {
     assert(self.window_frames > 0);
+    // A non-empty window always has ordered min/max bounds (paired with
+    // the write-side assert in `foldSample`, CLAUDE rule 3).
+    assert(self.window_min_ns <= self.window_max_ns);
 
     const frames_f: f64 = @floatFromInt(self.window_frames);
     const sum_ms: f64 = @as(f64, @floatFromInt(self.window_sum_ns)) / 1e6;

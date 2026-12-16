@@ -1,4 +1,4 @@
-//! Comptime-baked sound table — Phase 7 Pass 7.5.
+//! Comptime-baked sound table.
 //!
 //! Indexed by `SOUND_ID_*` constants from `sim/weapons.zig`. Each
 //! entry is a slice into a `[N]i16` `.rodata` blob — no allocation
@@ -14,8 +14,8 @@
 //!   4 — `SOUND_ID_HIT_HEAD` (enemy headshot confirm — body tick, up a fifth).
 //!   5..7 — reserved for the future step / jump / death cues.
 //!
-//! Hit-feedback #2 (hitsound) note
-//! -------------------------------
+//! Enemy-hit confirm (hitsound) note
+//! ---------------------------------
 //! Slots 3/4 are the *local player's* enemy-hit confirm, retargeted
 //! onto the impact slot host-only in `sim/tick.zig`
 //! (`weapons.retargetHostHitConfirm`) and centred on the listener so
@@ -101,7 +101,7 @@ const impact_pcm: [synth.samplesFor(0.060)]i16 = synth.envelope(
     },
 );
 
-/// Enemy body-hit confirm (Hit-feedback #2) — a short, clean 1.4 kHz
+/// Enemy body-hit confirm — a short, clean 1.4 kHz
 /// "tick" with a light noise edge. Pitched well above the 600 Hz
 /// `impact` thunk and mostly tonal (sine, not square) so the shooter
 /// hears "I hit a body" as a crisp blip, distinct from the muddy
@@ -120,7 +120,7 @@ const hit_body_pcm: [synth.samplesFor(0.045)]i16 = synth.envelope(
     },
 );
 
-/// Enemy headshot confirm (Hit-feedback #2) — the body tick pitched
+/// Enemy headshot confirm — the body tick pitched
 /// up a perfect fifth (1.4 kHz → 2.1 kHz) and trimmed to 35 ms so a
 /// headshot reads as a brighter, snappier "ting" the instant it
 /// lands. Same shape as the body tick so the two are obviously
@@ -147,9 +147,9 @@ const hit_head_pcm: [synth.samplesFor(0.035)]i16 = synth.envelope(
 /// is a per-sound mix-time scalar in `[0, 1]` to even out the
 /// loudness across the palette without re-baking the PCM.
 ///
-/// `extern struct` for ABI stability — Phase 8 may stream sound
-/// metadata over the wire when adding new sounds at runtime is
-/// finally allowed (not in v1).
+/// `extern struct` for ABI stability — sound metadata could later be
+/// streamed over the wire if adding new sounds at runtime is ever
+/// allowed (not in v1).
 pub const Sound = extern struct {
     /// `[*]const i16` + `len`. `&pcm_blob` is the canonical way to
     /// produce one of these from a comptime array. `len == 0` is
@@ -187,7 +187,11 @@ comptime {
 /// must cut through a firefight; the headshot is hottest of all so it
 /// reads as the bigger event. All stay under `PER_VOICE_GAIN_CEILING`
 /// (0.9) once the mixer applies it.
-pub const sounds: [limits.MAX_SOUND_IDS]Sound = .{
+///
+/// Private: every consumer (the mixer, the diagnostics banner) reaches
+/// the table through `lookup`/`totalBytes`, so the raw rows stay an
+/// implementation detail.
+const sounds: [limits.MAX_SOUND_IDS]Sound = .{
     .{ .pcm_ptr = &silence_pcm, .pcm_len = silence_pcm.len, .gain = 1.0 }, // 0 silence
     .{ .pcm_ptr = &fire_pcm, .pcm_len = fire_pcm.len, .gain = 0.6 }, // 1 fire
     .{ .pcm_ptr = &impact_pcm, .pcm_len = impact_pcm.len, .gain = 0.5 }, // 2 impact (wall)
@@ -205,8 +209,17 @@ pub const sounds: [limits.MAX_SOUND_IDS]Sound = .{
 /// Inlined and trivial; CLAUDE rule 20 (primitives only) is moot
 /// here because there's no loop.
 pub inline fn lookup(sound_id: u8) *const Sound {
-    if (sound_id >= limits.MAX_SOUND_IDS) return &sounds[0];
-    return &sounds[sound_id];
+    // Out-of-range ids resolve to slot 0 (silence) so the mixer never
+    // indexes past the table. Use the positive form (rule 11): pick
+    // the in-range id, else the silence sentinel.
+    const index: u8 = if (sound_id < limits.MAX_SOUND_IDS) sound_id else 0;
+    assert(index < limits.MAX_SOUND_IDS);
+    const result = &sounds[index];
+    // Every row — including the reserved slots — holds at least the
+    // 1 ms silence blob, so a future zero-length entry trips here
+    // rather than starving the mixer's voice loop.
+    assert(result.pcm_len > 0);
+    return result;
 }
 
 /// Total `.rodata` bytes consumed by the sound palette. Reported in

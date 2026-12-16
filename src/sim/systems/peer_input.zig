@@ -1,6 +1,6 @@
 //! Sim system — peer-input apply (Pass 8.7.2–8.7.10).
 //!
-//! Extracted from `sim/tick.zig` (Architecture Cleanup item 3): the
+//! Extracted from `sim/tick.zig`: the
 //! per-tick walk that advances every active peer player from its
 //! looked-up (or carried-forward) input, fires its weapon against
 //! the shared rings, and applies any resulting damage. `tickOnce`
@@ -20,6 +20,7 @@ const damage = @import("damage.zig");
 const vitals = @import("../health.zig");
 const lagcomp = @import("lagcomp.zig");
 const limits = @import("../../limits.zig");
+const input_state = @import("../../game/input_state.zig");
 const peers = @import("../peer_players.zig");
 const pawn = @import("../../game/player.zig");
 const snapshot = @import("../../core/snapshot.zig");
@@ -69,7 +70,10 @@ pub fn applyPeerInputs(self: *SimState, dt_seconds: f32) void {
 /// Phase 4 Pass 3 replay gate that the eventual lag-comp pass
 /// inherits.
 ///
-/// CLAUDE rule 5: 38 lines.
+/// CLAUDE rule 5: the parent is a flat control-flow dispatch (input
+/// refresh → alive-gate + movement → fire pipeline); the fire stages
+/// live in the `buildPeerFireCapsules` / `firePeerWeapon` /
+/// `applyPeerHit` leaves below.
 fn applyOnePeerInput(
     self: *SimState,
     pp: *peers.PeerPlayers,
@@ -123,77 +127,110 @@ fn applyOnePeerInput(
     if (!peer_alive) cmd.fire = 0;
     pawn.update(&pp.players[slot], &cmd, dt_seconds, self.bvh);
 
-    // Pass 8.7.9 — build the lag-comp capsule target array
-    // *before* invoking `weapons.update`. The array is
-    // stack-allocated and lives only for the duration of this
-    // call; on the no-rewind path (no history attached, peer
-    // hasn't reported a view_tick yet, out-of-window drop) the
-    // slice is empty and `weapons.update` falls through to the
-    // Pass 7.3 world-only hitscan. The build is gated on "may
-    // fire this tick" so peers walking around without firing
-    // pay zero per-tick rewind cost. CLAUDE rule 8: control
-    // plane (the gate) sits at the boundary; the data plane
-    // (the capsule array build) is amortised over the tick.
+    // Fire pipeline, split into leaves so this parent stays a flat
+    // per-slot dispatch (CLAUDE rule 5 / rule 6 — push ifs up, fors
+    // down). `capsules` is stack scratch passed by pointer (no
+    // allocation, CLAUDE rule 2); it is empty on the no-rewind path
+    // and `weapons.update` then falls through to world-only hitscan.
     var capsules: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
-    var capsule_count: u32 = 0;
-    // Pass 8.7.10 — the `<= 1` bound (not `== 0`) matches
-    // exactly what `weapons.update` will resolve to `cooldown == 0`
-    // POST its in-function decrement. Entry cooldown = 0 means
-    // a fresh weapon (decrement skipped, gate fires); entry
-    // cooldown = 1 means the cooldown just elapsed this tick
-    // (decrement applies, gate fires). Pre-8.7.10 the gate read
-    // `== 0` and the second case routed through the world-only
-    // path — invisible to 8.7.9's `>= 1` assertions but a
-    // silent damage-loss bug under held fire. CLAUDE rule 18:
-    // explicit comparison against the post-decrement value.
-    // Pass 7.7 follow-up: the alive-gate above zeroed `cmd.fire`
-    // for dead peers, so `may_fire` resolves to false through
-    // the existing `cmd.fire > 0.5` check — no extra branch
-    // needed here.
-    const may_fire = cmd.fire > 0.5 and pp.weapons[slot].fire_cooldown_ticks <= 1;
-    if (may_fire) {
-        capsule_count = lagcomp.buildLagcompCapsules(self, pp, slot, &capsules);
-    }
+    const capsule_count = buildPeerFireCapsules(self, pp, slot, &cmd, &capsules);
 
-    // Pass 8.7.5 — fire the peer's weapon against the same
-    // command. The eye position + look direction inside
-    // `weapons.update` are read from `&pp.players[slot]`, which
-    // we just advanced; ordering here matches the local-player
-    // sequence (`pawn.update` → `weapons.update`) in
-    // `tickOnce`. Tracers, decals, and audio events flow into
-    // the shared rings owned by sim — every connected client
-    // sees the peer's shot through the same render and audio
-    // paths that surface the host's own fire.
-    //
-    // Pass 8.7.9 — `capsules` is the rewound target array (or
-    // empty when there's nothing to rewind to). `weapons.update`
-    // chooses between `traceShot` and `traceShotWithCapsules`
-    // based on the slice length; the world-only path stays
-    // bit-for-bit identical to Pass 7.3 for the empty case.
     var weapon_out: weapons.UpdateOutputs = undefined;
+    firePeerWeapon(self, pp, slot, &cmd, capsules[0..capsule_count], &weapon_out);
+
+    // Resolve the fire outcome (capsule-hit counter + damage) in a
+    // leaf so this parent stays a flat dispatch (CLAUDE rule 5).
+    applyPeerHit(self, slot, &weapon_out);
+}
+
+/// Build the lag-comp capsule targets for this peer's fire this tick,
+/// gated on "may fire". Returns the count written into `out`; 0 when
+/// the peer can't fire (cooldown, no trigger, or dead — the caller
+/// already zeroed `cmd.fire` for a dead peer), in which case `out` is
+/// left untouched and `weapons.update` falls through to the Pass 7.3
+/// world-only hitscan.
+///
+/// The `<= 1` bound (not `== 0`) matches `weapons.update`'s post-
+/// decrement `cooldown == 0` resolution: the decrement runs before
+/// the fire gate, so entry cooldown 0 (fresh weapon) and 1 (cooldown
+/// elapses this tick) both fire. Pre-8.7.10 the gate read `== 0` and
+/// the entry-1 case routed through the world-only path — a silent
+/// damage-loss bug under held fire (CLAUDE rule 18). CLAUDE rule 8:
+/// the gate is the control plane, the capsule build the data plane,
+/// so peers not firing pay zero rewind cost.
+fn buildPeerFireCapsules(
+    self: *SimState,
+    pp: *peers.PeerPlayers,
+    slot: u32,
+    cmd: *const input_state.FrameCommand,
+    out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
+) u32 {
+    assert(slot < limits.MAX_NET_PLAYERS);
+    assert(pp.state[slot] == .active);
+
+    const may_fire = cmd.fire > 0.5 and pp.weapons[slot].fire_cooldown_ticks <= 1;
+    if (!may_fire) return 0;
+
+    const count = lagcomp.buildLagcompCapsules(self, pp, slot, out);
+    assert(count <= limits.MAX_HIT_CAPSULES);
+    return count;
+}
+
+/// Fire the peer's weapon for this tick against the shared decal /
+/// tracer / audio rings, then drain its audio events. The eye + look
+/// direction inside `weapons.update` read `&pp.players[slot]`, which
+/// the caller just advanced, so the sequence matches the local
+/// player's (`pawn.update` → `weapons.update`) in `tickOnce`. Every
+/// connected client sees the peer's shot through the same render and
+/// audio paths that surface the host's own fire. `capsules` is the
+/// rewound target slice (empty on the no-rewind path); `weapons.update`
+/// chooses `traceShot` vs `traceShotWithCapsules` by its length,
+/// keeping the empty case bit-for-bit identical to Pass 7.3.
+fn firePeerWeapon(
+    self: *SimState,
+    pp: *peers.PeerPlayers,
+    slot: u32,
+    cmd: *const input_state.FrameCommand,
+    capsules: []const weapons.CapsuleTarget,
+    out: *weapons.UpdateOutputs,
+) void {
+    assert(slot < limits.MAX_NET_PLAYERS);
+    assert(pp.state[slot] == .active);
+
     weapons.update(
         &pp.weapons[slot],
         .{
             .player = &pp.players[slot],
-            .cmd = &cmd,
+            .cmd = cmd,
             .bvh = self.bvh,
             .tick_index = self.tick_index,
-            .capsules = capsules[0..capsule_count],
+            .capsules = capsules,
         },
         .{
             .decals = self.decal_ring,
             .tracers = self.tracer_ring,
         },
-        &weapon_out,
+        out,
     );
-    tick.pushAudioEvents(self.audio_events, &weapon_out);
+    tick.pushAudioEvents(self.audio_events, out);
+}
 
-    // Pass 8.7.9 — capsule-hit counter. The fire gate inside
-    // `weapons.update` may have suppressed the shot (cooldown
-    // not yet zero, or `cmd.fire == 0`); in that case the
-    // initialised `last_shot_kind == .miss` from
-    // `weapons.update`'s entry is what we read. CLAUDE rule 11:
-    // positive form ("this fire resolved on a capsule").
+/// Resolve a peer's fire outcome: bump the lag-comp capsule-hit
+/// counter and apply damage when the shot landed on a capsule. The
+/// fire gate inside `weapons.update` may have suppressed the shot
+/// (cooldown not yet zero, or dead-peer `cmd.fire == 0`), leaving
+/// `last_shot_kind == .miss`, in which case both steps are no-ops.
+/// The firer id is the peer's connection-slot index, which fits in
+/// u8 because `slot < MAX_NET_PLAYERS = 32 < PLAYER_ID_HOST = 0xFE`.
+/// CLAUDE rule 11: positive form ("this fire resolved on a capsule").
+fn applyPeerHit(
+    self: *SimState,
+    slot: u32,
+    weapon_out: *const weapons.UpdateOutputs,
+) void {
+    assert(slot < limits.MAX_NET_PLAYERS);
+    assert(slot < snapshot.PLAYER_ID_HOST);
+
     if (weapon_out.last_shot_kind == .capsule) {
         if (self.player_history) |hist| {
             assert(weapon_out.last_shot_capsule_id != weapons.HIT_ID_NONE);
@@ -201,12 +238,6 @@ fn applyOnePeerInput(
         }
     }
 
-    // Pass 8.7.10 — apply damage on a capsule hit. The firer's
-    // id is the peer's connection-slot index (fits in u8 because
-    // `slot < MAX_NET_PLAYERS = 32 < PLAYER_ID_HOST = 0xFE`).
-    // No-op when `last_shot_kind != .capsule` (the function's
-    // first branch).
-    assert(slot < snapshot.PLAYER_ID_HOST);
     const firer_id_u8: u8 = @intCast(slot);
-    damage.applyDamageFromCapsuleHit(self, firer_id_u8, &weapon_out);
+    damage.applyDamageFromCapsuleHit(self, firer_id_u8, weapon_out);
 }

@@ -1,4 +1,4 @@
-//! Top-level engine for frag — Phase 1 + Phase 4 Pass 2.
+//! Top-level engine for frag.
 //!
 //! Owns the platform handles (NSApp, NSWindow, Metal renderer), the
 //! job system, the ECS world, the triple-buffered snapshot ring, and
@@ -6,8 +6,8 @@
 //! enough to require out-pointer init (`initInPlace`) so we don't put
 //! it on the stack at the call site.
 //!
-//! Frame loop shape (PERF.md lever 2 / §9)
-//! ---------------------------------------
+//! Frame loop shape (perf lever 2)
+//! -------------------------------
 //! `run` hands control to AppKit via `[NSApp run]` (`cocoa.runMainLoop`).
 //! A `CADisplayLink` on the main run loop fires `step:` once per vsync,
 //! which runs one whole frame on thread 0 (= JobSystem worker[0]):
@@ -48,7 +48,7 @@ const app_delegate = @import("platform/app_delegate.zig");
 const audio_event = @import("audio/event_ring.zig");
 const audio_mixer = @import("audio/mixer.zig");
 const archetype = @import("ecs/archetype.zig");
-const box_map = @import("maps/box_map.zig");
+const maps = @import("maps/maps.zig");
 const accel = @import("core/bvh.zig");
 const clock = @import("platform/clock.zig");
 const cocoa = @import("platform/cocoa.zig");
@@ -79,7 +79,7 @@ const gfx_pipelines = @import("gfx/pipelines.zig");
 const gfx_rg = @import("gfx/rg.zig");
 const input = @import("platform/input.zig");
 const commands = @import("game/input_state.zig");
-const jobs = @import("jobs/mod.zig");
+const jobs = @import("jobs/jobs.zig");
 const math = @import("core/math.zig");
 const metal = @import("platform/metal.zig");
 const metal_api = @import("platform/metal_api.zig");
@@ -95,7 +95,7 @@ const pose_history = @import("sim/player_history.zig");
 const snapshot = @import("core/snapshot.zig");
 const tick = @import("sim/tick.zig");
 
-// Architecture Cleanup item 4: the frame loop and the diagnostic /
+// The frame loop and the diagnostic /
 // banner printers were extracted into `engine/` sub-modules so this
 // file stays the `Engine` owner (struct + initInPlace + deinit). They
 // import `Engine` back from here; Zig resolves the cycle lazily.
@@ -137,7 +137,7 @@ pub const Engine = struct {
     quit_owner: app_delegate.Owner,
     delegate: objc.Id,
 
-    // Vsync pacing (PERF.md lever 2 / §9). `run` drives the frame from a
+    // Vsync pacing (perf lever 2). `run` drives the frame from a
     // `CADisplayLink` on the main run loop instead of a hand-rolled poll.
     // The link retains `display_link_target`, which holds a pointer back
     // into `display_link_owner` (the decoupled callback + NSApp, mirroring
@@ -147,7 +147,7 @@ pub const Engine = struct {
     display_link_target: objc.Id,
     display_link_owner: vsync.Owner,
 
-    /// One-shot latch for PERF.md lever 3 (compositor-frame removal).
+    /// One-shot latch for perf lever 3 (compositor-frame removal).
     /// Set from `limits.FULLSCREEN_ON_LAUNCH` at init; `stepThunk`
     /// consumes it on the first display-link tick to fire
     /// `cocoa.enterFullScreen` *after* `[NSApp run]` is pumping (never
@@ -177,7 +177,7 @@ pub const Engine = struct {
     sim: tick.SimState,
 
     // Phase 5 — static level geometry. The vertex/index/plane data
-    // lives in `.rodata` via `box_map.map`; only the BVH and AO
+    // lives in `.rodata` via `maps.active`; only the BVH and AO
     // pool are heap-allocated (each is several MiB and would
     // overflow the main thread's stack — CLAUDE rule 14).
     bvh: *accel.Bvh,
@@ -283,7 +283,7 @@ pub const Engine = struct {
     opaque_pso: gfx_pipelines.OpaquePso,
     camera: gfx_camera.Camera,
 
-    /// Render-rate view angle (Lever 4 — PERF_FINDINGS §11). Yaw/pitch
+    /// Render-rate view angle (perf lever 4). Yaw/pitch
     /// the camera looks along this frame, integrated from the live
     /// mouse delta every presented frame in `frame_loop` rather than
     /// read from the tick-paced snapshot. Decoupling the *look*
@@ -373,6 +373,13 @@ pub const Engine = struct {
     // Frame counters (for diagnostics; Phase 1 doesn't expose them).
     frame_index: u64,
     frames_dropped: u64,
+    /// True while `runOneFrame` is on the stack. The late-latch pump
+    /// (perf lever 5b) calls `sendEvent:` mid-frame, and a title-bar or
+    /// menu click there enters AppKit's nested tracking loop, where the
+    /// display link (scheduled in common modes) fires `step:` again.
+    /// `stepThunk` skips that nested tick instead of starting a second
+    /// frame inside the first.
+    frame_in_progress: bool,
     /// Total sim ticks run since startup. Useful for the upcoming
     /// Pass 3 replay determinism harness and as a debug-log
     /// sanity check ("is sim actually running?").
@@ -381,7 +388,7 @@ pub const Engine = struct {
     // Per-frame timing — logs FPS once per second to stderr.
     stats: frame_stats.FrameStats,
 
-    // Whole-frame GPU timing (PERF.md Tier 1a). The render path's
+    // Whole-frame GPU timing (perf tier 1a). The render path's
     // command-buffer completion handler pushes `GPUEndTime -
     // GPUStartTime` samples onto this ring from a Metal-owned thread;
     // `runOneFrame` drains it on the main thread and logs a `[gpu]`
@@ -393,7 +400,7 @@ pub const Engine = struct {
     // `gpu_timing`.
     gpu_timing: gpu_stats.GpuStats,
 
-    // Per-pass GPU timing (PERF.md Tier 1b). The render graph stamps
+    // Per-pass GPU timing (perf tier 1b). The render graph stamps
     // each pass with a `timing_id`; `gfx/gpu_counters.zig` writes
     // stage-boundary timestamps into an `MTLCounterSampleBuffer` and,
     // on command-buffer completion, resolves a per-pass duration and
@@ -404,7 +411,7 @@ pub const Engine = struct {
     // name). Silently stays empty when the GPU lacks counter sampling.
     pass_timing: pass_stats.PassStats,
 
-    // Frame-time stability gate (PERF.md Tier 5). Fed the same per-frame
+    // Frame-time stability gate (perf tier 5). Fed the same per-frame
     // CPU-work number as `stats` from `runOneFrame`; counts frames whose
     // work overran the present budget and emits a PASS/FAIL summary at
     // shutdown. Pure scalar counters — no ring, no heap (CLAUDE rule 2).
@@ -412,7 +419,7 @@ pub const Engine = struct {
     // 9: don't overload a name).
     hitches: hitch_counter.HitchCounter,
 
-    // Click-to-photon latency (PERF.md Tier 2). The render path's present
+    // Click-to-photon latency (perf tier 2). The render path's present
     // handler pushes the drawable's `presentedTime` onto this ring from a
     // Metal-owned thread; `runOneFrame` pairs each photon with the input
     // timestamp the frame carried (drained in the input phase) and logs a
@@ -599,7 +606,7 @@ pub noinline fn initInPlace(
     self.running = true;
     self.quit_owner = .{
         .running = &self.running,
-        // PERF.md lever 3: re-establish input routing + the drawable
+        // perf lever 3: re-establish input routing + the drawable
         // size after AppKit's fullscreen reparent. Wired unconditionally
         // (even when `FULLSCREEN_ON_LAUNCH` is false) so a user-driven
         // green-button fullscreen is handled too; it only fires on an
@@ -613,7 +620,7 @@ pub noinline fn initInPlace(
     cocoa.setApplicationDelegate(self.ns_app, self.delegate);
     cocoa.setWindowDelegate(&self.window, self.delegate);
 
-    // 3b. Vsync pacing handles (PERF.md lever 2). The CADisplayLink and
+    // 3b. Vsync pacing handles (perf lever 2). The CADisplayLink and
     // its target are created in `run` (they need the content view, built
     // below, and must be added to the run loop `[NSApp run]` services).
     // Null the ids now and leave the owner undefined: nothing reads them
@@ -623,7 +630,7 @@ pub noinline fn initInPlace(
     self.display_link_target = null;
     self.display_link_owner = undefined;
 
-    // PERF.md lever 3: arm the one-shot fullscreen latch. Consumed on
+    // perf lever 3: arm the one-shot fullscreen latch. Consumed on
     // the first display-link tick (`stepThunk`) so the toggle fires
     // under a pumping `[NSApp run]`, not here mid-init.
     self.fullscreen_pending = limits.FULLSCREEN_ON_LAUNCH;
@@ -693,7 +700,7 @@ pub noinline fn initInPlace(
     accel.initInPlace(self.bvh);
 
     const t_bvh_start = clock.nowNanoseconds();
-    accel.buildFromMesh(self.bvh, box_map.map.vertices, box_map.map.indices);
+    accel.buildFromMesh(self.bvh, maps.active.vertices, maps.active.indices);
     self.bvh_build_ns = clock.nowNanoseconds() - t_bvh_start;
 
     self.ao = try gpa.create(occlusion.AoPool);
@@ -701,7 +708,7 @@ pub noinline fn initInPlace(
     occlusion.initInPlace(self.ao);
 
     const t_ao_start = clock.nowNanoseconds();
-    occlusion.bakeFromMesh(self.ao, self.bvh, box_map.map.vertices);
+    occlusion.bakeFromMesh(self.ao, self.bvh, maps.active.vertices);
     self.ao_bake_ns = clock.nowNanoseconds() - t_ao_start;
 
     // 8.4. Decal ring (Pass 7.3). ~24 KiB heap allocation; lives
@@ -807,7 +814,7 @@ pub noinline fn initInPlace(
     // ring for hitscan emit. The player capsule spawns at box-map
     // spawn 0 facing the +Y axis (yaw = π/2), which lines up with
     // the Phase 6.1 fallback camera that pointed across the arena.
-    const spawn = box_map.map.spawns[0];
+    const spawn = maps.active.spawns[0];
     tick.simInitInPlace(
         &self.sim,
         self.world,
@@ -821,7 +828,7 @@ pub noinline fn initInPlace(
         std.math.pi * 0.5,
     );
 
-    // Lever 4 (PERF_FINDINGS §11): seed the render-rate view angle from
+    // perf lever 4: seed the render-rate view angle from
     // the authoritative spawn pose so the decoupled camera starts equal
     // to `sim.player` and then tracks it. `frame_loop.updateViewAngle`
     // advances these every frame off the live mouse delta.
@@ -877,7 +884,7 @@ pub noinline fn initInPlace(
 
     // 8b. Phase 6.1 — GPU buffers, opaque PSO, camera. Order:
     //   * Mesh upload first — cheap (~5 KiB) and validates the
-    //     `box_map.map` -> `engine.ao` parallel-array invariant
+    //     `maps.active` -> `engine.ao` parallel-array invariant
     //     before the much-more-expensive PSO build.
     //   * PSO build second — dominated by MSL compile (a few ms
     //     in `ReleaseFast`).
@@ -885,8 +892,8 @@ pub noinline fn initInPlace(
     gfx_buffers.initInPlace(
         &self.mesh,
         self.renderer.device,
-        box_map.map.vertices,
-        box_map.map.indices,
+        maps.active.vertices,
+        maps.active.indices,
         self.ao.slice(),
     );
 
@@ -902,8 +909,8 @@ pub noinline fn initInPlace(
     self.opaque_pso.build_ns = self.pso_build_ns;
 
     self.camera = gfx_camera.Camera.fromSpawnPair(
-        box_map.map.spawns[0],
-        box_map.map.spawns[1],
+        maps.active.spawns[0],
+        maps.active.spawns[1],
     );
 
     // 8c. Phase 6.2 — render graph + HUD. Order:
@@ -982,6 +989,7 @@ pub noinline fn initInPlace(
     // a valid flag to point at; do not re-initialise here.
     self.frame_index = 0;
     self.frames_dropped = 0;
+    self.frame_in_progress = false;
     self.sim_tick_total = 0;
     self.last_fire_ns = 0;
     self.last_observed_shots_fired = 0;
@@ -993,7 +1001,7 @@ pub noinline fn initInPlace(
     // `clock.init()` above.
     frame_stats.initInPlace(&self.stats);
 
-    // GPU-frame timing (PERF.md Tier 1a). Init the ring, then wire the
+    // GPU-frame timing (perf tier 1a). Init the ring, then wire the
     // render path's command-buffer completion handler to it. `bind`
     // resolves the off-thread selectors here on the main thread (the
     // selector cache is not thread-safe) and is the only place that
@@ -1002,18 +1010,18 @@ pub noinline fn initInPlace(
     gpu_stats.initInPlace(&self.gpu_timing);
     gfx_gpu_timer.bind(&self.gpu_timing);
 
-    // Per-pass GPU timing (PERF.md Tier 1b). Same shape as Tier 1a:
+    // Per-pass GPU timing (perf tier 1b). Same shape as perf tier 1a:
     // init the consumer ring, then probe the device for stage-boundary
     // counter sampling and (if supported) wire the resolver to the
     // ring. `init` resolves the off-thread selectors here on the main
     // thread, like `gpu_timer.bind`. When the GPU lacks counter
     // sampling, `init` leaves the feature disabled and every hook is a
-    // no-op — the whole-frame Tier 1a timer above is unaffected.
+    // no-op — the whole-frame perf tier 1a timer above is unaffected.
     pass_stats.initInPlace(&self.pass_timing);
     gfx_gpu_counters.init(self.renderer.device);
     gfx_gpu_counters.bindStats(&self.pass_timing);
 
-    // Frame-time stability gate (PERF.md Tier 5). Budget is the live
+    // Frame-time stability gate (perf tier 5). Budget is the live
     // present interval (1 / refresh), so a 120 Hz panel gates at
     // 8.33 ms and a 60 Hz one at 16.67 ms. The renderer probed the
     // refresh during its own init above, so the field is valid here.
@@ -1022,7 +1030,7 @@ pub noinline fn initInPlace(
         hitch_counter.budgetNanosecondsFromHz(self.renderer.display_refresh_hz),
     );
 
-    // Click-to-photon latency (PERF.md Tier 2). Same shape as the GPU
+    // Click-to-photon latency (perf tier 2). Same shape as the GPU
     // timer: init the consumer ring, then wire the render path's present
     // handler to it. `bind` resolves the off-thread selectors here on the
     // main thread (the selector cache is not thread-safe) and is the only
@@ -1126,10 +1134,12 @@ pub noinline fn initInPlace(
 /// AppKit handles (`NSApp`, the window, the delegate) are managed by
 /// the runtime's autorelease pool and are not freed here; Metal
 /// objects are owned by the `Renderer` and released when the
-/// process exits. Phase 6 will add an explicit Metal teardown so
-/// in-flight command buffers are drained before the device is
-/// released.
+/// process exits. An explicit Metal teardown that drains in-flight
+/// command buffers before the device is released is still TODO.
 pub fn deinit(self: *Engine) void {
+    // `run` only returns once the quit path has cleared `running`, and
+    // `main` is the sole caller — so teardown never races a live frame.
+    assert(!self.running);
     // Detach the GPU timer FIRST so a command-buffer completion
     // handler still in flight on a Metal-owned thread reads a null
     // ring pointer and no-ops, rather than touching `self.gpu_timing`
@@ -1138,12 +1148,12 @@ pub fn deinit(self: *Engine) void {
     // caller — unbinding here closes the only cross-thread window.
     gfx_gpu_timer.unbind();
 
-    // Same for the per-pass counter resolver (PERF.md Tier 1b): detach
+    // Same for the per-pass counter resolver (perf tier 1b): detach
     // it before `self.pass_timing` can be torn down so an in-flight
     // completion handler reads a null ring and no-ops.
     gfx_gpu_counters.unbind();
 
-    // Same for the click-to-photon present timer (PERF.md Tier 2): detach
+    // Same for the click-to-photon present timer (perf tier 2): detach
     // before `self.latency` can be torn down so an in-flight present
     // handler reads a null ring and no-ops.
     gfx_present_timer.unbind();
@@ -1164,6 +1174,8 @@ pub fn deinit(self: *Engine) void {
         self.gpa.destroy(ns);
         self.net = null;
     }
+    // Both arms (offline was-null, or just-torn-down) land here cleared.
+    assert(self.net == null);
 
     // Release the mouse next so the cursor is visible during any
     // teardown errors that surface in stderr. Idempotent through
@@ -1267,7 +1279,7 @@ fn activateBotPeerSlots(self: *Engine) void {
 
     // The host spawns at box-map spawn 0; bots are placed far from
     // it (see `botSpawnPose`). CLAUDE rule 10: read it once here.
-    const host_xy = box_map.map.spawns[0];
+    const host_xy = maps.active.spawns[0];
 
     var slot: u32 = 0;
     while (slot < self.bot_count) : (slot += 1) {
@@ -1286,7 +1298,7 @@ fn activateBotPeerSlots(self: *Engine) void {
 /// so the display-link module never imports `engine.zig` (CLAUDE rule 6:
 /// explicit, cycle-free control flow). Returns `true` to keep running.
 ///
-/// `target_timestamp_s` is this frame's scanout deadline (lever 5a, §11),
+/// `target_timestamp_s` is this frame's scanout deadline (lever 5a),
 /// in the `CACurrentMediaTime()` timebase; we thread it straight into
 /// `runOneFrame` so the render path can present against it. It is the only
 /// argument — the display-link seam carries nothing else into the frame.
@@ -1300,10 +1312,20 @@ fn stepThunk(context: *anyopaque, target_timestamp_s: f64) bool {
     assert(self.ns_app != null);
     assert(self.display_link != null);
 
-    if (self.running) {
-        const keep_running = frame_loop.runOneFrame(self, target_timestamp_s);
+    // Re-entered from the late-latch pump's nested tracking loop: the
+    // outer frame still owns the drawable and the latched input, so this
+    // tick is dropped. See `frame_in_progress`.
+    if (self.frame_in_progress) {
+        self.frames_dropped += 1;
+        return true;
+    }
 
-        // PERF.md lever 3: request native fullscreen exactly once, after
+    if (self.running) {
+        self.frame_in_progress = true;
+        const keep_running = frame_loop.runOneFrame(self, target_timestamp_s);
+        self.frame_in_progress = false;
+
+        // perf lever 3: request native fullscreen exactly once, after
         // the first windowed frame has presented and while `[NSApp run]`
         // is pumping. Firing it here (not in `initInPlace`) is what lets
         // the Space-switch animation actually run instead of locking up
@@ -1328,7 +1350,7 @@ fn enteredFullScreenThunk(context: *anyopaque) void {
     onEnteredFullScreen(self);
 }
 
-/// PERF.md lever 3 — repair the engine state AppKit's native-fullscreen
+/// perf lever 3 — repair the engine state AppKit's native-fullscreen
 /// reparent disturbs. Fires from `windowDidEnterFullScreen:` on thread 0
 /// once the transition has fully settled, so none of these sends race a
 /// `step:` tick (the delegate callback is not nested inside one).
@@ -1375,12 +1397,12 @@ fn onEnteredFullScreen(self: *Engine) void {
     // per submitted frame, which would otherwise pin every later sample
     // ~55 frames stale (~460 ms). Resyncing discards that skew; the
     // re-armed warm-up window then excludes the settling frames so the
-    // gate measures clean fullscreen steady state. See PERF_FINDINGS §11.
+    // gate measures clean fullscreen steady state.
     latency_stats.resyncPairing(&self.latency);
 }
 
 /// Invalidate the current `CADisplayLink` and create a fresh one bound
-/// to `self.ns_view`, re-adding it to the main run loop (PERF.md lever
+/// to `self.ns_view`, re-adding it to the main run loop (perf lever
 /// 3, step c). The `display_link_target`/`display_link_owner` pair is
 /// reused — only the link object is rebuilt — so `step_fn` continues to
 /// route to the same engine. Safe to call from `windowDidEnterFullScreen:`
@@ -1405,13 +1427,13 @@ fn rebuildDisplayLink(self: *Engine) void {
 /// and Cmd+W all flip `running = false` and return `NSTerminateCancel` /
 /// `NO`, which keeps AppKit from calling `exit(0)`. `step:` then sees the
 /// flag, calls `stopMainLoop`, and `[NSApp run]` unwinds back here and on
-/// to `main`, where Phase 6 will get a place to drain in-flight Metal
-/// command buffers before the device deallocates.
+/// to `main`, which is where in-flight Metal command buffers will be
+/// drained before the device deallocates (still TODO).
 pub fn run(self: *Engine) void {
     assert(self.running);
     assert(self.ns_view != null);
 
-    // PERF.md lever 2 (§9): drive the frame from a CADisplayLink on the
+    // perf lever 2: drive the frame from a CADisplayLink on the
     // main run loop rather than a hand-rolled `while (runOneFrame) {}`
     // poll. AppKit's `[NSApp run]` pumps events natively and fires `step:`
     // once per vsync, landing the present on the compositor's pacing tick
@@ -1446,7 +1468,7 @@ pub fn run(self: *Engine) void {
     assert(self.display_link != null);
     vsync.invalidate(self.display_link);
 
-    // PERF.md Tier 5: emit the frame-time stability verdict now that the
+    // perf tier 5: emit the frame-time stability verdict now that the
     // run is over. We log it rather than exit non-zero here — a player
     // closing the window is not a CI failure, and the live engine has no
     // gated-build contract. The headless `zig build perf-gate` benches
@@ -1454,7 +1476,7 @@ pub fn run(self: *Engine) void {
     // matches their `[PASS]`/`[FAIL]` shape for a dev scanning stderr.
     _ = hitch_counter.flushSummary(&self.hitches);
 
-    // PERF.md Tier 2: emit the click-to-photon verdict (median / p99 /
+    // perf tier 2: emit the click-to-photon verdict (median / p99 /
     // worst over the run) on the same live-witness basis as the hitch
     // summary. The headless, CI-gated form is `zig build latency` (the
     // deterministic harness); this is the live NSEvent measurement a dev

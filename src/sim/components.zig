@@ -6,8 +6,15 @@
 //!     "4096 entities integrate motion + AABB-vs-AABB collision
 //!      query in < 1 ms across all P-cores."
 //!
-//! That requires `Transform`, `Velocity`, and `BoxBounds`. Phase 7
-//! will add `Health`, `Owner`, `Weapon`, etc., on top of these.
+//! That requires `Transform`, `Velocity`, and `BoxBounds`. The
+//! gameplay state an earlier Phase-7 sketch expected to add here as
+//! components — `Health`, `Weapon` — instead shipped as standalone
+//! per-slot modules (`sim/health.zig`, `sim/weapons.zig`) keyed by
+//! player / connection slot, not as ECS components: v1 has one local
+//! player plus a fixed peer-slot table, so parallel-array state is
+//! simpler and cheaper than an archetype column. Future bot /
+//! projectile entities may still grow this set; new ids must go at
+//! the *end* (see `register`) so existing ids don't shift.
 //!
 //! Layout discipline
 //! -----------------
@@ -43,6 +50,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const archetype = @import("../ecs/archetype.zig");
+const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const transform = @import("../core/transform.zig");
 
@@ -108,11 +116,27 @@ pub fn register(world: *archetype.World) Ids {
     // assign 0/1/2 to ours.
     assert(world.component_count == 0);
     assert(world.archetype_count == 0);
-    return .{
+
+    const ids: Ids = .{
         .transform = archetype.registerComponentT(world, Transform, "Transform"),
         .velocity = archetype.registerComponentT(world, Velocity, "Velocity"),
         .box_bounds = archetype.registerComponentT(world, BoxBounds, "BoxBounds"),
     };
+
+    // The three ids must be distinct and inside the component-table
+    // bound: each indexes a per-archetype SoA column, so a collision
+    // would silently alias two components onto one section, and an
+    // out-of-range id would index past the registry. Struct-literal
+    // fields evaluate left-to-right so these are 0/1/2 on a fresh
+    // world — assert it rather than assume (CLAUDE rule 3/11: state
+    // distinctness positively).
+    assert(ids.transform != ids.velocity);
+    assert(ids.velocity != ids.box_bounds);
+    assert(ids.transform != ids.box_bounds);
+    assert(ids.transform < limits.MAX_COMPONENT_TYPES);
+    assert(ids.velocity < limits.MAX_COMPONENT_TYPES);
+    assert(ids.box_bounds < limits.MAX_COMPONENT_TYPES);
+    return ids;
 }
 
 // =============================================================================

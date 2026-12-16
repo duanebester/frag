@@ -1,16 +1,15 @@
 //! Lock-free SPSC event ring for the sim → audio handoff.
 //!
-//! What this fixes
-//! ---------------
-//! Pass 7.5 stored audio events directly inside `WorldSnapshot`. The
-//! triple-buffered snapshot ring keeps only the latest two published
-//! buffers, so any tick that produced a fire event but ran on the
-//! first half of a 2-substep frame (~6–10% of frames at 120 Hz)
-//! had its `audio_events[]` overwritten before the CoreAudio callback
-//! could observe it. Symptom: shots fired in quick succession occasionally
-//! produce no sound. Cause: the snapshot is the wrong data structure
-//! for an event log — snapshots model *state at a point in time*, audio
-//! events are *deltas across time*.
+//! Why a dedicated ring (not the snapshot)
+//! ---------------------------------------
+//! The triple-buffered snapshot ring keeps only the latest two
+//! published buffers, so any tick that produced a fire event but ran
+//! on the first half of a 2-substep frame (~6–10% of frames at
+//! 120 Hz) would have its events overwritten before the CoreAudio
+//! callback could observe it — shots fired in quick succession would
+//! occasionally produce no sound. The snapshot is the wrong data
+//! structure for an event log: snapshots model *state at a point in
+//! time*, audio events are *deltas across time*.
 //!
 //! This module is the right data structure: a fixed-capacity ring where
 //! every event sim emits gets a unique slot until the audio callback
@@ -87,8 +86,10 @@ const snapshot = @import("../core/snapshot.zig");
 /// invariant lights up at compile time.
 pub const Capacity: u32 = limits.AUDIO_EVENT_RING_CAPACITY;
 
-/// Wrap mask: `seq & Mask` is the slot index.
-pub const Mask: u32 = Capacity - 1;
+/// Wrap mask: `seq & Mask` is the slot index. Private — only this
+/// module's producer/consumer paths index the ring; callers reason
+/// about it through `Capacity` and the push/drain API.
+const Mask: u32 = Capacity - 1;
 
 comptime {
     // Power-of-two and >0 are checked in `limits.zig`; assert here
@@ -207,6 +208,9 @@ pub fn push(self: *AudioEventRing, ev: snapshot.AudioEvent) bool {
         return false;
     }
 
+    // Paired store-side bound: `Mask == Capacity - 1` and `Capacity`
+    // is a power of two, so `w & Mask` is always a valid slot index.
+    assert((w & Mask) < Capacity);
     self.events[@intCast(w & Mask)] = ev;
     // `.release` ensures the slot write above is visible to the
     // consumer before the counter bump becomes visible.
@@ -221,6 +225,9 @@ pub fn pendingCount(self: *const AudioEventRing) u64 {
     const w = self.write_seq.load(.acquire);
     const r = self.read_seq.load(.acquire);
     assert(w >= r);
+    // The producer never advances past a full ring, so the pending
+    // count is bounded by capacity.
+    assert(w - r <= Capacity);
     return w - r;
 }
 
@@ -280,6 +287,9 @@ pub fn tryConsume(self: *AudioEventRing) ?snapshot.AudioEvent {
     const r = self.read_seq.load(.monotonic);
     assert(w >= r);
     if (r == w) return null;
+    // Paired load-side bound mirroring `push`: `r & Mask` is a valid
+    // slot index for any monotonic `r`.
+    assert((r & Mask) < Capacity);
     const ev = self.events[@intCast(r & Mask)];
     self.read_seq.store(r + 1, .release);
     return ev;

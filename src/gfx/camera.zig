@@ -1,39 +1,43 @@
-//! Camera state + view/projection math -- Phase 6.1.
+//! Camera state + view/projection math.
 //!
 //! What's in here
 //! --------------
 //! `Camera` is a value type holding eye/target/up + frustum params.
 //! `viewProj()` composes one `proj * view` matrix per frame for the
-//! `FrameUniforms` upload.
+//! `FrameUniforms` upload. The snapshot-interp constructors
+//! (`fromPlayerSnapshots` / `fromSnapshotEyeWithViewAngles`) build a
+//! `Camera` from the published player poses; `fromSpawnPair` is the
+//! fixed first-frame fallback.
 //!
 //! Why this lives in `gfx/` and not `sim/`
 //! ---------------------------------------
-//! In Phase 6.1 the camera is a *render-side* concept: the renderer
-//! picks a fixed pose so we can verify lighting and culling without
-//! having Phase 7's player capsule controller. When Phase 7 lands,
-//! the player capsule will publish its eye position into the
-//! `WorldSnapshot` and the renderer will read from there; this file's
-//! `Camera` will become a thin wrapper around `snapshot.camera`.
-//! Keeping the type in `gfx/` lets Phase 6 ship without touching
-//! `snapshot.zig`.
+//! The camera is a *render-side* concept. The player capsule
+//! publishes its eye position + look angles into the `WorldSnapshot`
+//! (`PlayerSnapshot`), and the snapshot-interp constructors read from
+//! there to compose `proj * view` for the renderer. A fixed
+//! `fromSpawnPair` pose still seeds the very first frame, before sim
+//! has published its first tick. Keeping the type in `gfx/` keeps the
+//! view/projection math next to the renderer that consumes it.
 //!
-//! Coordinate convention (must match `maps/box_map.zig`)
-//! -----------------------------------------------------
+//! Coordinate convention (must match `maps/maps.zig`)
+//! --------------------------------------------------
 //!   * +X right
 //!   * +Y depth (into the world)
 //!   * +Z up
 //! `up = z_axis` for every camera in v1. RH-perspective is standard
 //! Metal (Z-clip is `[0, 1]`).
 //!
-//! Why we don't lerp eye/target between frames
-//! -------------------------------------------
-//! Phase 6.1 uses a fixed pose: `viewProj` returns the same matrix
-//! every frame until the engine swaps the pose explicitly. Phase 7's
-//! 128 Hz sim publishes new poses on a 7.8 ms boundary; the renderer
-//! at 120 Hz (8.3 ms / frame) will need the alpha-blended interpolation
-//! between two snapshot poses for smooth motion. That lerp will live
-//! in `gfx/frame.zig`'s `encodeAndPresent`, not here -- the `Camera` struct
-//! stays a pure value type.
+//! How motion stays smooth between sim ticks
+//! -----------------------------------------
+//! The 128 Hz sim publishes new poses on a ~7.8 ms boundary; the
+//! renderer at up to 120 Hz interpolates between the two most recent
+//! snapshot poses by a `[0, 1]` alpha so motion is continuous at the
+//! panel's refresh rate. `fromPlayerSnapshots` lerps the eye position
+//! and shortest-arc yaw; `fromSnapshotEyeWithViewAngles` lerps the
+//! eye but takes the look direction from the live render-rate view
+//! angle (decoupled from the tick). The interpolation lives in those
+//! constructors, and the engine picks which one to call per frame --
+//! the `Camera` struct itself stays a pure value type.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -94,13 +98,15 @@ pub const Camera = extern struct {
         };
     }
 
-    /// Phase 6.1 default pose: stand at one spawn at eye height,
-    /// look toward the other spawn but biased to expose two walls
-    /// + ceiling + floor in one shot. Until Phase 7 wires the player
-    /// capsule, this is what the engine renders.
+    /// Fixed first-frame fallback pose: stand at one spawn at eye
+    /// height, look toward the other spawn but biased to expose two
+    /// walls + ceiling + floor in one shot. The engine renders this
+    /// only until sim publishes its first snapshot, after which the
+    /// snapshot-interp constructors take over (see `engine.zig`'s
+    /// `composeViewProj`).
     ///
     /// `spawn_a`/`spawn_b` are floor-plane spawn points (z = floor +
-    /// some small offset; the `box_map` spawns sit at z = 1 m).
+    /// some small offset; the active map's spawns sit at z = 1 m).
     /// We add 0.6 m to put the eye at 1.6 m above the floor (CS-class
     /// FPS eye height) and bias the target +Y and +Z so the view
     /// catches the +Y wall and ceiling instead of staring at a flat
@@ -192,7 +198,7 @@ pub fn fromPlayerSnapshots(
     );
 }
 
-/// Lever 4 (PERF_FINDINGS §11) camera: interpolate the eye *position*
+/// Lever 4 camera: interpolate the eye *position*
 /// from the two snapshots (smooth, authoritative tick-paced motion)
 /// but take the look *direction* from the renderer's render-rate view
 /// angle, which is decoupled from the 128 Hz sim tick.
@@ -245,16 +251,17 @@ pub fn fromSnapshotEyeWithViewAngles(
     );
 }
 
-/// Wrap-aware angle lerp. Returns an angle in (-π, π]. Used by the
-/// snapshot-interp path; exposed so tests can pin the contract
-/// without instantiating two snapshots.
+/// Wrap-aware angle lerp. Returns an angle in (-π, π]. Internal to
+/// the snapshot-interp path (`fromPlayerSnapshots`); the same-file
+/// tests pin the contract directly without instantiating two
+/// snapshots. Private (CLAUDE rule 10) -- no caller outside this file.
 ///
 /// Algorithm: shift `b` by ±2π if needed so `(b - a)` lies in
 /// (-π, π], then plain linear lerp. The shifted-form trick gives
 /// the same result as `slerp` on a 1D circle but is cheaper (no
 /// trig). CLAUDE rule 7: a full slerp would burn an `acos`+`sin`+`sin`
 /// per frame for no visible improvement at 7.8 ms tick boundaries.
-pub fn lerpAngleShortest(a: f32, b: f32, alpha: f32) f32 {
+fn lerpAngleShortest(a: f32, b: f32, alpha: f32) f32 {
     assert(std.math.isFinite(a));
     assert(std.math.isFinite(b));
     assert(alpha >= 0.0);

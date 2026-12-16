@@ -1,4 +1,4 @@
-//! Client-side prediction reconciliation — Phase 8 Pass 8.7.3.
+//! Client-side prediction reconciliation.
 //!
 //! When a fresh server snapshot for tick T lands on the client (via
 //! `clientDecodeSnapshot`), this module's `reconcile` function:
@@ -18,9 +18,10 @@
 //! ---------------------------------------------------
 //! Three reasons:
 //!
-//!   * `net.zig` is already the largest module in the tree
-//!     (~1600 lines). Splitting prediction reconciliation out keeps
-//!     it under the soft 2000-line module budget.
+//!   * Prediction reconciliation is a self-contained pure unit
+//!     (snap + replay). Keeping it in its own module holds the
+//!     client send/recv path (`net/client.zig`) small and focused
+//!     rather than absorbing the replay loop inline.
 //!
 //!   * The reconciler is the only consumer of both the input
 //!     history (a sim module) AND the snapshot delta decoder (a
@@ -39,7 +40,7 @@
 //! --------------
 //! `reconcile` mutates **only** the local player capsule (`Player`
 //! pointer) and writes outcome counters into a caller-owned
-//! `ReconcileCounters` struct. It does NOT:
+//! `Counters` struct. It does NOT:
 //!
 //!   * Touch sim's `tick_index` (the client keeps predicting
 //!     forward unconditionally; reconciliation just snaps the
@@ -68,7 +69,6 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const builtin = @import("builtin");
 
 const accel = @import("../core/bvh.zig");
 const input_history = @import("../sim/input_history.zig");
@@ -99,7 +99,10 @@ const simtick = @import("../sim/tick.zig");
 /// but tight enough to detect a wall-clip divergence (typical:
 /// 50+ cm where the client thinks it slipped through a corner
 /// but the server's sweep blocked it).
-pub const POSITION_MISMATCH_THRESHOLD_SQ_M2: f32 = 0.05;
+///
+/// Module-private: only `reconcile` reads it. A regression that
+/// bumps it is a review event inside this file (CLAUDE rule 10).
+const POSITION_MISMATCH_THRESHOLD_SQ_M2: f32 = 0.05;
 
 /// Hard cap on how many ticks the replay loop can re-run. Bounded
 /// by the history ring's window (`INPUT_RING_TICKS_PER_PEER = 64`)
@@ -111,7 +114,10 @@ pub const POSITION_MISMATCH_THRESHOLD_SQ_M2: f32 = 0.05;
 /// If a snapshot is so old that replay would exceed the cap, we
 /// skip the snap+replay and treat it as if the snapshot was lost
 /// in transit — the next snapshot's reconciliation will recover.
-pub const MAX_REPLAY_TICKS: u32 = 60;
+///
+/// Module-private: consumed only by the replay loop and the
+/// comptime/test bound below (CLAUDE rule 10).
+const MAX_REPLAY_TICKS: u32 = 60;
 
 comptime {
     // The cap must fit inside the history ring's window. Otherwise
@@ -336,12 +342,12 @@ fn replayCommands(
 // uses) so the replay's capsule sweep matches sim's behaviour.
 
 const testing = std.testing;
-const box_map = @import("../maps/box_map.zig");
+const test_arena = @import("../maps/test_arena.zig");
 
 fn makeBvh(allocator: std.mem.Allocator) !*accel.Bvh {
     const b = try allocator.create(accel.Bvh);
     accel.initInPlace(b);
-    accel.buildFromMesh(b, box_map.map.vertices, box_map.map.indices);
+    accel.buildFromMesh(b, test_arena.map.vertices, test_arena.map.indices);
     return b;
 }
 
@@ -594,12 +600,4 @@ test "MAX_REPLAY_TICKS is bounded by the history ring window" {
 
 test "Outcome enum size is u8 — fits the diagnostic counter shape" {
     try testing.expectEqual(@as(usize, 1), @sizeOf(Outcome));
-}
-
-test "noop import: builtin used for future debug-only branches" {
-    // Keeps the `builtin` import live so a future debug-mode
-    // assertion (e.g. extra position bounds check in
-    // ReleaseSafe) doesn't break the build with an unused-import
-    // warning. CLAUDE rule 23 (compiler warnings).
-    _ = builtin.target;
 }

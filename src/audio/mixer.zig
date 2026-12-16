@@ -1,4 +1,4 @@
-//! Real-time audio mixer — Phase 7 Pass 7.5 (refactored 7.5.1).
+//! Real-time audio mixer: drains audio events and renders stereo PCM.
 //!
 //! Drains the `audio_event_ring.AudioEventRing` SPSC ring populated
 //! by sim, starts voices in a fixed-cap pool, and mixes them into
@@ -8,7 +8,7 @@
 //!
 //! Why a separate ring (not `WorldSnapshot.audio_events[]`)
 //! ----------------------------------------------------------
-//! Pass 7.5 v1 stored events inside the per-tick snapshot. The
+//! An earlier design stored events inside the per-tick snapshot. The
 //! triple-buffer overwrites unobserved snapshots after two
 //! publishes — so any tick whose audio events landed on the first
 //! half of a 2-substep frame got silently dropped. Real CS-class
@@ -88,13 +88,13 @@ const sounds = @import("sounds.zig");
 /// 1.0 at the listener's ear to 0.0 at this radius. Sized to the
 /// box-map half-extent so a shot at the far corner is still
 /// faintly audible at the listener's spawn.
-pub const MAX_HEAR_DIST_M: f32 = 32.0;
+const MAX_HEAR_DIST_M: f32 = 32.0;
 
 /// Hard ceiling on the per-voice gain after distance + sound-table
 /// scaling. `MAX_SOUND_VOICES = 64` voices at full gain mixed
 /// together would clip aggressively; this gives headroom while
 /// the post-mix limiter handles the residual transient peaks.
-pub const PER_VOICE_GAIN_CEILING: f32 = 0.9;
+const PER_VOICE_GAIN_CEILING: f32 = 0.9;
 
 // =============================================================================
 // Voice
@@ -104,7 +104,7 @@ pub const PER_VOICE_GAIN_CEILING: f32 = 0.9;
 /// 16 B (one quarter cache line) so the per-callback scan over
 /// `MAX_SOUND_VOICES = 64` voices touches one cache line per 4
 /// voices. CLAUDE rule 7 (back-of-envelope).
-pub const Voice = extern struct {
+const Voice = extern struct {
     /// Index into `audio/sounds.zig`'s table. 0 = silence sentinel
     /// = a free slot's resting value. Must not exceed
     /// `MAX_SOUND_IDS`.
@@ -240,6 +240,13 @@ pub noinline fn initInPlace(
             .gain_r = 0.0,
         };
     }
+
+    // Post-state: the pool is fully free and every diagnostic counter
+    // is zero, so the first drained event lands in a clean mixer.
+    assert(activeVoiceCount(self) == 0);
+    assert(self.events_drained_total == 0);
+    assert(self.voices_stolen_total == 0);
+    assert(self.events_dropped_total == 0);
 }
 
 // =============================================================================
@@ -285,6 +292,10 @@ fn updateListener(self: *Mixer) void {
     const view = snapshot.renderClaim(self.snapshots);
     const latest = view.latest;
     if (latest.player_count > 0) {
+        // `players[0..player_count]` is the producer's valid range, so
+        // indexing slot 0 is in-bounds; assert the count never exceeds
+        // the pool the snapshot reserves.
+        assert(latest.player_count <= limits.MAX_PLAYERS);
         const p = &latest.players[0];
         self.listener_pos = p.transform.position;
         self.listener_yaw = p.look_yaw;
@@ -307,7 +318,11 @@ fn updateListener(self: *Mixer) void {
 /// single-player, scaling to ~64 events at 32-player saturation.
 fn drainEvents(self: *Mixer) void {
     const drained = event_ring.drain(self.events, self, mixerOnEvent);
+    // A single drain consumes at most the whole ring (its own bound),
+    // so the per-callback delta can never exceed the ring capacity.
+    assert(drained <= event_ring.Capacity);
     self.events_drained_total += drained;
+    assert(self.events_drained_total >= drained);
 }
 
 /// `event_ring.drain` callback. Single-shot: forwards each event
@@ -345,10 +360,13 @@ fn startVoice(self: *Mixer, ev: snapshot.AudioEvent) void {
         .gain_r = gain_r,
     };
 
-    // Diagnostic capture (single-writer, audio thread only).
-    if (ev.sound_id < limits.MAX_SOUND_IDS) {
-        self.events_by_sound_id[ev.sound_id] +%= 1;
-    }
+    // Diagnostic capture (single-writer, audio thread only). The
+    // producer (sim) only ever emits the `SOUND_ID_*` palette, every
+    // one of which is < MAX_SOUND_IDS; a larger id is an upstream bug,
+    // not a recoverable event, so assert the invariant rather than
+    // silently skipping the increment.
+    assert(ev.sound_id < limits.MAX_SOUND_IDS);
+    self.events_by_sound_id[ev.sound_id] +%= 1;
     self.last_voice_sound_id = ev.sound_id;
     self.last_voice_gain_l = gain_l;
     self.last_voice_gain_r = gain_r;
@@ -366,7 +384,11 @@ fn voiceDistanceFromEvent(self: *const Mixer, ev: snapshot.AudioEvent) f32 {
     const dx = vx - self.listener_pos.x();
     const dy = vy - self.listener_pos.y();
     const dz = vz - self.listener_pos.z();
-    return @sqrt(dx * dx + dy * dy + dz * dz);
+    const dist_sq = dx * dx + dy * dy + dz * dz;
+    assert(dist_sq >= 0.0);
+    const dist = @sqrt(dist_sq);
+    assert(dist >= 0.0);
+    return dist;
 }
 
 /// Find a free voice; if none, find the lowest-priority active one
@@ -379,7 +401,10 @@ fn allocVoice(self: *Mixer, new_priority: u8) ?u32 {
     // Pass 1: any inactive voice wins. Linear scan; 64 entries.
     var i: u32 = 0;
     while (i < limits.MAX_SOUND_VOICES) : (i += 1) {
-        if (self.voices[i].active == VOICE_FREE) return i;
+        if (self.voices[i].active == VOICE_FREE) {
+            assert(i < limits.MAX_SOUND_VOICES);
+            return i;
+        }
     }
 
     // Pass 2: pool is full. Find the lowest-priority active voice.
@@ -394,6 +419,7 @@ fn allocVoice(self: *Mixer, new_priority: u8) ?u32 {
     }
     if (new_priority > min_pri) {
         self.voices_stolen_total += 1;
+        assert(min_idx < limits.MAX_SOUND_VOICES);
         return min_idx;
     }
     return null;
@@ -443,6 +469,13 @@ fn voicePanFromEvent(self: *const Mixer, ev: snapshot.AudioEvent) PanGain {
 
     var dist_gain: f32 = 1.0 - dist / MAX_HEAR_DIST_M;
     if (dist_gain < 0.0) dist_gain = 0.0;
+
+    // Post-clamp invariants the pan math downstream relies on: the
+    // azimuth is a unit-circle projection and the distance gain is
+    // never negative (which would invert the waveform).
+    assert(azimuth_dot >= -1.0);
+    assert(azimuth_dot <= 1.0);
+    assert(dist_gain >= 0.0);
 
     return .{
         .l = (0.5 - 0.5 * azimuth_dot) * dist_gain,
@@ -498,6 +531,12 @@ fn mixOneVoice(voice: *Voice, out_interleaved: [*]f32, frames: u32) void {
     const pcm: [*]const i16 = sound.pcm_ptr;
     const cursor: u32 = voice.cursor;
 
+    // Paired read-side bound for `pcm[cursor + i]` below: `to_mix` is
+    // `min(frames, pcm_len - cursor)`, so the final sample read stays
+    // inside the source PCM. (Write-side bound is `cursor <= pcm_len`
+    // asserted above.)
+    assert(cursor + to_mix <= sound.pcm_len);
+
     var i: u32 = 0;
     while (i < to_mix) : (i += 1) {
         const sample_i: i16 = pcm[cursor + i];
@@ -521,6 +560,8 @@ fn mixOneVoice(voice: *Voice, out_interleaved: [*]f32, frames: u32) void {
 /// gain summing into one buffer can briefly exceed the DAC range;
 /// the limiter prevents the speaker damage that would cause.
 inline fn limitOutput(out_interleaved: []f32) void {
+    assert(out_interleaved.len > 0);
+    assert(out_interleaved.len % 2 == 0); // Interleaved stereo: two channels per frame.
     var i: u32 = 0;
     while (i < out_interleaved.len) : (i += 1) {
         if (out_interleaved[i] > 1.0) {
@@ -544,6 +585,8 @@ pub fn activeVoiceCount(self: *const Mixer) u32 {
     while (i < limits.MAX_SOUND_VOICES) : (i += 1) {
         if (self.voices[i].active == VOICE_ACTIVE) n += 1;
     }
+    assert(i == limits.MAX_SOUND_VOICES);
+    assert(n <= limits.MAX_SOUND_VOICES);
     return n;
 }
 
@@ -847,8 +890,9 @@ test "limiter: clips output to [-1, 1]" {
     try testing.expectEqual(@as(f32, -0.5), out[3]);
 }
 
-test "survives multiple snapshot publishes between callbacks (the 7.5.1 fix)" {
-    // The bug this guards against: pre-7.5.1, sim publishing two
+test "survives multiple snapshot publishes between callbacks" {
+    // The bug this guards against: with the old in-snapshot design,
+    // sim publishing two
     // snapshots back-to-back (a 2-substep frame) would overwrite
     // the events from the first publish with the empty
     // `audio_events[]` of the second. With the SPSC ring those

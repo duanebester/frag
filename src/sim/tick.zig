@@ -62,7 +62,6 @@ const assert = std.debug.assert;
 
 const archetype = @import("../ecs/archetype.zig");
 const audio_event_ring = @import("../audio/event_ring.zig");
-const box_map = @import("../maps/box_map.zig");
 const accel = @import("../core/bvh.zig");
 const components = @import("components.zig");
 const decal = @import("decal_ring.zig");
@@ -75,22 +74,34 @@ const math = @import("../core/math.zig");
 const peers = @import("peer_players.zig");
 const pose_history = @import("player_history.zig");
 const pawn = @import("../game/player.zig");
+// Milestone 1 — the pure deathmatch leaf (frag/death table, phase
+// enum, `nextPhase` state machine). Imported downward (rank 2);
+// the field `self.match` of type `match.MatchState` lives in the
+// rank-3 `SimState` here, and the `sim/systems/match.zig` referee
+// owns the per-tick wiring (round reset + victory check).
+const match = @import("../game/match.zig");
 const snapshot = @import("../core/snapshot.zig");
 const tracer = @import("tracer_ring.zig");
 const weapons = @import("weapons.zig");
 
-// Per-tick systems extracted from this driver (Architecture Cleanup
-// item 3). `tickOnce` is the orchestrator that calls into these in a
-// fixed order; the ordering is determinism-critical (PLAN decision
-// 11) and is the single place it is encoded. Each system imports this
-// module back for `SimState` (a file-level import cycle Zig resolves
-// lazily — the systems only name `tick.SimState` inside fn bodies).
+// Per-tick systems extracted from this driver. `tickOnce` is the
+// orchestrator that calls into these in a fixed order; the ordering
+// is determinism-critical (PLAN decision 11) and is the single place
+// it is encoded. Each system imports this module back for `SimState`
+// (a file-level import cycle Zig resolves lazily — the systems only
+// name `tick.SimState` inside fn bodies).
 const movement = @import("systems/movement.zig");
 const snapshot_write = @import("systems/snapshot_write.zig");
 const peer_input = @import("systems/peer_input.zig");
 const lagcomp = @import("systems/lagcomp.zig");
 const damage = @import("systems/damage.zig");
 const respawn = @import("systems/respawn.zig");
+// Milestone 1 — the match "referee": the `SimState`-aware driver that
+// advances the phase clock, stamps the winner, and runs the round
+// reset. Named for what it does (a synonym for the bare `match`
+// module above, which the field `self.match` already claims —
+// CLAUDE rule 9: pick a distinct domain noun on collision).
+const referee = @import("systems/match.zig");
 
 // =============================================================================
 // Constants
@@ -162,6 +173,18 @@ pub const SimState = struct {
     /// every slot — bit-for-bit identical snapshot output to
     /// Pass 8.7.9 (the determinism replay gate).
     health: vitals.HealthState,
+
+    /// Milestone 1 — frag-limit deathmatch state: per-slot frag/death
+    /// table, the phase clock (`warmup`/`live`/`over`), and the frag
+    /// limit. Inlined (~140 B) beside `health` because the two are
+    /// touched together on the kill chokepoint: a `.killed`
+    /// `DamageOutcome` from `health` feeds `match.recordFrag` in the
+    /// same breath (`sim/systems/damage.zig`). Keyed by the same
+    /// health-slot index as `health`, so a frag row aligns with its
+    /// HP row. In headless modes (replay / soak / tests) it advances
+    /// the phase clock but never serialises into the snapshot, so the
+    /// determinism replay gate is unaffected (§8 of the milestone doc).
+    match: match.MatchState,
 
     /// Static-level decal ring (Pass 7.3). Borrowed pointer; the
     /// engine heap-allocates the 24 KB ring once at startup and
@@ -401,6 +424,14 @@ pub fn simInitInPlace(
     // writer's `health` field bit-for-bit identical to the pre-
     // 8.7.10 hardcoded `100`.
     vitals.healthInitInPlace(&self.health);
+    // Milestone 1 — start the match in `.warmup` at tick 0 with a
+    // zeroed frag/death table and the default frag limit. `tick_index`
+    // is also 0 here, so the warmup clock measures from the first
+    // tick. Headless callers advance the clock but never score (no
+    // `.capsule` kill ever lands under `cmd.fire = 0`), so the match
+    // stays in warmup→live with an all-zero table — the snapshot
+    // writer never reads `match`, keeping the replay gate byte-stable.
+    self.match.initInPlace(limits.MATCH_FRAG_LIMIT_DEFAULT, 0);
     // Pass 8.7.2 fields default to "no peer players" — the engine
     // attaches the trio explicitly in server mode. Null trio is
     // the offline / client / test path.
@@ -577,6 +608,41 @@ pub fn hostCommandForLiveness(
     return out;
 }
 
+/// Build the host's live-fire capsule targets for this tick, gated
+/// on "the host may actually fire". Returns the count written into
+/// `out`; 0 when the host can't fire (dead, no trigger, or on
+/// cooldown), leaving the array untouched so `weapons.update` falls
+/// through to the Pass 7.3 world-only hitscan.
+///
+/// The `<= 1` cooldown bound matches `weapons.update`'s post-
+/// decrement `cooldown == 0` resolution: the decrement runs before
+/// the fire gate, so entry values of 0 and 1 both fire this tick.
+/// `host_cmd.fire` is already zeroed when the host is dead, so the
+/// `host_alive` term is redundant but kept as an explicit gate
+/// (CLAUDE rule 19). CLAUDE rule 8: control-plane gate up front, the
+/// data-plane capsule build runs only when the host actually fires
+/// — peers walking around without host fire pay zero. Extracted from
+/// `tickOnce` to keep the orchestrator scannable (CLAUDE rule 5).
+fn packHostFireCapsules(
+    self: *SimState,
+    host_alive: bool,
+    host_cmd: *const input_state.FrameCommand,
+    out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
+) u32 {
+    const host_may_fire = host_alive and
+        host_cmd.fire > 0.5 and
+        self.weapon.fire_cooldown_ticks <= 1;
+    // A corpse never builds fire targets: the death-freeze zeroed
+    // `host_cmd.fire`, so `host_may_fire` implies `host_alive`.
+    // CLAUDE rule 3: assert the implication (rule 11: positive form).
+    if (host_may_fire) assert(host_alive);
+    if (!host_may_fire) return 0;
+
+    const count = lagcomp.packLivePeerCapsules(self, out);
+    assert(count <= limits.MAX_HIT_CAPSULES);
+    return count;
+}
+
 /// Run a single fixed-timestep tick.
 ///
 /// Public so tests and the Pass 3 determinism harness can drive sim
@@ -622,8 +688,23 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // `host_cmd` (below) keeps the ring consistent with what
     // actually drove the capsule. CLAUDE rule 11: positive form
     // ("alive drives input").
+    //
+    // Milestone 1 — the freeze now also covers the post-victory
+    // scoreboard. While the round is in play (`.warmup` countdown or
+    // `.live`) input drives the pawn exactly as before; during `.over`
+    // the host is frozen the same way a corpse is, so the player can't
+    // run around behind the scoreboard. Warmup deliberately stays
+    // live — players load in and move during the countdown, only
+    // *scoring* is frozen (gated separately at the kill chokepoint in
+    // `sim/systems/damage.zig`). Stated positively over a `!= .over`
+    // negation via a total switch (CLAUDE rule 11).
     const host_alive = vitals.isAlive(&self.health, vitals.HOST_INDEX);
-    const host_cmd = hostCommandForLiveness(cmd, host_alive);
+    const round_in_play = switch (self.match.phase) {
+        .warmup, .live => true,
+        .over => false,
+    };
+    const host_drives_input = host_alive and round_in_play;
+    const host_cmd = hostCommandForLiveness(cmd, host_drives_input);
 
     // Player update first — the camera pose lives in the snapshot,
     // so the player must be advanced before `writeSnapshot` runs.
@@ -681,19 +762,7 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     //     death moment.
     // CLAUDE rule 11: positive form ("alive can fire").
     var host_capsules: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
-    var host_capsule_count: u32 = 0;
-    // Same `<= 1` bound as the per-peer gate — the cooldown
-    // decrement inside `weapons.update` happens before the
-    // fire gate, so entry cooldown values of 0 and 1 both
-    // resolve to "fires this tick". `host_cmd.fire` is already
-    // zero when dead, so the `host_alive` term is redundant but
-    // kept as an explicit gate at the call site (CLAUDE rule 19).
-    const host_may_fire = host_alive and
-        host_cmd.fire > 0.5 and
-        self.weapon.fire_cooldown_ticks <= 1;
-    if (host_may_fire) {
-        host_capsule_count = lagcomp.packLivePeerCapsules(self, &host_capsules);
-    }
+    const host_capsule_count = packHostFireCapsules(self, host_alive, &host_cmd, &host_capsules);
 
     var weapon_out: weapons.UpdateOutputs = undefined;
     weapons.update(
@@ -758,6 +827,18 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
         // the connect.
         weapons.retargetHostHitConfirm(&weapon_out, self.player.position);
     }
+
+    // Milestone 1 — advance the match phase clock now that *every*
+    // kill this tick has been attributed (peer/bot fire resolved in
+    // `applyPeerInputs` above, host fire in `applyDamageFromCapsuleHit`
+    // just now). Done before the snapshot acquire so the published
+    // snapshot reflects this tick's match state, and after damage so a
+    // limit-reaching kill flips `.live → .over` on the same tick it
+    // landed. O(1) bookkeeping on the common tick; the round reset on
+    // the `.over → .warmup` edge is the only heavier path (re-poses
+    // every slot, rare). No-op for the snapshot bytes — `match` is
+    // never serialised — so the replay determinism gate is untouched.
+    referee.advance(self);
 
     movement.integrateMovingCollidables(self.world, self.ids, dt_seconds);
 

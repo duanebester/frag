@@ -1,4 +1,4 @@
-//! Handshake protocol + heartbeat scheduler — Phase 8 Pass 8.3.
+//! Handshake protocol + heartbeat scheduler.
 //!
 //! This module is the **policy** layer that sits on top of
 //! `net/transport.zig`'s mechanism. It owns:
@@ -15,13 +15,13 @@
 //!
 //! What this module does NOT decide:
 //!
-//!   * Engine wiring. `Engine.transport` is still missing (Pass 8.4
-//!     will land it once snapshot delta gives the transport a real
-//!     job to do — running an idle transport every tick costs one
-//!     `recvfrom` syscall per tick for no benefit).
-//!   * RTT measurement / `pong` reply. Pings are keep-alive only in
-//!     Pass 8.3 — receivers do not echo. Phase 8.6 (lag compensation)
-//!     adds the round-trip ping/pong.
+//!   * Engine wiring. `net/net.zig`'s `NetState` owns the transport
+//!     and drives the per-tick poll; this module only supplies the
+//!     handshake handlers and the tick schedulers that pipeline
+//!     calls.
+//!   * RTT measurement / `pong` reply. Pings are keep-alive only —
+//!     receivers do not echo. Round-trip ping/pong (RTT measurement
+//!     for lag compensation) is future work.
 //!   * Reliable retransmit of arbitrary payloads. The handshake
 //!     module schedules `handshake_request` retransmits because the
 //!     handshake is the one thing that *must* arrive; everything
@@ -78,7 +78,7 @@
 //! ```
 //!
 //! Why "promotion on first ack from peer" and not "store the
-//! handshake_response sequence and check ackContains"
+//! handshake_response sequence and check it against the ack bitmask"
 //! --------------------------------------------------------------
 //! During the pending phase, the server has only sent
 //! `handshake_response` (and possibly retransmits of it). Any ack
@@ -86,8 +86,8 @@
 //! `connection.absorbAckPair` flips `latest_acked_received_anything`
 //! to true the first time we hear from the peer at all, which means
 //! the peer received SOMETHING from us. Storing the specific
-//! sequence + checking `ackContains` would buy us nothing here and
-//! would cost an extra field on `Connection`.
+//! sequence + checking it against the peer's ack bitmask would buy
+//! us nothing here and would cost an extra field on `Connection`.
 //!
 //! The argument breaks down once sim starts sending in addition to
 //! the handshake — that's why the `connected` transition gates the
@@ -247,6 +247,9 @@ pub fn decodeHandshakeResponse(payload: []const u8) DecodeHandshakeError!Handsha
     if (payload.len != HANDSHAKE_RESPONSE_BYTES) {
         return DecodeHandshakeError.PayloadSizeMismatch;
     }
+    // Paired read-back of the size guard above (CLAUDE rule 3/11) —
+    // the two fixed-offset reads below depend on it.
+    assert(payload.len == HANDSHAKE_RESPONSE_BYTES);
     return .{
         .client_id = std.mem.readInt(u32, payload[0..4], .little),
         .server_start_tick = std.mem.readInt(u32, payload[4..8], .little),
@@ -508,7 +511,11 @@ pub fn serverTick(self: *ServerHandshake, now_tick: u32) void {
             continue;
         }
 
-        // invalid / disconnected slots are skipped.
+        // The only states left are the skipped ones — asserted as a
+        // blatantly-true negative-space invariant (CLAUDE rule 11)
+        // so a future state added to `ConnectionState` lights up here
+        // instead of being silently ignored.
+        assert(c.state == .invalid or c.state == .disconnected);
     }
 }
 
@@ -1214,7 +1221,7 @@ test "serverHandlePacket bumps the table-full counter when no slots are free" {
         .ack = 0,
         .ack_bits = 0,
         .tick = 0,
-        .packet_type = @intFromEnum(packet.PacketType.handshake_request),
+        .packet_type = @backingInt(packet.PacketType.handshake_request),
         ._pad0 = 0,
         .payload_size = 0,
     };
@@ -1254,7 +1261,7 @@ test "clientHandlePacket ignores packets from sources other than the server slot
         .ack = 0,
         .ack_bits = 0,
         .tick = 0,
-        .packet_type = @intFromEnum(packet.PacketType.handshake_response),
+        .packet_type = @backingInt(packet.PacketType.handshake_response),
         ._pad0 = 0,
         .payload_size = HANDSHAKE_RESPONSE_BYTES,
     };
@@ -1282,7 +1289,7 @@ test "clientHandlePacket ignores non-response packets from the server slot" {
         .ack = 0,
         .ack_bits = 0,
         .tick = 0,
-        .packet_type = @intFromEnum(packet.PacketType.ping),
+        .packet_type = @backingInt(packet.PacketType.ping),
         ._pad0 = 0,
         .payload_size = 0,
     };
@@ -1317,7 +1324,7 @@ test "duplicate handshake_response is absorbed silently after the first" {
         .ack = 0,
         .ack_bits = 0,
         .tick = 0,
-        .packet_type = @intFromEnum(packet.PacketType.handshake_response),
+        .packet_type = @backingInt(packet.PacketType.handshake_response),
         ._pad0 = 0,
         .payload_size = HANDSHAKE_RESPONSE_BYTES,
     };
@@ -1357,7 +1364,7 @@ test "malformed handshake_response is dropped silently and does not promote" {
         .ack = 0,
         .ack_bits = 0,
         .tick = 0,
-        .packet_type = @intFromEnum(packet.PacketType.handshake_response),
+        .packet_type = @backingInt(packet.PacketType.handshake_response),
         ._pad0 = 0,
         .payload_size = 4,
     };

@@ -1,6 +1,6 @@
 //! Whole-frame GPU timer — attaches an `addCompletedHandler:` block to
 //! each frame's `MTLCommandBuffer` and feeds `GPUEndTime - GPUStartTime`
-//! into a `telemetry/gpu_stats.zig` ring. PERF.md Tier 1a.
+//! into a `telemetry/gpu_stats.zig` ring. perf tier 1a.
 //!
 //! The hand-rolled Objective-C block
 //! ---------------------------------

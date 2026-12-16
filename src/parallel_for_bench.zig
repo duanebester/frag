@@ -50,7 +50,7 @@ const bench_util = @import("bench/util.zig");
 const broadphase = @import("sim/broadphase.zig");
 const clock = @import("platform/clock.zig");
 const components = @import("sim/components.zig");
-const jobs = @import("jobs/mod.zig");
+const jobs = @import("jobs/jobs.zig");
 const limits = @import("limits.zig");
 const math = @import("core/math.zig");
 const physics = @import("sim/physics.zig");
@@ -172,6 +172,7 @@ fn noopJob(_: *anyopaque) void {}
 /// PLAN budget: < 50 ns. We drain the deque after timing so the
 /// next iteration starts from a clean state.
 fn benchKick1Push(samples: []Sample) void {
+    assert(samples.len > 0);
     var dummy: u8 = 0;
     var c: jobs.Counter = undefined;
     for (samples) |*s| {
@@ -191,6 +192,7 @@ fn benchKick1Push(samples: []Sample) void {
 /// release + counter decrement + wait observing zero). Useful as
 /// a sanity check against the frame budget.
 fn benchKick1RoundTrip(samples: []Sample) void {
+    assert(samples.len > 0);
     var dummy: u8 = 0;
     var c: jobs.Counter = undefined;
     for (samples) |*s| {
@@ -207,6 +209,7 @@ fn benchKick1RoundTrip(samples: []Sample) void {
 /// Measure: kick of 64 jobs (push only — not the round-trip).
 /// PLAN budget: < 1 µs. We drain the deque after timing.
 fn benchKick64Push(samples: []Sample, scratch: *Kick64Scratch) void {
+    assert(samples.len > 0);
     var c: jobs.Counter = undefined;
     for (samples) |*s| {
         c.initInPlace(64);
@@ -231,6 +234,7 @@ const Kick64Scratch = struct {
 /// fast path — load(.acquire) returns 0, the function returns
 /// immediately. Validates the "< 30 ns" budget line.
 fn benchWaitAlreadyZero(samples: []Sample) void {
+    assert(samples.len > 0);
     var c: jobs.Counter = undefined;
     c.initInPlace(0);
     for (samples) |*s| {
@@ -245,6 +249,7 @@ fn benchWaitAlreadyZero(samples: []Sample) void {
 /// sim tick (256 jobs ≈ a frame's worth of small parallel work).
 /// Validates the "frame total < 50 µs" budget line.
 fn benchFrame(samples: []Sample, scratch: *FrameScratch) void {
+    assert(samples.len > 0);
     var c: jobs.Counter = undefined;
     for (samples) |*s| {
         c.initInPlace(scratch.jobs.len);
@@ -269,6 +274,8 @@ const FrameScratch = struct {
 /// Returns the wall-clock time in nanoseconds. Used by the
 /// scaling table.
 fn benchParallelForOnce(state: *SumState, slots: []TileSlot, job_arr: []jobs.Job) u64 {
+    assert(slots.len == job_arr.len);
+    assert(job_arr.len > 0);
     state.acc.store(0, .monotonic);
 
     var c: jobs.Counter = undefined;
@@ -308,11 +315,11 @@ fn runPrimitiveBenches(allocator: std.mem.Allocator, verdict: *bench_util.Verdic
     std.debug.print("=== Primitive latencies (1 worker, this thread only) ===\n", .{});
     std.debug.print("Targets are PLAN.md §7 Phase 3 budget table.\n\n", .{});
 
-    const js = try allocator.create(jobs.JobSystem);
-    defer allocator.destroy(js);
-    try js.initInPlace(allocator, .{ .workers = 1 });
-    defer js.deinit();
-    js.attachCallingThread();
+    const job_system = try allocator.create(jobs.JobSystem);
+    defer allocator.destroy(job_system);
+    try job_system.initInPlace(allocator, .{ .workers = 1 });
+    defer job_system.deinit();
+    job_system.attachCallingThread();
 
     // Warm up. The first few kicks pay JIT/page-fault costs that
     // would distort the median on a small sample.
@@ -365,12 +372,12 @@ fn runFrameBench(allocator: std.mem.Allocator, n_workers: u32, verdict: *bench_u
     std.debug.print("=== Frame-total overhead (256 no-op jobs) ===\n", .{});
     std.debug.print("Workers: {d}.  Target: median < 50 µs, p99 < 200 µs.\n\n", .{n_workers});
 
-    const js = try allocator.create(jobs.JobSystem);
-    defer allocator.destroy(js);
-    try js.initInPlace(allocator, .{ .workers = n_workers });
-    defer js.deinit();
-    js.attachCallingThread();
-    if (n_workers > 1) js.spawnHelpers();
+    const job_system = try allocator.create(jobs.JobSystem);
+    defer allocator.destroy(job_system);
+    try job_system.initInPlace(allocator, .{ .workers = n_workers });
+    defer job_system.deinit();
+    job_system.attachCallingThread();
+    if (n_workers > 1) job_system.spawnHelpers();
 
     // Warm up.
     {
@@ -424,12 +431,12 @@ fn runScalingTable(allocator: std.mem.Allocator) !void {
 }
 
 fn runOneScaling(allocator: std.mem.Allocator, n_workers: u32) !u64 {
-    const js = try allocator.create(jobs.JobSystem);
-    defer allocator.destroy(js);
-    try js.initInPlace(allocator, .{ .workers = n_workers });
-    defer js.deinit();
-    js.attachCallingThread();
-    if (n_workers > 1) js.spawnHelpers();
+    const job_system = try allocator.create(jobs.JobSystem);
+    defer allocator.destroy(job_system);
+    try job_system.initInPlace(allocator, .{ .workers = n_workers });
+    defer job_system.deinit();
+    job_system.attachCallingThread();
+    if (n_workers > 1) job_system.spawnHelpers();
 
     var state: SumState = .{ .acc = .init(0) };
     const slots = try allocator.alloc(TileSlot, PARALLEL_FOR_JOB_COUNT);
@@ -467,7 +474,7 @@ pub fn main() !void {
     std.debug.print("MAX_ENTITIES: {d}\n", .{limits.MAX_ENTITIES});
     std.debug.print("\n", .{});
 
-    if (builtin.mode == .Debug) {
+    if (builtin.mode == .debug) {
         std.debug.print(
             "WARNING: running under Debug. Numbers will be 5–10× slower than ReleaseFast.\n" ++
                 "Re-run with `zig build bench -Doptimize=ReleaseFast` for the budget gate.\n\n",
@@ -475,7 +482,7 @@ pub fn main() !void {
         );
     }
 
-    // PERF.md Tier 5: collect every gated row's verdict so the
+    // perf tier 5: collect every gated row's verdict so the
     // process can exit non-zero on regression and fail
     // `zig build perf-gate`. The scaling table emits no gated rows
     // (it's an efficiency report), so it takes no verdict.
@@ -613,12 +620,31 @@ fn seedCollisionWorkset(ws: *CollisionWorkset) void {
 fn benchCollisionOnce(ws: *CollisionWorkset, dt_seconds: f32) u64 {
     const start = clock.nowNanoseconds();
 
-    // Integrate motion + AABBs serially. The two functions touch
-    // ~4096 entities each — well under 5 µs combined under
-    // ReleaseFast. Parallelising them would add scheduling
+    // Integrate motion + AABBs serially, one chunk at a time. Both are
+    // per-chunk primitives: production sources `count` from a single
+    // chunk's `entity_count` (`<= ENTITIES_PER_CHUNK`) and both assert
+    // that bound, so the bench drives them the same way the tick does
+    // rather than passing the whole 4096-entity array in one call. Total
+    // work is identical (4096 entities integrated); this also exercises
+    // the real per-chunk call shape. Parallelising would add scheduling
     // overhead that exceeds the work; CLAUDE rule 7.
-    physics.integrate_motion(&ws.transforms, &ws.velocities, limits.MAX_ENTITIES, dt_seconds);
-    physics.integrate_aabbs(&ws.bounds, &ws.velocities, limits.MAX_ENTITIES, dt_seconds);
+    const chunk_count = @divExact(limits.MAX_ENTITIES, limits.ENTITIES_PER_CHUNK);
+    var chunk: u32 = 0;
+    while (chunk < chunk_count) : (chunk += 1) {
+        const base = chunk * limits.ENTITIES_PER_CHUNK;
+        physics.integrate_motion(
+            ws.transforms[base..].ptr,
+            ws.velocities[base..].ptr,
+            limits.ENTITIES_PER_CHUNK,
+            dt_seconds,
+        );
+        physics.integrate_aabbs(
+            ws.bounds[base..].ptr,
+            ws.velocities[base..].ptr,
+            limits.ENTITIES_PER_CHUNK,
+            dt_seconds,
+        );
+    }
 
     // Sweep-and-prune broadphase. The scratch struct lives on
     // the workset so its 80 KiB allocation lands at init, not
@@ -647,7 +673,7 @@ fn runCollisionBench(allocator: std.mem.Allocator, verdict: *bench_util.Verdict)
         "Single-threaded (SAP is serial).  Target: median < 1 ms, p99 < 4 ms.\n\n",
         .{},
     );
-    if (builtin.mode == .Debug) {
+    if (builtin.mode == .debug) {
         std.debug.print(
             "NOTE: Debug build numbers are 5–10× slower than ReleaseFast. Re-run\n" ++
                 "      with -Doptimize=ReleaseFast for the budget gate.\n\n",

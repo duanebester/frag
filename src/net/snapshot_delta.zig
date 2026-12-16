@@ -1,4 +1,4 @@
-//! Snapshot delta encoder/decoder — Phase 8 Pass 8.4.
+//! Snapshot delta encoder/decoder.
 //!
 //! Encodes a `WorldSnapshot.players[]` payload into a UDP-ready byte
 //! blob, optionally delta-encoded against a baseline snapshot the
@@ -16,7 +16,7 @@
 //!   * Pure functions — no allocation, no I/O, no state. Both
 //!     `encodeDelta` and `decodeDelta` take an explicit `out` buffer.
 //!
-//! **Deferred (Pass 8.5+)**:
+//! **Deferred**:
 //!
 //!   * Projectile / decal / tracer deltas. They carry per-tick FX
 //!     state that's largely append-only and isn't subject to the
@@ -24,15 +24,11 @@
 //!     join the payload, they live behind a separate wire-format
 //!     section so a future patch never silently re-quantises the
 //!     player block.
-//!   * Baseline history on `Connection`. The transport tells the
-//!     encoder *which* baseline the peer last acked; the engine
-//!     looks up that tick in a small ring keyed by sequence. That
-//!     lookup is engine-level wiring and lives in the next pass.
-//!   * Engine wiring — `Engine.transport` and the per-tick
-//!     send/recv hook stay deferred until baselines are in place.
-//!     An idle transport polled every tick costs one `recvfrom`
-//!     syscall per tick (~22 µs) for no benefit; we wait until
-//!     there's actual payload to ship.
+//!
+//! Baseline lookup (which acked tick to diff against) and the
+//! per-tick send/recv wiring have shipped: `pickBaseline` below joins
+//! the `baseline_ring`/`snapshot_history` rings, and
+//! `net/server.zig`/`client.zig` drive the encode/decode each tick.
 //!
 //! Wire format (v1, players only)
 //! ------------------------------
@@ -104,7 +100,6 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const builtin = @import("builtin");
 
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
@@ -135,16 +130,17 @@ pub const HEADER_BYTES: u32 = 16;
 /// client used a hardcoded `my_slot = 1` heuristic; the ids block
 /// lets the client locate its slot by scanning for its own
 /// handshake-assigned connection slot index.
-pub const IDS_BYTES: u32 = limits.MAX_PLAYERS;
+const IDS_BYTES: u32 = limits.MAX_PLAYERS;
 
 /// Offset (in bytes) where the first per-player block begins.
 /// Equals `HEADER_BYTES + IDS_BYTES` — named so callers reading
-/// the encoded buffer don't have to recompute it.
-pub const PLAYER_BLOCKS_OFFSET: u32 = HEADER_BYTES + IDS_BYTES;
+/// the encoded buffer don't have to recompute it. Module-private:
+/// only the encoder/decoder use it (CLAUDE rule 10).
+const PLAYER_BLOCKS_OFFSET: u32 = HEADER_BYTES + IDS_BYTES;
 
 /// Maximum bytes a single player block can occupy (changed_mask=0xFF,
 /// every field present). 1 (mask) + 12 + 8 + 6 + 2 + 2 + 2 + 2 + 4 = 39.
-pub const MAX_PLAYER_BLOCK_BYTES: u32 = 1 + 12 + 8 + 6 + 2 + 2 + 2 + 2 + 4;
+const MAX_PLAYER_BLOCK_BYTES: u32 = 1 + 12 + 8 + 6 + 2 + 2 + 2 + 2 + 4;
 
 /// Hard cap on an encoded delta blob. Pinned for the per-packet
 /// budget assertion below. CLAUDE rule 4.
@@ -172,18 +168,20 @@ comptime {
 
 /// Field bits inside a per-player `changed_mask`. The order is the
 /// wire order — fields are emitted in ascending bit position.
-pub const FIELD_POSITION: u8 = 1 << 0;
-pub const FIELD_ROTATION: u8 = 1 << 1;
-pub const FIELD_VELOCITY: u8 = 1 << 2;
-pub const FIELD_HEALTH: u8 = 1 << 3;
-pub const FIELD_FLAGS: u8 = 1 << 4;
-pub const FIELD_YAW: u8 = 1 << 5;
-pub const FIELD_PITCH: u8 = 1 << 6;
-pub const FIELD_SHOTS: u8 = 1 << 7;
+/// Module-private: the masks are a wire-internal detail with no
+/// external consumer (CLAUDE rule 10).
+const FIELD_POSITION: u8 = 1 << 0;
+const FIELD_ROTATION: u8 = 1 << 1;
+const FIELD_VELOCITY: u8 = 1 << 2;
+const FIELD_HEALTH: u8 = 1 << 3;
+const FIELD_FLAGS: u8 = 1 << 4;
+const FIELD_YAW: u8 = 1 << 5;
+const FIELD_PITCH: u8 = 1 << 6;
+const FIELD_SHOTS: u8 = 1 << 7;
 
 /// Convenience: every field set. Used for the no-baseline (full
 /// snapshot) case where every present player carries every field.
-pub const FIELD_ALL: u8 = 0xFF;
+const FIELD_ALL: u8 = 0xFF;
 
 // =============================================================================
 // Errors
@@ -346,6 +344,10 @@ fn computePlayerChangedMask(
     baseline: ?*const snapshot.WorldSnapshot,
     slot: u32,
 ) u8 {
+    // `slot` indexes both player arrays; the caller's loop bounds it
+    // by `player_count <= MAX_PLAYERS` (CLAUDE rule 3/11).
+    assert(slot < limits.MAX_PLAYERS);
+    if (baseline) |b| assert(b.player_count <= limits.MAX_PLAYERS);
     if (baseline) |b| {
         if (slot < b.player_count) {
             return changedFields(latest.players[slot], b.players[slot]);
@@ -461,6 +463,8 @@ pub fn decodeDelta(
 
     out.tick = tick_latest;
     out.player_count = player_count;
+    // Paired with the `BadPlayerCount` guard above (CLAUDE rule 3/11).
+    assert(out.player_count <= limits.MAX_PLAYERS);
 
     // Pass 8.7.4: copy the wire-format `player_ids` block into
     // `out`. The producer (sim's `writePlayers`) already filled
@@ -479,6 +483,11 @@ pub fn decodeDelta(
         if ((present_mask & bit) == 0) continue;
         read_at = try readPlayerBlock(buf, read_at, &out.players[slot]);
     }
+    // At most `MAX_PLAYERS` blocks of `MAX_PLAYER_BLOCK_BYTES` each
+    // sit behind the header+ids block, so the cursor can never pass
+    // the worst-case blob size (CLAUDE rule 3/4 — internal invariant,
+    // distinct from the untrusted-length checks above).
+    assert(read_at <= MAX_DELTA_BYTES);
 
     // Zero the trailing player slots (slot >= player_count). This
     // catches the "player_count decreased between latest and
@@ -525,6 +534,9 @@ fn readPlayerBlock(
     p: *snapshot.PlayerSnapshot,
 ) DecodeError!u32 {
     if (buf.len < read_at_in + 1) return DecodeError.BodyTruncated;
+    // Negation of the guard above; documents the post-guard state
+    // (CLAUDE rule 11).
+    assert(read_at_in + 1 <= buf.len);
     var r: u32 = read_at_in;
     const changed_mask: u8 = buf[r];
     r += 1;
@@ -580,6 +592,10 @@ fn readPlayerBlock(
         p.shots_fired = std.mem.readInt(u32, buf[r..][0..4], .little);
         r += 4;
     }
+    // Post: the cursor advanced by exactly the mask byte plus the
+    // mask-derived field bytes — paired with `blockFieldBytes`
+    // (CLAUDE rule 3/11).
+    assert(r == read_at_in + 1 + need);
     return r;
 }
 
@@ -596,6 +612,10 @@ inline fn blockFieldBytes(changed_mask: u8) u32 {
     if ((changed_mask & FIELD_YAW) != 0) n += 2;
     if ((changed_mask & FIELD_PITCH) != 0) n += 2;
     if ((changed_mask & FIELD_SHOTS) != 0) n += 4;
+    // A single block never exceeds the worst-case field byte count
+    // (the mask byte itself is counted separately by the caller).
+    // Pins the wire budget at the leaf (CLAUDE rule 3/4).
+    assert(n <= MAX_PLAYER_BLOCK_BYTES - 1);
     return n;
 }
 
@@ -684,17 +704,17 @@ pub fn pickBaseline(
     }
 
     const acked_sequence = conn.latest_acked_outgoing_sequence;
-    const tick_opt = baseline_ring.baselineRingLookup(ring, acked_sequence);
+    const tick_opt = baseline_ring.lookup(ring, acked_sequence);
     if (tick_opt == null) {
         return .{ .baseline = null, .miss_reason = .sequence_not_in_baseline_ring };
     }
     const tick = tick_opt.?;
     // The ring's `tick != 0` invariant is enforced at
-    // `baselineRingRecord` entry; assert it here so a corrupt
+    // `record` entry; assert it here so a corrupt
     // ring lights up at the join boundary.
     assert(tick != 0);
 
-    const baseline_opt = snapshot_history.snapshotHistoryLookup(history, tick);
+    const baseline_opt = snapshot_history.lookup(history, tick);
     if (baseline_opt == null) {
         return .{ .baseline = null, .miss_reason = .tick_not_in_history };
     }
@@ -736,9 +756,9 @@ fn freshSnapshot(allocator: std.mem.Allocator) !*snapshot.WorldSnapshot {
 /// (which sim never produces but the round-trip math can flirt with
 /// for empty inputs).
 fn playerBitsEqual(a: snapshot.PlayerSnapshot, b: snapshot.PlayerSnapshot) bool {
-    const ab: [@sizeOf(snapshot.PlayerSnapshot)]u8 = @bitCast(a);
-    const bb: [@sizeOf(snapshot.PlayerSnapshot)]u8 = @bitCast(b);
-    return std.mem.eql(u8, &ab, &bb);
+    // Zig 0.17 forbids `@bitCast` of extern structs; compare the raw
+    // bytes through `asBytes` instead.
+    return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
 }
 
 /// Compare two player records allowing per-field quantisation drift.
@@ -1270,7 +1290,7 @@ test "transport round-trip: encoded delta survives sendto/recvfrom intact" {
         _ = transport.transportPollOnce(&client, 0, &ctx, recordingTransportHandler);
     }
     try testing.expectEqual(@as(u32, 1), ctx.received_count);
-    try testing.expectEqual(@intFromEnum(packet.PacketType.snapshot), ctx.captured_header.packet_type);
+    try testing.expectEqual(@backingInt(packet.PacketType.snapshot), ctx.captured_header.packet_type);
     try testing.expectEqual(client_slot, ctx.captured_conn_index.?);
     try testing.expectEqual(encoded_n, ctx.payload_len);
 
@@ -1336,10 +1356,10 @@ test "pickBaseline: peer never acked anything → full snapshot" {
     const gpa = testing.allocator;
     const history = try gpa.create(snapshot_history.SnapshotHistory);
     defer gpa.destroy(history);
-    snapshot_history.snapshotHistoryInitInPlace(history);
+    snapshot_history.initInPlace(history);
 
     var ring: baseline_ring.BaselineRing = undefined;
-    baseline_ring.baselineRingInit(&ring);
+    baseline_ring.init(&ring);
 
     // Even with a fully-populated history and ring, the peer's
     // "never acked" flag is the dominant signal.
@@ -1347,8 +1367,8 @@ test "pickBaseline: peer never acked anything → full snapshot" {
     defer gpa.destroy(src);
     src.* = std.mem.zeroes(snapshot.WorldSnapshot);
     src.tick = 50;
-    snapshot_history.snapshotHistoryRecord(history, src);
-    baseline_ring.baselineRingRecord(&ring, 7, 50);
+    snapshot_history.record(history, src);
+    baseline_ring.record(&ring, 7, 50);
 
     const conn = samplePeerConnection(false, 0);
     const decision = pickBaseline(&conn, &ring, history);
@@ -1360,12 +1380,12 @@ test "pickBaseline: ack present but sequence not in ring → fallback + correct 
     const gpa = testing.allocator;
     const history = try gpa.create(snapshot_history.SnapshotHistory);
     defer gpa.destroy(history);
-    snapshot_history.snapshotHistoryInitInPlace(history);
+    snapshot_history.initInPlace(history);
 
     var ring: baseline_ring.BaselineRing = undefined;
-    baseline_ring.baselineRingInit(&ring);
+    baseline_ring.init(&ring);
     // Ring has *some* pair, but not for `acked_seq = 999`.
-    baseline_ring.baselineRingRecord(&ring, 7, 50);
+    baseline_ring.record(&ring, 7, 50);
 
     const conn = samplePeerConnection(true, 999);
     const decision = pickBaseline(&conn, &ring, history);
@@ -1380,13 +1400,13 @@ test "pickBaseline: sequence in ring but tick not in history → fallback + corr
     const gpa = testing.allocator;
     const history = try gpa.create(snapshot_history.SnapshotHistory);
     defer gpa.destroy(history);
-    snapshot_history.snapshotHistoryInitInPlace(history);
+    snapshot_history.initInPlace(history);
 
     var ring: baseline_ring.BaselineRing = undefined;
-    baseline_ring.baselineRingInit(&ring);
+    baseline_ring.init(&ring);
     // Peer acked sequence=7, which we recorded for tick=50 — but
     // we never inserted tick=50 into the history.
-    baseline_ring.baselineRingRecord(&ring, 7, 50);
+    baseline_ring.record(&ring, 7, 50);
 
     const conn = samplePeerConnection(true, 7);
     const decision = pickBaseline(&conn, &ring, history);
@@ -1398,10 +1418,10 @@ test "pickBaseline: success path returns the right history pointer" {
     const gpa = testing.allocator;
     const history = try gpa.create(snapshot_history.SnapshotHistory);
     defer gpa.destroy(history);
-    snapshot_history.snapshotHistoryInitInPlace(history);
+    snapshot_history.initInPlace(history);
 
     var ring: baseline_ring.BaselineRing = undefined;
-    baseline_ring.baselineRingInit(&ring);
+    baseline_ring.init(&ring);
 
     // Populate history at three distinct ticks; record matching
     // (sequence, tick) pairs in the ring so `pickBaseline` finds
@@ -1413,8 +1433,8 @@ test "pickBaseline: success path returns the right history pointer" {
         src.* = std.mem.zeroes(snapshot.WorldSnapshot);
         src.tick = 100 + t;
         src.player_count = t + 1;
-        snapshot_history.snapshotHistoryRecord(history, src);
-        baseline_ring.baselineRingRecord(&ring, 50 + t, 100 + t);
+        snapshot_history.record(history, src);
+        baseline_ring.record(&ring, 50 + t, 100 + t);
     }
 
     const conn = samplePeerConnection(true, 51); // middle pair
@@ -1434,10 +1454,10 @@ test "pickBaseline + encodeDelta + decodeDelta: end-to-end with a real baseline"
     const gpa = testing.allocator;
     const history = try gpa.create(snapshot_history.SnapshotHistory);
     defer gpa.destroy(history);
-    snapshot_history.snapshotHistoryInitInPlace(history);
+    snapshot_history.initInPlace(history);
 
     var ring: baseline_ring.BaselineRing = undefined;
-    baseline_ring.baselineRingInit(&ring);
+    baseline_ring.init(&ring);
 
     // Server's snapshot at tick 200, sent under sequence 88.
     const baseline = try freshSnapshot(gpa);
@@ -1447,8 +1467,8 @@ test "pickBaseline + encodeDelta + decodeDelta: end-to-end with a real baseline"
     var i: u32 = 0;
     while (i < 3) : (i += 1) baseline.players[i] = samplePlayer(i + 1);
 
-    snapshot_history.snapshotHistoryRecord(history, baseline);
-    baseline_ring.baselineRingRecord(&ring, 88, 200);
+    snapshot_history.record(history, baseline);
+    baseline_ring.record(&ring, 88, 200);
 
     // Server's next snapshot at tick 201: player 0's health
     // changed; everyone else identical to baseline.
@@ -1502,17 +1522,17 @@ test "pickBaseline: ring eviction simulates a long-RTT peer correctly" {
     // miss reason it hits, and ring lookup precedes history
     // lookup in the call chain.
     var ring: baseline_ring.BaselineRing = undefined;
-    baseline_ring.baselineRingInit(&ring);
+    baseline_ring.init(&ring);
 
     const gpa = testing.allocator;
     const history = try gpa.create(snapshot_history.SnapshotHistory);
     defer gpa.destroy(history);
-    snapshot_history.snapshotHistoryInitInPlace(history);
+    snapshot_history.initInPlace(history);
 
     // Fill the ring exactly with (sequence=i+1, tick=i+1) pairs.
     var i: u32 = 0;
     while (i < baseline_ring.BASELINE_RING_CAPACITY) : (i += 1) {
-        baseline_ring.baselineRingRecord(&ring, i + 1, i + 1);
+        baseline_ring.record(&ring, i + 1, i + 1);
     }
     // sequence=1 is in the ring at this point. Lookup returns its
     // tick (1), and the history miss path will fire because we
@@ -1534,7 +1554,7 @@ test "pickBaseline: ring eviction simulates a long-RTT peer correctly" {
     // *before* the history is even consulted — the miss reason
     // changes from `tick_not_in_history` (history was empty) to
     // `sequence_not_in_baseline_ring` (ring lost the entry).
-    baseline_ring.baselineRingRecord(
+    baseline_ring.record(
         &ring,
         baseline_ring.BASELINE_RING_CAPACITY + 1,
         baseline_ring.BASELINE_RING_CAPACITY + 1,
@@ -1711,11 +1731,4 @@ test "player_ids: ids block is always present even when no fields change" {
     try decodeDelta(buf[0..n], baseline, decoded);
     try testing.expectEqual(@as(u8, 2), decoded.player_ids[1]);
     try testing.expectEqual(@as(u8, 5), decoded.player_ids[2]);
-}
-
-// Force `builtin` to be referenced even in ReleaseFast where the
-// debug-only assertion in `encodeQuat` is elided. Without this the
-// import lints as unused.
-comptime {
-    _ = builtin;
 }

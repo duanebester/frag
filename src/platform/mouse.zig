@@ -1,12 +1,11 @@
-//! Mouse capture + cursor hide — Phase 7 Pass 7.2.
+//! Mouse capture + cursor hide for first-person aiming.
 //!
 //! What this is for
 //! ----------------
-//! Pass 7.1 left the cursor visible and physically tied to the mouse;
-//! mouse motion outside the window stopped contributing to yaw/pitch
-//! once the cursor reached the screen edge. For an FPS that's broken:
-//! a player needs to spin freely without the cursor "running out of
-//! desk".
+//! A visible cursor physically tied to the mouse stops contributing
+//! to yaw/pitch once it reaches the screen edge. For an FPS that's
+//! broken: a player needs to spin freely without the cursor "running
+//! out of desk".
 //!
 //! The fix is the standard "FPS mouse capture" combo from CoreGraphics:
 //!
@@ -52,10 +51,9 @@
 //!   per-frame warp removes one syscall per frame and one race
 //!   condition (warp + the next mouse delta arriving on the same
 //!   pump can occasionally double-count motion).
-//! * **Window-focus tracking.** Phase 7.2 captures the cursor for
-//!   the entire session. Ideal behaviour is "release on window blur,
-//!   recapture on focus" — that's a small AppKit delegate refactor
-//!   that lives in Pass 7.3 alongside the pause menu.
+//! * **Window-focus tracking.** We capture the cursor for the entire
+//!   session. Ideal behaviour is "release on window blur, recapture
+//!   on focus", which needs an AppKit delegate hook we don't have.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -112,6 +110,7 @@ pub const MouseCapture = struct {
 /// Initialise an unarmed handle in place (CLAUDE rule 13).
 pub fn initInPlace(self: *MouseCapture) void {
     self.armed = false;
+    assert(!self.armed); // start released — capture/release must stay paired
 }
 
 // =============================================================================
@@ -140,6 +139,7 @@ pub fn capture(self: *MouseCapture, window_centre_screen: ?metal_api.CGPoint) vo
     //   3. Warp last so the cursor (which is hidden but exists) is
     //      sat at a sensible spot for the eventual release.
     const display = CGMainDisplayID();
+    assert(display != 0); // a main display must exist to capture the cursor
     const rc_hide = CGDisplayHideCursor(display);
     if (rc_hide != CG_ERROR_SUCCESS) {
         std.debug.print("[mouse] CGDisplayHideCursor failed: {d}\n", .{rc_hide});
@@ -236,7 +236,6 @@ pub fn windowContentCentreScreen(window: *const cocoa.Window) metal_api.CGPoint 
         .y = win_frame.origin.y + centre_window.y,
     };
 
-    // 4. Flip from AppKit (bottom-left) to Quartz (top-left).
     return appkitToQuartzPoint(centre_screen_appkit);
 }
 
@@ -252,11 +251,15 @@ fn appkitToQuartzPoint(p_appkit: metal_api.CGPoint) metal_api.CGPoint {
 
     const frame_sel = objc.sel("frame");
     const screen_frame: metal_api.CGRect = objc.msg0(metal_api.CGRect, screen, frame_sel);
+    assert(screen_frame.size.height > 0); // positive screen height before the Y flip
 
-    return .{
+    const out: metal_api.CGPoint = .{
         .x = p_appkit.x,
         .y = screen_frame.size.height - p_appkit.y,
     };
+    assert(std.math.isFinite(out.x));
+    assert(std.math.isFinite(out.y));
+    return out;
 }
 
 // =============================================================================

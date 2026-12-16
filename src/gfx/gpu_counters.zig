@@ -1,6 +1,6 @@
 //! Per-pass GPU timing — drives an `MTLCounterSampleBuffer` with
 //! stage-boundary timestamps so each render-graph pass gets its own
-//! GPU duration. PERF.md Tier 1b, the per-pass follow-up to Tier 1a's
+//! GPU duration. perf tier 1b, the per-pass follow-up to Tier 1a's
 //! whole-frame timer (`gpu_timer.zig`).
 //!
 //! How a pass is timed (stage-boundary sampling)
@@ -19,7 +19,7 @@
 //! --------------------------------
 //! Not every GPU family or driver advertises stage-boundary counter
 //! sampling, and `newCounterSampleBufferWithDescriptor:error:` can
-//! fail. PERF.md §12 calls this out as an open question, so the module
+//! fail. This is a known open question, so the module
 //! is **capability-gated**: `init` checks `supportsCounterSampling:`
 //! and the presence of the `timestamp` counter set, and if either is
 //! missing (or buffer creation fails) `enabled` stays false and every
@@ -410,7 +410,7 @@ fn deviceSupportsStageBoundary(metal_device: objc.Id) bool {
         objc.Bool,
         metal_device,
         objc.sel("supportsCounterSampling:"),
-        .{@as(c_ulong, @intFromEnum(metal_api.MTLCounterSamplingPoint.at_stage_boundary))},
+        .{@as(c_ulong, @backingInt(metal_api.MTLCounterSamplingPoint.at_stage_boundary))},
     );
     return supports != objc.NO;
 }
@@ -459,7 +459,7 @@ fn createSampleBuffer(metal_device: objc.Id, timestamp_set: objc.Id) ?objc.Id {
     // results back on Apple Silicon's unified memory (CLAUDE rule 19:
     // name the storage mode, don't take a default).
     objc.msg(void, desc, objc.sel("setStorageMode:"), .{
-        @as(c_ulong, @intFromEnum(metal_api.MTLStorageMode.shared)),
+        @as(c_ulong, @backingInt(metal_api.MTLStorageMode.shared)),
     });
     objc.msg(void, desc, objc.sel("setSampleCount:"), .{@as(c_ulong, TOTAL_SAMPLES)});
 
@@ -590,7 +590,7 @@ fn foldResolvedFrame(
 }
 
 // =============================================================================
-// Tests (CPU-only — the ObjC/GPU path needs a display, see header + PERF.md)
+// Tests (CPU-only — the ObjC/GPU path needs a display, see header)
 // =============================================================================
 
 test "BlockLayout matches the documented Block ABI offsets" {

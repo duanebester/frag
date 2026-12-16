@@ -16,9 +16,11 @@
 //! `run()` method is the Cocoa pump.
 
 const std = @import("std");
+const assert = std.debug.assert;
 
 const arena = @import("core/arena.zig");
 const engine = @import("engine.zig");
+const limits = @import("limits.zig");
 const net_cli = @import("net/cli.zig");
 
 /// Default AI bot population for a plain offline launch (no `--bots`
@@ -55,6 +57,12 @@ pub fn main(init: std.process.Init) !void {
     if (net_config.mode == .offline and net_config.bot_count == 0) {
         net_config.bot_count = ARENA_BOTS_DEFAULT;
     }
+    // `net_cli.parseArgs` caps `--bots` at `MAX_NET_PLAYERS` and rejects
+    // bots in any networked mode, and the offline default is well under
+    // that cap — so the populated count is always within the player
+    // budget, and a non-zero count only ever occurs in offline mode.
+    assert(net_config.bot_count <= limits.MAX_NET_PLAYERS);
+    if (net_config.bot_count > 0) assert(net_config.mode == .offline);
 
     // Wrap `init.gpa` in a sentinel that traps post-init allocations.
     // We don't store the sentinel inside `Engine` because the engine
@@ -116,7 +124,7 @@ fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
 comptime {
     _ = @import("limits.zig");
     _ = @import("telemetry/frame_stats.zig");
-    // PERF.md Tier 2 click-to-photon ring. Pure CPU tests (correlation,
+    // perf tier 2 click-to-photon ring. Pure CPU tests (correlation,
     // percentiles); the live NSEvent / present wiring lives in
     // `platform/input.zig` + `gfx/present_timer.zig`.
     _ = @import("telemetry/latency_stats.zig");
@@ -128,7 +136,7 @@ comptime {
     _ = @import("platform/clock.zig");
     _ = @import("platform/metal_api.zig");
     _ = @import("platform/objc.zig");
-    // PERF_FINDINGS lever 5a: the `dispatch` seam (deadline forwarding +
+    // lever 5a: the `dispatch` seam (deadline forwarding +
     // the one-shot stop) is device-free — it drives the `Owner` callback
     // with synthetic `targetTimestamp`s, no live CADisplayLink needed.
     // The ObjC `step:` / `createForView` half stays integration territory.
@@ -152,7 +160,7 @@ comptime {
     _ = @import("jobs/deque.zig");
     _ = @import("jobs/fiber.zig");
     _ = @import("jobs/workers.zig");
-    _ = @import("jobs/mod.zig");
+    _ = @import("jobs/jobs.zig");
 
     // Phase 4 — ECS + simulation. The archetype/world tests cover
     // create/destroy/swap-remove/iteration; the components tests
@@ -194,10 +202,18 @@ comptime {
     // builder + traversal, the AO baker, and the box-map blob
     // sanity (vertex/index counts, spawns inside the arena).
     _ = @import("core/mesh.zig");
+    _ = @import("geom/primitives.zig");
     _ = @import("geom/comptime.zig");
     _ = @import("core/bvh.zig");
     _ = @import("geom/ao.zig");
     _ = @import("maps/box_map.zig");
+
+    // Maps milestone (docs/MILESTONE_MAPS.md §6.1, §6.2) — the
+    // `maps.active` indirection every other production site now reads
+    // through, and the frozen fixture the test suite + benches target
+    // instead of the (now free-to-change) shipping map.
+    _ = @import("maps/maps.zig");
+    _ = @import("maps/test_arena.zig");
 
     // Phase 6.1 — lit static-mesh rendering. `shaders.zig` and
     // `camera.zig` carry pure tests (FrameUniforms ABI; view/proj
@@ -223,6 +239,18 @@ comptime {
     // tests added alongside it).
     _ = @import("game/input_state.zig");
     _ = @import("game/player.zig");
+
+    // Milestone 1 — frag-limit deathmatch. `game/match.zig` is a pure
+    // rank-2 leaf (no `sim/` import): the frag/death table, phase enum,
+    // and the `nextPhase` state machine, all keyed by health-slot index.
+    // Its inline tests are device-free and join the suite here.
+    _ = @import("game/match.zig");
+    // ...and its `SimState`-aware driver — the match "referee" that
+    // advances the phase clock, stamps the winner, and runs the round
+    // reset. Its inline tests build a minimal `SimState` (no Metal
+    // device), covering the phase walk + reset + a referee-level
+    // determinism check (milestone doc §8).
+    _ = @import("sim/systems/match.zig");
 
     // Phase 7 Pass 7.2 — capsule-vs-mesh sweep + mouse capture. The
     // capsule module carries closest-point primitives and the
@@ -368,12 +396,11 @@ comptime {
     _ = @import("geom/bot_proxy.zig");
     _ = @import("gfx/peers.zig");
 
-    // Phase 7 Pass 7.6 — AI bots for offline play. `ai/bot.zig` owns the
-    // canonical `BotDriver` (lifted from bench/), plus the `Bot` /
-    // `BotContext` / `botUpdate` AI surface that the engine wires into
-    // sim's per-peer apply path in `--offline --bots N` mode. The bench
-    // soak harness's `bench/bot_driver.zig` is now a re-export shim and
-    // is imported below for symmetry.
+    // AI bots for offline play. `ai/bot.zig` owns the `BotDriver`
+    // deterministic input generator plus the `Bot` / `BotContext` /
+    // `botUpdate` AI surface that the engine wires into sim's per-peer
+    // apply path in `--offline --bots N` mode; the soak harness drives
+    // its peers off the same `BotDriver`.
     _ = @import("ai/bot.zig");
 
     // Phase 8 Pass 8.9 — ECS-driven 8-bot LAN deathmatch soak test.
@@ -382,6 +409,5 @@ comptime {
     // bundle the soak harness drives. The `bot_soak.zig` binary itself is
     // its own executable and not reachable from the test runner.
     _ = @import("bench/util.zig");
-    _ = @import("bench/bot_driver.zig");
     _ = @import("bench/soak_peer.zig");
 }

@@ -64,6 +64,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
 
+const limits = @import("../limits.zig");
+
 comptime {
     // The acq/rel-only memory ordering scheme above relies on arm64
     // STLR/LDAR semantics. On x86 a `.release` store does not
@@ -127,12 +129,18 @@ pub const Waiter = struct {
         resume_fn: *const fn (ctx: *anyopaque) void,
         resume_ctx: *anyopaque,
     ) Waiter {
-        return .{
+        const waiter: Waiter = .{
             .next = null,
             .state = .init(STATE_WAITING),
             .resume_fn = resume_fn,
             .resume_ctx = resume_ctx,
         };
+        // A freshly-built waiter starts unlinked and WAITING — the only
+        // legal state in which it may be pushed onto a counter (rule
+        // 11; pushWaiter re-asserts the WAITING half at its entry).
+        assert(waiter.next == null);
+        assert(waiter.state.load(.monotonic) == STATE_WAITING);
+        return waiter;
     }
 
     /// Atomically transition `.waiting → .claimed`. Returns `true` if
@@ -180,6 +188,10 @@ pub const Counter = extern struct {
     pub fn initInPlace(self: *Counter, initial_value: u32) void {
         self.value = .init(initial_value);
         self.waiters_head = .init(null);
+        // Post-conditions (rule 3 / rule 11): a fresh counter parks no
+        // waiters and reads back exactly the value we just stored.
+        assert(self.waiters_head.load(.monotonic) == null);
+        assert(self.value.load(.monotonic) == initial_value);
     }
 
     /// Snapshot the current value. Convenience for tests and for the
@@ -187,6 +199,14 @@ pub const Counter = extern struct {
     /// `if (counter.load() == 0) return;` sees the writes published
     /// by the decrementer that crossed zero.
     pub fn load(self: *const Counter) u32 {
+        // The whole module's no-false-sharing argument rests on the two
+        // atomics sitting on separate 128-byte lines; assert both field
+        // addresses are line-aligned (rule 3). Provably true given
+        // `@alignOf(Counter) == CACHE_LINE_BYTES`, comptime-checked
+        // below, but this catches a misaligned pointer cast at the
+        // seam.
+        assert(@intFromPtr(self) % CACHE_LINE_BYTES == 0);
+        assert(@intFromPtr(&self.waiters_head) % CACHE_LINE_BYTES == 0);
         return self.value.load(.acquire);
     }
 
@@ -196,11 +216,14 @@ pub const Counter = extern struct {
     /// pushes start a fresh stack (which won't matter because once
     /// `value == 0`, no new waiter pushes wait — they early-exit).
     ///
-    /// `n` is fixed at 1 for the v1 API. Bulk decrement would let a
-    /// kicker fold N completions into a single fetchSub at the cost
-    /// of widening the wakeup race window. Defer until Phase 4
-    /// shows a real workload that benefits.
+    /// v1 decrements by exactly one; there is no count parameter.
+    /// (Future: a bulk decrement could fold N completions into a
+    /// single fetchSub at the cost of widening the wakeup race window
+    /// — deferred until a real workload needs it.)
     pub fn decrement(self: *Counter) void {
+        // Same layout invariant as `load`: the release fetchSub relies
+        // on `value` owning its own cache line (rule 3).
+        assert(@intFromPtr(self) % CACHE_LINE_BYTES == 0);
         const prev = self.value.fetchSub(1, .release);
         // Underflow is a programming error: someone decremented more
         // times than the counter was initialised for. Catch it loud.
@@ -301,9 +324,28 @@ comptime {
 /// becomes private to this thread, and any push that races sees the
 /// zeroed `value` on its re-check and self-rescues.
 fn drainAndResume(self: *Counter) void {
+    // Entry pairing (rule 11): we are only reachable from the
+    // decrementer that observed `value` cross zero, and nothing ever
+    // increments a counter after init, so the live count must read
+    // zero here. The acquire-load pairs with `decrement`'s release
+    // fetchSub.
+    assert(self.value.load(.acquire) == 0);
+
     var node = self.waiters_head.swap(null, .acq_rel);
     var resumed: u32 = 0;
+    var iterations: u32 = 0;
     while (node) |w| {
+        // Bound the walk itself (rule 4). A healthy list holds at most
+        // one node per in-flight waiter, i.e. <= MAX_FIBERS nodes; more
+        // than that means a corrupt or cyclic `next` chain, so fail
+        // fast inside the walk rather than spin forever. We count
+        // *iterations*, not resumes: already-claimed nodes are skipped
+        // without bumping `resumed`, so only an iteration counter
+        // actually caps the loop. (The post-loop assert below is never
+        // reached on a cyclic chain — hence the in-loop guard.)
+        assert(iterations < limits.MAX_FIBERS);
+        iterations += 1;
+
         // Snapshot `next` before resume_fn — the resume callback may
         // re-enqueue the waiter onto a different counter for the
         // next batch, which would clobber `next`.
@@ -314,11 +356,10 @@ fn drainAndResume(self: *Counter) void {
         }
         node = next;
     }
-    // The drain is bounded by the number of in-flight waiters which
-    // is bounded by `MAX_FIBERS`. We don't strictly need this
-    // assertion for correctness — but `MAX_FIBERS` is small (256)
-    // and a runaway loop would indicate a broken `next` pointer.
-    assert(resumed <= 256);
+    // Post-condition: we resumed no more waiters than the global cap.
+    // The in-loop `iterations` guard above is what bounds the walk;
+    // this records the resume-count invariant for the reader.
+    assert(resumed <= limits.MAX_FIBERS);
 }
 
 // =============================================================================

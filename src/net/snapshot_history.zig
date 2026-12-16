@@ -67,7 +67,6 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const builtin = @import("builtin");
 
 const limits = @import("../limits.zig");
 const snapshot = @import("../core/snapshot.zig");
@@ -77,17 +76,14 @@ const snapshot = @import("../core/snapshot.zig");
 // =============================================================================
 
 /// Number of snapshot copies retained. Power-of-two so the wrap is
-/// `index & MASK`. 32 covers ~500 ms at 64 Hz (PLAN §7 Phase 8's
-/// authoritative server tick cadence) — long enough to find any
-/// baseline a healthy peer would ack.
-///
-/// Sized to balance memory cost (~2.4 MiB at 32 × 75 KiB) against
-/// the maximum useful history (any peer with > 500 ms RTT is
-/// going to lose the ack lookup half the time anyway, and the
-/// full-snapshot fallback is correct for that case). Bumping the
-/// cap is a code-review event because the memory footprint grows
-/// linearly.
-pub const SNAPSHOT_HISTORY_CAPACITY: u32 = 32;
+/// `index & MASK`. The depth itself lives in `limits.zig`
+/// (`SNAPSHOT_DELTA_HISTORY_SLOTS`) per CLAUDE rule 4 — all caps in
+/// one place; it is re-exported here under the module-local name the
+/// ring internals and `engine/diagnostics.zig` already use. 32 copies
+/// ≈ 500 ms at the 64 Hz send cadence — long enough to find any
+/// baseline a healthy peer would ack, bounded so the ~2.4 MiB
+/// footprint (32 × ~75 KiB) doesn't balloon.
+pub const SNAPSHOT_HISTORY_CAPACITY: u32 = limits.SNAPSHOT_DELTA_HISTORY_SLOTS;
 
 /// Wrap mask. Computed once and pinned via the power-of-two
 /// assertion below.
@@ -156,7 +152,7 @@ pub const SnapshotHistory = struct {
 /// which the compiler lowers to a single `@memset` per slot.
 ///
 /// CLAUDE rule 5: 16 lines.
-pub noinline fn snapshotHistoryInitInPlace(self: *SnapshotHistory) void {
+pub noinline fn initInPlace(self: *SnapshotHistory) void {
     var i: u32 = 0;
     while (i < SNAPSHOT_HISTORY_CAPACITY) : (i += 1) {
         // Zero the snapshot. Cheap (~75 KiB memset) and only
@@ -196,7 +192,7 @@ pub noinline fn snapshotHistoryInitInPlace(self: *SnapshotHistory) void {
 /// exactly once per published tick.
 ///
 /// CLAUDE rule 5: 18 lines.
-pub fn snapshotHistoryRecord(
+pub fn record(
     self: *SnapshotHistory,
     src: *const snapshot.WorldSnapshot,
 ) void {
@@ -230,7 +226,7 @@ pub fn snapshotHistoryRecord(
 ///
 /// Linear scan over `slot_ticks`. Returns the in-ring pointer (no
 /// copy). Caller treats the pointer as valid until the next
-/// `snapshotHistoryRecord` call that would overwrite this slot —
+/// `record` call that would overwrite this slot —
 /// at the engine level, the contract is "look up + encode + send,
 /// all on the same tick", so the pointer is stable for the
 /// duration of one tick's send pass.
@@ -239,34 +235,25 @@ pub fn snapshotHistoryRecord(
 /// and the tick.
 ///
 /// CLAUDE rule 5: 14 lines.
-pub fn snapshotHistoryLookup(
+pub fn lookup(
     self: *const SnapshotHistory,
     tick: u32,
 ) ?*const snapshot.WorldSnapshot {
     if (tick == 0) return null; // empty-slot sentinel
+    // The write cursor never leaves the ring — paired with the
+    // write side's bound assert (CLAUDE rule 3/11).
+    assert(self.write_index < SNAPSHOT_HISTORY_CAPACITY);
     var i: u32 = 0;
     while (i < SNAPSHOT_HISTORY_CAPACITY) : (i += 1) {
         if (self.slot_ticks[i] == tick) {
+            // Paired read-back: the slot key must agree with the
+            // stored snapshot's own (u32-truncated) tick, mirroring
+            // what `record` wrote.
+            assert(self.slots[i].tick == @as(u64, tick));
             return &self.slots[i];
         }
     }
     return null;
-}
-
-// =============================================================================
-// Diagnostics
-// =============================================================================
-
-/// Number of populated slots. O(N) walk; intended for tests and
-/// a future debug HUD.
-pub fn snapshotHistoryPopulatedCount(self: *const SnapshotHistory) u32 {
-    var n: u32 = 0;
-    var i: u32 = 0;
-    while (i < SNAPSHOT_HISTORY_CAPACITY) : (i += 1) {
-        if (self.slot_ticks[i] != 0) n += 1;
-    }
-    assert(n <= SNAPSHOT_HISTORY_CAPACITY);
-    return n;
 }
 
 // =============================================================================
@@ -281,8 +268,23 @@ const testing = std.testing;
 /// rule 22.
 fn freshHistory(allocator: std.mem.Allocator) !*SnapshotHistory {
     const h = try allocator.create(SnapshotHistory);
-    snapshotHistoryInitInPlace(h);
+    initInPlace(h);
     return h;
+}
+
+/// Count populated slots — a test-only probe of `record`/`init`
+/// behaviour. Production never needs it: the delta encoder treats a
+/// lookup *miss* (not a count) as its full-snapshot fallback trigger,
+/// so this lives among the tests rather than on the module surface
+/// (CLAUDE rule 1 / §5 deletion policy).
+fn populatedCount(h: *const SnapshotHistory) u32 {
+    var n: u32 = 0;
+    var i: u32 = 0;
+    while (i < SNAPSHOT_HISTORY_CAPACITY) : (i += 1) {
+        if (h.slot_ticks[i] != 0) n += 1;
+    }
+    assert(n <= SNAPSHOT_HISTORY_CAPACITY);
+    return n;
 }
 
 /// Build a snapshot with an obviously-distinct fingerprint at the
@@ -307,14 +309,14 @@ test "SnapshotHistory size is bounded — heap-allocation enforced" {
     try testing.expect(@sizeOf(SnapshotHistory) < 8 * 1024 * 1024);
 }
 
-test "snapshotHistoryInitInPlace zeroes ticks and resets the cursor" {
+test "initInPlace zeroes ticks and resets the cursor" {
     const gpa = testing.allocator;
     const h = try freshHistory(gpa);
     defer gpa.destroy(h);
 
     try testing.expectEqual(@as(u32, 0), h.write_index);
     try testing.expectEqual(@as(u64, 0), h.total_writes);
-    try testing.expectEqual(@as(u32, 0), snapshotHistoryPopulatedCount(h));
+    try testing.expectEqual(@as(u32, 0), populatedCount(h));
 
     var i: u32 = 0;
     while (i < SNAPSHOT_HISTORY_CAPACITY) : (i += 1) {
@@ -328,9 +330,9 @@ test "lookup on a fresh history misses every tick (including 0)" {
     const h = try freshHistory(gpa);
     defer gpa.destroy(h);
 
-    try testing.expect(snapshotHistoryLookup(h, 0) == null);
-    try testing.expect(snapshotHistoryLookup(h, 1) == null);
-    try testing.expect(snapshotHistoryLookup(h, 12345) == null);
+    try testing.expect(lookup(h, 0) == null);
+    try testing.expect(lookup(h, 1) == null);
+    try testing.expect(lookup(h, 12345) == null);
 }
 
 test "record + lookup: single insert is found by its tick" {
@@ -340,15 +342,15 @@ test "record + lookup: single insert is found by its tick" {
     const src = try makeSnapshotWithTick(gpa, 7);
     defer gpa.destroy(src);
 
-    snapshotHistoryRecord(h, src);
+    record(h, src);
 
-    const found = snapshotHistoryLookup(h, 7);
+    const found = lookup(h, 7);
     try testing.expect(found != null);
     try testing.expectEqual(@as(u64, 7), found.?.tick);
     try testing.expectEqual(@as(u32, 7), found.?.player_count); // tick & 0x7
 
     try testing.expectEqual(@as(u64, 1), h.total_writes);
-    try testing.expectEqual(@as(u32, 1), snapshotHistoryPopulatedCount(h));
+    try testing.expectEqual(@as(u32, 1), populatedCount(h));
 }
 
 test "record copies the payload (mutating src after record does not change history)" {
@@ -361,7 +363,7 @@ test "record copies the payload (mutating src after record does not change histo
     const src = try makeSnapshotWithTick(gpa, 100);
     defer gpa.destroy(src);
 
-    snapshotHistoryRecord(h, src);
+    record(h, src);
 
     // Mutate src after the record. A reference-style history
     // would now show the mutated value at lookup; a copy-style
@@ -369,7 +371,7 @@ test "record copies the payload (mutating src after record does not change histo
     src.tick = 999;
     src.player_count = 99;
 
-    const found = snapshotHistoryLookup(h, 100);
+    const found = lookup(h, 100);
     try testing.expect(found != null);
     try testing.expectEqual(@as(u64, 100), found.?.tick);
     // player_count was tick & 0x7 = 4 at record time; not 99.
@@ -377,7 +379,7 @@ test "record copies the payload (mutating src after record does not change histo
 
     // Lookup of the post-mutation tick (999) misses — it was
     // never recorded.
-    try testing.expect(snapshotHistoryLookup(h, 999) == null);
+    try testing.expect(lookup(h, 999) == null);
 }
 
 test "record fills history in order; lookup finds every tick until wrap" {
@@ -391,21 +393,21 @@ test "record fills history in order; lookup finds every tick until wrap" {
     while (i < SNAPSHOT_HISTORY_CAPACITY) : (i += 1) {
         src.* = std.mem.zeroes(snapshot.WorldSnapshot);
         src.tick = i + 1; // 1..CAPACITY
-        snapshotHistoryRecord(h, src);
+        record(h, src);
     }
 
     try testing.expectEqual(@as(u64, SNAPSHOT_HISTORY_CAPACITY), h.total_writes);
-    try testing.expectEqual(SNAPSHOT_HISTORY_CAPACITY, snapshotHistoryPopulatedCount(h));
+    try testing.expectEqual(SNAPSHOT_HISTORY_CAPACITY, populatedCount(h));
     try testing.expectEqual(@as(u32, 0), h.write_index); // wrapped to 0
 
     i = 0;
     while (i < SNAPSHOT_HISTORY_CAPACITY) : (i += 1) {
-        const found = snapshotHistoryLookup(h, i + 1);
+        const found = lookup(h, i + 1);
         try testing.expect(found != null);
         try testing.expectEqual(@as(u64, i + 1), found.?.tick);
     }
-    try testing.expect(snapshotHistoryLookup(h, 0) == null);
-    try testing.expect(snapshotHistoryLookup(h, SNAPSHOT_HISTORY_CAPACITY + 1) == null);
+    try testing.expect(lookup(h, 0) == null);
+    try testing.expect(lookup(h, SNAPSHOT_HISTORY_CAPACITY + 1) == null);
 }
 
 test "wraparound: oldest tick is evicted when capacity is exceeded" {
@@ -419,24 +421,24 @@ test "wraparound: oldest tick is evicted when capacity is exceeded" {
     while (i < SNAPSHOT_HISTORY_CAPACITY) : (i += 1) {
         src.* = std.mem.zeroes(snapshot.WorldSnapshot);
         src.tick = i + 1;
-        snapshotHistoryRecord(h, src);
+        record(h, src);
     }
-    try testing.expect(snapshotHistoryLookup(h, 1) != null);
+    try testing.expect(lookup(h, 1) != null);
 
     // One more record evicts tick=1 and replaces it with tick=999.
     src.* = std.mem.zeroes(snapshot.WorldSnapshot);
     src.tick = 999;
-    snapshotHistoryRecord(h, src);
+    record(h, src);
 
-    try testing.expect(snapshotHistoryLookup(h, 1) == null);
-    try testing.expect(snapshotHistoryLookup(h, 999) != null);
+    try testing.expect(lookup(h, 1) == null);
+    try testing.expect(lookup(h, 999) != null);
     // Other ticks still present.
-    try testing.expect(snapshotHistoryLookup(h, 2) != null);
-    try testing.expect(snapshotHistoryLookup(h, SNAPSHOT_HISTORY_CAPACITY) != null);
+    try testing.expect(lookup(h, 2) != null);
+    try testing.expect(lookup(h, SNAPSHOT_HISTORY_CAPACITY) != null);
 
     try testing.expectEqual(@as(u64, SNAPSHOT_HISTORY_CAPACITY + 1), h.total_writes);
     try testing.expectEqual(@as(u32, 1), h.write_index);
-    try testing.expectEqual(SNAPSHOT_HISTORY_CAPACITY, snapshotHistoryPopulatedCount(h));
+    try testing.expectEqual(SNAPSHOT_HISTORY_CAPACITY, populatedCount(h));
 }
 
 test "long run: 4× capacity of inserts keeps the most-recent CAPACITY ticks" {
@@ -451,7 +453,7 @@ test "long run: 4× capacity of inserts keeps the most-recent CAPACITY ticks" {
     while (i < total) : (i += 1) {
         src.* = std.mem.zeroes(snapshot.WorldSnapshot);
         src.tick = i + 1;
-        snapshotHistoryRecord(h, src);
+        record(h, src);
     }
 
     try testing.expectEqual(@as(u64, total), h.total_writes);
@@ -459,10 +461,10 @@ test "long run: 4× capacity of inserts keeps the most-recent CAPACITY ticks" {
     // Recent CAPACITY ticks are present; older ones are gone.
     var t: u32 = total - SNAPSHOT_HISTORY_CAPACITY + 1;
     while (t <= total) : (t += 1) {
-        try testing.expect(snapshotHistoryLookup(h, t) != null);
+        try testing.expect(lookup(h, t) != null);
     }
-    try testing.expect(snapshotHistoryLookup(h, total - SNAPSHOT_HISTORY_CAPACITY) == null);
-    try testing.expect(snapshotHistoryLookup(h, 1) == null);
+    try testing.expect(lookup(h, total - SNAPSHOT_HISTORY_CAPACITY) == null);
+    try testing.expect(lookup(h, 1) == null);
 }
 
 test "lookup returns the right copy after wrap (tick uniqueness)" {
@@ -481,7 +483,7 @@ test "lookup returns the right copy after wrap (tick uniqueness)" {
         // Stamp player_count with the same value so we can
         // verify lookup returns the right per-tick copy.
         src.player_count = @intCast((i + 1) & 0xF);
-        snapshotHistoryRecord(h, src);
+        record(h, src);
     }
 
     // Walk the recent CAPACITY ticks and verify the stamped
@@ -489,7 +491,7 @@ test "lookup returns the right copy after wrap (tick uniqueness)" {
     // record call (not from a stale slot).
     var t: u32 = SNAPSHOT_HISTORY_CAPACITY + 1;
     while (t <= SNAPSHOT_HISTORY_CAPACITY * 2) : (t += 1) {
-        const found = snapshotHistoryLookup(h, t);
+        const found = lookup(h, t);
         try testing.expect(found != null);
         try testing.expectEqual(@as(u64, t), found.?.tick);
         try testing.expectEqual(@as(u32, t & 0xF), found.?.player_count);
@@ -503,28 +505,28 @@ test "populated count tracks insertions during warm-up" {
     const src = try gpa.create(snapshot.WorldSnapshot);
     defer gpa.destroy(src);
 
-    try testing.expectEqual(@as(u32, 0), snapshotHistoryPopulatedCount(h));
+    try testing.expectEqual(@as(u32, 0), populatedCount(h));
 
     var i: u32 = 0;
     while (i < SNAPSHOT_HISTORY_CAPACITY / 2) : (i += 1) {
         src.* = std.mem.zeroes(snapshot.WorldSnapshot);
         src.tick = i + 1;
-        snapshotHistoryRecord(h, src);
+        record(h, src);
     }
-    try testing.expectEqual(SNAPSHOT_HISTORY_CAPACITY / 2, snapshotHistoryPopulatedCount(h));
+    try testing.expectEqual(SNAPSHOT_HISTORY_CAPACITY / 2, populatedCount(h));
 
     while (i < SNAPSHOT_HISTORY_CAPACITY) : (i += 1) {
         src.* = std.mem.zeroes(snapshot.WorldSnapshot);
         src.tick = i + 1;
-        snapshotHistoryRecord(h, src);
+        record(h, src);
     }
-    try testing.expectEqual(SNAPSHOT_HISTORY_CAPACITY, snapshotHistoryPopulatedCount(h));
+    try testing.expectEqual(SNAPSHOT_HISTORY_CAPACITY, populatedCount(h));
 
     // Saturates at CAPACITY after wrap.
     src.* = std.mem.zeroes(snapshot.WorldSnapshot);
     src.tick = 999;
-    snapshotHistoryRecord(h, src);
-    try testing.expectEqual(SNAPSHOT_HISTORY_CAPACITY, snapshotHistoryPopulatedCount(h));
+    record(h, src);
+    try testing.expectEqual(SNAPSHOT_HISTORY_CAPACITY, populatedCount(h));
 }
 
 test "duplicate-tick records: lookup finds the earliest matching slot" {
@@ -542,22 +544,14 @@ test "duplicate-tick records: lookup finds the earliest matching slot" {
     src.* = std.mem.zeroes(snapshot.WorldSnapshot);
     src.tick = 5;
     src.player_count = 1;
-    snapshotHistoryRecord(h, src);
+    record(h, src);
 
     src.player_count = 2;
-    snapshotHistoryRecord(h, src);
+    record(h, src);
 
-    const found = snapshotHistoryLookup(h, 5);
+    const found = lookup(h, 5);
     try testing.expect(found != null);
     // First matching slot (slot 0, recorded first) wins.
     try testing.expectEqual(@as(u32, 1), found.?.player_count);
     try testing.expectEqual(@as(u64, 2), h.total_writes);
-}
-
-// Force `builtin` and `limits` to be referenced — they're imported
-// for the comptime asserts above and a future Zig-version edit
-// might need them in test code too.
-comptime {
-    _ = builtin;
-    _ = limits;
 }

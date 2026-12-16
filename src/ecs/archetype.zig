@@ -402,7 +402,17 @@ fn computeChunkLayout(
 /// at the call site so the bitmask trick is legal.
 inline fn roundUpPow2(value: u32, alignment: u8) u32 {
     const a: u32 = alignment;
-    return (value + a - 1) & ~(a - 1);
+    // Alignment must be a non-zero power of two for the bitmask
+    // round-up to clear exactly the low bits; `registerComponent`
+    // asserts this at the source, re-checked here for the leaf.
+    assert(a != 0);
+    assert((a & (a - 1)) == 0);
+    const result = (value + a - 1) & ~(a - 1);
+    // Rounding up never shrinks the value, and the result lands on a
+    // multiple of `a` (its low bits are cleared).
+    assert(result >= value);
+    assert((result & (a - 1)) == 0);
+    return result;
 }
 
 // =============================================================================
@@ -629,7 +639,12 @@ pub fn isAlive(self: *const World, entity: Entity) bool {
 
 pub fn entityArchetype(self: *const World, entity: Entity) u8 {
     assert(isAlive(self, entity));
-    return self.entities[entity.index].archetype_index;
+    const archetype_index = self.entities[entity.index].archetype_index;
+    // A live entity always references an archetype that has been
+    // created: `createEntity` only ever stores a dense index assigned
+    // by `createArchetype`, and `archetype_count` only grows.
+    assert(archetype_index < self.archetype_count);
+    return archetype_index;
 }
 
 // =============================================================================
@@ -654,10 +669,11 @@ pub fn componentPtr(self: *World, entity: Entity, comptime T: type, comp_id: Com
     return ptr;
 }
 
-/// Raw-byte access to a component slot. Used by `componentPtr` and
-/// by the (currently-unused) untyped path. Returns a slice exactly
-/// `descriptor.size_bytes` wide, regardless of alignment padding.
-pub fn componentBytes(self: *World, entity: Entity, comp_id: ComponentId) []u8 {
+/// Raw-byte access to a component slot. Internal helper for
+/// `componentPtr`; the untyped query path is not live yet. Returns a
+/// slice exactly `descriptor.size_bytes` wide, regardless of
+/// alignment padding.
+fn componentBytes(self: *World, entity: Entity, comp_id: ComponentId) []u8 {
     assert(isAlive(self, entity));
     assert(comp_id < self.component_count);
     const rec = &self.entities[entity.index];
@@ -762,7 +778,11 @@ fn buildChunkView(world: *World, archetype_index: u8, chunk_index: u16, out: *Ch
 /// for `parallel_for`-style fan-out (one job per chunk).
 pub fn chunkCount(self: *const World, archetype_index: u8) u16 {
     assert(archetype_index < self.archetype_count);
-    return self.archetypes[archetype_index].chunk_count;
+    const count = self.archetypes[archetype_index].chunk_count;
+    // `chunk_indices` is sized to the whole pool, so the active range
+    // `[0..chunk_count]` can never exceed `MAX_CHUNKS_TOTAL`.
+    assert(count <= limits.MAX_CHUNKS_TOTAL);
+    return count;
 }
 
 /// Live entity count in `archetype_index` — sum of chunks. O(chunks).
@@ -772,20 +792,16 @@ pub fn archetypeEntityCount(self: *const World, archetype_index: u8) u32 {
     var total: u32 = 0;
     var i: u16 = 0;
     while (i < arch.chunk_count) : (i += 1) {
-        total += world_chunk_entity_count(self, arch.chunk_indices[i]);
+        total += self.chunks[arch.chunk_indices[i]].entity_count;
     }
     return total;
-}
-
-inline fn world_chunk_entity_count(self: *const World, chunk_index: u16) u32 {
-    return self.chunks[chunk_index].entity_count;
 }
 
 // =============================================================================
 // Mask helpers
 // =============================================================================
 
-/// Construct a mask from a comptime list of `ComponentId` values.
+/// Construct a mask from a runtime slice of `ComponentId` values.
 /// Phase 4 callers all know their component IDs at runtime (assigned
 /// during init); this is a tiny convenience for the caller side.
 pub fn maskOf(ids: []const ComponentId) ComponentMask {

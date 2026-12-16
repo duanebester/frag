@@ -1,4 +1,4 @@
-//! Engine diagnostics + startup banners (Architecture Cleanup item 4).
+//! Engine diagnostics + startup banners.
 //!
 //! Extracted verbatim from `engine.zig`: the `Engine` struct rightly
 //! owns every handle, but the banner + once-per-second telemetry
@@ -15,12 +15,13 @@
 //! `tick.SimState`.
 
 const std = @import("std");
+const assert = std.debug.assert;
 
 const ai_bot = @import("../ai/bot.zig");
 const audio_event = @import("../audio/event_ring.zig");
 const audio_mixer = @import("../audio/mixer.zig");
 const audio_sounds = @import("../audio/sounds.zig");
-const box_map = @import("../maps/box_map.zig");
+const maps = @import("../maps/maps.zig");
 const clock = @import("../platform/clock.zig");
 const cocoa = @import("../platform/cocoa.zig");
 const gfx_buffers = @import("../gfx/buffers.zig");
@@ -59,8 +60,8 @@ pub fn logStartupBanner(self: *const Engine) void {
     std.debug.print(
         "frag phase 5: map verts={d} indices={d} tris={d} bvh_nodes={d} bvh_ms={d:.2} ao_ms={d:.2}\n",
         .{
-            box_map.map.vertices.len,
-            box_map.map.indices.len,
+            maps.active.vertices.len,
+            maps.active.indices.len,
             self.bvh.tri_count,
             self.bvh.node_count,
             ms_bvh,
@@ -280,6 +281,10 @@ pub fn logAudioDiagnostic(self: *Engine) void {
     if (now_ns < self.last_audio_log_ns) return; // monotonic clock; defensive
     const elapsed_ns: u64 = now_ns - self.last_audio_log_ns;
     if (elapsed_ns < self.stats.report_interval_ns) return;
+    // Past both guards: the clock advanced monotonically and a full
+    // report interval has elapsed since the last line.
+    assert(now_ns >= self.last_audio_log_ns);
+    assert(elapsed_ns >= self.stats.report_interval_ns);
     self.last_audio_log_ns = now_ns;
 
     const guns = @import("../sim/weapons.zig");
@@ -352,6 +357,10 @@ pub fn logNetDiagnostic(self: *Engine) void {
     if (now_ns < self.last_net_log_ns) return; // monotonic clock; defensive
     const elapsed_ns: u64 = now_ns - self.last_net_log_ns;
     if (elapsed_ns < self.stats.report_interval_ns) return;
+    // Past both guards: the clock advanced monotonically and a full
+    // report interval has elapsed since the last line.
+    assert(now_ns >= self.last_net_log_ns);
+    assert(elapsed_ns >= self.stats.report_interval_ns);
     self.last_net_log_ns = now_ns;
 
     const connected = network.connectedPeerCount(ns);

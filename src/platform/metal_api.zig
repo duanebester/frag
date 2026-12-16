@@ -50,7 +50,7 @@ pub const CGRect = extern struct {
 /// `NSRange` — `(NSUInteger location, NSUInteger length)`. Both are
 /// `unsigned long` (8 bytes) on arm64 macOS, so this is two `c_ulong`.
 /// Passed by value to `-[MTLCounterSampleBuffer resolveCounterRange:]`
-/// (PERF.md Tier 1b). Reproduced here to avoid pulling in a Foundation
+/// (perf tier 1b). Reproduced here to avoid pulling in a Foundation
 /// header; the C ABI passes the 16-byte aggregate in two GPRs, which
 /// the `objc.msg` call-site cast handles like any other extern struct.
 pub const NSRange = extern struct {
@@ -92,7 +92,7 @@ pub const MTLViewport = extern struct {
 /// draw/dispatch/blit/tile boundaries are for other GPU families. Tier
 /// 1b queries `supportsCounterSampling:` with `at_stage_boundary`
 /// before wiring anything up and no-ops the whole feature when it's
-/// unsupported (PERF.md §12 open question on counter-set availability).
+/// unsupported (open question on counter-set availability).
 pub const MTLCounterSamplingPoint = enum(c_ulong) {
     at_stage_boundary = 0,
     at_draw_boundary = 1,
@@ -175,7 +175,7 @@ pub const MTLPrimitiveType = enum(c_ulong) {
 };
 
 /// `<https://developer.apple.com/documentation/metal/mtlindextype>`.
-/// `box_map.map.indices` is `[]const u32`, so we always bind `uint32`.
+/// `maps.active.indices` is `[]const u32`, so we always bind `uint32`.
 pub const MTLIndexType = enum(c_ulong) {
     uint16 = 0,
     uint32 = 1,
@@ -318,6 +318,6 @@ test "CGRect layout matches ABI" {
 }
 
 test "MTLLoadAction enum values match Apple constants" {
-    try std.testing.expectEqual(@as(c_ulong, 0), @intFromEnum(MTLLoadAction.dont_care));
-    try std.testing.expectEqual(@as(c_ulong, 2), @intFromEnum(MTLLoadAction.clear));
+    try std.testing.expectEqual(@as(c_ulong, 0), @backingInt(MTLLoadAction.dont_care));
+    try std.testing.expectEqual(@as(c_ulong, 2), @backingInt(MTLLoadAction.clear));
 }

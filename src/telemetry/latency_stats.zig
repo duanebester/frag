@@ -1,4 +1,4 @@
-//! Click-to-photon latency — the PERF.md Tier 2 instrument.
+//! Click-to-photon latency — the perf tier 2 instrument.
 //!
 //! What this measures
 //! ------------------
@@ -58,7 +58,7 @@
 //!
 //! Median / p99 / worst (not min/avg/max alone)
 //! --------------------------------------------
-//! PERF.md Tier 2 reports median, p99, and **worst-case** over 30 s.
+//! perf tier 2 reports median, p99, and **worst-case** over 30 s.
 //! The once-a-second `[latency]` line mirrors the other telemetry
 //! (windowed min/avg/max, like `[gpu]`/`[fps]`), but the shutdown
 //! summary additionally sorts a window of recent samples for median/p99
@@ -71,7 +71,7 @@
 //! ----------------------------------------------------
 //! The first second of a live run is not steady state: window creation,
 //! the cold drawable, and first-draw PSO compilation each stretch a
-//! frame far past budget (PERF_FINDINGS §3/§5 — the only over-budget
+//! frame far past budget (the only over-budget
 //! frames in a 2,861-frame run were both boot frames). Those frames
 //! produce correlated latency samples too, and a single 40 ms boot
 //! present is enough to redline the worst-case gate even though every
@@ -127,9 +127,10 @@ fn reportPrint(comptime fmt: []const u8, args: anytype) void {
 /// Cross-thread photon ring + main-thread pending FIFO capacity. 256
 /// samples is far more than the handful in flight at once (presents lag
 /// the CPU by a frame or two and the main thread drains every frame),
-/// and a power-of-two turns the wrap into an `& mask` (mirrors
-/// `gpu_stats.zig`).
-pub const CAPACITY: u32 = 256;
+/// a power-of-two turns the wrap into an `& mask` (mirrors
+/// `gpu_stats.zig`). Module-private: no consumer outside this file needs
+/// the ring depth (CLAUDE rule 10).
+const CAPACITY: u32 = 256;
 
 comptime {
     assert(CAPACITY > 0);
@@ -153,8 +154,9 @@ const SUMMARY_MASK: u32 = SUMMARY_CAPACITY - 1;
 
 /// Default flush cadence — log a `[latency]` line every second, in step
 /// with `frame_stats.zig`'s `[fps]` line and `gpu_stats.zig`'s `[gpu]`
-/// line so a dev scanning stderr sees them together.
-pub const DEFAULT_REPORT_INTERVAL_NS: u64 = 1_000_000_000;
+/// line so a dev scanning stderr sees them together. Module-private:
+/// the cadence is not a caller-tuned surface (CLAUDE rule 10).
+const DEFAULT_REPORT_INTERVAL_NS: u64 = 1_000_000_000;
 
 /// PLAN §6 click-to-photon budget for the NSEvent (v1) input path:
 /// 50 ms worst-case. The raw-HID path tightens this to 30 ms once it
@@ -170,10 +172,11 @@ comptime {
 /// of the *first* correlated sample are excluded from the gate (see the
 /// file header's "Warm-up exclusion"). One second covers the live run's
 /// boot artifacts — window creation, the cold drawable, first-draw PSO
-/// compilation (PERF_FINDINGS §3/§5). Set to 0 to disable the window
+/// compilation. Set to 0 to disable the window
 /// (tests do this so they can feed synthetic timestamps without a real
-/// clock anchor).
-pub const DEFAULT_WARMUP_NS: u64 = 1_000_000_000;
+/// clock anchor). Module-private: only this file's init and tests read
+/// it (CLAUDE rule 10).
+const DEFAULT_WARMUP_NS: u64 = 1_000_000_000;
 
 comptime {
     // Blatantly-true unit assertion (CLAUDE rule 3): 1 s in ns.
@@ -356,6 +359,10 @@ pub fn pushPresentedNs(self: *LatencyStats, ns: u64) bool {
     }
 
     self.presented_ns[@intCast(w & CAPACITY_MASK)] = ns;
+    // Post-store read-back (CLAUDE rule 3): the slot holds exactly what
+    // we wrote, paired with the consumer's read in `foldPair`, before
+    // the `.release` publishes it.
+    assert(self.presented_ns[@intCast(w & CAPACITY_MASK)] == ns);
     // `.release` publishes the slot write before the counter bump.
     self.write_seq.store(w + 1, .release);
     return true;
@@ -387,6 +394,11 @@ pub fn pushPendingInputNs(self: *LatencyStats, input_ns: u64) void {
 }
 
 inline fn popPendingInputNs(self: *LatencyStats) ?u64 {
+    // The FIFO is bounded by CAPACITY — `pushPendingInputNs` drops
+    // rather than overflow — so the in-flight count never exceeds it,
+    // and the read cursor never overtakes the write cursor.
+    assert(self.pending_write >= self.pending_read);
+    assert(self.pending_write - self.pending_read <= CAPACITY);
     if (self.pending_read < self.pending_write) {
         const v = self.pending_input_ns[@intCast(self.pending_read & CAPACITY_MASK)];
         self.pending_read += 1;
@@ -398,8 +410,8 @@ inline fn popPendingInputNs(self: *LatencyStats) ?u64 {
 /// Drop every queued-but-unpaired photon and pending-input entry, then
 /// re-arm the warm-up window. Call from the main thread after a present
 /// discontinuity that drops drawables in bulk — specifically the native-
-/// fullscreen Space-switch animation (PERF.md lever 3 / PERF_FINDINGS
-/// §11). During that ~0.5 s the engine keeps submitting frames (one
+/// fullscreen Space-switch animation (perf lever 3). During that
+/// ~0.5 s the engine keeps submitting frames (one
 /// `pushPendingInputNs` each, via `present_timer.attach`), but the
 /// drawables never scan out, so their photons report `presentedTime ==
 /// 0` and `onPresented` drops them. The pending-input entries for those
@@ -486,6 +498,10 @@ pub fn drainAndReport(self: *LatencyStats) void {
 /// (CLAUDE rule 11): missing pending (fault), sentinel (no input), and
 /// a non-positive interval (clock anomaly) each take an explicit branch.
 inline fn foldPair(self: *LatencyStats, pending_input_ns: ?u64, presented_ns: u64) void {
+    // A drained photon always carries a real present timestamp; the
+    // present handler drops `presentedTime == 0` before it reaches the
+    // ring (see `resyncPairing`), so a 0 here would mean a torn read.
+    assert(presented_ns > 0);
     const input_ns = pending_input_ns orelse {
         // Photon sample with no pending input — the 1:1 invariant broke.
         self.pairing_faults += 1;
@@ -544,6 +560,9 @@ inline fn inWarmup(self: *LatencyStats, photon_ns: u64) bool {
 /// Fold one real latency sample into the window, the percentile window,
 /// the running worst, and the total. Pure scalar / array store.
 inline fn foldSample(self: *LatencyStats, latency_ns: u64) void {
+    // Only real, positive-interval samples fold here; `foldPair` drops
+    // the at-or-before-input case before calling in (CLAUDE rule 3/11).
+    assert(latency_ns > 0);
     self.total_samples += 1;
 
     self.window_samples += 1;
@@ -554,6 +573,9 @@ inline fn foldSample(self: *LatencyStats, latency_ns: u64) void {
     if (latency_ns > self.worst_ns) self.worst_ns = latency_ns;
 
     self.recent_ns[@intCast(self.recent_write & SUMMARY_MASK)] = latency_ns;
+    // Post-store read-back (CLAUDE rule 3): pair the write into the
+    // percentile window with the read `flushSummary` does over it.
+    assert(self.recent_ns[@intCast(self.recent_write & SUMMARY_MASK)] == latency_ns);
     self.recent_write += 1;
     if (self.recent_len < SUMMARY_CAPACITY) self.recent_len += 1;
 }
@@ -579,7 +601,7 @@ fn flushReport(self: *const LatencyStats) void {
 
 /// End-of-run gate. Sorts the recent-sample window for median / p99,
 /// reports the running worst, and returns `true` when the worst-case
-/// stayed within `GATE_NS_NSEVENT` (PERF.md Tier 2: "< 50 ms (NSEvent)
+/// stayed within `GATE_NS_NSEVENT` (perf tier 2: "< 50 ms (NSEvent)
 /// worst-case"). Returns `bool` so a caller can thread the verdict to a
 /// process exit code — the same shape `hitch_counter.flushSummary` and
 /// `bench/util.printRow` use. A run that correlated no samples trivially
@@ -589,6 +611,15 @@ fn flushReport(self: *const LatencyStats) void {
 /// summary, and ordering is irrelevant to a percentile, so sorting in
 /// place avoids a 32 KiB stack copy (CLAUDE rule 14).
 pub fn flushSummary(self: *LatencyStats) bool {
+    // The four photon outcomes (folded / sentinel / fault / warm-up)
+    // each count a disjoint slice of the drained stream, so no single
+    // class can exceed their sum. Stated positively (CLAUDE rule 11) as
+    // a consistency gate before the summary trusts the counters.
+    const categorized_total: u64 = self.total_samples + self.total_no_input +
+        self.pairing_faults + self.warmup_samples;
+    assert(self.pairing_faults <= categorized_total);
+    assert(self.warmup_samples <= categorized_total);
+
     if (self.total_samples == 0) {
         // No steady-state samples. Either the run had no fresh input / no
         // present, or every correlated sample fell inside the warm-up
@@ -710,7 +741,7 @@ test "FIFO pairing stays aligned across mixed input / no-input frames" {
 }
 
 test "resyncPairing clears the skew a dropped-present burst would bake in" {
-    // Goal: reproduce the PERF.md lever 3 fullscreen artifact in
+    // Goal: reproduce the perf lever 3 fullscreen artifact in
     // miniature and prove `resyncPairing` removes it. Methodology: the
     // Space-switch animation enqueues pending inputs for frames whose
     // photons never arrive (presentedTime == 0, dropped by

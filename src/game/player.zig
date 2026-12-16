@@ -1,19 +1,15 @@
-//! Player capsule controller — Phase 7 Pass 7.1.
+//! Kinematic first-person player capsule controller.
 //!
-//! What this is and what it isn't
-//! ------------------------------
-//! This is the *kinematic* first cut of the FPS player capsule:
-//!
+//! What it does
+//! ------------
 //!   * yaw + pitch derived from accumulated mouse delta
 //!   * walk velocity from WASD relative to yaw (pitch ignored —
 //!     CS-style: walking is on the horizontal plane)
 //!   * gravity + jump impulse on `Space`
-//!   * **AABB clamp** against the arena bounds for collision
-//!
-//! The AABB clamp is a placeholder for proper capsule-vs-mesh sweep
-//! against the BVH (PLAN §7 Phase 7), which lands in Pass 7.2. The
-//! placeholder is enough to walk around the box map without falling
-//! through the floor, which is the gate for Pass 7.1.
+//!   * capsule-vs-mesh motion resolved against the static BVH via
+//!     `capsule.moveAndSlide`, which sweeps the capsule and pushes it
+//!     out of penetrations so the player walks the box map without
+//!     falling through the floor or clipping through walls
 //!
 //! Why a separate `Player` struct (not an ECS entity)
 //! --------------------------------------------------
@@ -27,17 +23,17 @@
 //!
 //! Determinism
 //! -----------
-//! `update` is a pure function of `(Player, FrameCommand, dt)` with
-//! no hidden state, so two clients running the same input stream
-//! at the same dt produce bit-identical Player states. Phase 8's
-//! client-prediction / server-reconciliation depends on this.
-//! CLAUDE rule 20: extracted as a free function with primitive args
-//! so the compiler keeps `cmd` in registers.
+//! `update` is a pure function of `(Player, FrameCommand, dt, bvh)`
+//! with no hidden state, so two clients running the same input stream
+//! at the same dt against the same BVH produce bit-identical Player
+//! states. Phase 8's client-prediction / server-reconciliation depends
+//! on this. CLAUDE rule 20: extracted as a free function with
+//! primitive args so the compiler keeps `cmd` in registers.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
-const box_map = @import("../maps/box_map.zig");
+const test_arena = @import("../maps/test_arena.zig");
 const accel = @import("../core/bvh.zig");
 const capsule = @import("../core/capsule.zig");
 const figure = @import("../geom/figure.zig");
@@ -83,18 +79,18 @@ pub const HEAD_CENTER_Z_OFFSET_M = figure.HEAD_CENTER_Z_OFFSET_M;
 pub const EYE_HEIGHT_FROM_CENTER: f32 = 0.7;
 
 /// Horizontal walk speed in m/s. Round-number CS-class default.
-pub const WALK_SPEED_M_S: f32 = 6.0;
+const WALK_SPEED_M_S: f32 = 6.0;
 
 /// Vertical takeoff speed when jumping, m/s. Combined with
 /// `GRAVITY_M_S2 = 18`, peak jump height is `v² / 2g = 25 / 36 ≈
 /// 0.69 m` — enough to clear shin-height debris but well under the
 /// arena's 8 m ceiling.
-pub const JUMP_SPEED_M_S: f32 = 5.0;
+const JUMP_SPEED_M_S: f32 = 5.0;
 
 /// Gravitational acceleration, m/s². Apple-arcade-y rather than
 /// realistic 9.81 — matches CS-source's `sv_gravity 800` (in
 /// units/s² where 1 unit ≈ 1 inch). Tunable.
-pub const GRAVITY_M_S2: f32 = 18.0;
+const GRAVITY_M_S2: f32 = 18.0;
 
 /// Maximum pitch in radians. Just under 90° so the camera's `up`
 /// vector never collapses against the look direction (which would
@@ -114,22 +110,19 @@ pub const MOUSE_SENSITIVITY_RAD_PER_POINT: f32 = 0.0025;
 /// Kinematic player capsule. Lives inside `tick.SimState`; written
 /// every tick by `update`, snapshotted into `WorldSnapshot.players[0]`.
 ///
-/// `extern struct` for a stable layout — Pass 7.2's BVH sweep will
-/// hand pointer-to-Player to a hot loop, and Phase 8's net delta
-/// will encode (position, yaw, pitch, on_ground) into the snapshot
+/// `extern struct` for a stable layout — the BVH sweep hands
+/// pointer-to-Player to a hot loop, and Phase 8's net delta will
+/// encode (position, yaw, pitch, on_ground) into the snapshot
 /// directly. Pinning the layout now means the wire format is stable.
 pub const Player = extern struct {
     /// World-space capsule centre (metres). Standing: z = 0.9 (feet
-    /// on the floor at z = 0; centre = HEIGHT/2). Pass 7.2 will
-    /// integrate this through capsule-vs-BVH sweep instead of the
-    /// AABB clamp used here.
+    /// on the floor at z = 0; centre = HEIGHT/2). `update` integrates
+    /// this through the capsule-vs-BVH sweep each tick.
     position: math.Vec3,
 
     /// Linear velocity (m/s). Horizontal lanes get overwritten each
-    /// tick (no air-drag in v1); vertical lane is integrated with
-    /// gravity. Stored as a Vec3 even though only z is "memory" so
-    /// Pass 7.2 can swap in proper sweep-and-slide without changing
-    /// the field layout.
+    /// tick (no air-drag in v1); the vertical lane is integrated with
+    /// gravity and carries between ticks.
     velocity: math.Vec3,
 
     /// Yaw around +Z in radians, normalised to (-π, π]. 0 ≡ facing
@@ -139,10 +132,10 @@ pub const Player = extern struct {
     /// `[-MAX_PITCH_RAD, +MAX_PITCH_RAD]`. Positive = looking up.
     pitch: f32,
 
-    /// True iff the capsule is resting on the floor. Set by the
-    /// AABB clamp when z is at or below the floor and the velocity
-    /// has been zeroed; cleared by jump or by walking off an edge
-    /// (no edges in v1, but the bit drives jump-suppression).
+    /// True iff the capsule is resting on the floor. Derived each tick
+    /// from the `capsule.moveAndSlide` sweep result; cleared by jump or
+    /// by walking off an edge (no edges in v1, but the bit drives
+    /// jump-suppression).
     on_ground: bool,
 
     /// 23 bytes of pad. Vec3's 16-byte natural alignment forces the
@@ -210,7 +203,7 @@ pub fn initInPlace(self: *Player, spawn_xy: math.Vec3, yaw: f32) void {
 ///   5. Apply gravity if !on_ground.
 ///   6. Compute motion vector and pass to `capsule.moveAndSlide`,
 ///      which integrates position and resolves penetrations against
-///      the static BVH (Pass 7.2 replaced Pass 7.1's AABB clamp).
+///      the static BVH.
 ///   7. Update on_ground from the sweep result; zero vertical
 ///      velocity on ground contact.
 ///
@@ -252,15 +245,13 @@ pub fn update(
         vz = JUMP_SPEED_M_S;
         self.on_ground = false;
     }
-    // 5. Gravity. Always applied — even on the ground, so the
-    // capsule re-touches the floor each tick and the sweep can
-    // re-derive `on_ground` via push-out. The post-sweep zeroing
-    // below cancels the tiny accumulation when grounded. Without
-    // this, a grounded capsule with vz=0 would never penetrate the
-    // floor, the sweep would return `on_ground=false`, and the
-    // next tick gravity would suddenly kick in — producing a
-    // visible flicker. Pass 7.1 dodged this by clamping z directly;
-    // 7.2's sweep needs the contact each tick.
+    // 5. Gravity. Always applied — even on the ground, so the capsule
+    // re-touches the floor each tick and the sweep can re-derive
+    // `on_ground` via push-out. The post-sweep zeroing below cancels
+    // the tiny accumulation when grounded. Without this, a grounded
+    // capsule with vz=0 would never penetrate the floor, the sweep
+    // would return `on_ground=false`, and the next tick gravity would
+    // suddenly kick in — producing a visible flicker.
     vz -= GRAVITY_M_S2 * dt_seconds;
 
     self.velocity = math.Vec3.init(horizontal.x(), horizontal.y(), vz);
@@ -296,11 +287,14 @@ pub fn update(
 /// World-space eye position derived from the capsule centre. Used
 /// by the renderer to build the view matrix.
 pub fn eyePosition(self: *const Player) math.Vec3 {
-    return math.Vec3.init(
+    assert(self.position.isFinite());
+    const eye = math.Vec3.init(
         self.position.x(),
         self.position.y(),
         self.position.z() + EYE_HEIGHT_FROM_CENTER,
     );
+    assert(eye.isFinite());
+    return eye;
 }
 
 /// World-space centre of the *body* hit-volume (the wide lower
@@ -312,16 +306,21 @@ pub fn eyePosition(self: *const Player) math.Vec3 {
 /// with the hitbox so the aim point and the volume it targets can't
 /// drift apart.
 pub fn bodyCenterPosition(self: *const Player) math.Vec3 {
-    return math.Vec3.init(
+    assert(self.position.isFinite());
+    const body_center = math.Vec3.init(
         self.position.x(),
         self.position.y(),
         self.position.z() + BODY_CENTER_Z_OFFSET_M,
     );
+    assert(body_center.isFinite());
+    return body_center;
 }
 
 /// Unit-length look direction (forward axis of the camera). Combines
 /// yaw + pitch.
 pub fn lookDirection(self: *const Player) math.Vec3 {
+    assert(std.math.isFinite(self.yaw));
+    assert(std.math.isFinite(self.pitch));
     return lookDirectionFromAngles(self.yaw, self.pitch);
 }
 
@@ -333,7 +332,7 @@ pub fn lookDirection(self: *const Player) math.Vec3 {
 ///
 /// Shared by two callers that MUST agree bit-for-bit (CLAUDE rule 10):
 /// the authoritative 128 Hz sim tick (`update` step 1) and the
-/// renderer's render-rate view angle (Lever 4 — PERF_FINDINGS §11).
+/// renderer's render-rate view angle (Lever 4).
 /// Lever 4 rotates the camera every presented frame from the live
 /// mouse delta, off the sim tick, so flick aim reflects the freshest
 /// input at render rate instead of waiting up to one 7.81 ms tick.
@@ -357,11 +356,18 @@ pub fn integrateLook(yaw: *f32, pitch: *f32, mouse_delta_x: f32, mouse_delta_y: 
 /// and pitch separately between two snapshots, then needs a look
 /// direction from the lerped angles without a `Player` instance.
 pub fn lookDirectionFromAngles(yaw: f32, pitch: f32) math.Vec3 {
+    assert(std.math.isFinite(yaw));
+    assert(std.math.isFinite(pitch));
     const cy = std.math.cos(yaw);
     const sy = std.math.sin(yaw);
     const cp = std.math.cos(pitch);
     const sp = std.math.sin(pitch);
-    return math.Vec3.init(cy * cp, sy * cp, sp);
+    const dir = math.Vec3.init(cy * cp, sy * cp, sp);
+    // Post-condition: a (yaw, pitch) spherical direction is unit length
+    // by construction, and callers (view matrix, aim rays) rely on it.
+    assert(dir.isFinite());
+    assert(@abs(dir.lengthSquared() - 1.0) < 1e-3);
+    return dir;
 }
 
 // =============================================================================
@@ -374,9 +380,15 @@ pub fn lookDirectionFromAngles(yaw: f32, pitch: f32) math.Vec3 {
 /// and the worst-case branch count here is bounded by how fast the
 /// player can spin (one wrap per ~2π / dt-of-spin).
 fn wrapYaw(yaw: *f32) void {
+    assert(std.math.isFinite(yaw.*));
     const tau: f32 = 2.0 * std.math.pi;
     if (yaw.* > std.math.pi) yaw.* -= tau;
     if (yaw.* <= -std.math.pi) yaw.* += tau;
+    // Post-condition: a single wrap lands in [-π, π] given the
+    // per-tick caller never arrives more than one full turn out of
+    // range. Bounds are inclusive because -3π wraps onto exactly -π.
+    assert(yaw.* >= -std.math.pi);
+    assert(yaw.* <= std.math.pi);
 }
 
 /// Build the target horizontal velocity from the basis + axis
@@ -384,13 +396,21 @@ fn wrapYaw(yaw: *f32) void {
 /// have to think about it. Hot-loop-friendly: pure function, all
 /// primitive args (CLAUDE rule 20).
 fn horizontalVelocity(forward: math.Vec3, right: math.Vec3, axis_forward: f32, axis_right: f32) math.Vec3 {
+    assert(forward.isFinite());
+    assert(right.isFinite());
+    assert(std.math.isFinite(axis_forward));
+    assert(std.math.isFinite(axis_right));
     const summed = forward.scale(axis_forward).add(right.scale(axis_right));
     const len_sq = summed.lengthSquared();
     // Idle case is the common one; early-out keeps the sqrt out of
     // the no-input frame.
     if (len_sq < 1e-6) return math.Vec3.zero;
     const inv = 1.0 / std.math.sqrt(len_sq);
-    return summed.scale(WALK_SPEED_M_S * inv);
+    const result = summed.scale(WALK_SPEED_M_S * inv);
+    // Post-condition: re-normalised to exactly walk speed, so a
+    // diagonal never outruns a cardinal move.
+    assert(@abs(result.length() - WALK_SPEED_M_S) < 1e-2);
+    return result;
 }
 
 // =============================================================================
@@ -400,9 +420,8 @@ fn horizontalVelocity(forward: math.Vec3, right: math.Vec3, axis_forward: f32, a
 // `update()` requires a BVH pointer. Tests that don't depend on
 // collision response use `emptyBvh()` — a stack-friendly,
 // `tri_count == 0` Bvh that `moveAndSlide` short-circuits past.
-// Tests that *do* depend on the box-map walls (the new Pass 7.2
-// integration tests at the bottom) build a real BVH on the test
-// allocator.
+// Tests that *do* depend on the box-map walls build a real BVH on
+// the test allocator.
 
 const testing = std.testing;
 
@@ -418,10 +437,10 @@ fn emptyBvh() !*accel.Bvh {
 
 /// Allocate + build a real Bvh from the box map for collision
 /// integration tests.
-fn boxMapBvh() !*accel.Bvh {
+fn testArenaBvh() !*accel.Bvh {
     const b = try testing.allocator.create(accel.Bvh);
     accel.initInPlace(b);
-    accel.buildFromMesh(b, box_map.map.vertices, box_map.map.indices);
+    accel.buildFromMesh(b, test_arena.map.vertices, test_arena.map.indices);
     return b;
 }
 
@@ -568,16 +587,16 @@ test "capsule sweep keeps the player inside the arena (Pass 7.2 replacement for 
     // one tick. The capsule push-out should restore the centre to
     // a position no more than `ARENA_HALF` from the origin in any
     // axis, with `on_ground = true` for the floor contact.
-    const bvh = try boxMapBvh();
+    const bvh = try testArenaBvh();
     defer testing.allocator.destroy(bvh);
 
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.init(box_map.ARENA_HALF - 1.0, 0, 0), 0);
+    initInPlace(&p, math.Vec3.init(test_arena.ARENA_HALF - 1.0, 0, 0), 0);
     // Walk into the +X wall hard — should be stopped by push-out.
     var cmd = input_state.zero_command;
     cmd.move_forward = 1;
     update(&p, &cmd, 1.0 / 128.0, bvh);
-    try testing.expect(p.position.x() < box_map.ARENA_HALF);
+    try testing.expect(p.position.x() < test_arena.ARENA_HALF);
     // Floor contact restores the centre to PLAYER_HEIGHT/2.
     try testing.expectApproxEqAbs(@as(f32, PLAYER_HEIGHT * 0.5), p.position.z(), 1e-2);
     try testing.expect(p.on_ground);
@@ -590,18 +609,18 @@ test "capsule sweep blocks horizontal motion at a wall" {
     // for half a second (would otherwise advance 3 m). The push-out
     // should arrest us at the wall — final x < ARENA_HALF, no
     // tunneling.
-    const bvh = try boxMapBvh();
+    const bvh = try testArenaBvh();
     defer testing.allocator.destroy(bvh);
 
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.init(box_map.ARENA_HALF - 1.0, 0, 0), 0);
+    initInPlace(&p, math.Vec3.init(test_arena.ARENA_HALF - 1.0, 0, 0), 0);
     var cmd = input_state.zero_command;
     cmd.move_forward = 1;
     // Multi-tick walk so the capsule definitely reaches the wall.
     var i: u32 = 0;
     while (i < 64) : (i += 1) update(&p, &cmd, 1.0 / 128.0, bvh);
-    try testing.expect(p.position.x() < box_map.ARENA_HALF);
-    try testing.expect(p.position.x() > box_map.ARENA_HALF - 2.0); // got close
+    try testing.expect(p.position.x() < test_arena.ARENA_HALF);
+    try testing.expect(p.position.x() > test_arena.ARENA_HALF - 2.0); // got close
 }
 
 test "capsule sweep stays grounded on a flat floor across many ticks" {
@@ -610,7 +629,7 @@ test "capsule sweep stays grounded on a flat floor across many ticks" {
     // Without the on-ground vz=0 zeroing in `update`, gravity would
     // keep accumulating downward velocity each tick and the
     // closest-distance test would oscillate.
-    const bvh = try boxMapBvh();
+    const bvh = try testArenaBvh();
     defer testing.allocator.destroy(bvh);
 
     var p: Player = undefined;

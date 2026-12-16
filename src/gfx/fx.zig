@@ -38,8 +38,8 @@
 //! Lifetime fade
 //! -------------
 //! Decals fade slowly (`FX_DECAL_FADE_TICKS = 3840` ≈ 30 s at 128
-//! Hz). Tracers fade fast (`FX_TRACER_LIFETIME_TICKS = 3` ticks
-//! ≈ 23 ms). The muzzle flash is **not** an FX pass concern — it
+//! Hz). Tracers fade fast (`FX_TRACER_LIFETIME_TICKS = 20` ticks
+//! ≈ 156 ms at 128 Hz). The muzzle flash is **not** an FX pass concern — it
 //! ships as a fullscreen HUD overlay (see `gfx/hud.zig`).
 //! Rationale: a billboard quad at the eye reads as a literal
 //! orange square (it's a flat-shaded rect with the player's
@@ -174,7 +174,7 @@ pub noinline fn fxBuffersInitInPlace(self: *FxBuffers, device: objc.Id) void {
     self.capacity_bytes = cap;
 
     const new_buffer_with_length = objc.sel("newBufferWithLength:options:");
-    const shared: c_ulong = @intFromEnum(metal_api.MTLResourceOptions.storage_mode_shared);
+    const shared: c_ulong = @backingInt(metal_api.MTLResourceOptions.storage_mode_shared);
 
     var i: u32 = 0;
     while (i < FX_INFLIGHT_SLOTS) : (i += 1) {

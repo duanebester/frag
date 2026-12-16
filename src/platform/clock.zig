@@ -7,7 +7,8 @@
 //! decision 13 and the CoreVideo headers. Using the same clock as the
 //! display link means we can subtract a vsync-delivered host_time from
 //! `mach_absolute_time()` to measure render latency without an offset
-//! correction. That's a Phase 6 concern, but the clock is shared.
+//! correction. `display_link.zig` and `latency_stats.zig` consume this
+//! clock for exactly that measurement.
 //!
 //! `mach_absolute_time` returns a tick count in an arbitrary unit. The
 //! conversion factor to nanoseconds lives in a `mach_timebase_info`

@@ -4,10 +4,10 @@ A working document for walking the `src/` tree module by module, recording
 what each one **does**, its **current interface**, and **how it is used**, then
 turning those findings into concrete **simplification / cleanup** actions.
 
-This is the per-module successor to the (now-missing) `docs/ARCHITECTURE_CLEANUP.md`
-backlog that `build.zig` and `PLAN.md §4` still reference. Where that doc tracked
-numbered structural-debt *items*, this one is organised by *module* so we can
-sweep the whole tree systematically and leave a paper trail behind each pass.
+This is the per-module successor to the (now-deleted) `docs/ARCHITECTURE_CLEANUP.md`
+backlog. Where that doc tracked numbered structural-debt _items_, this one is
+organised by _module_ so we can sweep the whole tree systematically and leave a
+paper trail behind each pass.
 
 > **Status:** scaffold. The methodology, lenses, and tracker are filled in; the
 > per-module findings are stubbed and get filled in as we run each audit.
@@ -35,12 +35,12 @@ For each module:
 
 1. **Read** the file(s) and the header doc-comment.
 2. **Fill in the four fields** in that module's section below:
-   - *Does* — one or two sentences, plain language.
-   - *Interface* — the public surface: exported types, `pub fn`s, constants.
-     Note the *shape* (rule 10: simpler return types; rule 5: function size).
-   - *Used by* — who imports it and through which symbols. Use the commands in
+   - _Does_ — one or two sentences, plain language.
+   - _Interface_ — the public surface: exported types, `pub fn`s, constants.
+     Note the _shape_ (rule 10: simpler return types; rule 5: function size).
+   - _Used by_ — who imports it and through which symbols. Use the commands in
      §4 to find call sites; don't guess.
-   - *Cleanup* — a bulleted list of concrete, actionable findings, each tagged
+   - _Cleanup_ — a bulleted list of concrete, actionable findings, each tagged
      with the relevant CLAUDE rule and a rough size (S/M/L).
 3. **Set the status** in the tracker (§5): `TODO → AUDITED → CLEANED`.
 4. If a finding is worth doing now and is small + safe, do it in the same pass
@@ -57,7 +57,7 @@ One module's cleanup = one focused commit with a descriptive message (rule 9).
 Copy this block when starting a module that doesn't have one yet:
 
 ```md
-#### `path/to/file.zig`  (<LOC> lines, rank <n>)
+#### `path/to/file.zig` (<LOC> lines, rank <n>)
 
 - **Does:** …
 - **Interface:** …
@@ -101,19 +101,40 @@ zig build -Doptimize=ReleaseFast   # rule 23: catch optimized-only warnings
 Apply these lenses to every module. They are the recurring smells in a
 static-allocation, zero-dependency, determinism-first engine:
 
-| Lens | Rule(s) | What to look for |
-| ---- | ------- | ---------------- |
-| **Oversized file** | 24 | >~1000 *production* lines → split into a sibling `*_test.zig` or extract helpers. |
-| **Oversized function** | 5, 20 | >70 lines, or a hot loop that should be a primitive-arg leaf function. |
-| **Leaky interface** | 9, 10 | Exports that no one imports; internals that should be `pub`-private; complex return types (`!?T` where `void`/`bool` would do). |
-| **Naming drift** | 9 | Abbreviations, `_mod`-style names, adjective/participle names, mismatched-length pairs, unit suffixes missing. |
-| **Dead / shim code** | 1, 10 | Re-export shims, unused params, vestigial phase scaffolding. |
-| **Allocation after init** | 2, 4 | Any `append`/`create`/`alloc` reachable from a frame/tick path. |
-| **Assertion gaps** | 3, 11 | <2 assertions/fn; missing paired write/read asserts; un-asserted negative space. |
-| **Missing caps** | 4 | Loops/queues/buffers without a hard cap from `limits.zig`. |
-| **Doc drift** | 16 | Header comments naming dead phases/docs; `PLAN.md §4` tree out of sync. |
-| **Buffer bleed** | 21 | GPU/net/audio buffers whose padding isn't explicitly zeroed. |
-| **Type width** | 15 | `usize` where an explicit `u32`/`u64` is needed for wire/determinism. |
+> **Deletion policy (dead code).** CLAUDE rule 1 says solve it correctly the
+> first time — "the second pass may never come." Applied to dead code, the bar
+> is: _if it is not called by lib/production code or a genuine public-facing
+> API, delete it._ Concretely:
+>
+> - **Test-only symbols** (reached only by their own inline tests) are deleted,
+>   and the tests that existed solely to exercise them go with them. If a test
+>   used the symbol as a state probe, inline the underlying field reads at the
+>   call site instead (e.g. `Pools.inFlight` →
+>   `normal.in_flight + large.in_flight`).
+> - **"Ahead-of-need" libraries** (e.g. unused comptime geometry generators)
+>   are deleted even though they cost zero runtime bytes until instantiated —
+>   they are maintenance surface and speculative scaffolding (rule 1).
+> - **Generated-but-unread data** (e.g. convex `brush_planes` no consumer reads
+>   at runtime) is deleted; it also reclaims `.rodata`.
+> - **Reachable defensive fallbacks** (e.g. `detectPCoreFallback`, called on a
+>   sysctl failure path) are _not_ dead — keep + annotate.
+>
+> Verify with grep before cutting: a symbol is a keeper only when a non-test
+> `.zig` file references it, or it is part of a locked public surface.
+
+| Lens                      | Rule(s) | What to look for                                                                                                                                                                                                                                                                                                                                                                           |
+| ------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Oversized file**        | 24      | >~1000 _production_ lines → split into a sibling `*_test.zig` or extract helpers.                                                                                                                                                                                                                                                                                                          |
+| **Oversized function**    | 5, 20   | >70 lines, or a hot loop that should be a primitive-arg leaf function.                                                                                                                                                                                                                                                                                                                     |
+| **Leaky interface**       | 9, 10   | Exports that no one imports; internals that should be `pub`-private; complex return types (`!?T` where `void`/`bool` would do).                                                                                                                                                                                                                                                            |
+| **Naming drift**          | 9       | Abbreviations, `_mod`-style names, adjective/participle names, mismatched-length pairs, unit suffixes missing.                                                                                                                                                                                                                                                                             |
+| **Dead / shim code**      | 1, 10   | Re-export shims, unused params, vestigial phase scaffolding. **Deletion policy:** anything with no _production_ call path is removed, not annotated — including symbols reached only by their own tests (the test goes too) and "ahead-of-need" comptime libraries. Keep a symbol only if lib/production code or a genuine public-facing API calls it. See the deletion policy note above. |
+| **Allocation after init** | 2, 4    | Any `append`/`create`/`alloc` reachable from a frame/tick path.                                                                                                                                                                                                                                                                                                                            |
+| **Assertion gaps**        | 3, 11   | <2 assertions/fn; missing paired write/read asserts; un-asserted negative space.                                                                                                                                                                                                                                                                                                           |
+| **Missing caps**          | 4       | Loops/queues/buffers without a hard cap from `limits.zig`.                                                                                                                                                                                                                                                                                                                                 |
+| **Doc drift**             | 16      | Header comments naming dead phases/docs; `PLAN.md §4` tree out of sync.                                                                                                                                                                                                                                                                                                                    |
+| **Buffer bleed**          | 21      | GPU/net/audio buffers whose padding isn't explicitly zeroed.                                                                                                                                                                                                                                                                                                                               |
+| **Type width**            | 15      | `usize` where an explicit `u32`/`u64` is needed for wire/determinism.                                                                                                                                                                                                                                                                                                                      |
 
 ---
 
@@ -122,25 +143,67 @@ static-allocation, zero-dependency, determinism-first engine:
 These were spotted while building the tracker and aren't tied to a single
 module:
 
-- [ ] **(rule 16, S) Doc drift — missing referenced docs.** `build.zig` (L262,
-  L301, L596) and `PLAN.md §4` reference `docs/ARCHITECTURE_CLEANUP.md` and
-  `docs/PERF.md`, but neither exists in `docs/`. Either restore them, repoint
-  the references at this doc, or delete the references.
-- [ ] **(rule 24, L) Oversized production files.** Files over ~1000 *production*
-  lines that need a split check (test files already split are noted):
-  `sim/weapons.zig` (2064), `net/snapshot_delta.zig` (1721), `ai/bot.zig`
-  (1543), `gfx/hud.zig` (1471), `engine.zig` (1464), `net/transport.zig`
-  (1457), `core/math.zig` (1420), `net/handshake.zig` (1370), `sim/player_history.zig`
-  (1126), `engine/frame_loop.zig` (1053), `ecs/archetype.zig` (1009). Confirm
-  the production-line count per rule 24 before splitting.
-- [ ] **(rule 9, S) `jobs/mod.zig` naming.** The bare-noun convention (rule 9)
-  prefers `jobs/jobs.zig` over a generic `mod.zig`. Verify against how it's
-  imported before renaming.
-- [ ] **(rule 1/10, S) `bench/bot_driver.zig` is a 32-line re-export shim** for
-  `ai/bot.zig`'s `BotDriver`. Check whether the soak harness can import the
-  canonical symbol directly and the shim can be deleted.
+- [x] **(rule 16, S) Doc drift — missing referenced docs.** Done — the perf
+      and architecture-cleanup work shipped, so `docs/PERF.md`,
+      `docs/PERF_FINDINGS.md`, and `docs/ARCHITECTURE_CLEANUP.md` were
+      planning/working docs with nothing left to design. Rather than restore or
+      repoint dead links, the **citations were stripped** tree-wide: the
+      `Tier`/`lever` vocabulary is kept as plain lowercase shorthand
+      (`PERF.md Tier 1a` → `perf tier 1a`, `PERF.md lever 3` → `perf lever 3`),
+      dead `§N` section pointers and `ARCHITECTURE_CLEANUP item N` tags are
+      dropped, and the code comments already carry the real _why_. Touched
+      `build.zig` (L262/L301/L596 + step strings) and `PLAN.md §4` plus ~90
+      comment sites across `engine.zig`, `engine/frame_loop.zig`, `gfx/*`,
+      `platform/*`, `sim/*`, `telemetry/*`, and `bench/*`. A tree-wide grep for
+      `PERF\.md|PERF_FINDINGS|ARCHITECTURE_CLEANUP` now returns zero hits.
+- [ ] **(rule 24, L) Oversized production files.** Files over ~1000 _production_
+      lines that need a split check (test files already split are noted; LOC is
+      total unless a verified production count is given):
+      `sim/weapons.zig` (2064 total / **~1130 production** — confirmed split
+      candidate, see `src/sim/sim.md`), `net/snapshot_delta.zig` (1721 total /
+      **~780 production** — **not** a split candidate, see `src/net/net.md`),
+      `ai/bot.zig` (1543 total / **~995 production** — confirmed split
+      candidate along the `BotDriver`/`Bot` seam, see `src/ai/ai.md`),
+      `gfx/hud.zig` (1471 total / **984 production** —
+      borderline, just under the threshold, see `src/gfx/gfx.md`), `engine.zig`
+      (1464 — **all production, no tests**; confirmed split candidate, see
+      `src/engine/engine.md`), `net/transport.zig` (1457 total / **~735
+      production** — **not** a split candidate, see `src/net/net.md`),
+      `core/math.zig` (1420), `net/handshake.zig` (1370 total / **~748
+      production** — **not** a split candidate, see `src/net/net.md`),
+      `stress_bench.zig` (1220 total / **~1150 production** — **omitted from
+      this list originally**; confirmed split candidate, see
+      `src/bench/bench.md`), `sim/player_history.zig` (1126 total /
+      **~667 production** — **not** a split candidate, see `src/sim/sim.md`),
+      `engine/frame_loop.zig` (1053 — **~1051 production, no tests**; confirmed
+      split candidate, see `src/engine/engine.md`), `ecs/archetype.zig` (1009).
+      Confirm the production-line count per rule 24 before splitting.
+- [x] **(rule 9, S) `jobs/mod.zig` naming.** Done — renamed to `jobs/jobs.zig`
+      and imported as `const jobs = @import("jobs/jobs.zig")`. Touched the three
+      call sites (`engine.zig`, `parallel_for_bench.zig`, `main.zig` test
+      aggregator) plus the module's own header example; `zig build test` +
+      `ReleaseFast` green.
+- [x] **(rule 1/10, S) `bench/bot_driver.zig` is a 32-line re-export shim** for
+      `ai/bot.zig`'s `BotDriver`. Done — the shim was deleted and the two soak
+      harness importers (`bench/soak_peer.zig`, `bot_soak.zig`) were repointed
+      directly at `ai/bot.zig` (binding kept as `bot_driver`); the
+      `_ = @import("bench/bot_driver.zig")` line was dropped from `main.zig`'s
+      test aggregator. `zig build test` + `ReleaseFast` green; `bot-soak`
+      compiles.
 - [ ] **(rule 16, S) Refresh `PLAN.md §4` source tree** once this audit lands —
-  it self-describes as a drifting snapshot.
+      it self-describes as a drifting snapshot.
+- [x] **(rule 10/20, M) Triplicated ObjC ivar glue.** Done — hoisted into
+      `platform/objc.zig` as `pub fn addMethod`, `setIvar`, `getIvar` (wrapping
+      now-private `object_{set,get}InstanceVariable` + `class_addMethod`
+      externs). `platform/input.zig`, `display_link.zig`, and `app_delegate.zig`
+      dropped their copy-pasted externs/`addMethod` and call the shared helpers.
+      `zig build test` + `ReleaseFast` green.
+- [x] **(rule 16, S) `docs/PERF.md` drift is widespread in `platform/`.** Done
+      — folded into the tree-wide citation strip above. The four files called
+      out here (`platform/input.zig`, `display_link.zig`, `app_delegate.zig`,
+      `mouse.zig`) had already been cleaned in an earlier pass; the remaining
+      `platform/` citations (`cocoa.zig`, `metal.zig`, `metal_api.zig`) were
+      stripped in this sweep. No `PERF.md` references remain under `platform/`.
 
 ---
 
@@ -152,890 +215,298 @@ orchestration). LOC is total lines (production + tests). Status:
 
 ### Rank 0 — `core/` + root caps
 
-| Module | LOC | Status |
-| ------ | --: | ------ |
-| `limits.zig` | 401 | TODO |
-| `core/math.zig` | 1420 | TODO |
-| `core/bvh.zig` | 955 | TODO |
-| `core/snapshot.zig` | 800 | TODO |
-| `core/capsule.zig` | 750 | TODO |
-| `core/pool.zig` | 495 | TODO |
-| `core/arena.zig` | 273 | TODO |
-| `core/log.zig` | 267 | TODO |
-| `core/rng.zig` | 230 | TODO |
-| `core/frustum.zig` | 175 | TODO |
-| `core/transform.zig` | 101 | TODO |
-| `core/mesh.zig` | 64 | TODO |
+| Module               |  LOC | Status  |
+| -------------------- | ---: | ------- |
+| `limits.zig`         |  401 | CLEANED |
+| `core/math.zig`      | 1420 | CLEANED |
+| `core/bvh.zig`       |  955 | CLEANED |
+| `core/snapshot.zig`  |  800 | CLEANED |
+| `core/capsule.zig`   |  750 | CLEANED |
+| `core/pool.zig`      |  495 | CLEANED |
+| `core/arena.zig`     |  273 | CLEANED |
+| `core/log.zig`       |  267 | CLEANED |
+| `core/rng.zig`       |  230 | CLEANED |
+| `core/frustum.zig`   |  175 | CLEANED |
+| `core/transform.zig` |  101 | CLEANED |
+| `core/mesh.zig`      |   64 | CLEANED |
 
 ### Rank 1 — `jobs/`, `ecs/`, `geom/`, `audio/`
 
-| Module | LOC | Status |
-| ------ | --: | ------ |
-| `ecs/archetype.zig` | 1009 | TODO |
-| `geom/comptime.zig` | 988 | TODO |
-| `jobs/fiber.zig` | 912 | TODO |
-| `audio/mixer.zig` | 903 | TODO |
-| `jobs/workers.zig` | 842 | TODO |
-| `audio/event_ring.zig` | 468 | TODO |
-| `jobs/counter.zig` | 453 | TODO |
-| `jobs/deque.zig` | 417 | TODO |
-| `geom/ao.zig` | 414 | TODO |
-| `audio/synth.zig` | 410 | TODO |
-| `geom/bot_proxy.zig` | 391 | TODO |
-| `audio/sounds.zig` | 326 | TODO |
-| `jobs/mod.zig` | 258 | TODO |
-| `geom/figure.zig` | 149 | TODO |
+| Module                 |  LOC | Status  |
+| ---------------------- | ---: | ------- |
+| `ecs/archetype.zig`    | 1025 | CLEANED |
+| `geom/comptime.zig`    |  326 | CLEANED |
+| `jobs/fiber.zig`       |  939 | CLEANED |
+| `audio/mixer.zig`      |  947 | CLEANED |
+| `jobs/workers.zig`     |  889 | CLEANED |
+| `audio/event_ring.zig` |  478 | CLEANED |
+| `jobs/counter.zig`     |  494 | CLEANED |
+| `jobs/deque.zig`       |  431 | CLEANED |
+| `geom/ao.zig`          |  439 | CLEANED |
+| `audio/synth.zig`      |  393 | CLEANED |
+| `geom/bot_proxy.zig`   |  410 | CLEANED |
+| `audio/sounds.zig`     |  339 | CLEANED |
+| `jobs/jobs.zig`        |  266 | CLEANED |
+| `geom/figure.zig`      |  149 | CLEANED |
 
 ### Rank 2 — `maps/`, `game/`, `platform/`
 
-| Module | LOC | Status |
-| ------ | --: | ------ |
-| `platform/socket.zig` | 635 | TODO |
-| `platform/coreaudio.zig` | 565 | TODO |
-| `platform/cocoa.zig` | 554 | TODO |
-| `game/input_state.zig` | 551 | TODO |
-| `platform/metal.zig` | 542 | TODO |
-| `game/player.zig` | 692 | TODO |
-| `platform/input.zig` | 491 | TODO |
-| `platform/display_link.zig` | 362 | TODO |
-| `platform/metal_api.zig` | 323 | TODO |
-| `platform/mouse.zig` | 299 | TODO |
-| `platform/objc.zig` | 289 | TODO |
-| `platform/app_delegate.zig` | 233 | TODO |
-| `maps/box_map.zig` | 210 | TODO |
-| `platform/clock.zig` | 108 | TODO |
+| Module                      | LOC | Status  |
+| --------------------------- | --: | ------- |
+| `platform/socket.zig`       | 635 | CLEANED |
+| `platform/coreaudio.zig`    | 565 | CLEANED |
+| `platform/cocoa.zig`        | 554 | CLEANED |
+| `game/input_state.zig`      | 551 | CLEANED |
+| `platform/metal.zig`        | 542 | CLEANED |
+| `game/player.zig`           | 692 | CLEANED |
+| `platform/input.zig`        | 491 | CLEANED |
+| `platform/display_link.zig` | 362 | CLEANED |
+| `platform/metal_api.zig`    | 323 | CLEANED |
+| `platform/mouse.zig`        | 299 | CLEANED |
+| `platform/objc.zig`         | 289 | CLEANED |
+| `platform/app_delegate.zig` | 233 | CLEANED |
+| `maps/box_map.zig`          | 206 | CLEANED |
+| `platform/clock.zig`        | 108 | CLEANED |
 
 ### Rank 3 — `sim/`, `gfx/`, `telemetry/`
 
-| Module | LOC | Status |
-| ------ | --: | ------ |
-| `sim/tick_test.zig` | 2653 | TODO |
-| `sim/weapons.zig` | 2064 | TODO |
-| `gfx/hud.zig` | 1471 | TODO |
-| `sim/player_history.zig` | 1126 | TODO |
-| `sim/tick.zig` | 949 | TODO |
-| `telemetry/latency_stats.zig` | 914 | TODO |
-| `gfx/pipelines.zig` | 801 | TODO |
-| `gfx/fx.zig` | 782 | TODO |
-| `gfx/shaders.zig` | 738 | TODO |
-| `gfx/gpu_counters.zig` | 715 | TODO |
-| `gfx/frame.zig` | 709 | TODO |
-| `sim/health.zig` | 680 | TODO |
-| `sim/broadphase.zig` | 614 | TODO |
-| `sim/peer_players.zig` | 602 | TODO |
-| `sim/input_history.zig` | 513 | TODO |
-| `gfx/peers.zig` | 515 | TODO |
-| `sim/replay.zig` | 508 | TODO |
-| `gfx/rg.zig` | 491 | TODO |
-| `telemetry/pass_stats.zig` | 449 | TODO |
-| `gfx/camera.zig` | 443 | TODO |
-| `sim/physics.zig` | 413 | TODO |
-| `telemetry/gpu_stats.zig` | 345 | TODO |
-| `sim/systems/lagcomp.zig` | 311 | TODO |
-| `sim/decal_ring.zig` | 289 | TODO |
-| `sim/systems/snapshot_write.zig` | 284 | TODO |
-| `telemetry/hitch_counter.zig` | 282 | TODO |
-| `sim/hit_spark_ring.zig` | 265 | TODO |
-| `sim/tracer_ring.zig` | 264 | TODO |
-| `telemetry/frame_stats.zig` | 243 | TODO |
-| `gfx/present_timer.zig` | 241 | TODO |
-| `gfx/gpu_timer.zig` | 214 | TODO |
-| `sim/systems/peer_input.zig` | 212 | TODO |
-| `sim/components.zig` | 190 | TODO |
-| `gfx/buffers.zig` | 170 | TODO |
-| `sim/systems/respawn.zig` | 111 | TODO |
-| `sim/systems/damage.zig` | 68 | TODO |
-| `sim/systems/movement.zig` | 67 | TODO |
+| Module                           |  LOC | Status  |
+| -------------------------------- | ---: | ------- |
+| `sim/tick_test.zig`              | 2653 | CLEANED |
+| `sim/weapons.zig`                | 2064 | CLEANED |
+| `gfx/hud.zig`                    | 1471 | CLEANED |
+| `sim/player_history.zig`         | 1126 | CLEANED |
+| `sim/tick.zig`                   |  949 | CLEANED |
+| `telemetry/latency_stats.zig`    |  914 | CLEANED |
+| `gfx/pipelines.zig`              |  801 | CLEANED |
+| `gfx/fx.zig`                     |  782 | CLEANED |
+| `gfx/shaders.zig`                |  738 | CLEANED |
+| `gfx/gpu_counters.zig`           |  715 | CLEANED |
+| `gfx/frame.zig`                  |  709 | CLEANED |
+| `sim/health.zig`                 |  680 | CLEANED |
+| `sim/broadphase.zig`             |  614 | CLEANED |
+| `sim/peer_players.zig`           |  602 | CLEANED |
+| `sim/input_history.zig`          |  513 | CLEANED |
+| `gfx/peers.zig`                  |  515 | CLEANED |
+| `sim/replay.zig`                 |  508 | CLEANED |
+| `gfx/rg.zig`                     |  491 | CLEANED |
+| `telemetry/pass_stats.zig`       |  449 | CLEANED |
+| `gfx/camera.zig`                 |  443 | CLEANED |
+| `sim/physics.zig`                |  413 | CLEANED |
+| `telemetry/gpu_stats.zig`        |  345 | CLEANED |
+| `sim/systems/lagcomp.zig`        |  311 | CLEANED |
+| `sim/decal_ring.zig`             |  289 | CLEANED |
+| `sim/systems/snapshot_write.zig` |  284 | CLEANED |
+| `telemetry/hitch_counter.zig`    |  282 | CLEANED |
+| `sim/hit_spark_ring.zig`         |  265 | CLEANED |
+| `sim/tracer_ring.zig`            |  264 | CLEANED |
+| `telemetry/frame_stats.zig`      |  243 | CLEANED |
+| `gfx/present_timer.zig`          |  241 | CLEANED |
+| `gfx/gpu_timer.zig`              |  214 | CLEANED |
+| `sim/systems/peer_input.zig`     |  212 | CLEANED |
+| `sim/components.zig`             |  190 | CLEANED |
+| `gfx/buffers.zig`                |  170 | CLEANED |
+| `sim/systems/respawn.zig`        |  111 | CLEANED |
+| `sim/systems/damage.zig`         |   68 | CLEANED |
+| `sim/systems/movement.zig`       |   67 | CLEANED |
 
 ### Rank 4 — `net/`, `ai/`
 
-| Module | LOC | Status |
-| ------ | --: | ------ |
-| `net/net_test.zig` | 1745 | TODO |
-| `net/snapshot_delta.zig` | 1721 | TODO |
-| `ai/bot.zig` | 1543 | TODO |
-| `net/transport.zig` | 1457 | TODO |
-| `net/handshake.zig` | 1370 | TODO |
-| `net/packet.zig` | 774 | TODO |
-| `net/cli.zig` | 630 | TODO |
-| `net/net.zig` | 610 | TODO |
-| `net/reconcile.zig` | 605 | TODO |
-| `net/quantise.zig` | 582 | TODO |
-| `net/snapshot_history.zig` | 563 | TODO |
-| `net/input_ring.zig` | 517 | TODO |
-| `net/baseline_ring.zig` | 514 | TODO |
-| `net/input_packet.zig` | 494 | TODO |
-| `net/connection.zig` | 394 | TODO |
-| `net/client.zig` | 366 | TODO |
-| `net/server.zig` | 288 | TODO |
+| Module                     |  LOC | Status    |
+| -------------------------- | ---: | --------- |
+| `net/net_test.zig`         | 1745 | CLEANED   |
+| `net/snapshot_delta.zig`   | 1721 | CLEANED   |
+| `ai/bot.zig`               | 1543 | CLEANED\* |
+| `net/transport.zig`        | 1457 | CLEANED   |
+| `net/handshake.zig`        | 1370 | CLEANED   |
+| `net/packet.zig`           |  774 | CLEANED   |
+| `net/cli.zig`              |  630 | CLEANED   |
+| `net/net.zig`              |  610 | CLEANED   |
+| `net/reconcile.zig`        |  605 | CLEANED   |
+| `net/quantise.zig`         |  582 | CLEANED   |
+| `net/snapshot_history.zig` |  563 | CLEANED   |
+| `net/input_ring.zig`       |  517 | CLEANED   |
+| `net/baseline_ring.zig`    |  514 | CLEANED   |
+| `net/input_packet.zig`     |  494 | CLEANED   |
+| `net/connection.zig`       |  394 | CLEANED   |
+| `net/client.zig`           |  366 | CLEANED   |
+| `net/server.zig`           |  288 | CLEANED   |
+
+\* `ai/bot.zig`: all in-file findings executed (doc drift, `chaseAndShoot`
+`fireGate` extraction, `wrapToPi` O(1) bound, leaf assertions, 11 leaky
+`pub const` demotions) plus the `bench/bot_driver.zig` shim deletion. The
+rule-24 `BotDriver`/`Bot` file split and the dependent rule-9 `bot*` →
+bare-verb rename remain deferred: production is ~995 lines (under the
+~1000 threshold, so the split is recommended-not-required), and it is a
+cross-file refactor (engine/diagnostics/soak consumers + new `*_test.zig`
+siblings) best landed as its own focused commit per §2.
 
 ### Rank 5 — `engine/`, `bench/`, root orchestration
 
-| Module | LOC | Status |
-| ------ | --: | ------ |
-| `engine.zig` | 1464 | TODO |
-| `stress_bench.zig` | 1220 | TODO |
-| `engine/frame_loop.zig` | 1053 | TODO |
-| `bench/soak_peer.zig` | 747 | TODO |
-| `bot_soak.zig` | 701 | TODO |
-| `parallel_for_bench.zig` | 690 | TODO |
-| `engine/diagnostics.zig` | 501 | TODO |
-| `latency_bench.zig` | 400 | TODO |
-| `main.zig` | 387 | TODO |
-| `bench/util.zig` | 289 | TODO |
-| `bench/bot_driver.zig` | 32 | TODO |
+| Module                   |  LOC | Status    |
+| ------------------------ | ---: | --------- |
+| `engine.zig`             | 1464 | CLEANED\* |
+| `stress_bench.zig`       | 1220 | CLEANED\* |
+| `engine/frame_loop.zig`  | 1053 | CLEANED\* |
+| `bench/soak_peer.zig`    |  747 | CLEANED\* |
+| `bot_soak.zig`           |  701 | CLEANED\* |
+| `parallel_for_bench.zig` |  690 | CLEANED\* |
+| `engine/diagnostics.zig` |  501 | CLEANED\* |
+| `latency_bench.zig`      |  400 | CLEANED   |
+| `main.zig`               |  387 | CLEANED\* |
+| `bench/util.zig`         |  289 | CLEANED\* |
+| `bench/bot_driver.zig`   |   32 | DELETED   |
+
+\* `CLEANED*` = in-file small+safe findings shipped and validated
+(`zig build test` + `-Doptimize=ReleaseFast` green; `zig build bench` /
+`latency` re-run for the bench harnesses), with a deferred rule-24 file split,
+rule-5 function split, or cross-file rename left as its own focused commit per
+§2. Detail in [`../src/engine/engine.md`](../src/engine/engine.md) and
+[`../src/bench/bench.md`](../src/bench/bench.md). `bench/bot_driver.zig` was
+deleted under the §6 shim-removal finding (the file no longer exists).
 
 ---
 
 ## 8. Per-module findings
 
 Each stub is pre-filled with the one-line purpose (from the file's `//!`
-header) and its LOC + rank. Fill in *Interface*, *Used by*, and *Cleanup* as
+header) and its LOC + rank. Fill in _Interface_, _Used by_, and _Cleanup_ as
 each module is audited; then flip its tracker status.
 
 ### Rank 0 — core kernel
 
-#### `limits.zig`  (401 lines, rank 0)
-- **Does:** All hard caps in one file (CLAUDE rule 4); imported almost everywhere.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `core/math.zig`  (1420 lines, rank 0)
-- **Does:** Vec3/4, Mat4, Quat, Ray, AABB; right-handed world conventions.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO (rule 24: confirm production LOC vs split)_
-- **Status:** TODO
-
-#### `core/bvh.zig`  (955 lines, rank 0)
-- **Does:** Static SAH BVH for level geometry, built once at init into a fixed pool.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `core/snapshot.zig`  (800 lines, rank 0)
-- **Does:** Triple-buffered `WorldSnapshot` ring for the sim → render handshake (shared wire record).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `core/capsule.zig`  (750 lines, rank 0)
-- **Does:** Pure capsule-vs-mesh sweep over `core/bvh.zig` + `core/math.zig`.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `core/pool.zig`  (495 lines, rank 0)
-- **Does:** `Pool(T,N)`, `BoundedQueue`, `BoundedStack`, `RingBuffer` fixed-capacity containers.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `core/arena.zig`  (273 lines, rank 0)
-- **Does:** `gpa`, level/frame arenas, and the sentinel allocator (aborts on post-init alloc).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `core/log.zig`  (267 lines, rank 0)
-- **Does:** Per-thread lock-free log ring, optionally drained by an I/O thread.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `core/rng.zig`  (230 lines, rank 0)
-- **Does:** xoshiro256** deterministic RNG (in-tree for bit-determinism).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `core/frustum.zig`  (175 lines, rank 0)
-- **Does:** Gribb–Hartmann frustum-plane extraction + AABB intersection tests.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `core/transform.zig`  (101 lines, rank 0)
-- **Does:** Canonical `Transform`/`Velocity` PODs over `core/math.zig`.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `core/mesh.zig`  (64 lines, rank 0)
-- **Does:** `Vertex` layout shared by comptime producer and init-time consumers.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
+> **Moved.** The filled-in rank 0 findings now live next to the code they
+> describe, in [`../src/core/core.md`](../src/core/core.md). All rank 0 modules
+> are `CLEANED` (see the tracker in §7); the per-module _Does / Interface /
+> Used by / Cleanup_ detail is maintained there. Rank 1+ findings continue
+> below.
 
 ### Rank 1 — jobs / ecs / geom / audio
 
-#### `ecs/archetype.zig`  (1009 lines, rank 1)
-- **Does:** Archetype ECS with SoA chunked storage + queries.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO (rule 24: confirm production LOC vs split)_
-- **Status:** TODO
-
-#### `geom/comptime.zig`  (988 lines, rank 1)
-- **Does:** Comptime geometry generators + map bake (vertex/index blobs in `.rodata`).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `jobs/fiber.zig`  (912 lines, rank 1)
-- **Does:** arm64 stackful fibers (asm trampoline) for the job system.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `audio/mixer.zig`  (903 lines, rank 1)
-- **Does:** Real-time mixer; drains the SPSC event ring, mixes voices into a stereo buffer.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `jobs/workers.zig`  (842 lines, rank 1)
-- **Does:** Pinned worker pool running the Chase–Lev work-steal loop; `kick`/`waitForCounter`.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `audio/event_ring.zig`  (468 lines, rank 1)
-- **Does:** Lock-free SPSC event ring for the sim → audio handoff.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `jobs/counter.zig`  (453 lines, rank 1)
-- **Does:** Atomic counter + lock-free waiter list (job-system sync primitive).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `jobs/deque.zig`  (417 lines, rank 1)
-- **Does:** Chase–Lev single-owner / multi-thief work-stealing deque.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `geom/ao.zig`  (414 lines, rank 1)
-- **Does:** Per-vertex ambient-occlusion baker (hemisphere rays vs BVH at init).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `audio/synth.zig`  (410 lines, rank 1)
-- **Does:** Comptime PCM synth primitives producing `[N]i16` `.rodata` blobs.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `geom/bot_proxy.zig`  (391 lines, rank 1)
-- **Does:** Two-cylinder humanoid render proxy mesh for peers/bots.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `audio/sounds.zig`  (326 lines, rank 1)
-- **Does:** Comptime-baked sound table indexed by `SOUND_ID_*`.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `jobs/mod.zig`  (258 lines, rank 1)
-- **Does:** The locked public job-system API surface.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO (rule 9: consider `jobs/jobs.zig` over `mod.zig`)_
-- **Status:** TODO
-
-#### `geom/figure.zig`  (149 lines, rank 1)
-- **Does:** Canonical humanoid body/head dimensions — one geometric source of truth.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
+> **Moved.** The filled-in rank 1 findings now live next to the code they
+> describe, one doc per subsystem directory:
+>
+> - [`../src/ecs/ecs.md`](../src/ecs/ecs.md) — `archetype.zig`
+> - [`../src/jobs/jobs.md`](../src/jobs/jobs.md) — `fiber.zig`, `workers.zig`,
+>   `counter.zig`, `deque.zig`, `jobs.zig`
+> - [`../src/geom/geom.md`](../src/geom/geom.md) — `comptime.zig`, `ao.zig`,
+>   `bot_proxy.zig`, `figure.zig`
+> - [`../src/audio/audio.md`](../src/audio/audio.md) — `mixer.zig`,
+>   `event_ring.zig`, `synth.zig`, `sounds.zig`
+>
+> All rank 1 modules are `CLEANED` (see the tracker in §7); the per-module
+> _Does / Interface / Used by / Cleanup_ detail is maintained in those docs.
+> Rank 2+ findings continue below.
 
 ### Rank 2 — maps / game / platform
 
-#### `platform/socket.zig`  (635 lines, rank 2)
-- **Does:** UDP / IPv4 BSD socket primitives.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `platform/coreaudio.zig`  (565 lines, rank 2)
-- **Does:** CoreAudio AudioUnit (HAL output) bindings.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `platform/cocoa.zig`  (554 lines, rank 2)
-- **Does:** NSApp / NSWindow / AppKit glue.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `game/input_state.zig`  (551 lines, rank 2)
-- **Does:** Bridges the AppKit event stream to held-key state + accumulated mouse delta.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `platform/metal.zig`  (542 lines, rank 2)
-- **Does:** MTLDevice + layer + clear-pass setup.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `game/player.zig`  (692 lines, rank 2)
-- **Does:** Kinematic first-person capsule controller.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `platform/input.zig`  (491 lines, rank 2)
-- **Does:** NSView subclass catching mouse + keyboard events and routing them.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `platform/display_link.zig`  (362 lines, rank 2)
-- **Does:** CADisplayLink-driven frame pacing.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `platform/metal_api.zig`  (323 lines, rank 2)
-- **Does:** Metal API type definitions.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `platform/mouse.zig`  (299 lines, rank 2)
-- **Does:** Mouse capture + cursor hide.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `platform/objc.zig`  (289 lines, rank 2)
-- **Does:** Hand-rolled Objective-C runtime glue (objc_msgSend, sel/cls helpers).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `platform/app_delegate.zig`  (233 lines, rank 2)
-- **Does:** Cmd+Q / close-button → clean-exit plumbing.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `maps/box_map.zig`  (210 lines, rank 2)
-- **Does:** v1 64×64×8 m box-arena map, comptime-baked into `.rodata`.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `platform/clock.zig`  (108 lines, rank 2)
-- **Does:** Monotonic clock from `mach_absolute_time`.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
+> **Moved.** The filled-in rank 2 findings now live next to the code they
+> describe, one doc per subsystem directory:
+>
+> - [`../src/maps/maps.md`](../src/maps/maps.md) — `box_map.zig`
+> - [`../src/game/game.md`](../src/game/game.md) — `input_state.zig`,
+>   `player.zig`
+> - [`../src/platform/platform.md`](../src/platform/platform.md) — `socket.zig`,
+>   `coreaudio.zig`, `cocoa.zig`, `metal.zig`, `input.zig`, `display_link.zig`,
+>   `metal_api.zig`, `mouse.zig`, `objc.zig`, `app_delegate.zig`, `clock.zig`
+>
+> All rank 2 modules are `CLEANED` (see the tracker in §7); the per-module
+> _Does / Interface / Used by / Cleanup_ detail is maintained in those docs.
+> Rank 3+ findings continue below.
 
 ### Rank 3 — sim / gfx / telemetry
 
-#### `sim/tick_test.zig`  (2653 lines, rank 3)
-- **Does:** Tests for the fixed-timestep sim tick driver (already split per rule 24).
-- **Interface:** _TODO_
-- **Used by:** _TODO (imported by `sim/tick.zig`)_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `sim/weapons.zig`  (2064 lines, rank 3)
-- **Does:** Hitscan weapon logic.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO (rule 24: largest production file — split candidate)_
-- **Status:** TODO
-
-#### `gfx/hud.zig`  (1471 lines, rank 3)
-- **Does:** HUD pass producer; renders the frame-time histogram via a 5×7 bitmap font.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO (rule 24: split candidate)_
-- **Status:** TODO
-
-#### `sim/player_history.zig`  (1126 lines, rank 3)
-- **Does:** Per-tick player capsule history (lag-comp rewind buffer).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO (rule 24: split candidate)_
-- **Status:** TODO
-
-#### `sim/tick.zig`  (949 lines, rank 3)
-- **Does:** Fixed-timestep sim tick driver.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `telemetry/latency_stats.zig`  (914 lines, rank 3)
-- **Does:** Click-to-photon latency instrument (PERF Tier 2).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `gfx/pipelines.zig`  (801 lines, rank 3)
-- **Does:** `OpaquePso` and the runtime PSO objects for the static-lit draw call.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `gfx/fx.zig`  (782 lines, rank 3)
-- **Does:** FX pass producer + per-in-flight-frame buffer management.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `gfx/shaders.zig`  (738 lines, rank 3)
-- **Does:** MSL shader source strings + matching Zig uniform ABI.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `gfx/gpu_counters.zig`  (715 lines, rank 3)
-- **Does:** Per-pass GPU timing via `MTLCounterSampleBuffer` stage-boundary timestamps.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `gfx/frame.zig`  (709 lines, rank 3)
-- **Does:** Per-frame render encoding (`acquireDrawable` + `encodeAndPresent`).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `sim/health.zig`  (680 lines, rank 3)
-- **Does:** Per-player HP table + respawn timing.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `sim/broadphase.zig`  (614 lines, rank 3)
-- **Does:** Sweep-and-prune broadphase.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `sim/peer_players.zig`  (602 lines, rank 3)
-- **Does:** Per-peer `Player` simulation state.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `gfx/peers.zig`  (515 lines, rank 3)
-- **Does:** Peer-capsule render pass producer + GPU buffer ring.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `sim/input_history.zig`  (513 lines, rank 3)
-- **Does:** Client-side input history ring (for prediction/reconciliation).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `sim/replay.zig`  (508 lines, rank 3)
-- **Does:** Replay determinism harness (Phase 4 gate).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `gfx/rg.zig`  (491 lines, rank 3)
-- **Does:** Tiny fixed-cap render graph (`Graph` of `PassDesc`s).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `telemetry/pass_stats.zig`  (449 lines, rank 3)
-- **Does:** Per-pass GPU timing windowed min/avg/max.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `gfx/camera.zig`  (443 lines, rank 3)
-- **Does:** Camera state + view/projection math.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `sim/physics.zig`  (413 lines, rank 3)
-- **Does:** Physics hot loops (integration).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `telemetry/gpu_stats.zig`  (345 lines, rank 3)
-- **Does:** Whole-frame GPU timing windowed min/avg/max.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `sim/systems/lagcomp.zig`  (311 lines, rank 3)
-- **Does:** Sim system — lag-compensation capsule packing.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `sim/decal_ring.zig`  (289 lines, rank 3)
-- **Does:** Decal ring buffer.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `sim/systems/snapshot_write.zig`  (284 lines, rank 3)
-- **Does:** Sim system — snapshot writeback.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `telemetry/hitch_counter.zig`  (282 lines, rank 3)
-- **Does:** Frame-time stability counter (PERF Tier 5 hitch gate).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `sim/hit_spark_ring.zig`  (265 lines, rank 3)
-- **Does:** Hit-spark ring buffer (opponent body-hit FX).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `sim/tracer_ring.zig`  (264 lines, rank 3)
-- **Does:** Tracer ring buffer.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `telemetry/frame_stats.zig`  (243 lines, rank 3)
-- **Does:** Rolling per-frame timing (avg/min/max over a fixed window).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `gfx/present_timer.zig`  (241 lines, rank 3)
-- **Does:** Click-to-photon present timer (`addPresentedHandler:` → latency ring).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `gfx/gpu_timer.zig`  (214 lines, rank 3)
-- **Does:** Whole-frame GPU timer (`addCompletedHandler:` → gpu_stats ring).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `sim/systems/peer_input.zig`  (212 lines, rank 3)
-- **Does:** Sim system — peer-input apply.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `sim/components.zig`  (190 lines, rank 3)
-- **Does:** v1 ECS components (re-exports `core/transform.zig` PODs).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `gfx/buffers.zig`  (170 lines, rank 3)
-- **Does:** `StaticMesh` GPU buffers (vertex / AO / index) in unified memory.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `sim/systems/respawn.zig`  (111 lines, rank 3)
-- **Does:** Sim system — respawn loop.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `sim/systems/damage.zig`  (68 lines, rank 3)
-- **Does:** Sim system — capsule-hit damage application.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `sim/systems/movement.zig`  (67 lines, rank 3)
-- **Does:** Sim system — moving-collidable integration.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
+> **Moved.** The filled-in rank 3 findings now live next to the code they
+> describe, one doc per subsystem directory:
+>
+> - [`../src/sim/sim.md`](../src/sim/sim.md) — `tick_test.zig`, `weapons.zig`,
+>   `player_history.zig`, `tick.zig`, `health.zig`, `broadphase.zig`,
+>   `peer_players.zig`, `input_history.zig`, `replay.zig`, `physics.zig`,
+>   `decal_ring.zig`, `hit_spark_ring.zig`, `tracer_ring.zig`,
+>   `components.zig`, and `systems/{lagcomp,snapshot_write,peer_input,respawn,damage,movement}.zig`
+> - [`../src/gfx/gfx.md`](../src/gfx/gfx.md) — `hud.zig`, `pipelines.zig`,
+>   `fx.zig`, `shaders.zig`, `gpu_counters.zig`, `frame.zig`, `peers.zig`,
+>   `rg.zig`, `camera.zig`, `present_timer.zig`, `gpu_timer.zig`, `buffers.zig`
+> - [`../src/telemetry/telemetry.md`](../src/telemetry/telemetry.md) —
+>   `latency_stats.zig`, `pass_stats.zig`, `gpu_stats.zig`, `hitch_counter.zig`,
+>   `frame_stats.zig`
+>
+> All rank 3 modules are `CLEANED` (see the tracker in §7); the per-module
+> _Does / Interface / Used by / Cleanup_ detail is maintained in those docs.
+> Rank 4+ findings continue below.
 
 ### Rank 4 — net / ai
 
-#### `net/net_test.zig`  (1745 lines, rank 4)
-- **Does:** Tests for the `net` module (already split per rule 24).
-- **Interface:** _TODO_
-- **Used by:** _TODO (imported by `net/net.zig`)_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `net/snapshot_delta.zig`  (1721 lines, rank 4)
-- **Does:** Snapshot delta encoder/decoder (wire format).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO (rule 24: split candidate)_
-- **Status:** TODO
-
-#### `ai/bot.zig`  (1543 lines, rank 4)
-- **Does:** `BotDriver` (deterministic input gen) + gameplay AI bots.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO (rule 24: split candidate; see shim `bench/bot_driver.zig`)_
-- **Status:** TODO
-
-#### `net/transport.zig`  (1457 lines, rank 4)
-- **Does:** UDP transport: one socket + a fixed-cap connection table.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO (rule 24: split candidate)_
-- **Status:** TODO
-
-#### `net/handshake.zig`  (1370 lines, rank 4)
-- **Does:** Handshake protocol + heartbeat scheduler.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO (rule 24: split candidate)_
-- **Status:** TODO
-
-#### `net/packet.zig`  (774 lines, rank 4)
-- **Does:** Wire packet header + reliable-ack book-keeping.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `net/cli.zig`  (630 lines, rank 4)
-- **Does:** CLI parsing for net modes (`--offline` / `--server` / `--client`).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `net/net.zig`  (610 lines, rank 4)
-- **Does:** Per-engine network orchestrator.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `net/reconcile.zig`  (605 lines, rank 4)
-- **Does:** Client-side prediction reconciliation.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `net/quantise.zig`  (582 lines, rank 4)
-- **Does:** Wire-format quantisation primitives.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `net/snapshot_history.zig`  (563 lines, rank 4)
-- **Does:** Engine-level snapshot history ring keyed by tick.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `net/input_ring.zig`  (517 lines, rank 4)
-- **Does:** Per-peer server-side input ring.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `net/baseline_ring.zig`  (514 lines, rank 4)
-- **Does:** Per-connection sequence → tick mapping ring (delta baselines).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `net/input_packet.zig`  (494 lines, rank 4)
-- **Does:** Input packet wire format.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `net/connection.zig`  (394 lines, rank 4)
-- **Does:** Per-peer connection record.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `net/client.zig`  (366 lines, rank 4)
-- **Does:** Client-side network orchestration (split from `net.zig`).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `net/server.zig`  (288 lines, rank 4)
-- **Does:** Server-side network orchestration (split from `net.zig`).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
+> **Moved.** The filled-in rank 4 findings now live next to the code they
+> describe, one doc per subsystem directory:
+>
+> - [`../src/net/net.md`](../src/net/net.md) — `net_test.zig`,
+>   `snapshot_delta.zig`, `transport.zig`, `handshake.zig`, `packet.zig`,
+>   `cli.zig`, `net.zig`, `reconcile.zig`, `quantise.zig`,
+>   `snapshot_history.zig`, `input_ring.zig`, `baseline_ring.zig`,
+>   `input_packet.zig`, `connection.zig`, `client.zig`, `server.zig`
+> - [`../src/ai/ai.md`](../src/ai/ai.md) — `bot.zig`
+>
+> All rank 4 modules are now `CLEANED` (see the tracker in §7); the per-module
+> _Does / Interface / Used by / Cleanup_ detail is maintained there. The 16
+> `net/` modules had every flagged finding executed and validated
+> (`zig build test` + `-Doptimize=ReleaseFast` green). A handful of rule-3
+> assertion-floor notes on pure total leaves (`connectionEndpointEquals`,
+> `lossRollDrop`) were intentionally **not** padded with filler asserts —
+> those leaves have no real precondition and an added `_pad == 0`-style check
+> was found to contradict an existing test, so they are left as documented
+> exceptions rather than box-ticked. `ai/bot.zig` is `CLEANED*` — its in-file
+> findings and the shim deletion shipped, but the rule-24 file split and the
+> dependent rule-9 rename are deferred (see the §7 footnote). Rank 5 findings
+> continue below.
+>
+> **Audit correction (rule 24).** The §6 oversized-files list flagged
+> `snapshot_delta.zig` (1721), `transport.zig` (1457), and `handshake.zig`
+> (1370) on _total_ LOC; the audit confirmed all three are **under** the
+> ~1000-line _production_ threshold (~780 / ~735 / ~748) and are **not** split
+> candidates. `ai/bot.zig` (~995 production) is the rank's one genuine split
+> candidate — recommended along the `BotDriver`/`Bot` seam (see `src/ai/ai.md`).
 
 ### Rank 5 — engine / bench / root
 
-#### `engine.zig`  (1464 lines, rank 5)
-- **Does:** Top-level `Engine`; owns platform handles, jobs, ECS, snapshot ring, tick driver.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO (rule 24: split candidate; check what stayed after engine/ extraction)_
-- **Status:** TODO
-
-#### `stress_bench.zig`  (1220 lines, rank 5)
-- **Does:** `zig build stress` — render stress-scene scaling sweep.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `engine/frame_loop.zig`  (1053 lines, rank 5)
-- **Does:** Per-frame driver (`runOneFrame` + render-side phase helpers).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO (rule 24: split candidate)_
-- **Status:** TODO
-
-#### `bench/soak_peer.zig`  (747 lines, rank 5)
-- **Does:** `SoakPeer` miniaturised-engine bundle for the bot-soak harness.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `bot_soak.zig`  (701 lines, rank 5)
-- **Does:** `zig build bot-soak` — ECS-driven 8-bot LAN deathmatch soak.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `parallel_for_bench.zig`  (690 lines, rank 5)
-- **Does:** `zig build bench` — Phase 3/4 job-system budget gates.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `engine/diagnostics.zig`  (501 lines, rank 5)
-- **Does:** Startup banners + once-per-second telemetry printers (extracted from `engine.zig`).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `latency_bench.zig`  (400 lines, rank 5)
-- **Does:** `zig build latency` — deterministic click-to-photon harness.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `main.zig`  (387 lines, rank 5)
-- **Does:** Entry point; wires `std.process.Init` + the sentinel allocator into the engine.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `bench/util.zig`  (289 lines, rank 5)
-- **Does:** Shared timing utilities (median/p99 reducer, `printRow`) for benches.
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO_
-- **Status:** TODO
-
-#### `bench/bot_driver.zig`  (32 lines, rank 5)
-- **Does:** Re-export shim for `ai/bot.zig`'s `BotDriver` (old name preserved for the soak harness).
-- **Interface:** _TODO_
-- **Used by:** _TODO_
-- **Cleanup:** _TODO (rule 1/10: candidate for deletion — import canonical symbol directly)_
-- **Status:** TODO
+> **Moved.** The filled-in rank 5 findings now live next to the code they
+> describe, split by subsystem:
+>
+> - [`../src/engine/engine.md`](../src/engine/engine.md) — `engine.zig`,
+>   `engine/frame_loop.zig`, `engine/diagnostics.zig`, and `main.zig` (the
+>   engine proper + its entry point).
+> - [`../src/bench/bench.md`](../src/bench/bench.md) — the four bench mains
+>   (`stress_bench.zig`, `parallel_for_bench.zig`, `latency_bench.zig`,
+>   `bot_soak.zig`) and the `src/bench/` helpers (`soak_peer.zig`, `util.zig`).
+>
+> All rank 5 modules are now `CLEANED` / `CLEANED*` (see the tracker in §7); the
+> per-module _Does / Interface / Used by / Cleanup_ detail is maintained in
+> those two docs. Every flagged small+safe finding was executed and validated
+> (`zig build test` + `-Doptimize=ReleaseFast` green; `zig build bench` and
+> `zig build latency` re-run for the off-test-graph harnesses).
+>
+> **Audit correction (rule 24).** The §6 oversized-files list was built from
+> _total_ LOC and **omitted `stress_bench.zig`** — at ~1150 _production_ lines
+> (tests start ~L1154) it is a genuine split candidate (extract the device-free
+> grid/cliff helpers to a sibling leaf). `engine.zig` (1464, no tests) and
+> `engine/frame_loop.zig` (~1051, no tests) are confirmed split candidates on
+> _production_ count; both splits are deferred per §2.
+>
+> **Correctness fix (rule 17).** Running the audit's own `zig build bench`
+> investigation command surfaced a Debug abort in `parallel_for_bench.zig`'s
+> collision bench: it called the per-chunk `physics.integrate_motion` /
+> `integrate_aabbs` with `limits.MAX_ENTITIES` (4096), but both assert
+> `count <= ENTITIES_PER_CHUNK` (1024) — a precondition added during the rank-3
+> sim/physics audit that the bench was never updated for. Fixed by driving the
+> integrate calls one `ENTITIES_PER_CHUNK` slice at a time (4 chunks), matching
+> the tick; total work unchanged, the whole-frame SAP call left as-is. `bench`
+> now runs to completion in Debug and all 7 perf-gate rows PASS under
+> ReleaseFast.
+>
+> **Shim retired.** `bench/bot_driver.zig` was deleted under the §6
+> cross-cutting finding and no longer exists; its §7 row is marked `DELETED`.
+> The follow-up rule-9 renames are now landed: both harnesses
+> (`bot_soak.zig`, `bench/soak_peer.zig`) bind `ai/bot.zig` as `ai_bot`
+> (matching `engine.zig`), and `parallel_for_bench.zig`'s `js` local is now
+> `job_system`. Validated `zig build test` green + both exe-only harnesses
+> compile-checked; detail in `bench.md`.

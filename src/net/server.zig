@@ -3,9 +3,8 @@
 //! Holds the server half of the per-tick pipeline: the inbound
 //! `PacketHandler` (`serverHandler`), the per-peer input recorder
 //! (`serverRecordInput`), the snapshot broadcast path
-//! (`serverPublishToPeers`), and the two input-lookup surfaces sim
-//! drives in server mode (`serverLookupInput`,
-//! `netLookupInputForSim`).
+//! (`serverPublishToPeers`), and the input-lookup surface sim
+//! drives in server mode (`netLookupInputForSim`).
 //!
 //! Why a separate file
 //! -------------------
@@ -49,10 +48,9 @@ const NetState = net.NetState;
 // =============================================================================
 
 /// `PacketHandler`-shape callback for server mode. Multiplexes
-/// between the handshake layer (`handshake_request`) and the
-/// snapshot/input layers (a future Pass 8.7 will land input
-/// decoding; today's stub silently absorbs any non-handshake
-/// packet from a known peer).
+/// between the handshake layer (`handshake_request`) and the input
+/// layer: `input` packets are decoded and recorded into the
+/// sender's per-peer ring via `serverRecordInput`.
 ///
 /// CLAUDE rule 17: every branch is handled; the `else` arm is
 /// the explicit "drop and account for it via the transport's
@@ -65,6 +63,9 @@ pub fn serverHandler(
     payload: []const u8,
 ) void {
     const self: *NetState = @ptrCast(@alignCast(ctx.?));
+    // This handler is only ever registered for a server-mode
+    // `NetState` (CLAUDE rule 3: pair the dispatch precondition).
+    assert(self.mode == .server);
     const ptype = packet.typeOf(header);
 
     switch (ptype) {
@@ -173,10 +174,13 @@ pub fn serverPublishToPeers(
     // a real publish".
     if (latest_snapshot.tick == 0) return;
     assert(latest_snapshot.tick <= std.math.maxInt(u32));
+    // The connection scan below is bounded by the high-water mark,
+    // which never exceeds the table size (CLAUDE rule 4/11).
+    assert(self.transport.connection_high_water <= limits.MAX_NET_CONNECTIONS);
 
     // Record first so `pickBaseline` finds the just-published
     // tick if the peer's ack arrives within one round-trip.
-    snapshot_history.snapshotHistoryRecord(self.history, latest_snapshot);
+    snapshot_history.record(self.history, latest_snapshot);
 
     var i: u32 = 0;
     while (i < self.transport.connection_high_water) : (i += 1) {
@@ -205,6 +209,10 @@ pub fn serverPublishToPeers(
             self.counters.delta_send_errors_total += 1;
             continue;
         };
+        // Paired read-back: the encoder never overruns the wire
+        // budget (CLAUDE rule 3/21), mirroring its own internal
+        // `write_at <= MAX_DELTA_BYTES` post-check.
+        assert(written <= snapshot_delta.MAX_DELTA_BYTES);
 
         // Snapshot the sequence we'll send under so we can record
         // the (sequence, tick) pair after a successful send. The
@@ -223,7 +231,7 @@ pub fn serverPublishToPeers(
             continue;
         };
 
-        baseline_ring.baselineRingRecord(
+        baseline_ring.record(
             &self.baseline_rings[i],
             out_seq,
             @intCast(latest_snapshot.tick),
@@ -235,25 +243,8 @@ pub fn serverPublishToPeers(
 }
 
 // =============================================================================
-// Server — input lookup (Pass 8.7.1 surface; consumer lands in 8.7.2)
+// Server — input lookup (sim's per-peer apply path)
 // =============================================================================
-
-/// Server-side lookup: return the most recent input recorded for
-/// `peer_index` at exactly `tick`, or `null` if the ring has no
-/// entry. Pass 8.7.1 shipped this surface; Pass 8.7.2 wires sim's
-/// apply path through it via the `netLookupInputForSim` adapter
-/// below.
-///
-/// CLAUDE rule 5: 9 lines.
-pub fn serverLookupInput(
-    self: *const NetState,
-    peer_index: u32,
-    tick: u32,
-) ?input_state.FrameCommand {
-    assert(self.mode == .server);
-    assert(peer_index < limits.MAX_NET_CONNECTIONS);
-    return input_ring.inputRingLookup(&self.input_rings[peer_index], tick);
-}
 
 /// `PeerInputLookupFn`-shape adapter — routes sim's per-peer input
 /// query (`(ctx, slot, tick: u64)`) into the server's tick-keyed

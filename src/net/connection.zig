@@ -8,11 +8,11 @@
 //!
 //! Why split this from `transport.zig`? Two reasons:
 //!
-//!   * Phase 8.3's snapshot delta encoder reads
-//!     `latest_acked_outgoing_*` to pick a baseline. That logic is
-//!     pure data manipulation — keeping it next to the data instead
-//!     of buried inside `transport.zig` makes the read-side surface
-//!     easy to test in isolation.
+//!   * The snapshot delta encoder reads `latest_acked_outgoing_*`
+//!     to pick a baseline. That logic is pure data manipulation —
+//!     keeping it next to the data instead of buried inside
+//!     `transport.zig` makes the read-side surface easy to test in
+//!     isolation.
 //!
 //!   * `transport.zig` already owns socket I/O, the parse/dispatch
 //!     loop, and the connection table. Spreading the per-record
@@ -20,9 +20,9 @@
 //!     sibling file keeps each file under ~300 lines and each
 //!     function well under the 70-line cap (CLAUDE rule 5).
 //!
-//! Pass 8.2 ships only the data structure and pure helpers. The
-//! handshake state machine that walks `pending → connected → …`
-//! lives in Pass 8.3 alongside the four-message handshake protocol.
+//! This file holds only the data structure and its pure helpers. The
+//! handshake state machine that walks `pending → connected → …` lives
+//! in `handshake.zig` alongside the four-message handshake protocol.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -253,6 +253,11 @@ pub inline fn connectionEndpointEquals(
     a: socket.Endpoint,
     b: socket.Endpoint,
 ) bool {
+    // A pure, total comparator: every input is valid and `_pad` is
+    // deliberately excluded (the test below feeds a non-zero pad to
+    // prove it). There is no precondition to assert here, so this
+    // leaf intentionally sits under the rule-3 floor rather than
+    // carry a contract-contradicting `_pad == 0` check.
     return a.host_addr == b.host_addr and a.host_port == b.host_port;
 }
 

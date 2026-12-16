@@ -164,7 +164,7 @@ pub noinline fn bakeFromMesh(
 
     var v: u32 = 0;
     while (v < self.count) : (v += 1) {
-        self.ao_values[v] = bakeOneVertex(bvh, vertices[v], &rng_state);
+        self.ao_values[v] = bakeOneVertex(bvh, &vertices[v], &rng_state);
     }
 }
 
@@ -176,13 +176,18 @@ pub noinline fn bakeFromMesh(
 /// return `1 - occluded_fraction`. Hot loop for a single vertex.
 fn bakeOneVertex(
     bvh: *const accel.Bvh,
-    vertex: mesh.Vertex,
+    vertex: *const mesh.Vertex,
     rng_state: *rng.Rng,
 ) f32 {
     // Build a tangent frame around the normal. `Frisvad`'s formulae
     // are branch-free except for the `z >= 0` sign flip — see
     // `tangentFrame` below.
     const normal = vertex.normal;
+    // The tangent frame and every hemisphere ray assume a unit
+    // normal; a non-unit normal would skew the whole sample set and
+    // the off-surface nudge below. Source meshes store unit normals,
+    // so pin the precondition before we rely on it.
+    assert(@abs(normal.lengthSquared() - 1.0) < 1.0e-3);
     const frame = tangentFrame(normal);
 
     // Nudge the origin off the surface to dodge self-hits.
@@ -206,7 +211,13 @@ fn bakeOneVertex(
 
     const fraction_occluded: f32 =
         @as(f32, @floatFromInt(occluded)) / @as(f32, @floatFromInt(RAYS_PER_VERTEX));
-    return 1.0 - fraction_occluded;
+    const ao = 1.0 - fraction_occluded;
+    // AO is the unoccluded fraction of a fixed ray count, so it must
+    // land in [0, 1] before it is stored. A value outside the range
+    // means `occluded` overran `RAYS_PER_VERTEX` (a counting bug).
+    assert(ao >= 0.0);
+    assert(ao <= 1.0);
+    return ao;
 }
 
 // =============================================================================
@@ -234,27 +245,41 @@ const Frame = struct {
 /// chosen up vector" approach — no dot product, no branch on
 /// "is n parallel to up?".
 fn tangentFrame(n: math.Vec3) Frame {
+    // Frisvad's construction is only orthonormal when the seed vector
+    // is a unit normal; assert the precondition the callers promise.
+    assert(@abs(n.lengthSquared() - 1.0) < 1.0e-3);
+
     const arr: [4]f32 = n.v;
     const nx = arr[0];
     const ny = arr[1];
     const nz = arr[2];
 
-    if (nz < -0.9999999) {
+    const frame: Frame = if (nz < -0.9999999) blk: {
         // Frisvad's formula breaks down when n.z = -1 (singular).
         // Hand-pick a frame for the south pole.
-        return .{
+        break :blk .{
             .t = math.Vec3.init(0, -1, 0),
             .b = math.Vec3.init(-1, 0, 0),
             .n = n,
         };
-    }
-    const a = 1.0 / (1.0 + nz);
-    const b = -nx * ny * a;
-    return .{
-        .t = math.Vec3.init(1.0 - nx * nx * a, b, -nx),
-        .b = math.Vec3.init(b, 1.0 - ny * ny * a, -ny),
-        .n = n,
+    } else blk: {
+        const a = 1.0 / (1.0 + nz);
+        const b = -nx * ny * a;
+        break :blk .{
+            .t = math.Vec3.init(1.0 - nx * nx * a, b, -nx),
+            .b = math.Vec3.init(b, 1.0 - ny * ny * a, -ny),
+            .n = n,
+        };
     };
+
+    // Post-condition: the basis must be (near) orthonormal or the
+    // cosine-weighted samples it rotates would be skewed. Unit length
+    // per axis is a cheap proxy the mutual-orthogonality test in this
+    // file backs up. CLAUDE rule 3 — one invariant per assertion.
+    assert(@abs(frame.t.lengthSquared() - 1.0) < 1.0e-3);
+    assert(@abs(frame.b.lengthSquared() - 1.0) < 1.0e-3);
+    assert(@abs(frame.n.lengthSquared() - 1.0) < 1.0e-3);
+    return frame;
 }
 
 // =============================================================================

@@ -65,8 +65,9 @@
 //! * No growable backing buffer. The original Chase–Lev paper
 //!   (PPoPP 2005) has a circular array that grows; we use the
 //!   fixed-cap variant that all real-world AAA engines ship.
-//! * No fairness scheme between thieves. Phase 3 workers will pick
-//!   a random victim per steal attempt — that's policy, not deque.
+//! * No fairness scheme between thieves. Workers pick a random
+//!   victim per steal attempt (`workers.pickVictim`) — that's
+//!   policy, not deque.
 //! * No allocation. Storage is inline; the owner's caller is
 //!   responsible for placement.
 //!
@@ -185,7 +186,14 @@ pub fn WorkStealingDeque(comptime T: type, comptime N: u32) type {
             }
 
             // b >= t here, so the index is in the populated range.
+            // The comment was load-bearing — make it an assert (rule
+            // 3). Pairs with the `t > b` empty case handled just above.
+            assert(t <= b);
             const idx: usize = @intCast(@as(u64, @bitCast(b)) & @as(u64, @bitCast(MASK)));
+            // The masked index must land inside the buffer before we
+            // read the slot (rule 11), paired with `push`'s write to
+            // the same masked range.
+            assert(idx < @as(usize, N));
             const item = self.buffer[idx];
 
             if (t < b) {
@@ -216,7 +224,13 @@ pub fn WorkStealingDeque(comptime T: type, comptime N: u32) type {
             const b = self.bottom.load(.acquire);
             if (t >= b) return .empty;
 
+            // Past the empty check at least one element is live, so
+            // `top` sits strictly below `bottom` (rule 11) and the
+            // masked `top` index is inside the buffer (rule 3) before
+            // we read the slot.
+            assert(t < b);
             const idx: usize = @intCast(@as(u64, @bitCast(t)) & @as(u64, @bitCast(MASK)));
+            assert(idx < @as(usize, N));
             const item = self.buffer[idx];
 
             // CAS `top` to claim. If we lose, another thief or the
@@ -245,10 +259,10 @@ pub fn WorkStealingDeque(comptime T: type, comptime N: u32) type {
 // Tests
 // =============================================================================
 //
-// Multi-threaded contention tests defer to the Phase 3 follow-up that
-// adds `workers.zig` (real pthread spawning + QoS attachment). Today
-// we cover every single-thread state transition: empty/non-empty,
-// first/last/middle pop, steal-on-empty, steal-on-last-element race.
+// Multi-threaded contention tests live in `workers.zig` (real pthread
+// spawning + QoS attachment). This module covers every single-thread
+// state transition: empty/non-empty, first/last/middle pop,
+// steal-on-empty, steal-on-last-element race.
 // Race testing on a single thread is necessarily synthetic — we
 // drive the CAS branches by direct deque calls.
 

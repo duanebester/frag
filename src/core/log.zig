@@ -121,6 +121,11 @@ pub fn register(ring: *Ring, name: [*:0]const u8) u32 {
     // returns *old* value; we need to make sure the drainer that sees
     // `idx + 1` also sees our write to `registry[idx]`.)
     _ = registry_len.fetchAdd(0, .release);
+    // CLAUDE rule 3: a blatantly-true assert documents that the slot
+    // is now published — the release fetchAdd above is the only thing
+    // making this read safe for the drainer, so spell the invariant
+    // out rather than leaving the ordering intent implicit.
+    assert(registry[idx].ring == ring);
     return idx;
 }
 

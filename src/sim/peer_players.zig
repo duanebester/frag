@@ -4,7 +4,7 @@
 //! "last seen input" so a single dropped UDP packet doesn't freeze a
 //! peer mid-stride. Sim's tick loop walks the active slots after the
 //! local player update; the input lookup is delegated to a callback
-//! that the engine wires to `net.serverLookupInput` in server mode.
+//! that the engine wires to `net.netLookupInputForSim` in server mode.
 //!
 //! Why a separate struct (and not "ECS entities with a Player component")
 //! ----------------------------------------------------------------------
@@ -67,14 +67,15 @@
 //! *its* slot, so a peer with a lower connection slot disconnecting
 //! mid-session doesn't silently shift the client's reconcile target.
 //! `writePlayers` in `sim/tick.zig` is the producer; the consumer
-//! is `net/net.zig:findMySlotByClientId`. CLAUDE rule 16: stating
+//! is `net/client.zig`'s file-private `findMySlotByClientId`. CLAUDE
+//! rule 16: stating
 //! the seam closure so a reader doesn't go hunting for the
 //! deferred TODO.
 //!
 //! Spawn policy
 //! ------------
 //! Peers spawn at one of the box-map's spawn points, chosen by
-//! `slot % box_map.map.spawns.len`. With two spawns this round-robins
+//! `slot % maps.active.spawns.len`. With two spawns this round-robins
 //! peers between (-10, 0, 1) and (+10, 0, 1). The yaw is picked to
 //! face roughly toward the centre of the arena from each spawn. A
 //! future pass with gameplay state (teams, deathmatch loadouts) will
@@ -84,7 +85,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const box_map = @import("../maps/box_map.zig");
+const maps = @import("../maps/maps.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
@@ -255,7 +256,7 @@ pub fn peerPlayersInitInPlace(self: *PeerPlayers) void {
 ///
 /// `spawn_xy.z` is ignored — `Player.initInPlace` lifts the capsule
 /// centre to `PLAYER_HEIGHT/2` above z=0 regardless. Callers should
-/// pass `box_map.map.spawns[i]` directly.
+/// pass `maps.active.spawns[i]` directly.
 ///
 /// CLAUDE rule 5: 16 lines.
 pub fn peerActivate(
@@ -332,7 +333,7 @@ pub inline fn peerSlotActive(self: *const PeerPlayers, slot: u32) bool {
 // =============================================================================
 
 /// Spawn pose for a freshly-activated peer slot. Round-robins over
-/// `box_map.map.spawns` so two peers connecting in close succession
+/// `maps.active.spawns` so two peers connecting in close succession
 /// land at opposite ends of the arena. Yaw is picked to face the
 /// opposite spawn point (both spawns sit on the X axis in v1).
 ///
@@ -342,7 +343,7 @@ pub inline fn peerSlotActive(self: *const PeerPlayers, slot: u32) bool {
 ///
 /// CLAUDE rule 5: 14 lines.
 pub fn peerSpawnForSlot(slot: u32) struct { xy: math.Vec3, yaw: f32 } {
-    const spawns = box_map.map.spawns;
+    const spawns = maps.active.spawns;
     // `spawns.len` is comptime-known (2 in the box map); the modulo
     // collapses to an AND at compile time for power-of-two len, or
     // a real divide otherwise. Either way it's cheap and the intent

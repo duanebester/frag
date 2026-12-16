@@ -284,14 +284,14 @@ pub fn deserializeHeader(buffer: []const u8) DeserializeError!ParsedPacket {
     // hard cast (which would silently wrap an out-of-range byte
     // into the highest known variant).
     const valid_type = switch (header.packet_type) {
-        @intFromEnum(PacketType.invalid),
-        @intFromEnum(PacketType.handshake_request),
-        @intFromEnum(PacketType.handshake_response),
-        @intFromEnum(PacketType.disconnect),
-        @intFromEnum(PacketType.input),
-        @intFromEnum(PacketType.snapshot),
-        @intFromEnum(PacketType.ping),
-        @intFromEnum(PacketType.pong),
+        @backingInt(PacketType.invalid),
+        @backingInt(PacketType.handshake_request),
+        @backingInt(PacketType.handshake_response),
+        @backingInt(PacketType.disconnect),
+        @backingInt(PacketType.input),
+        @backingInt(PacketType.snapshot),
+        @backingInt(PacketType.ping),
+        @backingInt(PacketType.pong),
         => true,
         else => false,
     };
@@ -313,9 +313,12 @@ pub fn deserializeHeader(buffer: []const u8) DeserializeError!ParsedPacket {
 /// known to be a valid variant by the time this is called.
 pub fn typeOf(header: Header) PacketType {
     // Pre: header has passed `deserializeHeader` validation, so
-    // the byte maps cleanly onto the enum. `@enumFromInt` is
-    // safe under that precondition.
-    return @enumFromInt(header.packet_type);
+    // the byte maps cleanly onto the enum. Assert it here to pair
+    // that validation (CLAUDE rule 3/11) — an unchecked
+    // `@enumFromInt` on an out-of-range byte is illegal behaviour
+    // under ReleaseFast. `pong` is the highest variant.
+    assert(header.packet_type <= @backingInt(PacketType.pong));
+    return @fromBackingInt(@intCast(header.packet_type));
 }
 
 // =============================================================================
@@ -339,22 +342,16 @@ pub fn sequenceGreaterThan(a: u32, b: u32) bool {
     return diff_signed > 0;
 }
 
-/// Returns true iff `a` is "earlier" than `b`. Defined by symmetry
-/// with `sequenceGreaterThan` so call sites can read in either
-/// direction without re-deriving.
-pub fn sequenceLessThan(a: u32, b: u32) bool {
-    return sequenceGreaterThan(b, a);
-}
-
 // =============================================================================
 // Ack tracker (Glenn-Fiedler 32-bit bitmask)
 // =============================================================================
 
 /// 32-bit window — `ack_bits` is `u32`, so we can confirm at most
 /// 33 sequences (the `ack` itself + 32 bits before it). Pinned
-/// here so `AckTracker.onReceive` knows when to drop a too-old
-/// packet's ack record.
-pub const ACK_WINDOW: u32 = 32;
+/// here so `ackTrackerOnReceive` knows when to drop a too-old
+/// packet's ack record. Module-private: only the ack tracker
+/// reads it (CLAUDE rule 10).
+const ACK_WINDOW: u32 = 32;
 
 /// Tracks "which of my peer's sends have arrived" for one peer.
 /// Updated on every received packet via `onReceive`; queried by
@@ -481,25 +478,6 @@ pub fn ackTrackerLatestAckPair(self: *const AckTracker) AckPair {
     };
 }
 
-/// Returns true iff `local_sequence` was acknowledged by a peer
-/// whose most recent ack pair is `(ack, ack_bits)`. Used by the
-/// send path to detect "my packet got through" so resends /
-/// reliable retransmits know what to drop.
-///
-/// CLAUDE rule 5: 12 lines.
-pub fn ackContains(local_sequence: u32, ack: u32, ack_bits: u32) bool {
-    if (local_sequence == ack) return true;
-    if (sequenceGreaterThan(local_sequence, ack)) return false;
-
-    const gap: u32 = ack -% local_sequence;
-    // gap == 0 was handled by the equality check above.
-    assert(gap > 0);
-    if (gap > ACK_WINDOW) return false;
-
-    const bit: u5 = @intCast(gap - 1);
-    return (ack_bits & (@as(u32, 1) << bit)) != 0;
-}
-
 // =============================================================================
 // Tests
 // =============================================================================
@@ -528,7 +506,7 @@ test "serialise/deserialise round-trip with empty payload (handshake_request)" {
         .ack = 0,
         .ack_bits = 0,
         .tick = 1024,
-        .packet_type = @intFromEnum(PacketType.handshake_request),
+        .packet_type = @backingInt(PacketType.handshake_request),
         .payload_size = 0,
     };
     var buf: [HEADER_BYTES]u8 = undefined;
@@ -550,7 +528,7 @@ test "serialise/deserialise round-trip with non-empty payload" {
         .ack = 6,
         .ack_bits = 0xDEAD_BEEF,
         .tick = 256,
-        .packet_type = @intFromEnum(PacketType.snapshot),
+        .packet_type = @backingInt(PacketType.snapshot),
         .payload_size = @intCast(payload.len),
     };
     var buf: [HEADER_BYTES + 64]u8 = undefined;
@@ -563,12 +541,12 @@ test "serialise/deserialise round-trip with non-empty payload" {
 }
 
 test "deserialise fails on too-short buffer" {
-    var buf: [10]u8 = .{0} ** 10;
+    var buf: [10]u8 = @splat(0);
     try testing.expectError(DeserializeError.BufferTooShort, deserializeHeader(buf[0..]));
 }
 
 test "deserialise fails on bad protocol id" {
-    var buf: [HEADER_BYTES]u8 = .{0} ** HEADER_BYTES;
+    var buf: [HEADER_BYTES]u8 = @splat(0);
     // Header is all zeroes -> protocol_id is zero, not PROTOCOL_ID.
     try testing.expectError(DeserializeError.BadProtocolId, deserializeHeader(buf[0..]));
 }
@@ -595,7 +573,7 @@ test "deserialise fails on payload size mismatch" {
         .ack = 0,
         .ack_bits = 0,
         .tick = 0,
-        .packet_type = @intFromEnum(PacketType.ping),
+        .packet_type = @backingInt(PacketType.ping),
         // Claims 100 bytes follow; we'll feed only the header.
         .payload_size = 100,
     };
@@ -738,37 +716,4 @@ test "AckTracker: wrap-around across u32 boundary works" {
     // After wrap: latest = 0, bit 0 = 0xFFFFFFFF, bit 1 = 0xFFFFFFFE.
     try testing.expectEqual(@as(u32, 0), tr.latest_remote_sequence);
     try testing.expectEqual(@as(u32, 0b11), tr.ack_bits);
-}
-
-test "ackContains: returns true for the ack itself" {
-    try testing.expect(ackContains(50, 50, 0));
-}
-
-test "ackContains: returns true for marked bits within window" {
-    // ack = 50, ack_bits has bit 0 set -> seq 49 is acked.
-    try testing.expect(ackContains(49, 50, 0b1));
-    // bit 4 set -> seq 45 acked.
-    try testing.expect(ackContains(45, 50, 1 << 4));
-}
-
-test "ackContains: returns false for unmarked bits within window" {
-    try testing.expect(!ackContains(49, 50, 0));
-    try testing.expect(!ackContains(45, 50, 0b1));
-}
-
-test "ackContains: returns false for sequences newer than ack" {
-    try testing.expect(!ackContains(51, 50, 0xFFFFFFFF));
-}
-
-test "ackContains: returns false for sequences older than the window" {
-    // gap = 33 > ACK_WINDOW.
-    try testing.expect(!ackContains(17, 50, 0xFFFFFFFF));
-}
-
-test "ackContains: handles wrap-around" {
-    // ack = 1 (wrapped past 0xFFFFFFFF), local = 0xFFFFFFFF should be
-    // bit 1 (gap = 2).
-    try testing.expect(ackContains(0xFFFFFFFF, 1, 1 << 1));
-    // local = 0 should be bit 0 (gap = 1).
-    try testing.expect(ackContains(0, 1, 1 << 0));
 }

@@ -19,7 +19,7 @@
 //! `nextEventMatchingMask:untilDate:inMode:dequeue:` with `distantFuture`
 //! so the pump *blocks* until an event arrives. frag once ran the
 //! opposite — a hand-rolled `untilDate:nil` poll inside its own frame
-//! loop — but PERF.md lever 2 (§9) replaced that with `[NSApp run]`:
+//! loop — but perf lever 2 replaced that with `[NSApp run]`:
 //! `runMainLoop` hands control to AppKit's own event loop, and a
 //! `CADisplayLink` (see `platform/display_link.zig`) fires one frame per
 //! vsync from inside it. AppKit pumps and dispatches events natively, so
@@ -80,7 +80,7 @@ const NS_BACKING_STORE_BUFFERED: u64 = 2;
 
 /// `NSWindowCollectionBehaviorFullScreenPrimary = 1 << 7`. Marks the
 /// window as the app's primary fullscreen window so `-toggleFullScreen:`
-/// gives it its own Space with direct-to-display scanout (PERF.md lever
+/// gives it its own Space with direct-to-display scanout (perf lever
 /// 3). Set at creation so the green title-bar button also offers
 /// fullscreen; the engine drives the programmatic toggle separately.
 const NS_WINDOW_COLLECTION_BEHAVIOR_FULLSCREEN_PRIMARY: u64 = 1 << 7;
@@ -89,12 +89,14 @@ const NS_WINDOW_COLLECTION_BEHAVIOR_FULLSCREEN_PRIMARY: u64 = 1 << 7;
 // Re-exports
 // =============================================================================
 
-/// Phase 1 reuses the metal_api `CGRect` / `CGSize` types — Foundation's
-/// `NSRect` / `NSSize` have identical layout on arm64 macOS (both
-/// `CGFloat = double` based). Re-exporting here keeps callers focused.
-pub const NSRect = metal_api.CGRect;
+// Foundation's `NSRect` / `NSSize` / `NSPoint` share their layout with the
+// metal_api `CGRect` / `CGSize` / `CGPoint` types on arm64 macOS (both
+// `CGFloat = double` based), so we reuse them rather than redeclare. Only
+// `NSSize` is public — it is `getContentSize`'s return type; `NSRect` and
+// `NSPoint` are used solely inside this module.
+const NSRect = metal_api.CGRect;
 pub const NSSize = metal_api.CGSize;
-pub const NSPoint = metal_api.CGPoint;
+const NSPoint = metal_api.CGPoint;
 
 // =============================================================================
 // Autorelease pool RAII
@@ -151,8 +153,8 @@ pub fn activateApplication(ns_app: objc.Id) void {
 /// natively (the `nextEvent`/`sendEvent`/`updateWindows` loop the engine
 /// used to hand-roll lives inside `run`), and the `CADisplayLink`
 /// installed by `platform/display_link.zig` fires one frame per vsync
-/// from inside it. Returns only after `stopMainLoop` runs — see PERF.md
-/// lever 2 (§9). Must be called on thread 0, after the window is shown.
+/// from inside it. Returns only after `stopMainLoop` runs — see perf
+/// lever 2. Must be called on thread 0, after the window is shown.
 pub fn runMainLoop(ns_app: objc.Id) void {
     assert(ns_app != null);
     objc.msg0(void, ns_app, objc.sel("run"));
@@ -197,11 +199,11 @@ fn postWakeEvent(ns_app: objc.Id) void {
     objc.msg(void, ns_app, post, .{ event, @as(bool, true) });
 }
 
-/// Late-latch event pump (PERF_FINDINGS lever 5b, §11). Dequeue and
+/// Late-latch event pump (lever 5b). Dequeue and
 /// dispatch up to `max_events` already-queued `NSEvent`s *without
 /// blocking*, returning how many were dispatched.
 ///
-/// Why this exists. Lever 2 (§9) deleted the engine's hand-rolled
+/// Why this exists. Lever 2 deleted the engine's hand-rolled
 /// `nextEvent`/`sendEvent` loop and handed pacing to `[NSApp run]` +
 /// `CADisplayLink`. But `nextDrawable` blocks the main thread *inside*
 /// the `step:` callback, and while it blocks the run loop is not pumping
@@ -323,7 +325,7 @@ pub fn createWindow(options: WindowOptions) Window {
         objc.msg0(void, ns_window, center_sel);
     }
 
-    // Mark the window fullscreen-capable (PERF.md lever 3). This only
+    // Mark the window fullscreen-capable (perf lever 3). This only
     // *enables* native fullscreen — the green button and the engine's
     // programmatic `enterFullScreen` toggle both depend on it. It does
     // not enter fullscreen; doing that here (mid-init, before `[NSApp
@@ -381,7 +383,7 @@ pub fn makeFirstResponder(window: *const Window, ns_view: objc.Id) bool {
 /// transition AppKit may reparent the content view into its own
 /// full-screen host window, so the engine re-queries this in
 /// `windowDidEnterFullScreen:` rather than trusting a cached pointer
-/// (PERF.md lever 3 / PERF_FINDINGS §11).
+/// (perf lever 3).
 pub fn windowContentView(window: *const Window) objc.Id {
     assert(window.ns_window != null);
     const view: objc.Id = objc.msg0(objc.Id, window.ns_window, objc.sel("contentView"));
@@ -389,13 +391,13 @@ pub fn windowContentView(window: *const Window) objc.Id {
     return view;
 }
 
-/// Enter native fullscreen via `-toggleFullScreen:` (PERF.md lever 3).
+/// Enter native fullscreen via `-toggleFullScreen:` (perf lever 3).
 ///
 /// Must be called *after* `[NSApp run]` is pumping — the engine fires it
 /// from the first `CADisplayLink` tick, never from `initInPlace`. Sending
 /// it mid-init kicks off the Space-switch animation before the run loop
-/// can service it, which is the launch "lockup" the first attempt hit
-/// (PERF_FINDINGS §11). The window must already be fullscreen-capable
+/// can service it, which is the launch "lockup" the first attempt hit.
+/// The window must already be fullscreen-capable
 /// (`createWindow` sets `FullScreenPrimary`); this only requests the
 /// transition. AppKit completes it asynchronously and fires the window
 /// delegate's `windowDidEnterFullScreen:` when done — that is where the
@@ -431,9 +433,8 @@ pub fn enterFullScreen(window: *const Window) void {
 /// message — which then asks our delegate via
 /// `applicationShouldTerminate:`.
 ///
-/// Phase 1 ships only the Quit item. Edit / Window / Help menus,
-/// services, and the standard "Hide" / "Hide Others" / "Show All"
-/// items can wait for Phase 7's UX polish pass.
+/// Phase 1 ships only the Quit item; Edit / Window / Help menus and the
+/// standard Hide / Show All items wait for Phase 7's UX polish pass.
 pub fn installMinimalMainMenu(ns_app: objc.Id, app_name: [:0]const u8) void {
     assert(ns_app != null);
 
@@ -449,16 +450,14 @@ pub fn installMinimalMainMenu(ns_app: objc.Id, app_name: [:0]const u8) void {
     const add_item_sel = objc.sel("addItem:");
     const set_main_menu_sel = objc.sel("setMainMenu:");
 
-    // Build NSStrings once so we don't repeat the dance below.
     const empty_string = makeUtf8String(ns_string_cls, string_with_utf8_sel, "");
     const quit_q_string = makeUtf8String(ns_string_cls, string_with_utf8_sel, "q");
     const quit_title = blk: {
-        // "Quit <app_name>" — we build it on the stack via a fixed
-        // buffer so we don't need an allocator. CLAUDE rule 4: cap.
+        // Build "Quit <app_name>" in a fixed stack buffer so we stay
+        // allocation-free (rule 2); an over-long name trips the assertion.
         const PREFIX = "Quit ";
-        const max_app_name = 64;
-        var buf: [PREFIX.len + max_app_name + 1]u8 = undefined;
-        assert(app_name.len <= max_app_name);
+        var buf: [PREFIX.len + limits.MAX_APP_NAME_BYTES + 1]u8 = undefined;
+        assert(app_name.len <= limits.MAX_APP_NAME_BYTES);
         @memcpy(buf[0..PREFIX.len], PREFIX);
         @memcpy(buf[PREFIX.len .. PREFIX.len + app_name.len], app_name);
         buf[PREFIX.len + app_name.len] = 0;
@@ -466,46 +465,68 @@ pub fn installMinimalMainMenu(ns_app: objc.Id, app_name: [:0]const u8) void {
         break :blk makeUtf8String(ns_string_cls, string_with_utf8_sel, cstr);
     };
 
-    // 1. Root menu (the menubar itself). Title is irrelevant.
+    // Root menu (the menubar itself); its title is irrelevant.
     const main_menu_alloc: objc.Id = objc.msg0(objc.Id, ns_menu_cls, alloc_sel);
     assert(main_menu_alloc != null);
     const main_menu: objc.Id = objc.msg0(objc.Id, main_menu_alloc, init_sel);
     assert(main_menu != null);
 
-    // 2. Top-level menubar item (the App menu's host). Title is
-    // ignored by AppKit for the leftmost (app) item.
-    const app_item_alloc: objc.Id = objc.msg0(objc.Id, ns_menu_item_cls, alloc_sel);
-    assert(app_item_alloc != null);
-    const app_item: objc.Id = objc.msg(objc.Id, app_item_alloc, init_with_title_action_sel, .{
-        empty_string,
-        @as(?*anyopaque, null), // no action on the host item
-        empty_string,
-    });
-    assert(app_item != null);
-
-    // 3. App submenu — holds Quit (and, eventually, Hide / About / ...).
+    // App submenu — holds Quit (and, eventually, Hide / About / ...).
     const app_menu_alloc: objc.Id = objc.msg0(objc.Id, ns_menu_cls, alloc_sel);
     assert(app_menu_alloc != null);
     const app_menu: objc.Id = objc.msg0(objc.Id, app_menu_alloc, init_sel);
     assert(app_menu != null);
 
-    // 4. Quit item. `terminate:` is the standard NSApplication action;
-    // a nil target sends it up the responder chain to NSApp.
-    const quit_alloc: objc.Id = objc.msg0(objc.Id, ns_menu_item_cls, alloc_sel);
-    assert(quit_alloc != null);
-    const terminate_sel = objc.sel("terminate:");
-    const quit_item: objc.Id = objc.msg(objc.Id, quit_alloc, init_with_title_action_sel, .{
-        quit_title,
-        terminate_sel,
-        quit_q_string,
-    });
-    assert(quit_item != null);
+    // Top-level menubar item hosts the App menu; AppKit ignores its title,
+    // so it carries no action of its own.
+    const app_item = makeMenuItem(
+        ns_menu_item_cls,
+        alloc_sel,
+        init_with_title_action_sel,
+        empty_string,
+        null,
+        empty_string,
+    );
 
-    // 5. Glue it all together: app_menu → app_item → main_menu → NSApp.
+    // Quit item: a nil target sends `terminate:` up the responder chain to NSApp.
+    const quit_item = makeMenuItem(
+        ns_menu_item_cls,
+        alloc_sel,
+        init_with_title_action_sel,
+        quit_title,
+        objc.sel("terminate:"),
+        quit_q_string,
+    );
+
+    // Glue it together: app_menu → app_item → main_menu → NSApp.
     objc.msg(void, app_menu, add_item_sel, .{quit_item});
     objc.msg(void, app_item, set_submenu_sel, .{app_menu});
     objc.msg(void, main_menu, add_item_sel, .{app_item});
     objc.msg(void, ns_app, set_main_menu_sel, .{main_menu});
+}
+
+/// Allocate and initialize one `NSMenuItem` via the
+/// `initWithTitle:action:keyEquivalent:` dance. A `null` action leaves the
+/// item inert (used for the App-menu host item); a real selector with a nil
+/// target routes up the responder chain. Extracted from
+/// `installMinimalMainMenu` to keep that function under the 70-line cap.
+fn makeMenuItem(
+    ns_menu_item_cls: objc.Class,
+    alloc_sel: objc.Sel,
+    init_with_title_action_sel: objc.Sel,
+    title: objc.Id,
+    action: objc.Sel,
+    key_equivalent: objc.Id,
+) objc.Id {
+    const allocated: objc.Id = objc.msg0(objc.Id, ns_menu_item_cls, alloc_sel);
+    assert(allocated != null);
+    const item: objc.Id = objc.msg(objc.Id, allocated, init_with_title_action_sel, .{
+        title,
+        action,
+        key_equivalent,
+    });
+    assert(item != null);
+    return item;
 }
 
 inline fn makeUtf8String(

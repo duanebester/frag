@@ -6,17 +6,16 @@
 //! A typical map declaration looks like:
 //!
 //!     pub const map = comptime geom.bake(.{
-//!         .brushes = &.{ geom.box(...), geom.cylinder(...) },
+//!         .brushes = &.{ geom.box(...), geom.box(...) },
 //!         .spawns  = &.{ ... },
 //!         .sun_dir = ...,
 //!     });
 //!
-//! The result is a `BakedMap` whose `vertices`, `indices`, and
-//! `brush_planes` slices point into `.rodata`. The runtime cost of
-//! "loading" the geometry is therefore zero — `map.vertices` is a
-//! handle to a table the linker placed at a fixed address. PLAN.md
-//! §7 Phase 5: "Done when ... runtime cost to 'load' the geometry
-//! itself is zero."
+//! The result is a `BakedMap` whose `vertices` and `indices` slices
+//! point into `.rodata`. The runtime cost of "loading" the geometry
+//! is therefore zero — `map.vertices` is a handle to a table the
+//! linker placed at a fixed address. PLAN.md §7 Phase 5: "Done when
+//! ... runtime cost to 'load' the geometry itself is zero."
 //!
 //! What does *not* run at comptime
 //! -------------------------------
@@ -26,67 +25,45 @@
 //! They live in `core/bvh.zig` and `geom/ao.zig` and are built once
 //! at engine init from this file's output (PLAN.md §7 Phase 5).
 //!
-//! Brush plane convention
-//! ----------------------
-//! `Brush.planes` are outward-pointing: the inside of the convex
-//! brush is the **negative** half-space of every plane. Phase 7's
-//! collision code will walk all planes of a brush and `max` the
-//! signed distance: if the result is < 0 the point is inside.
+//! Static collision uses the BVH built from the merged vertex/index
+//! blob (`core/bvh.zig` + `core/capsule.zig`), so brushes carry no
+//! separate convex-plane data — the renderable mesh is the single
+//! source of geometry.
 //!
 //! Index reordering for post-T&L cache locality
 //! --------------------------------------------
 //! PLAN.md §7 Phase 5 calls for a Tom Forsyth (2006) reorder of the
 //! index buffer to maximise the post-transform vertex cache hit rate
-//! on the GPU. We deliberately do not implement Forsyth in v1:
-//!
-//!   * Each generator below emits its faces in a contiguous order
-//!     that already maps onto a 32-vertex FIFO with ~zero misses.
-//!     A box face's six indices reference exactly four vertices;
-//!     emitted back-to-back, the second triangle hits the cache for
-//!     three of three lookups. A cylinder's side ring is emitted in
-//!     ring order so the FIFO sees `[v0 v1 v0' v1 v0' v1']` patterns.
-//!   * The v1 box map has 72 triangles. Forsyth saves cycles
-//!     proportional to the *cache miss* count; the natural order
-//!     misses ~6 vertices total, well under 1 µs of post-T&L time.
-//!
-//! When a future map crosses ~1 K triangles, this is the place to
-//! plug in Forsyth. The hook lives at the bottom of `bake()`. Until
-//! then, see CLAUDE rule 7 (back-of-envelope): the optimisation has
-//! no measurable budget impact.
-//!
-//! Why generators return `Brush` and not raw arrays
-//! ------------------------------------------------
-//! Each `Brush` carries vertices + indices + the convex bounding
-//! planes. Bundling the planes with the geometry means the Phase 7
-//! collision path doesn't have to re-derive them from triangles
-//! (which is ambiguous for non-axis-aligned shapes). For shapes
-//! where a convex plane decomposition is impractical (sphere,
-//! cylinder, cone) `planes` is empty — those brushes participate
-//! in render and AO but not in the broadphase plane test.
+//! on the GPU. We deliberately do not implement Forsyth in v1: `box`
+//! emits each face's six indices back-to-back over four shared
+//! vertices, so the natural order already maps onto a 32-vertex FIFO
+//! with ~zero misses. The v1 box map has 72 triangles; Forsyth saves
+//! cycles proportional to the cache-miss count, which is negligible
+//! here (CLAUDE rule 7). When a future map crosses ~1 K triangles,
+//! the hook lives at the bottom of `bake()`.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
 const math = @import("../core/math.zig");
 const mesh = @import("../core/mesh.zig");
+const primitives = @import("primitives.zig");
 
+// Re-export shim: callers reach the vertex type through `geom.Vertex`
+// rather than importing `core/mesh.zig` directly, so this module is the
+// single geometry-facing name even though the layout lives in `core`.
 pub const Vertex = mesh.Vertex;
 
 // =============================================================================
 // Brush — output of every generator
 // =============================================================================
 
-/// One convex piece of static level geometry. The vertex/index pair
-/// describes the renderable surface; `planes` describe the convex
-/// solid for collision (may be empty when the shape is not a
-/// convex polytope, e.g. a sphere).
-///
+/// One piece of static level geometry: a renderable vertex/index pair.
 /// All slices point into `.rodata` because every generator runs at
 /// comptime and Zig's slice literals end up there by default.
 pub const Brush = struct {
     vertices: []const Vertex,
     indices: []const u32,
-    planes: []const math.Plane,
 };
 
 // =============================================================================
@@ -108,16 +85,18 @@ pub const BakeConfig = struct {
 pub const BakedMap = struct {
     vertices: []const Vertex,
     indices: []const u32,
-    /// Convex brush planes, concatenated in brush-declaration order.
-    /// A future per-brush collision pass will need a `brush_offsets`
-    /// slice to know which planes belong to which brush; v1
-    /// collapses everything into a flat list because the box map's
-    /// static collision uses the BVH directly (see `core/bvh.zig`
-    /// + `core/capsule.zig`). The per-brush plane test is not on the
-    /// roadmap for v1 — every consumer goes through the BVH.
-    brush_planes: []const math.Plane,
     spawns: []const math.Vec3,
     sun_dir: math.Vec3,
+    /// Axis-aligned bounds across every baked vertex, in world space.
+    /// This is what docs/MILESTONE_MAPS.md §6.1 uses to retire the old
+    /// per-map `ARENA_HALF` scalar: a single half-extent constant
+    /// silently assumes a square arena centred at the origin, which a
+    /// non-square, off-centre, or generated map breaks. Consumers that
+    /// used to read `box_map.ARENA_HALF` read `bounds_min`/`bounds_max`
+    /// instead — per-axis, so they keep working when the map isn't
+    /// square or centred.
+    bounds_min: math.Vec3,
+    bounds_max: math.Vec3,
 };
 
 // =============================================================================
@@ -203,489 +182,120 @@ pub fn box(min_corner: math.Vec3, max_corner: math.Vec3) Brush {
         20, 21, 22, 20, 22, 23,
     };
 
-    // Outward-pointing planes. Inside = negative half-space.
-    // `Plane.fromPointNormal(point_on_plane, unit_normal)`.
-    const planes = [_]math.Plane{
-        math.Plane.fromPointNormal(math.Vec3.init(x0, 0, 0), math.Vec3.init(-1, 0, 0)),
-        math.Plane.fromPointNormal(math.Vec3.init(x1, 0, 0), math.Vec3.init(1, 0, 0)),
-        math.Plane.fromPointNormal(math.Vec3.init(0, y0, 0), math.Vec3.init(0, -1, 0)),
-        math.Plane.fromPointNormal(math.Vec3.init(0, y1, 0), math.Vec3.init(0, 1, 0)),
-        math.Plane.fromPointNormal(math.Vec3.init(0, 0, z0), math.Vec3.init(0, 0, -1)),
-        math.Plane.fromPointNormal(math.Vec3.init(0, 0, z1), math.Vec3.init(0, 0, 1)),
-    };
+    // Post-condition: six faces of four verts / six indices each. Pin
+    // the documented counts so a future face edit can't silently drift
+    // the emitted arrays (CLAUDE rule 3 / 11).
+    assert(verts.len == 24);
+    assert(indices.len == 36);
 
     return .{
         .vertices = &verts,
         .indices = &indices,
-        .planes = &planes,
     };
 }
 
 // =============================================================================
-// plane(center, half_extent_x, half_extent_y) — single +Z quad
+// cylinder(center, radius, height, segments)
 // =============================================================================
 
-/// Axis-aligned ground-plane quad with normal +Z. Useful for skyboxes
-/// or open-air maps. Returns 4 vertices, 6 indices, 1 plane.
+/// World-space capped-cylinder brush — pillars, sightline blockers,
+/// cover (docs/MILESTONE_MAPS.md §6.3 item 1). Shares its ring/cap
+/// math with the peer/bot render proxy through `geom/primitives.zig`;
+/// this is the "reuse, not rewrite" the milestone calls for (CLAUDE
+/// rule 10 — single source of truth for the ring/cap emission).
 ///
-/// `half_extent_x/y` are positive half-widths in the X/Y directions
-/// — the quad spans `[center - hx, center + hx] × [center - hy, center + hy]`
-/// at fixed Z.
-pub fn plane(center: math.Vec3, half_extent_x: f32, half_extent_y: f32) Brush {
-    assert(half_extent_x > 0);
-    assert(half_extent_y > 0);
+/// `center` is the solid's **base centre**, not its centroid: the
+/// bottom cap sits at `center.z()`, the top cap at
+/// `center.z() + height`. This mirrors `box`, whose `min_corner` is
+/// a true corner of the solid rather than its middle — both brushes
+/// place their reference point at the lowest point of the volume
+/// they describe, so a caller standing brushes on the ground plane
+/// (z = 0) passes the same z for every brush in the map.
+pub fn cylinder(center: math.Vec3, radius: f32, height: f32, comptime segments: u32) Brush {
+    // Two assertions per CLAUDE rule 3 — the comptime call site
+    // would silently produce a degenerate or inside-out brush for
+    // any of these.
+    assert(radius > 0.0);
+    assert(height > 0.0);
+    assert(segments >= 3);
+    assert(segments <= 64);
 
-    const c: [4]f32 = center.v;
-    const cx = c[0];
-    const cy = c[1];
-    const cz = c[2];
+    var cos_lon: [segments + 1]f32 = undefined;
+    var sin_lon: [segments + 1]f32 = undefined;
+    primitives.buildLongitudeTable(segments, &cos_lon, &sin_lon);
 
-    const verts = [_]Vertex{
-        .{ .position = math.Vec3.init(cx - half_extent_x, cy - half_extent_y, cz), .normal = math.Vec3.init(0, 0, 1) },
-        .{ .position = math.Vec3.init(cx + half_extent_x, cy - half_extent_y, cz), .normal = math.Vec3.init(0, 0, 1) },
-        .{ .position = math.Vec3.init(cx + half_extent_x, cy + half_extent_y, cz), .normal = math.Vec3.init(0, 0, 1) },
-        .{ .position = math.Vec3.init(cx - half_extent_x, cy + half_extent_y, cz), .normal = math.Vec3.init(0, 0, 1) },
-    };
+    const vertex_count = comptime primitives.cylinderVertexCount(segments);
+    const index_count = comptime primitives.cylinderIndexCount(segments);
 
-    const indices = [_]u32{ 0, 1, 2, 0, 2, 3 };
+    var verts: [vertex_count]Vertex = undefined;
+    var indices: [index_count]u32 = undefined;
+    var v_off: u32 = 0;
+    var i_off: u32 = 0;
 
-    const planes = [_]math.Plane{
-        math.Plane.fromPointNormal(center, math.Vec3.init(0, 0, 1)),
-    };
+    primitives.appendCappedCylinder(
+        &verts,
+        &indices,
+        &v_off,
+        &i_off,
+        segments,
+        &cos_lon,
+        &sin_lon,
+        center.x(),
+        center.y(),
+        radius,
+        center.z(),
+        center.z() + height,
+    );
 
-    return .{
-        .vertices = &verts,
-        .indices = &indices,
-        .planes = &planes,
-    };
-}
-
-// =============================================================================
-// cylinder(center, radius, half_height, segments) — Z-axis cylinder
-// =============================================================================
-
-/// Z-axis-aligned cylinder. `segments` ≥ 3 controls the side
-/// tessellation. Side faces have radial normals (per-vertex);
-/// top and bottom caps have flat ±Z normals (per-face vertex
-/// duplication).
-///
-/// Vertex layout:
-///   [0 .. 2N)         — side strip (alternating bottom-rim / top-rim)
-///   [2N .. 2N + N+1)  — top cap   (1 center + N rim, normal +Z)
-///   [3N+1 .. 4N+2)    — bottom cap (1 center + N rim, normal -Z)
-///
-/// Triangle counts: 2N (sides) + N (top fan) + N (bottom fan) = 4N tris,
-/// 12N indices.
-///
-/// `planes` is empty — a cylinder is not a polytope (the round side
-/// has infinitely many planes). The static-mesh collision path
-/// (`core/capsule.zig` + `core/bvh.zig`) falls back to per-triangle
-/// tests for cylinders, which is what consumers actually use today;
-/// the empty plane list is a deliberate signal, not a TODO.
-pub fn cylinder(
-    center: math.Vec3,
-    radius: f32,
-    half_height: f32,
-    comptime segments: u32,
-) Brush {
-    assert(radius > 0);
-    assert(half_height > 0);
-    comptime assert(segments >= 3);
-    comptime assert(segments <= 64); // CLAUDE rule 4: cap everything.
-
-    const c: [4]f32 = center.v;
-    const cx = c[0];
-    const cy = c[1];
-    const cz = c[2];
-
-    const N: u32 = segments;
-
-    // Pre-compute (cos, sin) per segment at comptime — sin/cos at
-    // comptime use Zig's `@sin`/`@cos` builtins which evaluate as
-    // `f32` constants (safe in 0.16 — see ZIG_0_16_NOTES.md §4).
-    var cos_table: [N]f32 = undefined;
-    var sin_table: [N]f32 = undefined;
-    {
-        const two_pi: f32 = 2.0 * std.math.pi;
-        var i: u32 = 0;
-        while (i < N) : (i += 1) {
-            const t: f32 = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(N));
-            cos_table[i] = @cos(two_pi * t);
-            sin_table[i] = @sin(two_pi * t);
-        }
-    }
-
-    // ------- vertices -------
-    var verts: [4 * N + 2]Vertex = undefined;
-
-    // Side strip — 2N vertices, alternating (bottom_i, top_i).
-    {
-        var i: u32 = 0;
-        while (i < N) : (i += 1) {
-            const nx = cos_table[i];
-            const ny = sin_table[i];
-            verts[2 * i + 0] = .{
-                .position = math.Vec3.init(cx + nx * radius, cy + ny * radius, cz - half_height),
-                .normal = math.Vec3.init(nx, ny, 0),
-            };
-            verts[2 * i + 1] = .{
-                .position = math.Vec3.init(cx + nx * radius, cy + ny * radius, cz + half_height),
-                .normal = math.Vec3.init(nx, ny, 0),
-            };
-        }
-    }
-
-    // Top cap — center vertex first, then N rim copies (normal +Z).
-    const top_base: u32 = 2 * N;
-    verts[top_base] = .{
-        .position = math.Vec3.init(cx, cy, cz + half_height),
-        .normal = math.Vec3.init(0, 0, 1),
-    };
-    {
-        var i: u32 = 0;
-        while (i < N) : (i += 1) {
-            verts[top_base + 1 + i] = .{
-                .position = math.Vec3.init(
-                    cx + cos_table[i] * radius,
-                    cy + sin_table[i] * radius,
-                    cz + half_height,
-                ),
-                .normal = math.Vec3.init(0, 0, 1),
-            };
-        }
-    }
-
-    // Bottom cap — center vertex first, then N rim copies (normal -Z).
-    const bot_base: u32 = 3 * N + 1;
-    verts[bot_base] = .{
-        .position = math.Vec3.init(cx, cy, cz - half_height),
-        .normal = math.Vec3.init(0, 0, -1),
-    };
-    {
-        var i: u32 = 0;
-        while (i < N) : (i += 1) {
-            verts[bot_base + 1 + i] = .{
-                .position = math.Vec3.init(
-                    cx + cos_table[i] * radius,
-                    cy + sin_table[i] * radius,
-                    cz - half_height,
-                ),
-                .normal = math.Vec3.init(0, 0, -1),
-            };
-        }
-    }
-
-    // ------- indices -------
-    // 2N side tris + N top tris + N bottom tris = 4N tris × 3 indices.
-    var indices: [12 * N]u32 = undefined;
-
-    // Side: each pair (bot_i, top_i, bot_i+1, top_i+1) → 2 tris.
-    {
-        var i: u32 = 0;
-        while (i < N) : (i += 1) {
-            const j = (i + 1) % N;
-            const b0 = 2 * i;
-            const t0 = 2 * i + 1;
-            const b1 = 2 * j;
-            const t1 = 2 * j + 1;
-            // CCW from outside: (b0, b1, t1) (b0, t1, t0).
-            indices[6 * i + 0] = b0;
-            indices[6 * i + 1] = b1;
-            indices[6 * i + 2] = t1;
-            indices[6 * i + 3] = b0;
-            indices[6 * i + 4] = t1;
-            indices[6 * i + 5] = t0;
-        }
-    }
-
-    // Top fan: tri (center, rim_i, rim_(i+1)).
-    const top_idx_base: u32 = 6 * N;
-    {
-        var i: u32 = 0;
-        while (i < N) : (i += 1) {
-            const j = (i + 1) % N;
-            indices[top_idx_base + 3 * i + 0] = top_base;
-            indices[top_idx_base + 3 * i + 1] = top_base + 1 + i;
-            indices[top_idx_base + 3 * i + 2] = top_base + 1 + j;
-        }
-    }
-
-    // Bottom fan: tri (center, rim_(i+1), rim_i) — winding flipped
-    // because the normal points -Z and we want CCW from outside.
-    const bot_idx_base: u32 = 9 * N;
-    {
-        var i: u32 = 0;
-        while (i < N) : (i += 1) {
-            const j = (i + 1) % N;
-            indices[bot_idx_base + 3 * i + 0] = bot_base;
-            indices[bot_idx_base + 3 * i + 1] = bot_base + 1 + j;
-            indices[bot_idx_base + 3 * i + 2] = bot_base + 1 + i;
-        }
-    }
-
-    const verts_const = verts;
-    const indices_const = indices;
-
-    return .{
-        .vertices = &verts_const,
-        .indices = &indices_const,
-        .planes = &.{},
-    };
-}
-
-// =============================================================================
-// cone(apex, base_center, radius, segments) — Z-axis cone
-// =============================================================================
-
-/// Cone with the apex above and a circular base. `apex` and
-/// `base_center` must share `xy` and differ only in `z`; the apex
-/// is the `z`-greater point. v1 enforces this so the side normals
-/// are easy to derive — a tilted cone would need a per-face
-/// frame.
-///
-/// `planes` is empty (rounded side, like cylinder).
-pub fn cone(
-    apex: math.Vec3,
-    base_center: math.Vec3,
-    radius: f32,
-    comptime segments: u32,
-) Brush {
-    assert(radius > 0);
-    comptime assert(segments >= 3);
-    comptime assert(segments <= 64);
-
-    const a: [4]f32 = apex.v;
-    const b: [4]f32 = base_center.v;
-    assert(@abs(a[0] - b[0]) < 1e-4);
-    assert(@abs(a[1] - b[1]) < 1e-4);
-    assert(a[2] > b[2]); // apex above base.
-
-    const apex_z = a[2];
-    const base_z = b[2];
-    const cx = a[0];
-    const cy = a[1];
-    const height = apex_z - base_z;
-
-    const N: u32 = segments;
-
-    var cos_table: [N]f32 = undefined;
-    var sin_table: [N]f32 = undefined;
-    {
-        const two_pi: f32 = 2.0 * std.math.pi;
-        var i: u32 = 0;
-        while (i < N) : (i += 1) {
-            const t: f32 = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(N));
-            cos_table[i] = @cos(two_pi * t);
-            sin_table[i] = @sin(two_pi * t);
-        }
-    }
-
-    // Side normal slope: from rim outward and slightly upward.
-    // For a cone of radius `r` and height `h`, the side normal in
-    // the radial-axial frame is `(h, r) / sqrt(h² + r²)`.
-    const slant_inv = 1.0 / std.math.sqrt(height * height + radius * radius);
-    const nh = height * slant_inv; // radial component of normal
-    const nz = radius * slant_inv; // axial component of normal
-
-    // Vertex layout:
-    //   [0]                — apex (one vertex per side tri would mean N
-    //                         apex copies; sharing one apex at the cost
-    //                         of a smoothed normal at the tip is fine
-    //                         for a cone whose tip is a singularity)
-    //   [1 .. N+1)         — side rim verts (per-vertex outward normals)
-    //   [N+1]              — bottom cap center
-    //   [N+2 .. 2N+2)      — bottom cap rim (-Z normal)
-    var verts: [2 * N + 2]Vertex = undefined;
-
-    // Apex — normal points straight up; this is the ambiguous tip.
-    verts[0] = .{
-        .position = apex,
-        .normal = math.Vec3.init(0, 0, 1),
-    };
-
-    // Side rim — outward radial normal with the cone's slant tilt.
-    {
-        var i: u32 = 0;
-        while (i < N) : (i += 1) {
-            const c = cos_table[i];
-            const s = sin_table[i];
-            verts[1 + i] = .{
-                .position = math.Vec3.init(cx + c * radius, cy + s * radius, base_z),
-                .normal = math.Vec3.init(c * nh, s * nh, nz),
-            };
-        }
-    }
-
-    // Bottom cap.
-    const bot_center: u32 = N + 1;
-    verts[bot_center] = .{
-        .position = math.Vec3.init(cx, cy, base_z),
-        .normal = math.Vec3.init(0, 0, -1),
-    };
-    {
-        var i: u32 = 0;
-        while (i < N) : (i += 1) {
-            verts[bot_center + 1 + i] = .{
-                .position = math.Vec3.init(
-                    cx + cos_table[i] * radius,
-                    cy + sin_table[i] * radius,
-                    base_z,
-                ),
-                .normal = math.Vec3.init(0, 0, -1),
-            };
-        }
-    }
-
-    // Indices: N side tris + N bottom-fan tris = 2N tris × 3 = 6N.
-    var indices: [6 * N]u32 = undefined;
-    {
-        var i: u32 = 0;
-        while (i < N) : (i += 1) {
-            const j = (i + 1) % N;
-            // Side: apex, rim_i, rim_j  (CCW from outside).
-            indices[3 * i + 0] = 0;
-            indices[3 * i + 1] = 1 + i;
-            indices[3 * i + 2] = 1 + j;
-        }
-    }
-    {
-        var i: u32 = 0;
-        while (i < N) : (i += 1) {
-            const j = (i + 1) % N;
-            // Bottom fan: center, rim_(j), rim_(i) — winding flipped.
-            indices[3 * N + 3 * i + 0] = bot_center;
-            indices[3 * N + 3 * i + 1] = bot_center + 1 + j;
-            indices[3 * N + 3 * i + 2] = bot_center + 1 + i;
-        }
-    }
+    // Post-condition: every vertex/index we wrote lands exactly at
+    // the documented counts, mirroring `box`'s own count assertions
+    // (CLAUDE rule 3 / 11).
+    assert(v_off == vertex_count);
+    assert(i_off == index_count);
 
     const verts_const = verts;
     const indices_const = indices;
     return .{
         .vertices = &verts_const,
         .indices = &indices_const,
-        .planes = &.{},
     };
 }
 
 // =============================================================================
-// sphere(center, radius, rings, segments) — UV sphere
+// wedge(min, max, rising_axis)
 // =============================================================================
 
-/// UV sphere with `rings` latitude bands and `segments` longitude
-/// slices. Each vertex's normal is the unit vector from the center
-/// — sphere normals are well-defined everywhere except the poles,
-/// so we use the natural smoothed normal throughout.
+/// World-space wedge (ramp) brush — verticality + crouch cover
+/// (docs/MILESTONE_MAPS.md §6.3 item 2). A right-triangular prism:
+/// the base and the two faces perpendicular to `rising_axis` are
+/// flush with the `[min_corner, max_corner]` box; the top face
+/// slants from `min_corner.z()` at the low end of `rising_axis` up
+/// to `max_corner.z()` at the high end, and a vertical back wall
+/// closes that high end.
 ///
-/// Vertex count: `(rings + 1) * (segments + 1)` — we deliberately
-/// duplicate the seam column so UVs don't wrap (UVs aren't used in
-/// v1 but the structure is set up for Phase 7+).
-///
-/// `planes` is empty (no polytope).
-pub fn sphere(
-    center: math.Vec3,
-    radius: f32,
-    comptime rings: u32,
-    comptime segments: u32,
-) Brush {
-    assert(radius > 0);
-    comptime assert(rings >= 2);
-    comptime assert(segments >= 3);
-    comptime assert(rings <= 64);
-    comptime assert(segments <= 128);
-
-    const c: [4]f32 = center.v;
-    const cx = c[0];
-    const cy = c[1];
-    const cz = c[2];
-
-    const R: u32 = rings;
-    const S: u32 = segments;
-
-    // (R+1) latitudes from south pole (0) to north pole (R), each
-    // with (S+1) longitude verts (last duplicates the first to keep
-    // the UV-strip layout regular).
-    const v_per_ring: u32 = S + 1;
-    var verts: [(R + 1) * (S + 1)]Vertex = undefined;
-
-    {
-        var ri: u32 = 0;
-        while (ri <= R) : (ri += 1) {
-            const v: f32 = @as(f32, @floatFromInt(ri)) / @as(f32, @floatFromInt(R));
-            const phi: f32 = std.math.pi * v - 0.5 * std.math.pi; // -π/2 .. +π/2
-            const cphi = @cos(phi);
-            const sphi = @sin(phi);
-            var si: u32 = 0;
-            while (si <= S) : (si += 1) {
-                const u: f32 = @as(f32, @floatFromInt(si)) / @as(f32, @floatFromInt(S));
-                const theta: f32 = 2.0 * std.math.pi * u;
-                const ctheta = @cos(theta);
-                const stheta = @sin(theta);
-                const nx = cphi * ctheta;
-                const ny = cphi * stheta;
-                const nz = sphi;
-                verts[ri * v_per_ring + si] = .{
-                    .position = math.Vec3.init(cx + nx * radius, cy + ny * radius, cz + nz * radius),
-                    .normal = math.Vec3.init(nx, ny, nz),
-                };
-            }
-        }
-    }
-
-    // Each (R) latitude band × (S) longitude segment = 2 tris.
-    var indices: [R * S * 6]u32 = undefined;
-    {
-        var ri: u32 = 0;
-        while (ri < R) : (ri += 1) {
-            var si: u32 = 0;
-            while (si < S) : (si += 1) {
-                const a = ri * v_per_ring + si;
-                const b = ri * v_per_ring + (si + 1);
-                const cidx = (ri + 1) * v_per_ring + (si + 1);
-                const d = (ri + 1) * v_per_ring + si;
-                const k = (ri * S + si) * 6;
-                // CCW from outside (normals point outward).
-                indices[k + 0] = a;
-                indices[k + 1] = b;
-                indices[k + 2] = cidx;
-                indices[k + 3] = a;
-                indices[k + 4] = cidx;
-                indices[k + 5] = d;
-            }
-        }
-    }
-
-    const verts_const = verts;
-    const indices_const = indices;
-    return .{
-        .vertices = &verts_const,
-        .indices = &indices_const,
-        .planes = &.{},
-    };
-}
-
-// =============================================================================
-// wedge(min, max) — half of an axis-aligned box, sloped along +X→+Z
-// =============================================================================
-
-/// Axis-aligned right-triangular prism: rectangular bottom (-Z),
-/// rectangular back (+Y or -Y, depending on orientation), and a
-/// sloped top going from the back's top edge down to the front's
-/// bottom edge. Useful for ramps and stairs.
-///
-/// v1 ships only the canonical orientation: ramp climbs in +X
-/// direction (lowest at `min.x`, highest at `max.x`), full extent
-/// in Y. For arbitrary orientations, rotate the brush after bake
-/// (Phase 7+).
-///
-/// 5 faces: bottom, back, left, right, slope. Bottom + back are
-/// rectangles; left + right are right triangles; slope is a
-/// rectangle.
-pub fn wedge(min_corner: math.Vec3, max_corner: math.Vec3) Brush {
+/// Convention (mirrors `box`'s min/max-corner contract): at
+/// `rising_axis`'s minimum the ramp's height is `min_corner.z()` —
+/// the sloped top touches the ground there, so no wall is needed;
+/// at `rising_axis`'s maximum the height is `max_corner.z()` and a
+/// vertical wall closes the solid. `rising_axis` picks which
+/// horizontal axis the ramp climbs along; the ridge (the sloped
+/// top's low edge) runs along the other horizontal axis.
+pub fn wedge(min_corner: math.Vec3, max_corner: math.Vec3, comptime rising_axis: enum { x, y }) Brush {
     assert(min_corner.x() < max_corner.x());
     assert(min_corner.y() < max_corner.y());
     assert(min_corner.z() < max_corner.z());
 
+    return switch (rising_axis) {
+        .x => wedgeRisingX(min_corner, max_corner),
+        .y => wedgeRisingY(min_corner, max_corner),
+    };
+}
+
+/// `wedge` with `rising_axis == .x`: the ramp climbs along +X, the
+/// ridge runs along Y. 18 vertices (three quad faces + two
+/// triangular end caps), 24 indices (8 triangles) — a watertight
+/// triangular prism. See `wedge`'s doc comment for the convention.
+fn wedgeRisingX(min_corner: math.Vec3, max_corner: math.Vec3) Brush {
     const x0 = min_corner.x();
     const y0 = min_corner.y();
     const z0 = min_corner.z();
@@ -693,84 +303,129 @@ pub fn wedge(min_corner: math.Vec3, max_corner: math.Vec3) Brush {
     const y1 = max_corner.y();
     const z1 = max_corner.z();
 
-    // Slope normal: in the X-Z plane, perpendicular to the line
-    // from (x0, z1) to (x1, z0) i.e. the slope direction. The
-    // outward (upward-facing) normal is (h, 0, w) / sqrt(h² + w²)
-    // where h = z1 - z0 and w = x1 - x0.
-    const dx = x1 - x0;
-    const dz = z1 - z0;
-    const inv_len = 1.0 / std.math.sqrt(dx * dx + dz * dz);
-    const slope_nx = dz * inv_len;
-    const slope_nz = dx * inv_len;
-
-    // Six unique corner points of the wedge:
-    //   A = (x0, y0, z0)  -- back-bottom-left
-    //   B = (x1, y0, z0)  -- front-bottom-left
-    //   C = (x1, y1, z0)  -- front-bottom-right
-    //   D = (x0, y1, z0)  -- back-bottom-right
-    //   E = (x0, y0, z1)  -- back-top-left
-    //   F = (x0, y1, z1)  -- back-top-right
-    //
-    // The slope is the quad B-C-F-E.
+    // The slanted top's height is linear in x: z0 at x0, z1 at x1.
+    // Its outward normal (from the implicit surface's gradient)
+    // tilts back (-x) and up (+z); normalized once and shared by
+    // all four of the flat quad's vertices.
+    const rise = z1 - z0;
+    const run = x1 - x0;
+    const slope_len = std.math.sqrt(rise * rise + run * run);
+    const slope_normal = math.Vec3.init(-rise / slope_len, 0, run / slope_len);
 
     const verts = [_]Vertex{
-        // -Z bottom (A, B, C, D); normal (0, 0, -1).
+        // Bottom face (normal 0,0,-1), z = z0.
         .{ .position = math.Vec3.init(x0, y0, z0), .normal = math.Vec3.init(0, 0, -1) },
-        .{ .position = math.Vec3.init(x1, y0, z0), .normal = math.Vec3.init(0, 0, -1) },
-        .{ .position = math.Vec3.init(x1, y1, z0), .normal = math.Vec3.init(0, 0, -1) },
         .{ .position = math.Vec3.init(x0, y1, z0), .normal = math.Vec3.init(0, 0, -1) },
-        // -X back (A, D, F, E); normal (-1, 0, 0).
-        .{ .position = math.Vec3.init(x0, y0, z0), .normal = math.Vec3.init(-1, 0, 0) },
-        .{ .position = math.Vec3.init(x0, y1, z0), .normal = math.Vec3.init(-1, 0, 0) },
-        .{ .position = math.Vec3.init(x0, y1, z1), .normal = math.Vec3.init(-1, 0, 0) },
-        .{ .position = math.Vec3.init(x0, y0, z1), .normal = math.Vec3.init(-1, 0, 0) },
-        // -Y left tri (A, B, E); normal (0, -1, 0).
+        .{ .position = math.Vec3.init(x1, y1, z0), .normal = math.Vec3.init(0, 0, -1) },
+        .{ .position = math.Vec3.init(x1, y0, z0), .normal = math.Vec3.init(0, 0, -1) },
+        // Back wall at x1 (normal +1,0,0) — the ramp's high vertical face.
+        .{ .position = math.Vec3.init(x1, y0, z1), .normal = math.Vec3.init(1, 0, 0) },
+        .{ .position = math.Vec3.init(x1, y0, z0), .normal = math.Vec3.init(1, 0, 0) },
+        .{ .position = math.Vec3.init(x1, y1, z0), .normal = math.Vec3.init(1, 0, 0) },
+        .{ .position = math.Vec3.init(x1, y1, z1), .normal = math.Vec3.init(1, 0, 0) },
+        // Slanted top, ridge at (x0, z0) rising to (x1, z1).
+        .{ .position = math.Vec3.init(x0, y0, z0), .normal = slope_normal },
+        .{ .position = math.Vec3.init(x1, y0, z1), .normal = slope_normal },
+        .{ .position = math.Vec3.init(x1, y1, z1), .normal = slope_normal },
+        .{ .position = math.Vec3.init(x0, y1, z0), .normal = slope_normal },
+        // -Y end cap: right triangle in the x-z plane at y0.
         .{ .position = math.Vec3.init(x0, y0, z0), .normal = math.Vec3.init(0, -1, 0) },
         .{ .position = math.Vec3.init(x1, y0, z0), .normal = math.Vec3.init(0, -1, 0) },
-        .{ .position = math.Vec3.init(x0, y0, z1), .normal = math.Vec3.init(0, -1, 0) },
-        // +Y right tri (D, F, C); normal (0, +1, 0).
+        .{ .position = math.Vec3.init(x1, y0, z1), .normal = math.Vec3.init(0, -1, 0) },
+        // +Y end cap: right triangle in the x-z plane at y1.
         .{ .position = math.Vec3.init(x0, y1, z0), .normal = math.Vec3.init(0, 1, 0) },
-        .{ .position = math.Vec3.init(x0, y1, z1), .normal = math.Vec3.init(0, 1, 0) },
+        .{ .position = math.Vec3.init(x1, y1, z1), .normal = math.Vec3.init(0, 1, 0) },
         .{ .position = math.Vec3.init(x1, y1, z0), .normal = math.Vec3.init(0, 1, 0) },
-        // slope (E, F, C, B); normal (slope_nx, 0, slope_nz).
-        .{ .position = math.Vec3.init(x0, y0, z1), .normal = math.Vec3.init(slope_nx, 0, slope_nz) },
-        .{ .position = math.Vec3.init(x0, y1, z1), .normal = math.Vec3.init(slope_nx, 0, slope_nz) },
-        .{ .position = math.Vec3.init(x1, y1, z0), .normal = math.Vec3.init(slope_nx, 0, slope_nz) },
-        .{ .position = math.Vec3.init(x1, y0, z0), .normal = math.Vec3.init(slope_nx, 0, slope_nz) },
     };
 
     const indices = [_]u32{
-        // bottom (CCW from -Z, looking up at it from below): A-B-C, A-C-D.
-        // We emit it CW seen from outside (-Z) so that the normal
-        // matches: A-D-C-B from below = A-B-C-D from above.
-        // For -Z normal (pointing down), CCW from -Z side means
-        // the order A→D→C→B (i.e. reverse of A→B→C→D).
-        0,  3,  2,  0,  2,  1,
-        // back (-X face): A-D-F-E. CCW from -X (looking from x→x0).
+        // Bottom
+        0,  1,  2,  0,  2,  3,
+        // Back wall
         4,  5,  6,  4,  6,  7,
-        // left tri (-Y): A-E-B. Wait, normal (0,-1,0): CCW from -Y
-        // means A→E→B (since looking from -Y, +Z is up, +X is right;
-        // going A(-X,-Z) → E(-X,+Z) → B(+X,-Z) is CCW).
-        8,  10, 9,
-        // right tri (+Y): D-C-F. CCW from +Y.
-         11, 13, 12,
-        // slope: E-F-C-B. CCW from outside (slope normal points up-and-out).
-        14, 15, 16, 14, 16, 17,
+        // Slanted top
+        8,  9,  10, 8,  10, 11,
+        // -Y end cap
+        12, 13, 14,
+        // +Y end cap
+        15, 16, 17,
     };
 
-    // Convex-polytope planes: 4 axis-aligned + 1 slope.
-    const planes = [_]math.Plane{
-        math.Plane.fromPointNormal(math.Vec3.init(x0, y0, z0), math.Vec3.init(0, 0, -1)),
-        math.Plane.fromPointNormal(math.Vec3.init(x0, y0, z0), math.Vec3.init(-1, 0, 0)),
-        math.Plane.fromPointNormal(math.Vec3.init(x0, y0, z0), math.Vec3.init(0, -1, 0)),
-        math.Plane.fromPointNormal(math.Vec3.init(x0, y1, z0), math.Vec3.init(0, 1, 0)),
-        math.Plane.fromPointNormal(math.Vec3.init(x0, y0, z1), math.Vec3.init(slope_nx, 0, slope_nz)),
-    };
+    // Post-condition: pin the prism's counts (CLAUDE rule 3 / 11).
+    assert(verts.len == 18);
+    assert(indices.len == 24);
 
     return .{
         .vertices = &verts,
         .indices = &indices,
-        .planes = &planes,
+    };
+}
+
+/// `wedge` with `rising_axis == .y`: the ramp climbs along +Y, the
+/// ridge runs along X. Same face/count contract as `wedgeRisingX`,
+/// re-derived (not simply relabelled) because swapping X and Y
+/// flips handedness — every outward normal and triangle winding
+/// below is independently worked out for this axis, not copied.
+fn wedgeRisingY(min_corner: math.Vec3, max_corner: math.Vec3) Brush {
+    const x0 = min_corner.x();
+    const y0 = min_corner.y();
+    const z0 = min_corner.z();
+    const x1 = max_corner.x();
+    const y1 = max_corner.y();
+    const z1 = max_corner.z();
+
+    // The slanted top's height is linear in y: z0 at y0, z1 at y1.
+    const rise = z1 - z0;
+    const run = y1 - y0;
+    const slope_len = std.math.sqrt(rise * rise + run * run);
+    const slope_normal = math.Vec3.init(0, -rise / slope_len, run / slope_len);
+
+    const verts = [_]Vertex{
+        // Bottom face (normal 0,0,-1), z = z0.
+        .{ .position = math.Vec3.init(x0, y0, z0), .normal = math.Vec3.init(0, 0, -1) },
+        .{ .position = math.Vec3.init(x0, y1, z0), .normal = math.Vec3.init(0, 0, -1) },
+        .{ .position = math.Vec3.init(x1, y1, z0), .normal = math.Vec3.init(0, 0, -1) },
+        .{ .position = math.Vec3.init(x1, y0, z0), .normal = math.Vec3.init(0, 0, -1) },
+        // Back wall at y1 (normal 0,+1,0) — the ramp's high vertical face.
+        .{ .position = math.Vec3.init(x0, y1, z0), .normal = math.Vec3.init(0, 1, 0) },
+        .{ .position = math.Vec3.init(x0, y1, z1), .normal = math.Vec3.init(0, 1, 0) },
+        .{ .position = math.Vec3.init(x1, y1, z1), .normal = math.Vec3.init(0, 1, 0) },
+        .{ .position = math.Vec3.init(x1, y1, z0), .normal = math.Vec3.init(0, 1, 0) },
+        // Slanted top, ridge at (y0, z0) rising to (y1, z1).
+        .{ .position = math.Vec3.init(x0, y0, z0), .normal = slope_normal },
+        .{ .position = math.Vec3.init(x1, y0, z0), .normal = slope_normal },
+        .{ .position = math.Vec3.init(x1, y1, z1), .normal = slope_normal },
+        .{ .position = math.Vec3.init(x0, y1, z1), .normal = slope_normal },
+        // -X end cap: right triangle in the y-z plane at x0.
+        .{ .position = math.Vec3.init(x0, y0, z0), .normal = math.Vec3.init(-1, 0, 0) },
+        .{ .position = math.Vec3.init(x0, y1, z1), .normal = math.Vec3.init(-1, 0, 0) },
+        .{ .position = math.Vec3.init(x0, y1, z0), .normal = math.Vec3.init(-1, 0, 0) },
+        // +X end cap: right triangle in the y-z plane at x1.
+        .{ .position = math.Vec3.init(x1, y0, z0), .normal = math.Vec3.init(1, 0, 0) },
+        .{ .position = math.Vec3.init(x1, y1, z0), .normal = math.Vec3.init(1, 0, 0) },
+        .{ .position = math.Vec3.init(x1, y1, z1), .normal = math.Vec3.init(1, 0, 0) },
+    };
+
+    const indices = [_]u32{
+        // Bottom
+        0,  1,  2,  0,  2,  3,
+        // Back wall
+        4,  5,  6,  4,  6,  7,
+        // Slanted top
+        8,  9,  10, 8,  10, 11,
+        // -X end cap
+        12, 13, 14,
+        // +X end cap
+        15, 16, 17,
+    };
+
+    // Post-condition: pin the prism's counts (CLAUDE rule 3 / 11).
+    assert(verts.len == 18);
+    assert(indices.len == 24);
+
+    return .{
+        .vertices = &verts,
+        .indices = &indices,
     };
 }
 
@@ -778,7 +433,7 @@ pub fn wedge(min_corner: math.Vec3, max_corner: math.Vec3) Brush {
 // bake — concatenate brushes into a single map blob
 // =============================================================================
 
-/// Concatenate every brush's vertex/index/plane data into a single
+/// Concatenate every brush's vertex/index data into a single
 /// `BakedMap`. Indices are shifted by the running vertex offset so
 /// they're valid against the merged vertex blob. Every slice in the
 /// returned struct points into `.rodata`.
@@ -798,15 +453,13 @@ pub fn bake(comptime config: BakeConfig) BakedMap {
         assert(@abs(len_sq - 1.0) < 1e-3);
     }
 
-    // Total vertex/index/plane counts — fail at comptime if a map
-    // overruns the runtime caps (CLAUDE rule 4: cap everything).
+    // Total vertex/index counts — fail at comptime if a map overruns
+    // the runtime caps (CLAUDE rule 4: cap everything).
     comptime var v_total: u32 = 0;
     comptime var i_total: u32 = 0;
-    comptime var p_total: u32 = 0;
     inline for (config.brushes) |brush| {
         v_total += @as(u32, @intCast(brush.vertices.len));
         i_total += @as(u32, @intCast(brush.indices.len));
-        p_total += @as(u32, @intCast(brush.planes.len));
     }
 
     // Pull these out of `limits.zig` at comptime to avoid making this
@@ -821,56 +474,64 @@ pub fn bake(comptime config: BakeConfig) BakedMap {
     // Allocate the merged arrays at comptime.
     var verts_out: [v_total]Vertex = undefined;
     var idx_out: [i_total]u32 = undefined;
-    var planes_out: [p_total]math.Plane = undefined;
 
-    var vw: u32 = 0;
-    var iw: u32 = 0;
-    var pw: u32 = 0;
+    var vertex_write: u32 = 0;
+    var index_write: u32 = 0;
 
     inline for (config.brushes) |brush| {
-        const v_off: u32 = vw;
+        const v_off: u32 = vertex_write;
         // Copy vertices verbatim — they're already in world space.
         for (brush.vertices) |v| {
-            verts_out[vw] = v;
-            vw += 1;
+            verts_out[vertex_write] = v;
+            vertex_write += 1;
         }
         // Copy indices, shifting by `v_off`.
         for (brush.indices) |idx| {
-            idx_out[iw] = idx + v_off;
-            iw += 1;
-        }
-        // Copy planes verbatim. Phase 7's collision will derive
-        // brush boundaries from a separate offsets array; v1 just
-        // concatenates.
-        for (brush.planes) |pl| {
-            planes_out[pw] = pl;
-            pw += 1;
+            idx_out[index_write] = idx + v_off;
+            index_write += 1;
         }
     }
 
     // Sanity: counts must match the comptime totals exactly.
-    comptime assert(vw == v_total);
-    comptime assert(iw == i_total);
-    comptime assert(pw == p_total);
+    comptime assert(vertex_write == v_total);
+    comptime assert(index_write == i_total);
 
     // Index reordering hook — see module header. Skipped in v1.
     // This is where a future Tom Forsyth (2006) pass would mutate
     // `idx_out` for better post-T&L cache hit rates. The natural
-    // emission order from the generators above is already cache-
-    // friendly for the v1 box map.
+    // emission order from `box` above is already cache-friendly for
+    // the v1 box map.
 
     // Bind to a comptime const so the resulting slice lives in
     // `.rodata`, not on the (comptime-virtual) caller stack.
     const verts_const = verts_out;
     const idx_const = idx_out;
-    const planes_const = planes_out;
+
+    // AABB bounds across every baked vertex — see `BakedMap.bounds_min`
+    // / `.bounds_max` for why this replaces a per-map `ARENA_HALF`
+    // scalar. Degenerate-but-valid (both corners at the origin) for
+    // the zero-brush configs a couple of tests below use on purpose;
+    // every real map has `vertex_write > 0`.
+    var bounds = if (vertex_write > 0)
+        math.AABB.fromPoint(verts_const[0].position)
+    else
+        math.AABB.init(math.Vec3.init(0, 0, 0), math.Vec3.init(0, 0, 0));
+    var bounds_i: u32 = 1;
+    while (bounds_i < vertex_write) : (bounds_i += 1) {
+        bounds = bounds.expand(verts_const[bounds_i].position);
+    }
+    // Post: a well-formed AABB on every axis (CLAUDE rule 3).
+    assert(bounds.min.x() <= bounds.max.x());
+    assert(bounds.min.y() <= bounds.max.y());
+    assert(bounds.min.z() <= bounds.max.z());
 
     return .{
         .vertices = &verts_const,
         .indices = &idx_const,
-        .brush_planes = &planes_const,
         .spawns = config.spawns,
         .sun_dir = config.sun_dir,
+        .bounds_min = bounds.min,
+        .bounds_max = bounds.max,
     };
 }
 
@@ -880,17 +541,10 @@ pub fn bake(comptime config: BakeConfig) BakedMap {
 
 const testing = std.testing;
 
-test "box: 24 vertices, 36 indices, 6 outward planes" {
+test "box: 24 vertices, 36 indices, per-face shared normals" {
     const b = comptime box(math.Vec3.init(-1, -2, -3), math.Vec3.init(4, 5, 6));
     try testing.expectEqual(@as(usize, 24), b.vertices.len);
     try testing.expectEqual(@as(usize, 36), b.indices.len);
-    try testing.expectEqual(@as(usize, 6), b.planes.len);
-
-    // Every plane normal must be a unit cardinal axis.
-    for (b.planes) |p| {
-        const len_sq = p.normal.lengthSquared();
-        try testing.expect(@abs(len_sq - 1.0) < 1e-4);
-    }
 
     // Every face's 4 vertices must share the same normal.
     var face: u32 = 0;
@@ -901,55 +555,6 @@ test "box: 24 vertices, 36 indices, 6 outward planes" {
             try testing.expect(n.approxEq(n0, 1e-6));
         }
     }
-}
-
-test "box: a point inside the AABB is inside every plane (negative half-space)" {
-    const b = comptime box(math.Vec3.init(-1, -1, -1), math.Vec3.init(1, 1, 1));
-    const inside = math.Vec3.init(0, 0, 0);
-    for (b.planes) |p| {
-        try testing.expect(p.distanceToPoint(inside) < 0);
-    }
-}
-
-test "plane: 4 vertices, 6 indices, 1 plane" {
-    const p = comptime plane(math.Vec3.init(0, 0, 0), 5, 7);
-    try testing.expectEqual(@as(usize, 4), p.vertices.len);
-    try testing.expectEqual(@as(usize, 6), p.indices.len);
-    try testing.expectEqual(@as(usize, 1), p.planes.len);
-}
-
-test "cylinder(6 segs): vertex / index counts match the formula 4N+2 / 12N" {
-    const c = comptime cylinder(math.Vec3.init(0, 0, 0), 1, 2, 6);
-    try testing.expectEqual(@as(usize, 4 * 6 + 2), c.vertices.len);
-    try testing.expectEqual(@as(usize, 12 * 6), c.indices.len);
-    try testing.expectEqual(@as(usize, 0), c.planes.len);
-}
-
-test "cone(8 segs): vertex / index counts match the formula 2N+2 / 6N" {
-    const c = comptime cone(math.Vec3.init(0, 0, 1), math.Vec3.init(0, 0, 0), 1, 8);
-    try testing.expectEqual(@as(usize, 2 * 8 + 2), c.vertices.len);
-    try testing.expectEqual(@as(usize, 6 * 8), c.indices.len);
-}
-
-test "sphere(rings=4, segs=8): (R+1)*(S+1) verts, R*S*6 indices" {
-    const s = comptime sphere(math.Vec3.init(0, 0, 0), 1, 4, 8);
-    try testing.expectEqual(@as(usize, 5 * 9), s.vertices.len);
-    try testing.expectEqual(@as(usize, 4 * 8 * 6), s.indices.len);
-    // Every vertex normal must be unit length (sphere normals are
-    // the natural smooth radial direction).
-    for (s.vertices) |v| {
-        const ls = v.normal.lengthSquared();
-        try testing.expect(@abs(ls - 1.0) < 1e-4);
-    }
-}
-
-test "wedge: 18 vertices, 24 indices, 5 planes" {
-    // Vertex count: 4 bottom + 4 back + 3 left + 3 right + 4 slope = 18.
-    // Index count: 6 bottom + 6 back + 3 left + 3 right + 6 slope = 24.
-    const w = comptime wedge(math.Vec3.init(0, 0, 0), math.Vec3.init(2, 1, 1));
-    try testing.expectEqual(@as(usize, 18), w.vertices.len);
-    try testing.expectEqual(@as(usize, 24), w.indices.len);
-    try testing.expectEqual(@as(usize, 5), w.planes.len);
 }
 
 test "bake: concatenates two boxes with shifted indices" {
@@ -964,7 +569,6 @@ test "bake: concatenates two boxes with shifted indices" {
 
     try testing.expectEqual(@as(usize, 48), baked.vertices.len); // 24 + 24
     try testing.expectEqual(@as(usize, 72), baked.indices.len); // 36 + 36
-    try testing.expectEqual(@as(usize, 12), baked.brush_planes.len); // 6 + 6
     try testing.expectEqual(@as(usize, 1), baked.spawns.len);
 
     // The first box's indices must remain in [0, 24); the second's
@@ -985,4 +589,154 @@ test "bake: sun_dir must be unit length (assertion fires otherwise)" {
     });
     try testing.expect(baked.sun_dir.approxEq(math.Vec3.init(0, 0, -1), 1e-6));
     try testing.expectEqual(@as(usize, 0), baked.vertices.len);
+}
+
+test "bake: bounds_min/bounds_max span every baked vertex" {
+    const a = comptime box(math.Vec3.init(-2, -1, -1), math.Vec3.init(-1, 1, 1));
+    const c = comptime box(math.Vec3.init(1, -1, -1), math.Vec3.init(3, 4, 5));
+    const baked = comptime bake(.{
+        .brushes = &.{ a, c },
+        .spawns = &.{},
+        .sun_dir = math.Vec3.init(0, 0, -1),
+    });
+    try testing.expect(baked.bounds_min.approxEq(math.Vec3.init(-2, -1, -1), 1e-6));
+    try testing.expect(baked.bounds_max.approxEq(math.Vec3.init(3, 4, 5), 1e-6));
+}
+
+test "bake: bounds are degenerate-but-valid for a zero-brush config" {
+    const baked = comptime bake(.{
+        .brushes = &.{},
+        .spawns = &.{},
+        .sun_dir = math.Vec3.init(0, 0, -1),
+    });
+    try testing.expect(baked.bounds_min.approxEq(math.Vec3.init(0, 0, 0), 1e-6));
+    try testing.expect(baked.bounds_max.approxEq(math.Vec3.init(0, 0, 0), 1e-6));
+}
+
+test "cylinder: vertex/index counts match the shared primitives formulas" {
+    const c = comptime cylinder(math.Vec3.init(0, 0, 0), 1.0, 2.0, 8);
+    try testing.expectEqual(@as(usize, primitives.cylinderVertexCount(8)), c.vertices.len);
+    try testing.expectEqual(@as(usize, primitives.cylinderIndexCount(8)), c.indices.len);
+    try testing.expectEqual(@as(usize, 0), c.indices.len % 3);
+}
+
+test "cylinder: every index references a real vertex" {
+    const c = comptime cylinder(math.Vec3.init(0, 0, 0), 1.0, 2.0, 8);
+    for (c.indices) |idx| try testing.expect(idx < c.vertices.len);
+}
+
+test "cylinder: vertex normals are unit length" {
+    const c = comptime cylinder(math.Vec3.init(0, 0, 0), 1.0, 2.0, 8);
+    for (c.vertices) |v| {
+        const n = v.normal;
+        const len = std.math.sqrt(n.x() * n.x() + n.y() * n.y() + n.z() * n.z());
+        try testing.expectApproxEqAbs(@as(f32, 1.0), len, 1.0e-4);
+    }
+}
+
+test "cylinder: vertices stay within the world-space centre/radius/height" {
+    // A non-origin, non-zero centre — this is the property that
+    // distinguishes the brush from the model-space bot proxy: the
+    // whole solid is translated to `center` in world space.
+    const center = comptime math.Vec3.init(5.0, -3.0, 1.0);
+    const radius: f32 = 0.5;
+    const height: f32 = 4.0;
+    const c = comptime cylinder(center, radius, height, 12);
+    for (c.vertices) |v| {
+        const dx = v.position.x() - center.x();
+        const dy = v.position.y() - center.y();
+        const xy = std.math.sqrt(dx * dx + dy * dy);
+        try testing.expect(xy <= radius + 1.0e-5);
+        try testing.expect(v.position.z() >= center.z() - 1.0e-5);
+        try testing.expect(v.position.z() <= center.z() + height + 1.0e-5);
+    }
+}
+
+test "bake: a cylinder brush composes with a box brush, bounds span both" {
+    const b = comptime box(math.Vec3.init(-1, -1, 0), math.Vec3.init(1, 1, 2));
+    const c = comptime cylinder(math.Vec3.init(10, 10, 0), 2.0, 5.0, 8);
+    const baked = comptime bake(.{
+        .brushes = &.{ b, c },
+        .spawns = &.{},
+        .sun_dir = math.Vec3.init(0, 0, -1),
+    });
+
+    try testing.expectEqual(b.vertices.len + c.vertices.len, baked.vertices.len);
+    try testing.expectEqual(b.indices.len + c.indices.len, baked.indices.len);
+
+    // Box spans x/y in [-1, 1], z in [0, 2]. Cylinder is centred at
+    // (10, 10, 0), radius 2, height 5 — so it spans x/y in [8, 12],
+    // z in [0, 5]. The merged bounds must cover the union of both.
+    try testing.expect(baked.bounds_min.approxEq(math.Vec3.init(-1, -1, 0), 1.0e-5));
+    try testing.expect(baked.bounds_max.approxEq(math.Vec3.init(12, 12, 5), 1.0e-5));
+}
+
+test "wedge (.x): 18 vertices, 24 indices, right prism climbing +X" {
+    const w = comptime wedge(math.Vec3.init(0, 0, 0), math.Vec3.init(2, 3, 1), .x);
+    try testing.expectEqual(@as(usize, 18), w.vertices.len);
+    try testing.expectEqual(@as(usize, 24), w.indices.len);
+    try testing.expectEqual(@as(usize, 0), w.indices.len % 3);
+}
+
+test "wedge (.x): every index references a real vertex, normals are unit length" {
+    const w = comptime wedge(math.Vec3.init(0, 0, 0), math.Vec3.init(2, 3, 1), .x);
+    for (w.indices) |idx| try testing.expect(idx < w.vertices.len);
+    for (w.vertices) |v| {
+        const n = v.normal;
+        const len = std.math.sqrt(n.x() * n.x() + n.y() * n.y() + n.z() * n.z());
+        try testing.expectApproxEqAbs(@as(f32, 1.0), len, 1.0e-4);
+    }
+}
+
+test "wedge (.x): vertices stay within min/max corners, ramp touches ground at x_min" {
+    const min_corner = comptime math.Vec3.init(-1, -2, 0);
+    const max_corner = comptime math.Vec3.init(3, 4, 2);
+    const w = comptime wedge(min_corner, max_corner, .x);
+    for (w.vertices) |v| {
+        try testing.expect(v.position.x() >= min_corner.x() - 1.0e-5);
+        try testing.expect(v.position.x() <= max_corner.x() + 1.0e-5);
+        try testing.expect(v.position.y() >= min_corner.y() - 1.0e-5);
+        try testing.expect(v.position.y() <= max_corner.y() + 1.0e-5);
+        try testing.expect(v.position.z() >= min_corner.z() - 1.0e-5);
+        try testing.expect(v.position.z() <= max_corner.z() + 1.0e-5);
+        // No vertex reaches max height unless it's also at x_max —
+        // the ramp's defining property (CLAUDE rule 11: positive form).
+        if (v.position.z() > min_corner.z() + 1.0e-4) {
+            try testing.expect(v.position.x() >= max_corner.x() - 1.0e-4);
+        }
+    }
+}
+
+test "wedge (.y): 18 vertices, 24 indices, right prism climbing +Y" {
+    const w = comptime wedge(math.Vec3.init(0, 0, 0), math.Vec3.init(3, 2, 1), .y);
+    try testing.expectEqual(@as(usize, 18), w.vertices.len);
+    try testing.expectEqual(@as(usize, 24), w.indices.len);
+    try testing.expectEqual(@as(usize, 0), w.indices.len % 3);
+}
+
+test "wedge (.y): every index references a real vertex, normals are unit length" {
+    const w = comptime wedge(math.Vec3.init(0, 0, 0), math.Vec3.init(3, 2, 1), .y);
+    for (w.indices) |idx| try testing.expect(idx < w.vertices.len);
+    for (w.vertices) |v| {
+        const n = v.normal;
+        const len = std.math.sqrt(n.x() * n.x() + n.y() * n.y() + n.z() * n.z());
+        try testing.expectApproxEqAbs(@as(f32, 1.0), len, 1.0e-4);
+    }
+}
+
+test "wedge (.y): vertices stay within min/max corners, ramp touches ground at y_min" {
+    const min_corner = comptime math.Vec3.init(-1, -2, 0);
+    const max_corner = comptime math.Vec3.init(3, 4, 2);
+    const w = comptime wedge(min_corner, max_corner, .y);
+    for (w.vertices) |v| {
+        try testing.expect(v.position.x() >= min_corner.x() - 1.0e-5);
+        try testing.expect(v.position.x() <= max_corner.x() + 1.0e-5);
+        try testing.expect(v.position.y() >= min_corner.y() - 1.0e-5);
+        try testing.expect(v.position.y() <= max_corner.y() + 1.0e-5);
+        try testing.expect(v.position.z() >= min_corner.z() - 1.0e-5);
+        try testing.expect(v.position.z() <= max_corner.z() + 1.0e-5);
+        if (v.position.z() > min_corner.z() + 1.0e-4) {
+            try testing.expect(v.position.y() >= max_corner.y() - 1.0e-4);
+        }
+    }
 }

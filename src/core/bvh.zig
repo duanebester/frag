@@ -45,9 +45,10 @@
 //!
 //! Apple-Silicon-specific
 //! ----------------------
-//! - Node is 32 B → fits 2 per cache line. The hot ray-traversal
-//!   loop reads child AABBs back-to-back so the prefetcher does
-//!   what we want.
+//! - Node is 48 B → 1.33 per 64 B cache line (see the comptime size
+//!   pin below; an earlier draft mis-stated 32 B / 2-per-line). The
+//!   hot ray-traversal loop reads child AABBs back-to-back so the
+//!   prefetcher does what we want regardless.
 //! - The slab test uses `@Vector(4, f32)` arithmetic. The `w` lane
 //!   is harmless because its `t_near` always loses against any
 //!   real `t_near`.
@@ -94,15 +95,23 @@ pub const MAX_BUILD_STACK_DEPTH: u32 = 64;
 /// full Range.
 pub const MAX_TRAVERSE_DEPTH: u32 = 64;
 
-/// Triangle pool capacity. Indices come in groups of 3 → max tris is
-/// half of `MAX_INDICES_TOTAL / 3 * 2`, but we cap simply at
-/// `MAX_INDICES_TOTAL / 3` (we never have more triangles than
-/// (indices / 3)). 1<<19 / 3 = 174762; round down so the buffer is
-/// a clean power-of-two-ish.
-pub const MAX_TRIS_TOTAL: u32 = limits.MAX_INDICES_TOTAL / 3;
+/// Triangle pool capacity. Indices come in groups of 3 → we never
+/// have more triangles than `MAX_INDICES_TOTAL / 3`. 1<<19 / 3 =
+/// 174762.67, which does NOT divide evenly — `@divFloor` makes the
+/// round-down intent explicit (CLAUDE rule 18) rather than leaving a
+/// bare `/` that a reader might mistake for an exact division.
+pub const MAX_TRIS_TOTAL: u32 = @divFloor(limits.MAX_INDICES_TOTAL, 3);
+
+/// Hard cap on the skip-list length `traceRaySkippingTris` accepts
+/// (CLAUDE rule 4). The skip-list is a vertex's incident triangles
+/// for AO self-shadow rejection; even a high-valence vertex on a
+/// hand-authored map stays well under 64. Bounding it caps the
+/// per-leaf `containsTri` scan so a malformed caller can't turn the
+/// hot traversal loop into an unbounded inner search.
+pub const MAX_SKIP_TRIS: u32 = 64;
 
 // =============================================================================
-// Node — 32 bytes, two per cache line
+// Node — 48 bytes (1.33 per cache line), 16-byte aligned
 // =============================================================================
 
 /// BVH node. Internal vs leaf is encoded by `tri_count`:
@@ -131,13 +140,11 @@ pub const Node = extern struct {
 
 comptime {
     // 16 (Vec3 min) + 16 (Vec3 max) + 4 (data) + 4 (tri_count) +
-    // 4+4 (padding) = 48 B. Wait, that's not 32. Let me recount.
-    // Vec3 is `@Vector(4, f32)` = 16 B. So 16 + 16 + 4 + 4 + 4 + 4
-    // = 48 B. We *want* 48 to keep it a multiple of 16 B (cache and
-    // SIMD alignment). The "two per cache line" claim in the module
-    // header is wrong for 48 B nodes — at 64 B/line we get
-    // 1.33 nodes/line. Documenting the actual 48 B size here so
-    // future readers don't trust the wrong number.
+    // 4+4 (padding) = 48 B. We pin 48 (not a tighter 40) so the node
+    // stays a multiple of 16 B for cache and SIMD alignment; this
+    // costs 1.33 nodes per 64 B cache line rather than 2. The pin
+    // here is the single source of truth for the size — the module
+    // header is written to match it.
     assert(@sizeOf(Node) == 48);
     assert(@alignOf(Node) == 16);
 }
@@ -171,8 +178,8 @@ pub const Bvh = struct {
     tri_centroids: [MAX_TRIS_TOTAL]math.Vec3,
 
     /// Borrowed back-pointers to the source mesh. Set by `buildFromMesh`,
-    /// read by `traceRay` and `closestHitTri`. The Bvh does NOT own
-    /// these — they live in `.rodata` (comptime-baked).
+    /// read by `traceRay` and `traceRaySkippingTris`. The Bvh does NOT
+    /// own these — they live in `.rodata` (comptime-baked).
     src_vertices: []const mesh.Vertex,
     src_indices: []const u32,
 };
@@ -195,6 +202,10 @@ pub noinline fn initInPlace(self: *Bvh) void {
     self.tri_count = 0;
     self.src_vertices = &.{};
     self.src_indices = &.{};
+    // Post-conditions (rule 3): an empty BVH owns no nodes, no tris,
+    // and no borrowed source slices until `buildFromMesh` runs.
+    assert(self.node_count == 0);
+    assert(self.src_indices.len == 0);
 }
 
 /// Build the BVH from a static mesh. `vertices` and `indices` must
@@ -213,36 +224,29 @@ pub noinline fn buildFromMesh(
     vertices: []const mesh.Vertex,
     indices: []const u32,
 ) void {
-    // Two assertions per CLAUDE rule 3.
+    // Two assertions per CLAUDE rule 3. The `% 3 == 0` check makes
+    // the `@divExact` below provably exact (rule 18).
     assert(indices.len % 3 == 0);
-    assert(indices.len / 3 <= MAX_TRIS_TOTAL);
+    assert(@divExact(indices.len, 3) <= MAX_TRIS_TOTAL);
 
     self.src_vertices = vertices;
     self.src_indices = indices;
 
-    const tri_count: u32 = @intCast(indices.len / 3);
+    const tri_count: u32 = @intCast(@divExact(indices.len, 3));
     self.tri_count = tri_count;
 
-    // Step 1: compute per-tri AABBs and centroids. Initialise
-    // tri_indices in identity order so the partition step can
-    // permute them in place.
-    {
-        var t: u32 = 0;
-        while (t < tri_count) : (t += 1) {
-            // Naming: `idx0/1/2` not `i0/1/2` because Zig 0.16
-            // reserves `i0` as the 0-bit signed integer primitive.
-            const idx0 = indices[t * 3 + 0];
-            const idx1 = indices[t * 3 + 1];
-            const idx2 = indices[t * 3 + 2];
-            const p0 = vertices[idx0].position;
-            const p1 = vertices[idx1].position;
-            const p2 = vertices[idx2].position;
-            const tri_aabb = computeTriAabb(p0, p1, p2);
-            self.tri_aabbs[t] = tri_aabb;
-            self.tri_centroids[t] = tri_aabb.center();
-            self.tri_indices[t] = t;
-        }
-    }
+    // Step 1: per-tri AABBs + centroids, with `tri_indices` seeded in
+    // identity order so the partition step can permute in place.
+    // Extracted to a primitive-arg free function (rule 20) so the hot
+    // per-tri loop runs without chasing `Bvh` fields through `self`.
+    computeTriData(
+        vertices,
+        indices,
+        tri_count,
+        &self.tri_aabbs,
+        &self.tri_centroids,
+        &self.tri_indices,
+    );
 
     // Step 2: iterative top-down build.
     if (tri_count == 0) {
@@ -304,17 +308,10 @@ fn buildNode(
     assert(range.count > 0);
     assert(range.node_index < bvh.node_count);
 
-    // 1. Compute the AABB of this range.
-    var aabb = bvh.tri_aabbs[bvh.tri_indices[range.start]];
-    var centroid_aabb = math.AABB.fromPoint(bvh.tri_centroids[bvh.tri_indices[range.start]]);
-    {
-        var i: u32 = 1;
-        while (i < range.count) : (i += 1) {
-            const t = bvh.tri_indices[range.start + i];
-            aabb = math.AABB.merge(aabb, bvh.tri_aabbs[t]);
-            centroid_aabb = centroid_aabb.expand(bvh.tri_centroids[t]);
-        }
-    }
+    // 1. Compute the geometry + centroid AABBs of this range.
+    const bounds = computeRangeAabb(bvh, range);
+    const aabb = bounds.aabb;
+    const centroid_aabb = bounds.centroid_aabb;
 
     // 2. Stop conditions: too few tris, or all centroids coincide
     // (no split would change anything → SAH would loop forever).
@@ -370,7 +367,38 @@ fn buildNode(
     stack_depth.* += 2;
 }
 
+/// Geometry AABB + centroid AABB of a build range. Two separate
+/// bounds: the first sizes the node, the second drives the SAH axis
+/// choice.
+const RangeBounds = struct {
+    aabb: math.AABB,
+    centroid_aabb: math.AABB,
+};
+
+/// Merge the per-tri AABBs and centroids of `range` into its two
+/// bounds. Split out of `buildNode` (rule 5) so the parent stays
+/// control-flow only; the merge is the one loop in the node step.
+fn computeRangeAabb(bvh: *const Bvh, range: Range) RangeBounds {
+    assert(range.count > 0);
+    assert(range.start + range.count <= bvh.tri_count);
+
+    var aabb = bvh.tri_aabbs[bvh.tri_indices[range.start]];
+    var centroid_aabb = math.AABB.fromPoint(bvh.tri_centroids[bvh.tri_indices[range.start]]);
+    var i: u32 = 1;
+    while (i < range.count) : (i += 1) {
+        const t = bvh.tri_indices[range.start + i];
+        aabb = math.AABB.merge(aabb, bvh.tri_aabbs[t]);
+        centroid_aabb = centroid_aabb.expand(bvh.tri_centroids[t]);
+    }
+    return .{ .aabb = aabb, .centroid_aabb = centroid_aabb };
+}
+
 fn emitLeaf(bvh: *Bvh, range: Range, aabb: math.AABB) void {
+    // Pre-conditions (rule 3): a leaf must hold at least one triangle
+    // (`tri_count > 0` is what `Node.isLeaf` keys on) and land in an
+    // already-reserved node slot.
+    assert(range.count > 0);
+    assert(range.node_index < bvh.node_count);
     bvh.nodes[range.node_index] = .{
         .aabb_min = aabb.min,
         .aabb_max = aabb.max,
@@ -384,6 +412,11 @@ fn emitLeaf(bvh: *Bvh, range: Range, aabb: math.AABB) void {
 fn centroidsCoincide(centroid_aabb: math.AABB) bool {
     const a: [4]f32 = centroid_aabb.min.v;
     const b: [4]f32 = centroid_aabb.max.v;
+    // A centroid AABB is built by expansion, so min <= max per axis
+    // (rule 11): the `@abs` below is then documentation, not a guard
+    // against an inverted box.
+    assert(b[0] >= a[0]);
+    assert(b[2] >= a[2]);
     return @abs(b[0] - a[0]) < 1e-6 and
         @abs(b[1] - a[1]) < 1e-6 and
         @abs(b[2] - a[2]) < 1e-6;
@@ -396,12 +429,24 @@ const SplitResult = struct {
     position: f32, // world-space coordinate along `axis`
 };
 
+/// Per-boundary prefix/suffix sweep results over the SAH bins. For
+/// each bin `i`: `left_*[i]` covers bins `0..=i`, `right_*[i]` covers
+/// bins `i..=SAH_BINS-1`. ~1.1 KiB — passed by out-pointer (rule 13),
+/// never by value.
+const BinSweep = struct {
+    left_aabb: [SAH_BINS]math.AABB,
+    left_count: [SAH_BINS]u32,
+    right_aabb: [SAH_BINS]math.AABB,
+    right_count: [SAH_BINS]u32,
+};
+
 /// Pick the longest axis of `centroid_aabb` and binned-SAH the range
 /// along that axis. Returns `found = false` if no split beats the
 /// leaf cost.
 ///
-/// CLAUDE rule 5 (≤70 lines): this function does only the "find a
-/// split" part; partitioning is in `partitionTris`.
+/// CLAUDE rule 5 (≤70 lines): this function is the orchestration
+/// only — the three phases live in `binTriangles`, `sweepBins`, and
+/// `evalBestBin`; partitioning is in `partitionTris`.
 fn findBestSahSplit(
     bvh: *const Bvh,
     range: Range,
@@ -421,95 +466,116 @@ fn findBestSahSplit(
     const axis_min = cmin[axis];
     const axis_extent = ext[axis];
     if (axis_extent < 1e-12) return .{ .found = false, .axis = 0, .position = 0 };
-
-    // Bin triangles by centroid along the chosen axis.
-    var bins: [SAH_BINS]Bin = undefined;
-    {
-        var k: u32 = 0;
-        while (k < SAH_BINS) : (k += 1) bins[k] = .{};
-    }
     const inv_extent = 1.0 / axis_extent;
-    {
-        var i: u32 = 0;
-        while (i < range.count) : (i += 1) {
-            const t = bvh.tri_indices[range.start + i];
-            const c: [4]f32 = bvh.tri_centroids[t].v;
-            const t_param = (c[axis] - axis_min) * inv_extent;
-            // Clamp to [0, SAH_BINS - 1] so a centroid sitting
-            // exactly on `axis_max` doesn't index out.
-            var bin_idx: u32 = @intFromFloat(t_param * @as(f32, @floatFromInt(SAH_BINS)));
-            if (bin_idx >= SAH_BINS) bin_idx = SAH_BINS - 1;
-            bins[bin_idx].count += 1;
-            if (bins[bin_idx].count == 1) {
-                bins[bin_idx].aabb = bvh.tri_aabbs[t];
-            } else {
-                bins[bin_idx].aabb = math.AABB.merge(bins[bin_idx].aabb, bvh.tri_aabbs[t]);
-            }
-        }
-    }
 
-    // Sweep left-to-right and right-to-left to compute prefix /
-    // suffix AABBs and counts.
-    var left_aabb: [SAH_BINS]math.AABB = undefined;
-    var left_count: [SAH_BINS]u32 = undefined;
-    var right_aabb: [SAH_BINS]math.AABB = undefined;
-    var right_count: [SAH_BINS]u32 = undefined;
+    var bins: [SAH_BINS]Bin = undefined;
+    binTriangles(bvh, range, axis, axis_min, inv_extent, &bins);
 
-    var acc_aabb: math.AABB = undefined;
-    var acc_count: u32 = 0;
-    {
-        var i: u32 = 0;
-        while (i < SAH_BINS) : (i += 1) {
-            if (bins[i].count > 0) {
-                if (acc_count == 0) acc_aabb = bins[i].aabb else acc_aabb = math.AABB.merge(acc_aabb, bins[i].aabb);
-                acc_count += bins[i].count;
-            }
-            left_aabb[i] = acc_aabb;
-            left_count[i] = acc_count;
-        }
-    }
-    acc_count = 0;
-    {
-        var i: i32 = SAH_BINS - 1;
-        while (i >= 0) : (i -= 1) {
-            const ui: u32 = @intCast(i);
-            if (bins[ui].count > 0) {
-                if (acc_count == 0) acc_aabb = bins[ui].aabb else acc_aabb = math.AABB.merge(acc_aabb, bins[ui].aabb);
-                acc_count += bins[ui].count;
-            }
-            right_aabb[ui] = acc_aabb;
-            right_count[ui] = acc_count;
-        }
-    }
+    var sweep: BinSweep = undefined;
+    sweepBins(&bins, &sweep);
 
-    // Evaluate cost at every bin boundary and remember the best.
-    const parent_area = surfaceArea(aabb);
-    const leaf_cost = @as(f32, @floatFromInt(range.count)) * T_TRI;
-    var best_cost = leaf_cost;
-    var best_bin: i32 = -1;
-    {
-        var b: u32 = 0;
-        while (b < SAH_BINS - 1) : (b += 1) {
-            const lc = left_count[b];
-            const rc = right_count[b + 1];
-            if (lc == 0 or rc == 0) continue;
-            const cost = T_TRAV +
-                (@as(f32, @floatFromInt(lc)) * surfaceArea(left_aabb[b]) +
-                    @as(f32, @floatFromInt(rc)) * surfaceArea(right_aabb[b + 1])) /
-                    parent_area * T_TRI;
-            if (cost < best_cost) {
-                best_cost = cost;
-                best_bin = @intCast(b);
-            }
-        }
-    }
-
+    const best_bin = evalBestBin(&sweep, surfaceArea(aabb), range.count);
     if (best_bin < 0) return .{ .found = false, .axis = 0, .position = 0 };
 
     const ub: u32 = @intCast(best_bin);
     const split_pos = axis_min + (@as(f32, @floatFromInt(ub + 1)) /
         @as(f32, @floatFromInt(SAH_BINS))) * axis_extent;
     return .{ .found = true, .axis = axis, .position = split_pos };
+}
+
+/// Phase 1 of the SAH search: bin every triangle in `range` into
+/// `SAH_BINS` buckets by centroid along `axis`, accumulating each
+/// bucket's count and merged AABB. Out-pointer for the ~600-byte bin
+/// array (rule 13); a build-time hot loop (rule 20).
+fn binTriangles(
+    bvh: *const Bvh,
+    range: Range,
+    axis: u8,
+    axis_min: f32,
+    inv_extent: f32,
+    bins: *[SAH_BINS]Bin,
+) void {
+    assert(axis < 3);
+    assert(inv_extent > 0);
+
+    for (bins) |*bin| bin.* = .{};
+
+    var i: u32 = 0;
+    while (i < range.count) : (i += 1) {
+        const t = bvh.tri_indices[range.start + i];
+        const c: [4]f32 = bvh.tri_centroids[t].v;
+        const t_param = (c[axis] - axis_min) * inv_extent;
+        // Clamp to [0, SAH_BINS - 1] so a centroid sitting exactly on
+        // `axis_max` doesn't index out.
+        var bin_idx: u32 = @intFromFloat(t_param * @as(f32, @floatFromInt(SAH_BINS)));
+        if (bin_idx >= SAH_BINS) bin_idx = SAH_BINS - 1;
+        bins[bin_idx].count += 1;
+        if (bins[bin_idx].count == 1) {
+            bins[bin_idx].aabb = bvh.tri_aabbs[t];
+        } else {
+            bins[bin_idx].aabb = math.AABB.merge(bins[bin_idx].aabb, bvh.tri_aabbs[t]);
+        }
+    }
+}
+
+/// Phase 2 of the SAH search: forward + backward sweep over the bins
+/// to produce, at every boundary, the merged AABB and triangle count
+/// of everything to the left (inclusive) and right (inclusive).
+/// Out-pointer for the ~1.1 KiB result (rule 13).
+fn sweepBins(bins: *const [SAH_BINS]Bin, sweep: *BinSweep) void {
+    var acc_aabb: math.AABB = undefined;
+    var acc_count: u32 = 0;
+    var i: u32 = 0;
+    while (i < SAH_BINS) : (i += 1) {
+        if (bins[i].count > 0) {
+            if (acc_count == 0) acc_aabb = bins[i].aabb else acc_aabb = math.AABB.merge(acc_aabb, bins[i].aabb);
+            acc_count += bins[i].count;
+        }
+        sweep.left_aabb[i] = acc_aabb;
+        sweep.left_count[i] = acc_count;
+    }
+
+    acc_count = 0;
+    var j: i32 = SAH_BINS - 1;
+    while (j >= 0) : (j -= 1) {
+        const ui: u32 = @intCast(j);
+        if (bins[ui].count > 0) {
+            if (acc_count == 0) acc_aabb = bins[ui].aabb else acc_aabb = math.AABB.merge(acc_aabb, bins[ui].aabb);
+            acc_count += bins[ui].count;
+        }
+        sweep.right_aabb[ui] = acc_aabb;
+        sweep.right_count[ui] = acc_count;
+    }
+}
+
+/// Phase 3 of the SAH search: evaluate the surface-area-heuristic
+/// cost at every interior bin boundary and return the index of the
+/// best left-bin, or -1 if no split beats keeping `range_count` tris
+/// in a single leaf. `parent_area` is the range AABB's surface area;
+/// boundaries with an empty side are skipped, so the `undefined`
+/// sweep slots for leading/trailing empty bins are never read.
+fn evalBestBin(sweep: *const BinSweep, parent_area: f32, range_count: u32) i32 {
+    assert(parent_area >= 0);
+    assert(range_count > 0);
+
+    const leaf_cost = @as(f32, @floatFromInt(range_count)) * T_TRI;
+    var best_cost = leaf_cost;
+    var best_bin: i32 = -1;
+    var b: u32 = 0;
+    while (b < SAH_BINS - 1) : (b += 1) {
+        const lc = sweep.left_count[b];
+        const rc = sweep.right_count[b + 1];
+        if (lc == 0 or rc == 0) continue;
+        const cost = T_TRAV +
+            (@as(f32, @floatFromInt(lc)) * surfaceArea(sweep.left_aabb[b]) +
+                @as(f32, @floatFromInt(rc)) * surfaceArea(sweep.right_aabb[b + 1])) /
+                parent_area * T_TRI;
+        if (cost < best_cost) {
+            best_cost = cost;
+            best_bin = @intCast(b);
+        }
+    }
+    return best_bin;
 }
 
 const Bin = struct {
@@ -529,17 +595,30 @@ fn surfaceArea(aabb: math.AABB) f32 {
     const dx = b[0] - a[0];
     const dy = b[1] - a[1];
     const dz = b[2] - a[2];
-    return 2.0 * (dx * dy + dy * dz + dz * dx);
+    // Pre-condition (rule 11): a well-formed AABB has non-negative
+    // extents, so every product term — and the sum — is >= 0.
+    assert(dx >= 0);
+    assert(dz >= 0);
+    const area = 2.0 * (dx * dy + dy * dz + dz * dx);
+    assert(area >= 0);
+    return area;
 }
 
 /// Hoare partition: rearranges `tri_indices[start..start+count]` so
 /// triangles whose centroid is < `pos` along `axis` come first.
 /// Returns the index of the first right-side triangle (`mid`).
 ///
-/// Asserts `mid > start` and `mid < start + count` — a degenerate
-/// partition (all on one side) means the SAH search lied; we'd
-/// rather crash than emit a corrupt BVH.
+/// Guarantees `start < mid < start + count` on return: a degenerate
+/// Hoare split (every centroid on one side) is *corrected* by
+/// nudging `mid` one triangle inward rather than asserted away — a
+/// SAH split that bins everything into one side is geometrically
+/// possible (coincident centroids the `centroidsCoincide` guard
+/// missed by an epsilon), and forcing one tri across keeps the tree
+/// progressing instead of crashing the build. The caller
+/// (`buildNode`) asserts the corrected post-condition.
 fn partitionTris(bvh: *Bvh, range: Range, axis: u8, pos: f32) u32 {
+    assert(range.count > 0);
+    assert(axis < 3);
     var lo = range.start;
     var hi = range.start + range.count;
     while (lo < hi) {
@@ -564,9 +643,49 @@ fn partitionTris(bvh: *Bvh, range: Range, axis: u8, pos: f32) u32 {
     return lo;
 }
 
+/// Step 1 of the build, extracted from `buildFromMesh` as a
+/// primitive-arg free function (CLAUDE rule 20): fill the per-tri
+/// AABB/centroid arrays and seed `tri_indices` in identity order.
+/// Pointers, not `*Bvh`, so the compiler caches the three output
+/// bases in registers across the hot loop.
+fn computeTriData(
+    vertices: []const mesh.Vertex,
+    indices: []const u32,
+    tri_count: u32,
+    tri_aabbs: [*]math.AABB,
+    tri_centroids: [*]math.Vec3,
+    tri_indices: [*]u32,
+) void {
+    // Pre-conditions (rule 3): the index slice holds exactly
+    // `tri_count` triangles and the pool can hold them.
+    assert(indices.len == @as(usize, tri_count) * 3);
+    assert(tri_count <= MAX_TRIS_TOTAL);
+
+    var t: u32 = 0;
+    while (t < tri_count) : (t += 1) {
+        // Naming: `idx0/1/2` not `i0/1/2` because Zig 0.16 reserves
+        // `i0` as the 0-bit signed integer primitive.
+        const idx0 = indices[t * 3 + 0];
+        const idx1 = indices[t * 3 + 1];
+        const idx2 = indices[t * 3 + 2];
+        const p0 = vertices[idx0].position;
+        const p1 = vertices[idx1].position;
+        const p2 = vertices[idx2].position;
+        const tri_aabb = computeTriAabb(p0, p1, p2);
+        tri_aabbs[t] = tri_aabb;
+        tri_centroids[t] = tri_aabb.center();
+        tri_indices[t] = t;
+    }
+}
+
 fn computeTriAabb(p0: math.Vec3, p1: math.Vec3, p2: math.Vec3) math.AABB {
     const min = math.Vec3.min(math.Vec3.min(p0, p1), p2);
     const max = math.Vec3.max(math.Vec3.max(p0, p1), p2);
+    // Post-condition (rule 3 / rule 11): a well-formed AABB. The
+    // component-wise min/max construction guarantees it; assert so a
+    // future refactor that swaps the order trips here.
+    assert(min.x() <= max.x());
+    assert(min.z() <= max.z());
     return .{ .min = min, .max = max };
 }
 
@@ -655,8 +774,11 @@ pub fn traceRay(bvh: *const Bvh, ray: math.Ray, max_t: f32) RayHit {
 }
 
 /// Ignore-list variant: skips triangles whose `tri_id` matches any
-/// entry in `skip`. Used by the AO baker so a vertex doesn't
-/// self-shadow against the triangles it belongs to.
+/// entry in `skip`. Intended for the AO baker so a vertex doesn't
+/// self-shadow against the triangles it belongs to. No production
+/// caller yet — `geom/ao.zig` v1 uses the cheaper normal-offset bias
+/// (see its header) and may adopt this in Phase 7. Retained as the
+/// sanctioned self-shadow path, not dead code awaiting removal.
 pub fn traceRaySkippingTris(
     bvh: *const Bvh,
     ray: math.Ray,
@@ -665,6 +787,10 @@ pub fn traceRaySkippingTris(
 ) RayHit {
     assert(max_t > 0);
     assert(std.math.isFinite(max_t));
+    // CLAUDE rule 4: the skip-list bounds the per-leaf `containsTri`
+    // scan, so it must itself be bounded — fail fast on an oversized
+    // list rather than let the inner loop run unbounded.
+    assert(skip.len <= MAX_SKIP_TRIS);
 
     if (bvh.tri_count == 0) return .{ .hit = false, .t = max_t, .tri_id = std.math.maxInt(u32) };
 
@@ -713,6 +839,9 @@ pub fn traceRaySkippingTris(
 }
 
 fn containsTri(skip: []const u32, tri_id: u32) bool {
+    // Mirror of the entry-point cap (rule 4): this is the loop the cap
+    // protects, so restate the bound where it actually matters.
+    assert(skip.len <= MAX_SKIP_TRIS);
     for (skip) |s| if (s == tri_id) return true;
     return false;
 }
@@ -727,12 +856,17 @@ fn containsTri(skip: []const u32, tri_id: u32) bool {
 /// (signed) value that drives the corresponding bound out of the
 /// `[t_near, t_far]` window predictably.
 fn computeInvDir(dir: math.Vec3) math.Vec3 {
+    assert(dir.isFinite());
     const a: [4]f32 = dir.v;
     const big: f32 = 1.0e30;
     const ix = if (@abs(a[0]) > 1e-30) 1.0 / a[0] else if (a[0] >= 0) big else -big;
     const iy = if (@abs(a[1]) > 1e-30) 1.0 / a[1] else if (a[1] >= 0) big else -big;
     const iz = if (@abs(a[2]) > 1e-30) 1.0 / a[2] else if (a[2] >= 0) big else -big;
-    return math.Vec3.init(ix, iy, iz);
+    const inv = math.Vec3.init(ix, iy, iz);
+    // Post-condition (rule 11): the whole point of the fallback is to
+    // never emit a NaN/Inf that would poison the slab test.
+    assert(inv.isFinite());
+    return inv;
 }
 
 /// Ray vs AABB slab test. Returns the parametric `t_near` of the
@@ -768,6 +902,13 @@ fn rayAabbT(origin: math.Vec3, inv_dir: math.Vec3, aabb_min: math.Vec3, aabb_max
 /// the BVH doesn't know which side a vertex's normal is on, and
 /// shadow/AO rays don't care about winding.
 fn rayTri(bvh: *const Bvh, ray: math.Ray, tri_id: u32) RayHit {
+    // Pre-conditions (rule 3): the triangle id is in range and its
+    // three vertex indices sit inside the borrowed source slice. A
+    // bad `tri_id` here would silently read a neighbouring triangle
+    // (or out of bounds) and report a phantom hit.
+    assert(tri_id < bvh.tri_count);
+    assert(tri_id * 3 + 2 < bvh.src_indices.len);
+
     // Naming: `idx0/1/2` not `i0/1/2` — see buildFromMesh.
     const idx0 = bvh.src_indices[tri_id * 3 + 0];
     const idx1 = bvh.src_indices[tri_id * 3 + 1];

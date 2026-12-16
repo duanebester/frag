@@ -1,10 +1,9 @@
-//! Per-peer server-side input ring — Phase 8 Pass 8.7.1.
+//! Per-peer server-side input ring.
 //!
 //! Holds a fixed-cap, tick-keyed history of `FrameCommand`s
-//! received from one client. Sim later applies the input for tick
-//! N from `inputRingLookup(ring, N)` (Pass 8.7.2 will wire that
-//! side; Pass 8.7.1 ships only the ring itself + the recv path
-//! that fills it).
+//! received from one client. Sim applies the input for tick N via
+//! `inputRingLookup(ring, N)`; the recv path (`serverHandler`)
+//! fills the ring.
 //!
 //! Why a tick-keyed ring (not a FIFO queue)
 //! ----------------------------------------
@@ -70,8 +69,9 @@ const limits = @import("../limits.zig");
 /// Power-of-two mask used by `tick & MASK` indexing. Pinned to
 /// `INPUT_RING_TICKS_PER_PEER - 1`; the `INPUT_RING_TICKS_PER_PEER`
 /// power-of-two invariant is enforced by a comptime assertion in
-/// `limits.zig`.
-pub const INPUT_RING_MASK: u32 = limits.INPUT_RING_TICKS_PER_PEER - 1;
+/// `limits.zig`. Module-private: only this ring's indexing uses it
+/// (CLAUDE rule 10).
+const INPUT_RING_MASK: u32 = limits.INPUT_RING_TICKS_PER_PEER - 1;
 
 comptime {
     // Same invariant restated locally so a future change to
@@ -132,10 +132,11 @@ pub const InputRing = struct {
     /// only one such tick can be live at a time.
     slots: [limits.INPUT_RING_TICKS_PER_PEER]InputSlot,
 
-    /// Highest tick ever recorded. Read by `inputRingLatestTick`
-    /// for the diagnostic surface; sim will use it in Pass 8.7.2
-    /// to know how far ahead the client is of the server's
-    /// current tick.
+    /// Highest tick ever recorded (wrap-aware monotone). Maintained
+    /// by `inputRingRecord`, which uses it as the upper bound of the
+    /// stale-window check `(latest_tick - INPUT_RING_TICKS_PER_PEER,
+    /// latest_tick]` so a tick far behind the newest arrival is
+    /// dropped rather than overwriting a live slot.
     latest_tick: u32,
 
     /// Diagnostic counters. Monotonic, never reset. Surfaced in
@@ -307,18 +308,14 @@ pub fn inputRingLookup(
     tick: u32,
 ) ?input_state.FrameCommand {
     if (tick == 0) return null; // Sentinel.
+    // Valid-path counterpart to the sentinel early-return above
+    // (CLAUDE rule 3/11): a real lookup tick is always > 0.
+    assert(tick > 0);
     const slot_index: u32 = tick & INPUT_RING_MASK;
     assert(slot_index < limits.INPUT_RING_TICKS_PER_PEER);
     const slot = &self.slots[slot_index];
     if (slot.tick != tick) return null;
     return slot.cmd;
-}
-
-/// Return the highest tick ever recorded, or 0 if the ring is
-/// empty. Used by the `[net]` diagnostic surface and (later) by
-/// sim's "how far ahead is this peer" math.
-pub inline fn inputRingLatestTick(self: *const InputRing) u32 {
-    return self.latest_tick;
 }
 
 // =============================================================================
@@ -498,14 +495,6 @@ test "latest_tick reflects the maximum recorded, not the most-recent call" {
 
     _ = inputRingRecord(&ring, 200, makeCommand(0, 0));
     try testing.expectEqual(@as(u32, 200), ring.latest_tick);
-}
-
-test "inputRingLatestTick: 0 when empty, matches latest_tick after records" {
-    var ring: InputRing = undefined;
-    inputRingInitInPlace(&ring);
-    try testing.expectEqual(@as(u32, 0), inputRingLatestTick(&ring));
-    _ = inputRingRecord(&ring, 42, makeCommand(0, 0));
-    try testing.expectEqual(@as(u32, 42), inputRingLatestTick(&ring));
 }
 
 test "InputSlot size and alignment are pinned" {

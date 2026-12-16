@@ -168,17 +168,15 @@ dedicated worker, **not** kicked from the render loop.
 ## 4. Source tree
 
 > This tree is a snapshot and drifts as the engine grows. `tree src/` is the
-> source of truth; re-generate this section when it diverges (see
-> `docs/ARCHITECTURE_CLEANUP.md` item 1). Per-file blurbs are lifted from each
-> file's header comment.
+> source of truth; re-generate this section when it diverges. Per-file blurbs
+> are lifted from each file's header comment.
 
 ```
 frag/
 ├── docs/
 │   ├── PLAN.md                      this document
 │   ├── PROGRESS.md                  pass-by-pass build log
-│   ├── PERF.md                      telemetry / perf roadmap
-│   ├── ARCHITECTURE_CLEANUP.md      structural-debt backlog
+│   ├── MODULE_AUDIT.md              per-module cleanup audit tracker
 │   └── ZIG_0_16_NOTES.md            language-version migration notes
 ├── build.zig                        run / test / bench / bot-soak steps
 ├── build.zig.zon                    no .dependencies block
@@ -303,12 +301,12 @@ frag/
     │   ├── player.zig               player capsule controller
     │   └── input_state.zig          held-state input snapshot
     │
-    ├── telemetry/                   (perf instruments — PERF.md tiers)
+    ├── telemetry/                   (perf instruments — perf tiers)
     │   ├── frame_stats.zig          rolling per-frame timing (avg/min/max)
     │   ├── gpu_stats.zig            whole-frame GPU timing window
     │   ├── pass_stats.zig           per-pass GPU timing window
-    │   ├── hitch_counter.zig        Tier 5 frame-time hitch gate
-    │   └── latency_stats.zig        Tier 2 click-to-photon instrument
+    │   ├── hitch_counter.zig        perf tier 5 frame-time hitch gate
+    │   └── latency_stats.zig        perf tier 2 click-to-photon instrument
     │
     ├── bench/
     │   ├── util.zig                 shared bench/soak timing utilities

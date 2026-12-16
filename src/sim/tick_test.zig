@@ -23,7 +23,7 @@ const testing = std.testing;
 
 const archetype = @import("../ecs/archetype.zig");
 const audio_event_ring = @import("../audio/event_ring.zig");
-const box_map = @import("../maps/box_map.zig");
+const test_arena = @import("../maps/test_arena.zig");
 const accel = @import("../core/bvh.zig");
 const components = @import("components.zig");
 const decal = @import("decal_ring.zig");
@@ -92,41 +92,13 @@ const TestRig = struct {
         const b = try allocator.create(accel.Bvh);
         errdefer allocator.destroy(b);
         accel.initInPlace(b);
-        accel.buildFromMesh(b, box_map.map.vertices, box_map.map.indices);
+        accel.buildFromMesh(b, test_arena.map.vertices, test_arena.map.indices);
 
-        // Pass 7.3: SimState carries a DecalRing pointer for the
-        // hitscan decal accumulator. Tests don't fire by default
-        // (`zero_command.fire == 0`) so the ring stays empty unless
-        // a test explicitly sets `cmd.fire = 1`.
-        const dr = try allocator.create(decal.DecalRing);
-        errdefer allocator.destroy(dr);
-        decal.initInPlace(dr);
-
-        // Pass 7.4: SimState carries a TracerRing pointer for the
-        // hitscan tracer streak accumulator. Same lifetime contract
-        // as the decal ring — the test rig owns it for the rig's
-        // lifetime and frees it in `deinit`.
-        const tr = try allocator.create(tracer.TracerRing);
-        errdefer allocator.destroy(tr);
-        tracer.initInPlace(tr);
-
-        // The hit-spark ring mirrors the rendering engine: the
-        // local player's connecting `.capsule` shots push a spark
-        // here, copied into `WorldSnapshot.hit_sparks[]` each tick.
-        // Attached below so tick-level tests can assert the FX
-        // feedback path end-to-end.
-        const hsr = try allocator.create(hit_spark.HitSparkRing);
-        errdefer allocator.destroy(hsr);
-        hit_spark.initInPlace(hsr);
-
-        // Pass 7.5.1: SimState carries an AudioEventRing pointer
-        // for the lock-free SPSC handoff to the CoreAudio mixer.
-        // Tests don't fire by default (`zero_command.fire == 0`),
-        // so the ring stays empty unless a test explicitly pulls
-        // the trigger.
-        const ar = try allocator.create(audio_event_ring.AudioEventRing);
-        errdefer allocator.destroy(ar);
-        audio_event_ring.initInPlace(ar);
+        // Allocate + in-place-init the four FX/event rings the sim
+        // writes into each tick. Split into `allocRings` so this
+        // builder stays under the CLAUDE rule 5 70-line ceiling; the
+        // ring lifetimes are the rig's, freed in `deinit`.
+        const rings = try allocRings(allocator);
 
         const ids = components.register(w);
 
@@ -134,19 +106,30 @@ const TestRig = struct {
         rig.world = w;
         rig.snapshots = s;
         rig.bvh = b;
-        rig.decal_ring = dr;
-        rig.tracer_ring = tr;
-        rig.hit_spark_ring = hsr;
-        rig.audio_events = ar;
+        rig.decal_ring = rings.decal_ring;
+        rig.tracer_ring = rings.tracer_ring;
+        rig.hit_spark_ring = rings.hit_spark_ring;
+        rig.audio_events = rings.audio_events;
         rig.ids = ids;
         // Tests spawn the player at the origin facing +X. With the
         // box-map BVH the capsule rests on the floor at z=0.9 after
         // the first push-out and stays grounded.
-        simInitInPlace(&rig.sim, w, s, ids, b, dr, tr, ar, math.Vec3.zero, 0);
+        simInitInPlace(
+            &rig.sim,
+            w,
+            s,
+            ids,
+            b,
+            rings.decal_ring,
+            rings.tracer_ring,
+            rings.audio_events,
+            math.Vec3.zero,
+            0,
+        );
         // Attach the hit-spark ring just as the engine does, so the
         // local player's capsule hits surface a spark the FX pass
         // would draw. Headless production callers leave this null.
-        simAttachHitSparkRing(&rig.sim, hsr);
+        simAttachHitSparkRing(&rig.sim, rings.hit_spark_ring);
         return rig;
     }
 
@@ -160,6 +143,55 @@ const TestRig = struct {
         allocator.destroy(self.world);
     }
 };
+
+/// The four FX/event ring pointers `TestRig` owns, returned together
+/// from `allocRings` so `TestRig.init` stays under the CLAUDE rule 5
+/// 70-line ceiling.
+const Rings = struct {
+    decal_ring: *decal.DecalRing,
+    tracer_ring: *tracer.TracerRing,
+    hit_spark_ring: *hit_spark.HitSparkRing,
+    audio_events: *audio_event_ring.AudioEventRing,
+};
+
+/// Heap-allocate and in-place-init the four rings the sim writes into
+/// each tick. On any allocation failure the staged `errdefer`s free
+/// the rings already created; on success the caller owns all four and
+/// frees them in `TestRig.deinit`.
+fn allocRings(allocator: std.mem.Allocator) !Rings {
+    // Pass 7.3 — hitscan decal accumulator. Tests don't fire by
+    // default (`zero_command.fire == 0`) so the ring stays empty
+    // unless a test explicitly sets `cmd.fire = 1`.
+    const dr = try allocator.create(decal.DecalRing);
+    errdefer allocator.destroy(dr);
+    decal.initInPlace(dr);
+
+    // Pass 7.4 — hitscan tracer streak accumulator. Same lifetime
+    // contract as the decal ring.
+    const tr = try allocator.create(tracer.TracerRing);
+    errdefer allocator.destroy(tr);
+    tracer.initInPlace(tr);
+
+    // Hit-spark ring — the local player's connecting `.capsule`
+    // shots push a spark here, copied into `WorldSnapshot.hit_sparks[]`
+    // each tick so tick-level tests can assert the FX feedback path.
+    const hsr = try allocator.create(hit_spark.HitSparkRing);
+    errdefer allocator.destroy(hsr);
+    hit_spark.initInPlace(hsr);
+
+    // Pass 7.5.1 — lock-free SPSC audio-event handoff to the
+    // CoreAudio mixer. Stays empty unless a test pulls the trigger.
+    const ar = try allocator.create(audio_event_ring.AudioEventRing);
+    errdefer allocator.destroy(ar);
+    audio_event_ring.initInPlace(ar);
+
+    return .{
+        .decal_ring = dr,
+        .tracer_ring = tr,
+        .hit_spark_ring = hsr,
+        .audio_events = ar,
+    };
+}
 
 test "tickOnce: empty world publishes a snapshot with tick=0 and players[0]" {
     var rig = try TestRig.init(testing.allocator);

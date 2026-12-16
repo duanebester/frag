@@ -1,6 +1,6 @@
 //! Sim system — snapshot writeback (Pass 7.5.1 / 8.7.x).
 //!
-//! Extracted from `sim/tick.zig` (Architecture Cleanup item 3): the
+//! Extracted from `sim/tick.zig`: the
 //! per-tick snapshot writer that packs the local player + every
 //! active peer (plus decals + tracers) into a claimed snapshot
 //! buffer. `tickOnce` claims/publishes the buffer; this module only
@@ -143,6 +143,11 @@ fn writePlayerZero(self: *const SimState, buf: *snapshot.WorldSnapshot) void {
         .shots_fired = self.weapon.shots_fired,
     };
     buf.player_count = 1;
+    // Slot 0 is always exactly the local player. Pair with the reader
+    // in `net/snapshot_delta.zig`, which walks `players[0..player_count]`:
+    // the count is positive and within the player cap (CLAUDE rule 3/11).
+    assert(buf.player_count == 1);
+    assert(buf.player_count <= limits.MAX_PLAYERS);
 }
 
 /// Populate `players[0..player_count]` with the local player at
@@ -247,6 +252,13 @@ fn writePeerSnapshotSlot(
     hp: u16,
     dst: *snapshot.PlayerSnapshot,
 ) void {
+    // Pair the per-slot write with the reader in
+    // `net/snapshot_delta.zig`: HP is wire-opaque but never exceeds
+    // `MAX_HP`, and the packed pose must be finite so no NaN bleeds
+    // onto the wire (CLAUDE rule 3/11, rule 21).
+    assert(hp <= vitals.MAX_HP);
+    assert(std.math.isFinite(p.position.x()));
+
     var flags: u16 = 0;
     if (p.on_ground) flags |= snapshot.PLAYER_FLAG_ON_GROUND;
     // Pass 8.7.5 — surface this tick's fire pulse so remote
