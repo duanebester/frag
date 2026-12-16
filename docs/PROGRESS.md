@@ -2,8 +2,8 @@
 
 The engine is complete through networking (PLAN Phases 1–8). Milestone 1
 (frag-limit deathmatch) is functionally done. Milestone 2 (maps) is in
-progress: the engine is decoupled from the single box arena, and the next
-step makes map baking run at startup instead of compile time.
+progress: maps are data, baked and validated at startup, with named zones.
+Next is a hand-built arena, then bots that take zone orders.
 
 This page is the current state, not a log. Git history holds the old
 13,700-line pass-by-pass log (`git show HEAD:docs/PROGRESS.md`). Design lives
@@ -74,7 +74,7 @@ zig build perf-gate      # all four; non-zero exit on any [FAIL]
 | Server lag compensation | ✅ | `src/sim/player_history.zig`, `src/sim/systems/lagcomp.zig` |
 | Damage, respawn, frag-limit match | ✅ | `src/sim/health.zig`, `src/game/match.zig` |
 | Telemetry (frame, GPU, per-pass, latency, hitches) | ✅ | `src/telemetry/*`, `src/gfx/gpu_*.zig` |
-| Maps milestone | 🟡 steps 1–3 of 7 | `src/maps/*` |
+| Maps milestone | 🟡 steps 1–4 of 7 | `src/maps/*` |
 
 ---
 
@@ -147,7 +147,7 @@ startup and stays frozen for the match; anything dynamic is an entity.
 | 1 | `maps.active` indirection; AABB bounds replace `ARENA_HALF` | ✅ |
 | 2 | Frozen comptime fixture `maps/test_arena.zig` for tests and benches | ✅ |
 | 3 | Shared ring/cap helpers; `cylinder` and `wedge` brushes | ✅ |
-| 4 | Runtime-callable `bake()`, pool-backed, validated at init, plus named zones | ⬜ next |
+| 4 | Runtime-callable `bake()`, pool-backed, validated at init, plus named zones | ✅ |
 | 5 | Seeded generator + `--seed` | ⬜ deferred (casual mode) |
 | 6 | Map seed + blob hash in the handshake | ⬜ deferred |
 | 7 | Brush lists as external data (file or LLM-emitted) | ⬜ later |
@@ -164,9 +164,11 @@ need one good map and bots worth directing, so the generator waits:
 4. Game master v1: summary out, validated orders in, applied on a tick.
 5. Then the seeded generator or LLM-proposed maps, as a casual mode.
 
-Step 4 needs `Brush` to become a description (kind + parameters) rather than
-pre-built vertex slices, so one emitter can run at comptime for the fixture
-and at init for the live map. Verify cold start stays under 200 ms.
+Step 4 shipped: maps are `MapDesc` data (`geom/bake.zig`). The engine
+validates and bakes `maps.default_desc` at init into a heap pool, then
+`maps.activate` installs it once; `comptimeBake` expands the same description
+into `.rodata` for tests, through the same emitters. The box arena has three
+zones (`west`, `mid`, `east`). The box-map bake takes under 0.01 ms.
 
 ### Next: LLM game master (not yet designed)
 
@@ -213,6 +215,8 @@ Grouped by area, most game-relevant first. None blocks Milestone 2.
 - Fibers cannot suspend mid-job; `waitForCounter` supports only target 0.
 - Replay harness drives a zero command, not a recorded input stream.
 - `bot-soak` prints `[FAIL]` rows but still exits 0.
+- `net_test` "malformed payload bumps decode-errors counter" failed once
+  in December 2026 and passed 5 fresh reruns; it uses real UDP sockets.
 - `--bot-seed` and `--loss-seed` flags; a 32-peer soak.
 - Bump `minimum_zig_version` to 0.17.
 

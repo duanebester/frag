@@ -66,6 +66,41 @@ pub const Brush = struct {
     indices: []const u32,
 };
 
+/// Fixed-size mesh returned by value from `boxMesh`. By value, not as
+/// slices, so the startup bake (`geom/bake.zig`) can copy it out of a
+/// runtime stack frame; the comptime `box` wrapper re-slices it.
+pub const BoxMesh = struct {
+    vertices: [24]Vertex,
+    indices: [36]u32,
+};
+
+/// Fixed-size mesh returned by value from `wedgeMesh` (same reason as
+/// `BoxMesh`): bottom + back wall + slope quads, two end-cap triangles.
+pub const WedgeMesh = struct {
+    vertices: [18]Vertex,
+    indices: [24]u32,
+};
+
+/// Which horizontal axis a wedge climbs along; the ridge runs along the
+/// other one.
+pub const RisingAxis = enum { x, y };
+
+/// Comptime brush constructor over `boxMesh` — one emitter, two callers.
+pub fn box(min_corner: math.Vec3, max_corner: math.Vec3) Brush {
+    const brush_mesh = boxMesh(min_corner, max_corner);
+    assert(brush_mesh.vertices.len == 24);
+    assert(brush_mesh.indices.len == 36);
+    return .{ .vertices = &brush_mesh.vertices, .indices = &brush_mesh.indices };
+}
+
+/// Comptime brush constructor over `wedgeMesh` — one emitter, two callers.
+pub fn wedge(min_corner: math.Vec3, max_corner: math.Vec3, rising_axis: RisingAxis) Brush {
+    const brush_mesh = wedgeMesh(min_corner, max_corner, rising_axis);
+    assert(brush_mesh.vertices.len == 18);
+    assert(brush_mesh.indices.len == 24);
+    return .{ .vertices = &brush_mesh.vertices, .indices = &brush_mesh.indices };
+}
+
 // =============================================================================
 // Bake config + result
 // =============================================================================
@@ -79,6 +114,18 @@ pub const BakeConfig = struct {
     /// world. Lambert in Phase 6's shader is `max(dot(n, -sun), 0)`.
     /// Asserted unit length at comptime.
     sun_dir: math.Vec3,
+    /// Named regions bot orders refer to. Defaulted so maps without
+    /// zones (the frozen fixture, unit tests) stay one-liners.
+    zones: []const Zone = &.{},
+};
+
+/// A named axis-aligned region of the map, such as `mid` or
+/// `b_ramp`. Zones are the vocabulary bot goals and game-master
+/// orders use; they carry no geometry and do not collide.
+pub const Zone = struct {
+    name: []const u8,
+    bounds_min: math.Vec3,
+    bounds_max: math.Vec3,
 };
 
 /// The product of `bake()`. Slices point into `.rodata`.
@@ -97,6 +144,8 @@ pub const BakedMap = struct {
     /// square or centred.
     bounds_min: math.Vec3,
     bounds_max: math.Vec3,
+    /// Named regions, copied from the config (see `Zone`).
+    zones: []const Zone,
 };
 
 // =============================================================================
@@ -113,7 +162,7 @@ pub const BakedMap = struct {
 /// Face winding is counter-clockwise when viewed from outside.
 /// Right-handed world: looking from +X toward the box, the +X face
 /// winds CCW about the +X axis.
-pub fn box(min_corner: math.Vec3, max_corner: math.Vec3) Brush {
+pub fn boxMesh(min_corner: math.Vec3, max_corner: math.Vec3) BoxMesh {
     // Two assertions per CLAUDE rule 3 — the comptime call site
     // would silently produce a degenerate brush if min > max.
     assert(min_corner.x() < max_corner.x());
@@ -189,8 +238,8 @@ pub fn box(min_corner: math.Vec3, max_corner: math.Vec3) Brush {
     assert(indices.len == 36);
 
     return .{
-        .vertices = &verts,
-        .indices = &indices,
+        .vertices = verts,
+        .indices = indices,
     };
 }
 
@@ -280,7 +329,7 @@ pub fn cylinder(center: math.Vec3, radius: f32, height: f32, comptime segments: 
 /// vertical wall closes the solid. `rising_axis` picks which
 /// horizontal axis the ramp climbs along; the ridge (the sloped
 /// top's low edge) runs along the other horizontal axis.
-pub fn wedge(min_corner: math.Vec3, max_corner: math.Vec3, comptime rising_axis: enum { x, y }) Brush {
+pub fn wedgeMesh(min_corner: math.Vec3, max_corner: math.Vec3, rising_axis: RisingAxis) WedgeMesh {
     assert(min_corner.x() < max_corner.x());
     assert(min_corner.y() < max_corner.y());
     assert(min_corner.z() < max_corner.z());
@@ -295,7 +344,7 @@ pub fn wedge(min_corner: math.Vec3, max_corner: math.Vec3, comptime rising_axis:
 /// ridge runs along Y. 18 vertices (three quad faces + two
 /// triangular end caps), 24 indices (8 triangles) — a watertight
 /// triangular prism. See `wedge`'s doc comment for the convention.
-fn wedgeRisingX(min_corner: math.Vec3, max_corner: math.Vec3) Brush {
+fn wedgeRisingX(min_corner: math.Vec3, max_corner: math.Vec3) WedgeMesh {
     const x0 = min_corner.x();
     const y0 = min_corner.y();
     const z0 = min_corner.z();
@@ -356,8 +405,8 @@ fn wedgeRisingX(min_corner: math.Vec3, max_corner: math.Vec3) Brush {
     assert(indices.len == 24);
 
     return .{
-        .vertices = &verts,
-        .indices = &indices,
+        .vertices = verts,
+        .indices = indices,
     };
 }
 
@@ -366,7 +415,7 @@ fn wedgeRisingX(min_corner: math.Vec3, max_corner: math.Vec3) Brush {
 /// re-derived (not simply relabelled) because swapping X and Y
 /// flips handedness — every outward normal and triangle winding
 /// below is independently worked out for this axis, not copied.
-fn wedgeRisingY(min_corner: math.Vec3, max_corner: math.Vec3) Brush {
+fn wedgeRisingY(min_corner: math.Vec3, max_corner: math.Vec3) WedgeMesh {
     const x0 = min_corner.x();
     const y0 = min_corner.y();
     const z0 = min_corner.z();
@@ -424,8 +473,8 @@ fn wedgeRisingY(min_corner: math.Vec3, max_corner: math.Vec3) Brush {
     assert(indices.len == 24);
 
     return .{
-        .vertices = &verts,
-        .indices = &indices,
+        .vertices = verts,
+        .indices = indices,
     };
 }
 
@@ -532,6 +581,7 @@ pub fn bake(comptime config: BakeConfig) BakedMap {
         .sun_dir = config.sun_dir,
         .bounds_min = bounds.min,
         .bounds_max = bounds.max,
+        .zones = config.zones,
     };
 }
 

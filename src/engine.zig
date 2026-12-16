@@ -49,6 +49,7 @@ const audio_event = @import("audio/event_ring.zig");
 const audio_mixer = @import("audio/mixer.zig");
 const archetype = @import("ecs/archetype.zig");
 const maps = @import("maps/maps.zig");
+const map_bake = @import("geom/bake.zig");
 const accel = @import("core/bvh.zig");
 const clock = @import("platform/clock.zig");
 const cocoa = @import("platform/cocoa.zig");
@@ -271,6 +272,12 @@ pub const Engine = struct {
     // Per-init timing for the level bake. Reported in the startup
     // banner so a future regression in BVH/AO build time shows up
     // in stderr without needing an external profiler.
+    /// Wall time of the startup map bake (validate + expand), printed
+    /// in the phase 5 banner beside the BVH and AO timings.
+    map_bake_ns: u64,
+    /// Owns the live map's vertices, indices, spawns, and zones;
+    /// `maps.active` points into it for the engine's lifetime.
+    map_pool: *map_bake.MapPool,
     bvh_build_ns: u64,
     ao_bake_ns: u64,
 
@@ -687,6 +694,21 @@ pub noinline fn initInPlace(
     errdefer self.job_system.deinit();
     self.job_system.attachCallingThread();
     if (limits.MAX_WORKERS > 1) self.job_system.spawnHelpers();
+
+    // 7b. Map bake (MILESTONE_MAPS.md step 4). The description is
+    // validated as untrusted input and expanded into a pool allocated
+    // here, before `main` arms the sentinel. A rejected map stops init
+    // with a named error before Metal buffers or the BVH see it.
+    self.map_pool = try gpa.create(map_bake.MapPool);
+    errdefer gpa.destroy(self.map_pool);
+
+    const t_map_start = clock.nowNanoseconds();
+    const baked_map = map_bake.bake(self.map_pool, maps.default_desc) catch |err| {
+        std.debug.print("frag: map rejected at init: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    self.map_bake_ns = clock.nowNanoseconds() - t_map_start;
+    maps.activate(baked_map);
 
     // 8. Static level geometry — BVH and per-vertex AO. Built
     // *before* sim init so `simInitInPlace` can hand the BVH
@@ -1196,6 +1218,7 @@ pub fn deinit(self: *Engine) void {
     self.gpa.destroy(self.decal_ring);
     self.gpa.destroy(self.ao);
     self.gpa.destroy(self.bvh);
+    self.gpa.destroy(self.map_pool);
     self.gpa.destroy(self.snapshots);
     self.gpa.destroy(self.world);
 }

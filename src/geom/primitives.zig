@@ -30,12 +30,13 @@
 //!   * Separate cap vertices (not shared with the side rim): the
 //!     side wants a radial normal, the cap an axial one. Sharing
 //!     would force one averaged normal and smear the hard top edge.
-//!   * `segments` is a `comptime` parameter, not a runtime `u32`:
-//!     every caller bakes into `.rodata` at comptime, so the
-//!     vertex/index counts must be compile-time-known array lengths.
+//!   * `segments` is a runtime `u32` and the trig tables are slices:
+//!     the startup map bake (`geom/bake.zig`) expands cylinders whose
+//!     segment count comes from data, while comptime callers still
+//!     size their arrays with the same count helpers.
 //!   * Every emitter takes primitive args (slices, offsets, floats)
-//!     and no `self` (CLAUDE rule 20) — these run inside a comptime
-//!     evaluator, not a hot per-frame loop, but the shape still pays
+//!     and no `self` (CLAUDE rule 20) — these run at comptime or once
+//!     at init, not in a hot per-frame loop, but the shape still pays
 //!     off: a human reader can see every input without chasing a
 //!     struct definition.
 
@@ -54,15 +55,17 @@ const mesh = @import("../core/mesh.zig");
 /// (the seam) so a caller walking `0..=segments` gets a continuous
 /// ring without a special-cased wraparound.
 pub fn buildLongitudeTable(
-    comptime segments: u32,
-    cos_out: *[segments + 1]f32,
-    sin_out: *[segments + 1]f32,
+    segments: u32,
+    cos_out: []f32,
+    sin_out: []f32,
 ) void {
     // CLAUDE rule 4 — caps. A degenerate ring (< 3) can't enclose a
     // volume; > 64 is well past any silhouette payoff at the radii
     // either caller uses.
     assert(segments >= 3);
     assert(segments <= 64);
+    assert(cos_out.len == segments + 1);
+    assert(sin_out.len == segments + 1);
 
     const two_pi: f32 = 2.0 * std.math.pi;
     var i: u32 = 0;
@@ -81,34 +84,34 @@ pub fn buildLongitudeTable(
 /// Vertex count for one capped cylinder's side strip: two rings
 /// (bottom rim, top rim), each `segments + 1` longitude verts (the
 /// `+1` duplicates the seam so the radial normal stays continuous).
-pub fn sideVertexCount(comptime segments: u32) u32 {
+pub fn sideVertexCount(segments: u32) u32 {
     return 2 * (segments + 1);
 }
 
 /// Index count for one capped cylinder's side strip: `segments`
 /// quads x 6 (two triangles each).
-pub fn sideIndexCount(comptime segments: u32) u32 {
+pub fn sideIndexCount(segments: u32) u32 {
     return segments * 6;
 }
 
 /// Vertex count for one flat disc cap: a centre vertex plus a rim of
 /// `segments + 1` verts (seam duplicated, as above).
-pub fn capVertexCount(comptime segments: u32) u32 {
+pub fn capVertexCount(segments: u32) u32 {
     return 1 + (segments + 1);
 }
 
 /// Index count for one disc cap: `segments` pole-fan triangles x 3.
-pub fn capIndexCount(comptime segments: u32) u32 {
+pub fn capIndexCount(segments: u32) u32 {
     return segments * 3;
 }
 
 /// Vertex count for one capped cylinder: side strip + two caps.
-pub fn cylinderVertexCount(comptime segments: u32) u32 {
+pub fn cylinderVertexCount(segments: u32) u32 {
     return sideVertexCount(segments) + 2 * capVertexCount(segments);
 }
 
 /// Index count for one capped cylinder: side + two caps.
-pub fn cylinderIndexCount(comptime segments: u32) u32 {
+pub fn cylinderIndexCount(segments: u32) u32 {
     return sideIndexCount(segments) + 2 * capIndexCount(segments);
 }
 
@@ -125,15 +128,17 @@ pub fn appendCappedCylinder(
     indices: []u32,
     v_off: *u32,
     i_off: *u32,
-    comptime segments: u32,
-    cos_lon: *const [segments + 1]f32,
-    sin_lon: *const [segments + 1]f32,
+    segments: u32,
+    cos_lon: []const f32,
+    sin_lon: []const f32,
     center_x: f32,
     center_y: f32,
     radius: f32,
     z_bottom: f32,
     z_top: f32,
 ) void {
+    assert(cos_lon.len == segments + 1);
+    assert(sin_lon.len == segments + 1);
     assert(radius > 0.0);
     assert(z_top > z_bottom);
 
@@ -153,9 +158,9 @@ pub fn appendCylinderSide(
     indices: []u32,
     v_off: *u32,
     i_off: *u32,
-    comptime segments: u32,
-    cos_lon: *const [segments + 1]f32,
-    sin_lon: *const [segments + 1]f32,
+    segments: u32,
+    cos_lon: []const f32,
+    sin_lon: []const f32,
     center_x: f32,
     center_y: f32,
     radius: f32,
@@ -219,9 +224,9 @@ pub fn appendCap(
     indices: []u32,
     v_off: *u32,
     i_off: *u32,
-    comptime segments: u32,
-    cos_lon: *const [segments + 1]f32,
-    sin_lon: *const [segments + 1]f32,
+    segments: u32,
+    cos_lon: []const f32,
+    sin_lon: []const f32,
     center_x: f32,
     center_y: f32,
     radius: f32,

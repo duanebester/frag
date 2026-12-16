@@ -34,7 +34,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const geom = @import("../geom/comptime.zig");
+const map_bake = @import("../geom/bake.zig");
 const math = @import("../core/math.zig");
 
 // =============================================================================
@@ -61,64 +61,43 @@ const ARENA_HEIGHT: f32 = 8.0;
 const WALL_THICK: f32 = 0.5;
 
 // =============================================================================
-// Comptime bake
+// Description + comptime bake
 // =============================================================================
 
-/// The baked map. `map.vertices`, `map.indices`, and `map.spawns`
-/// all live in `.rodata`. The renderer reads vertices/indices; the
-/// BVH and AO build off vertices/indices at init.
-// `pub const` initialisers run at comptime by default in Zig 0.16,
-// so the `comptime` keyword is redundant here — dropping it suppresses
-// the "redundant comptime keyword" warning. The bake itself still
-// runs entirely at comptime; this changes nothing about the output.
-pub const map = geom.bake(.{
+/// The box arena as data (docs/MILESTONE_MAPS.md §7 step 4). The engine
+/// bakes this at init through `map_bake.bake`, the same path every
+/// future producer uses; `map` below is its comptime twin.
+pub const desc: map_bake.MapDesc = .{
     .brushes = &.{
-        // Floor — full footprint, 0.5 m thick, top surface at z = 0.
-        geom.box(
-            math.Vec3.init(-ARENA_HALF, -ARENA_HALF, -WALL_THICK),
-            math.Vec3.init(ARENA_HALF, ARENA_HALF, 0),
-        ),
-        // Ceiling — full footprint, 0.5 m thick, bottom surface at z = 8.
-        geom.box(
-            math.Vec3.init(-ARENA_HALF, -ARENA_HALF, ARENA_HEIGHT),
-            math.Vec3.init(ARENA_HALF, ARENA_HALF, ARENA_HEIGHT + WALL_THICK),
-        ),
-        // -X wall — between floor and ceiling, inside surface at x = -32.
-        geom.box(
-            math.Vec3.init(-ARENA_HALF - WALL_THICK, -ARENA_HALF, 0),
-            math.Vec3.init(-ARENA_HALF, ARENA_HALF, ARENA_HEIGHT),
-        ),
-        // +X wall — inside surface at x = +32.
-        geom.box(
-            math.Vec3.init(ARENA_HALF, -ARENA_HALF, 0),
-            math.Vec3.init(ARENA_HALF + WALL_THICK, ARENA_HALF, ARENA_HEIGHT),
-        ),
-        // -Y wall — inside surface at y = -32. Slightly inset in X so the
-        // four walls don't double-cover the corner columns (the floor and
-        // ceiling already span the full -X..+X range).
-        geom.box(
-            math.Vec3.init(-ARENA_HALF, -ARENA_HALF - WALL_THICK, 0),
-            math.Vec3.init(ARENA_HALF, -ARENA_HALF, ARENA_HEIGHT),
-        ),
-        // +Y wall — inside surface at y = +32.
-        geom.box(
-            math.Vec3.init(-ARENA_HALF, ARENA_HALF, 0),
-            math.Vec3.init(ARENA_HALF, ARENA_HALF + WALL_THICK, ARENA_HEIGHT),
-        ),
+        // Floor, ceiling, then the four walls (-X, +X, -Y, +Y).
+        .{ .box = .{ .min = math.Vec3.init(-ARENA_HALF, -ARENA_HALF, -WALL_THICK), .max = math.Vec3.init(ARENA_HALF, ARENA_HALF, 0) } },
+        .{ .box = .{ .min = math.Vec3.init(-ARENA_HALF, -ARENA_HALF, ARENA_HEIGHT), .max = math.Vec3.init(ARENA_HALF, ARENA_HALF, ARENA_HEIGHT + WALL_THICK) } },
+        .{ .box = .{ .min = math.Vec3.init(-ARENA_HALF - WALL_THICK, -ARENA_HALF, 0), .max = math.Vec3.init(-ARENA_HALF, ARENA_HALF, ARENA_HEIGHT) } },
+        .{ .box = .{ .min = math.Vec3.init(ARENA_HALF, -ARENA_HALF, 0), .max = math.Vec3.init(ARENA_HALF + WALL_THICK, ARENA_HALF, ARENA_HEIGHT) } },
+        .{ .box = .{ .min = math.Vec3.init(-ARENA_HALF, -ARENA_HALF - WALL_THICK, 0), .max = math.Vec3.init(ARENA_HALF, -ARENA_HALF, ARENA_HEIGHT) } },
+        .{ .box = .{ .min = math.Vec3.init(-ARENA_HALF, ARENA_HALF, 0), .max = math.Vec3.init(ARENA_HALF, ARENA_HALF + WALL_THICK, ARENA_HEIGHT) } },
     },
     .spawns = &.{
-        // Two CS-class opposing spawns, 20 m apart along X. 1 m above
-        // the floor — enough headroom that the player capsule (1.8 m
-        // tall, 0.4 m radius) never starts intersecting the floor brush.
         math.Vec3.init(-10, 0, 1),
         math.Vec3.init(10, 0, 1),
     },
-    // Sun direction: down-and-slightly-forward, normalised.
-    // (0.3, 0.4, -0.866) where 0.866 = sqrt(3)/2. Length-checks:
-    //   0.3² + 0.4² + 0.866² = 0.09 + 0.16 + 0.749956 ≈ 0.999956
-    // → comptime assert in `bake()` accepts it (tolerance 1e-3).
     .sun_dir = math.Vec3.init(0.3, 0.4, -0.866),
-});
+    // Three lanes across X: one per spawn side plus the middle. These
+    // are the names bot orders will use ("hold mid").
+    .zones = &.{
+        .{ .name = "west", .bounds_min = math.Vec3.init(-ARENA_HALF, -ARENA_HALF, 0), .bounds_max = math.Vec3.init(-ZONE_MID_HALF, ARENA_HALF, ARENA_HEIGHT) },
+        .{ .name = "mid", .bounds_min = math.Vec3.init(-ZONE_MID_HALF, -ARENA_HALF, 0), .bounds_max = math.Vec3.init(ZONE_MID_HALF, ARENA_HALF, ARENA_HEIGHT) },
+        .{ .name = "east", .bounds_min = math.Vec3.init(ZONE_MID_HALF, -ARENA_HALF, 0), .bounds_max = math.Vec3.init(ARENA_HALF, ARENA_HALF, ARENA_HEIGHT) },
+    },
+};
+
+/// Half-width of the `mid` zone along X. The spawns sit at x = ±10, so
+/// each spawn lands in its own side zone, not in `mid`.
+const ZONE_MID_HALF: f32 = 8.0;
+
+/// Comptime bake of `desc`: `.rodata` geometry for `maps.active` before
+/// the engine's startup bake replaces it, and for unit tests.
+pub const map = map_bake.comptimeBake(desc);
 
 // =============================================================================
 // Comptime sanity asserts
@@ -211,4 +190,20 @@ test "box_map: AO bakes successfully and produces values in [0, 1]" {
         try testing.expect(v >= 0.0);
         try testing.expect(v <= 1.0);
     }
+}
+
+test "box_map: the startup bake reproduces the comptime map byte-for-byte" {
+    // The engine plays the startup bake of `desc`; tests and tools read the
+    // comptime `map`. Boxes involve no trig, so the two must be identical,
+    // and each spawn must sit in its own side zone, not in `mid`.
+    const pool = try testing.allocator.create(map_bake.MapPool);
+    defer testing.allocator.destroy(pool);
+    const baked = try map_bake.bake(pool, &desc);
+
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(map.vertices), std.mem.sliceAsBytes(baked.vertices));
+    try testing.expectEqualSlices(u32, map.indices, baked.indices);
+    try testing.expectEqual(@as(usize, 3), baked.zones.len);
+    try testing.expectEqualStrings("mid", baked.zones[1].name);
+    try testing.expect(baked.spawns[0].x() < baked.zones[1].bounds_min.x());
+    try testing.expect(baked.spawns[1].x() > baked.zones[1].bounds_max.x());
 }

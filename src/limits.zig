@@ -144,6 +144,24 @@ pub const MAX_INSTANCES_PER_DRAW: u32 = 4096;
 pub const MAX_VERTICES_TOTAL: u32 = 1 << 18; // 256k vertices resident
 pub const MAX_INDICES_TOTAL: u32 = 1 << 19; // 512k indices
 
+/// Map-bake caps (docs/MILESTONE_MAPS.md §6.5). A map over any of these
+/// is rejected at init, never mid-frame. 1024 brushes of the largest
+/// kind (a 64-segment cylinder, 262 verts) is ~268k verts, so the vertex
+/// cap above still binds first for cylinder-heavy maps; box-only maps
+/// (24 verts each) stay far under it.
+pub const MAX_MAP_BRUSHES: u32 = 1024;
+pub const MAX_MAP_SPAWNS: u32 = 32;
+/// Named zones (`mid`, `b_ramp`, …) are the vocabulary bot orders and
+/// the game master refer to; a handful per map, 64 is generous.
+pub const MAX_MAP_ZONES: u32 = 64;
+/// Zone names are short identifiers that also go into LLM prompts, so a
+/// tight cap keeps prompts small.
+pub const MAX_ZONE_NAME_BYTES: u32 = 16;
+/// Every map coordinate must sit inside ±this many metres. Keeps f32
+/// precision at 1/4096 m quantisation (net/quantise.zig) well clear of
+/// the 24-bit mantissa limit and rejects garbage coordinates early.
+pub const MAX_MAP_EXTENT_M: f32 = 2048.0;
+
 /// 2 × (triangle count) is a safe upper bound for a binary BVH; with
 /// 512k indices that's at most ~170k tris, so ~340k nodes. Round up.
 pub const MAX_BVH_NODES: u32 = 1 << 19;

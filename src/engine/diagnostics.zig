@@ -57,13 +57,16 @@ pub fn logStartupBanner(self: *const Engine) void {
     // timings. PLAN gates: BVH < 20 ms, AO < 30 ms.
     const ms_bvh = @as(f64, @floatFromInt(self.bvh_build_ns)) / 1.0e6;
     const ms_ao = @as(f64, @floatFromInt(self.ao_bake_ns)) / 1.0e6;
+    const ms_map = @as(f64, @floatFromInt(self.map_bake_ns)) / 1.0e6;
     std.debug.print(
-        "frag phase 5: map verts={d} indices={d} tris={d} bvh_nodes={d} bvh_ms={d:.2} ao_ms={d:.2}\n",
+        "frag phase 5: map verts={d} indices={d} tris={d} bvh_nodes={d} zones={d} bake_ms={d:.2} bvh_ms={d:.2} ao_ms={d:.2}\n",
         .{
             maps.active.vertices.len,
             maps.active.indices.len,
             self.bvh.tri_count,
             self.bvh.node_count,
+            maps.active.zones.len,
+            ms_map,
             ms_bvh,
             ms_ao,
         },
