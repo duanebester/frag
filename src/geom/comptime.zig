@@ -117,6 +117,9 @@ pub const BakeConfig = struct {
     /// Named regions bot orders refer to. Defaulted so maps without
     /// zones (the frozen fixture, unit tests) stay one-liners.
     zones: []const Zone = &.{},
+    /// Facing per spawn, in radians (same convention as `Player.yaw`).
+    /// Empty means "face the map centre" (see `peerSpawnForSlot`).
+    spawn_yaws: []const f32 = &.{},
 };
 
 /// A named axis-aligned region of the map, such as `mid` or
@@ -146,6 +149,8 @@ pub const BakedMap = struct {
     bounds_max: math.Vec3,
     /// Named regions, copied from the config (see `Zone`).
     zones: []const Zone,
+    /// Per-spawn facing; empty or `spawns.len` long.
+    spawn_yaws: []const f32,
 };
 
 // =============================================================================
@@ -582,6 +587,7 @@ pub fn bake(comptime config: BakeConfig) BakedMap {
         .bounds_min = bounds.min,
         .bounds_max = bounds.max,
         .zones = config.zones,
+        .spawn_yaws = config.spawn_yaws,
     };
 }
 

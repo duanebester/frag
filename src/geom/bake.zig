@@ -47,6 +47,8 @@ pub const MapDesc = struct {
     spawns: []const math.Vec3,
     sun_dir: math.Vec3,
     zones: []const geom.Zone = &.{},
+    /// Optional facing per spawn (radians); empty or one per spawn.
+    spawn_yaws: []const f32 = &.{},
 };
 
 pub const BakeError = error{
@@ -62,6 +64,7 @@ pub const BakeError = error{
     DegenerateBrush,
     BadSegments,
     BadSunDir,
+    BadSpawnYaws,
     BadZoneName,
     DuplicateZoneName,
     SpawnOutsideMap,
@@ -76,6 +79,7 @@ pub const MapPool = struct {
     vertices: [limits.MAX_VERTICES_TOTAL]Vertex,
     indices: [limits.MAX_INDICES_TOTAL]u32,
     spawns: [limits.MAX_MAP_SPAWNS]math.Vec3,
+    spawn_yaws: [limits.MAX_MAP_SPAWNS]f32,
     zones: [limits.MAX_MAP_ZONES]geom.Zone,
     zone_names: [limits.MAX_MAP_ZONES][limits.MAX_ZONE_NAME_BYTES]u8,
     map: geom.BakedMap,
@@ -201,6 +205,10 @@ pub fn validate(desc: *const MapDesc) BakeError!void {
     if (index_total > limits.MAX_INDICES_TOTAL) return error.TooManyIndices;
 
     for (desc.spawns) |spawn| try validatePoint(spawn);
+    if (desc.spawn_yaws.len != 0 and desc.spawn_yaws.len != desc.spawns.len) return error.BadSpawnYaws;
+    for (desc.spawn_yaws) |yaw| {
+        if (!std.math.isFinite(yaw)) return error.BadSpawnYaws;
+    }
     try validateZones(desc.zones);
 
     assert(vertex_total > 0);
@@ -309,6 +317,7 @@ fn copyPlacement(pool: *MapPool, desc: *const MapDesc) void {
     assert(desc.zones.len <= limits.MAX_MAP_ZONES);
 
     @memcpy(pool.spawns[0..desc.spawns.len], desc.spawns);
+    @memcpy(pool.spawn_yaws[0..desc.spawn_yaws.len], desc.spawn_yaws);
     for (desc.zones, 0..) |zone, i| {
         const name_buffer = &pool.zone_names[i];
         @memset(name_buffer, 0); // CLAUDE rule 21: no stale bytes after the name.
@@ -355,6 +364,7 @@ pub fn bake(pool: *MapPool, desc: *const MapDesc) BakeError!*const geom.BakedMap
         .bounds_min = bounds.min,
         .bounds_max = bounds.max,
         .zones = pool.zones[0..desc.zones.len],
+        .spawn_yaws = pool.spawn_yaws[0..desc.spawn_yaws.len],
     };
     assert(pool.map.vertices.len == vertex_offset);
     return &pool.map;
@@ -381,6 +391,7 @@ pub fn comptimeBake(comptime desc: MapDesc) geom.BakedMap {
         .spawns = desc.spawns,
         .sun_dir = desc.sun_dir,
         .zones = desc.zones,
+        .spawn_yaws = desc.spawn_yaws,
     });
 }
 
@@ -491,4 +502,9 @@ test "bake: invalid descriptions are rejected with a specific error" {
     var empty = test_desc;
     empty.brushes = &.{};
     try testing.expectError(error.NoBrushes, bake(pool, &empty));
+
+    // One yaw for two spawns: must be empty or one per spawn.
+    var short_yaws = test_desc;
+    short_yaws.spawn_yaws = &.{0.5};
+    try testing.expectError(error.BadSpawnYaws, bake(pool, &short_yaws));
 }

@@ -41,6 +41,9 @@ const LOW_COVER: f32 = 1.2;
 /// Taller than the 1.8 m player, so it hides a standing body.
 const SPAWN_WALL: f32 = 2.2;
 const CATWALK_Z: f32 = 2.5;
+/// Angle off the +x axis for a west spawn looking past its wall end:
+/// from (-28, ±6) toward (-23, ±9.5), atan2(3.5, 5).
+const SPAWN_EXIT_YAW: f32 = 0.61;
 
 fn v(x: f32, y: f32, z: f32) math.Vec3 {
     return math.Vec3.init(x, y, z);
@@ -91,6 +94,10 @@ pub const desc: map_bake.MapDesc = .{
         v(-28, 6, 1),
         v(28, 6, 1),
     },
+    // Each spawn faces diagonally past the end of its spawn wall toward
+    // the nearer exit and the middle, not into the wall 4 m ahead.
+    // Mirror pairs: x mirroring maps yaw θ to π - θ.
+    .spawn_yaws = &.{ -SPAWN_EXIT_YAW, -(std.math.pi - SPAWN_EXIT_YAW), SPAWN_EXIT_YAW, std.math.pi - SPAWN_EXIT_YAW },
     .sun_dir = math.Vec3.init(0.3, 0.4, -0.866),
     .zones = &.{
         .{ .name = "west_spawn", .bounds_min = v(-HALF_X, -HALF_Y, 0), .bounds_max = v(-20, HALF_Y, HEIGHT) },
@@ -213,4 +220,19 @@ test "arena: a player can walk up a ramp onto the catwalk" {
     }
     try testing.expect(position.y() > 17.0);
     try testing.expect(position.z() > CATWALK_Z + 0.8);
+}
+
+test "arena: every spawn looks at open space, not into its wall" {
+    // A player spawning face-first into a wall sees one flat colour and
+    // has to turn before doing anything. From each spawn's eye, along
+    // its facing, the first surface must be farther than the spawn
+    // wall (4 m away).
+    const bvh = try arenaBvh();
+    defer testing.allocator.destroy(bvh);
+    for (desc.spawns, desc.spawn_yaws) |spawn, yaw| {
+        const eye = v(spawn.x(), spawn.y(), 1.6);
+        const facing = v(std.math.cos(yaw), std.math.sin(yaw), 0);
+        const hit = accel.traceRay(bvh, math.Ray.init(eye, facing), 100);
+        try testing.expect(!hit.hit or hit.t > 10.0);
+    }
 }

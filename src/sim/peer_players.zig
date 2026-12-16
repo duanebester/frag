@@ -349,7 +349,12 @@ pub fn peerSpawnForSlot(slot: u32) struct { xy: math.Vec3, yaw: f32 } {
     // and layout of spawns. For two spawns on the X axis (the box map)
     // this reproduces the old rule: yaw 0 at x < 0, π at x > 0.
     const center = maps.active.bounds_min.add(maps.active.bounds_max).scale(0.5);
-    const yaw: f32 = std.math.atan2(center.y() - spawns[idx].y(), center.x() - spawns[idx].x());
+    // A map may set an explicit facing per spawn (e.g. toward the exit
+    // of a spawn wall); otherwise face the centre.
+    const yaw: f32 = if (maps.active.spawn_yaws.len > 0)
+        maps.active.spawn_yaws[idx]
+    else
+        std.math.atan2(center.y() - spawns[idx].y(), center.x() - spawns[idx].x());
     assert(std.math.isFinite(yaw));
     return .{ .xy = spawns[idx], .yaw = yaw };
 }

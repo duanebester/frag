@@ -833,10 +833,10 @@ pub noinline fn initInPlace(
 
     // 8.5. Sim tick driver — borrows the world / snapshot / id
     // triple plus the BVH for capsule-vs-mesh sweep and the decal
-    // ring for hitscan emit. The player capsule spawns at box-map
-    // spawn 0 facing the +Y axis (yaw = π/2), which lines up with
-    // the Phase 6.1 fallback camera that pointed across the arena.
-    const spawn = maps.active.spawns[0];
+    // ring for hitscan emit. The host spawns exactly as it respawns
+    // (`respawn.respawnHost`): through `peerSpawnForSlot(0)`, so the
+    // map's spawn facing applies to the first life too.
+    const spawn = peers.peerSpawnForSlot(0);
     tick.simInitInPlace(
         &self.sim,
         self.world,
@@ -846,8 +846,8 @@ pub noinline fn initInPlace(
         self.decal_ring,
         self.tracer_ring,
         self.audio_event_ring,
-        spawn,
-        std.math.pi * 0.5,
+        spawn.xy,
+        spawn.yaw,
     );
 
     // perf lever 4: seed the render-rate view angle from
