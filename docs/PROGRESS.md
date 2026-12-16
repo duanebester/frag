@@ -147,10 +147,22 @@ startup and stays frozen for the match; anything dynamic is an entity.
 | 1 | `maps.active` indirection; AABB bounds replace `ARENA_HALF` | ✅ |
 | 2 | Frozen comptime fixture `maps/test_arena.zig` for tests and benches | ✅ |
 | 3 | Shared ring/cap helpers; `cylinder` and `wedge` brushes | ✅ |
-| 4 | Runtime-callable `bake()`, pool-backed, validated at init | ⬜ next |
-| 5 | Seeded generator + `--seed` | ⬜ |
-| 6 | Map seed + blob hash in the handshake | ⬜ |
+| 4 | Runtime-callable `bake()`, pool-backed, validated at init, plus named zones | ⬜ next |
+| 5 | Seeded generator + `--seed` | ⬜ deferred (casual mode) |
+| 6 | Map seed + blob hash in the handshake | ⬜ deferred |
 | 7 | Brush lists as external data (file or LLM-emitted) | ⬜ later |
+
+**Order after step 4 (December 2026).** The goal is a competitive shooter
+with an LLM game master directing bots, and neither needs random maps. They
+need one good map and bots worth directing, so the generator waits:
+
+1. Step 4 with **named zones** (labeled boxes such as `mid`, `b_ramp`): the
+   vocabulary game-master orders refer to.
+2. One hand-built competitive arena (cover, a ramp, 3–5 zones).
+3. Goal-driven bots: "go to zone X and hold", "push"; cover use; real fire
+   rate. Orders hard-coded first.
+4. Game master v1: summary out, validated orders in, applied on a tick.
+5. Then the seeded generator or LLM-proposed maps, as a casual mode.
 
 Step 4 needs `Brush` to become a description (kind + parameters) rather than
 pre-built vertex slices, so one emitter can run at comptime for the fixture

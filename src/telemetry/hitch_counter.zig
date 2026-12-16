@@ -61,6 +61,18 @@ const DEFAULT_BUDGET_NS: u64 = 8_333_333;
 /// rule 10).
 const DEFAULT_REPORT_INTERVAL_NS: u64 = 1_000_000_000;
 
+/// Frames recorded within this window of the first frame are startup
+/// noise (first-use pipeline compiles, window and Space setup, the
+/// AppKit launch burst), not steady-state hitches, so the gate counts
+/// them in `warmup_frames` instead. Same 1 s window and rationale as
+/// `latency_stats.DEFAULT_WARMUP_NS`.
+const DEFAULT_WARMUP_NS: u64 = 1_000_000_000;
+
+comptime {
+    assert(DEFAULT_WARMUP_NS == 1_000 * 1_000_000);
+    assert(DEFAULT_WARMUP_NS >= DEFAULT_REPORT_INTERVAL_NS);
+}
+
 comptime {
     // A 120 Hz budget must be a hair under 8.34 ms and a hair over
     // 8.33 ms — a blatantly-true assertion documenting the unit
@@ -80,6 +92,13 @@ pub const HitchCounter = struct {
     frames_total: u64,
     frames_over_budget: u64,
     max_work_ns: u64,
+
+    // Startup exclusion. `warmup_anchor_ns` is the first frame's clock
+    // (0 until then); frames within `warmup_ns` of it only bump
+    // `warmup_frames` and never reach the gate counters above.
+    warmup_ns: u64,
+    warmup_anchor_ns: u64,
+    warmup_frames: u64,
 
     // Wall-clock anchors for the once-per-second `[hitch]` line.
     last_report_ns: u64,
@@ -120,6 +139,10 @@ pub fn initInPlace(self: *HitchCounter, budget_ns: u64) void {
     self.frames_over_budget = 0;
     self.max_work_ns = 0;
 
+    self.warmup_ns = DEFAULT_WARMUP_NS;
+    self.warmup_anchor_ns = 0;
+    self.warmup_frames = 0;
+
     const now_ns = clock.nowNanoseconds();
     self.last_report_ns = now_ns;
     self.report_interval_ns = DEFAULT_REPORT_INTERVAL_NS;
@@ -146,6 +169,19 @@ inline fn resetWindow(self: *HitchCounter) void {
 /// `std.debug.print`, no allocation.
 pub fn recordFrame(self: *HitchCounter, work_ns: u64) void {
     assert(self.budget_ns > 0);
+
+    // Startup frames are excluded from the gate (see `DEFAULT_WARMUP_NS`).
+    // The report clock is restarted when warmup ends so the first
+    // `[hitch]` window holds only steady-state frames.
+    const now_ns = clock.nowNanoseconds();
+    if (self.warmup_anchor_ns == 0) self.warmup_anchor_ns = now_ns;
+    assert(now_ns >= self.warmup_anchor_ns);
+    if (now_ns - self.warmup_anchor_ns < self.warmup_ns) {
+        self.warmup_frames += 1;
+        self.last_report_ns = now_ns;
+        return;
+    }
+
     self.frames_total += 1;
     self.window_frames += 1;
 
@@ -163,7 +199,6 @@ pub fn recordFrame(self: *HitchCounter, work_ns: u64) void {
 
     // Time-based flush so the cadence is wall-clock-correct even if the
     // frame rate spikes or drops.
-    const now_ns = clock.nowNanoseconds();
     assert(now_ns >= self.last_report_ns);
     const elapsed_ns: u64 = now_ns - self.last_report_ns;
     if (elapsed_ns >= self.report_interval_ns) {
@@ -215,8 +250,8 @@ pub fn flushSummary(self: *const HitchCounter) bool {
     const worst_ms: f64 = @as(f64, @floatFromInt(self.max_work_ns)) / 1e6;
 
     std.debug.print(
-        "[hitch] summary: {d} frames, {d} over budget ({d:>5.2} ms), worst {d:>5.2} ms  [{s}]\n",
-        .{ self.frames_total, self.frames_over_budget, budget_ms, worst_ms, verdict },
+        "[hitch] summary: {d} frames, {d} over budget ({d:>5.2} ms), worst {d:>5.2} ms  warmup={d}  [{s}]\n",
+        .{ self.frames_total, self.frames_over_budget, budget_ms, worst_ms, self.warmup_frames, verdict },
     );
     return passed;
 }
@@ -248,6 +283,7 @@ test "recordFrame counts only frames over budget and tracks the worst" {
     initInPlace(&h, DEFAULT_BUDGET_NS);
     // Never flush during the test (avoids stderr noise + the reset).
     h.report_interval_ns = std.math.maxInt(u64);
+    h.warmup_ns = 0;
 
     // Three healthy frames (well under the 8.33 ms budget) ...
     recordFrame(&h, 50_000); // 50 µs
@@ -269,6 +305,7 @@ test "flushSummary verdict: clean run passes, any hitch fails" {
     var clean: HitchCounter = undefined;
     initInPlace(&clean, DEFAULT_BUDGET_NS);
     clean.report_interval_ns = std.math.maxInt(u64);
+    clean.warmup_ns = 0;
     recordFrame(&clean, 100_000);
     recordFrame(&clean, 200_000);
     try std.testing.expect(flushSummary(&clean));
@@ -277,6 +314,7 @@ test "flushSummary verdict: clean run passes, any hitch fails" {
     var dirty: HitchCounter = undefined;
     initInPlace(&dirty, DEFAULT_BUDGET_NS);
     dirty.report_interval_ns = std.math.maxInt(u64);
+    dirty.warmup_ns = 0;
     recordFrame(&dirty, 100_000);
     recordFrame(&dirty, 20_000_000); // 20 ms hitch
     try std.testing.expect(!flushSummary(&dirty));
@@ -289,4 +327,28 @@ test "a zero-frame run trivially passes the gate" {
     // No frames recorded — init failed before the loop, say.
     try std.testing.expect(flushSummary(&h));
     try std.testing.expectEqual(@as(u64, 0), h.frames_total);
+}
+
+test "startup hitches are excluded from the gate, later ones are not" {
+    // Goal: the launch burst (pipeline compiles, window setup) must not
+    // fail the run, while a hitch after warmup still must. Method: a
+    // huge warmup window swallows a 31 ms frame (the real launch spike
+    // seen on device); shrinking the window to zero makes the next 31 ms
+    // frame count.
+    clock.init();
+    var h: HitchCounter = undefined;
+    initInPlace(&h, DEFAULT_BUDGET_NS);
+    h.report_interval_ns = std.math.maxInt(u64);
+    h.warmup_ns = std.math.maxInt(u64) / 2;
+
+    recordFrame(&h, 31_170_000);
+    try std.testing.expectEqual(@as(u64, 1), h.warmup_frames);
+    try std.testing.expectEqual(@as(u64, 0), h.frames_total);
+    try std.testing.expect(flushSummary(&h));
+
+    h.warmup_ns = 0;
+    recordFrame(&h, 31_170_000);
+    try std.testing.expectEqual(@as(u64, 1), h.frames_total);
+    try std.testing.expectEqual(@as(u64, 1), h.frames_over_budget);
+    try std.testing.expect(!flushSummary(&h));
 }
