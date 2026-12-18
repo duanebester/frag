@@ -49,6 +49,7 @@ const pawn = @import("../game/player.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const metal = @import("../platform/metal.zig");
+const mouse = @import("../platform/mouse.zig");
 const objc = @import("../platform/objc.zig");
 const network = @import("../net/net.zig");
 const peers = @import("../sim/peer_players.zig");
@@ -241,6 +242,7 @@ fn runInputPhase(self: *Engine) u64 {
     // returned at the end of the phase.
     const drain = drainInputRingIntoState(&self.input_ring, &self.input_state);
     if (self.input_state.quit_requested) self.running = false;
+    syncMouseCapture(self);
 
     // 2. Resize check. AppKit may have resized the drawable since
     // last frame; `ensureDepthTexture` recreates the depth attachment
@@ -259,6 +261,20 @@ fn runInputPhase(self: *Engine) u64 {
     }
 
     return drain.newest_latency_input_ns;
+}
+
+/// Bring the OS mouse capture in line with `input_state.look_captured`,
+/// which Escape clears and a click sets during the drain. Re-arming
+/// warps to the window centre, like the first capture at init.
+fn syncMouseCapture(self: *Engine) void {
+    const want = self.input_state.look_captured;
+    if (want == self.mouse_capture.armed) return;
+    if (want) {
+        mouse.capture(&self.mouse_capture, mouse.windowContentCentreScreen(&self.window));
+    } else {
+        mouse.release(&self.mouse_capture);
+    }
+    assert(self.mouse_capture.armed == want);
 }
 
 /// Apply the client's input-timing correction to the sim clock before

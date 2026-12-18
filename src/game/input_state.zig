@@ -104,11 +104,20 @@ pub const InputState = struct {
     mouse_delta_x: f32,
     mouse_delta_y: f32,
 
-    /// Set true by `applyEvent` when Escape is pressed; engine reads
-    /// it to flip `running = false`. Cmd+Q goes through the AppKit
-    /// delegate path (already wired in `app_delegate.zig`); Escape
-    /// is the in-game quit shortcut and lives here.
+    /// Set true by `applyEvent` when Escape is pressed with the mouse
+    /// already released; engine reads it to flip `running = false`.
+    /// Cmd+Q goes through the AppKit delegate path
+    /// (`app_delegate.zig`).
     quit_requested: bool,
+
+    /// Whether the mouse drives look and fire. Escape clears it and a
+    /// left click sets it again, so a player can free the cursor to
+    /// reach another window (a second instance, for a local server
+    /// test) and come back. The engine owns the OS-level capture and
+    /// follows this flag after each drain; it sets it true once its
+    /// first capture is armed. While false, mouse motion and clicks
+    /// never reach the sim.
+    look_captured: bool,
 };
 
 /// Initialise `InputState` in place. Out-pointer and field-by-field
@@ -124,6 +133,7 @@ pub fn initInPlace(self: *InputState) void {
     self.mouse_delta_x = 0;
     self.mouse_delta_y = 0;
     self.quit_requested = false;
+    self.look_captured = false;
 
     // Post-init invariant: the snapshot starts fully neutral so the
     // first `takeFrame` reports no held keys and a zero mouse delta.
@@ -153,11 +163,21 @@ pub fn applyEvent(self: *InputState, ev: input.Event) void {
         .key_down => applyKeyDown(self, ev.data.key),
         .key_up => applyKeyUp(self, ev.data.key),
         .mouse_move => {
-            self.mouse_delta_x += @floatCast(ev.data.mouse_move.delta_x);
-            self.mouse_delta_y += @floatCast(ev.data.mouse_move.delta_y);
+            // A free cursor moving toward another window is not aim.
+            if (self.look_captured) {
+                self.mouse_delta_x += @floatCast(ev.data.mouse_move.delta_x);
+                self.mouse_delta_y += @floatCast(ev.data.mouse_move.delta_y);
+            }
         },
         .mouse_button_down => {
-            if (ev.data.mouse_button.button == .left) self.held_mouse_left = true;
+            if (ev.data.mouse_button.button == .left) {
+                // The click that recaptures the mouse is not a shot.
+                if (self.look_captured) {
+                    self.held_mouse_left = true;
+                } else {
+                    self.look_captured = true;
+                }
+            }
         },
         .mouse_button_up => {
             if (ev.data.mouse_button.button == .left) self.held_mouse_left = false;
@@ -183,12 +203,26 @@ fn applyKeyDown(self: *InputState, ke: input.KeyEvent) void {
         KEY_S => self.held_s = true,
         KEY_D => self.held_d = true,
         KEY_SPACE => self.held_space = true,
-        KEY_ESC => self.quit_requested = true,
+        KEY_ESC => applyEscape(self),
         else => {},
     }
     // A recognised movement key must now read as held.
     if (ke.key_code == KEY_W) assert(self.held_w == true);
     if (ke.key_code == KEY_SPACE) assert(self.held_space == true);
+}
+
+/// Escape frees a captured mouse, and quits once it is already free.
+/// Releasing also lifts the trigger, so a held fire doesn't keep
+/// shooting while the player is in another window.
+fn applyEscape(self: *InputState) void {
+    assert(!self.quit_requested or !self.look_captured);
+    if (self.look_captured) {
+        self.look_captured = false;
+        self.held_mouse_left = false;
+    } else {
+        self.quit_requested = true;
+    }
+    assert(!self.look_captured);
 }
 
 fn applyKeyUp(self: *InputState, ke: input.KeyEvent) void {
@@ -355,6 +389,15 @@ fn keyUp(code: u16) input.Event {
     };
 }
 
+fn leftButton(tag: input.EventTag) input.Event {
+    assert(tag == .mouse_button_down or tag == .mouse_button_up);
+    const click_count: u32 = if (tag == .mouse_button_down) 1 else 0;
+    return .{
+        .tag = tag,
+        .data = .{ .mouse_button = .{ .button = .left, .x = 0, .y = 0, .click_count = click_count } },
+    };
+}
+
 fn mouseMove(dx: f64, dy: f64) input.Event {
     return .{
         .tag = .mouse_move,
@@ -410,17 +453,40 @@ test "key_down with is_repeat is a no-op for held state" {
     try testing.expect(s.held_w);
 }
 
-test "Escape sets quit_requested" {
+test "Escape frees the mouse first and quits on the second press" {
     var s: InputState = undefined;
     initInPlace(&s);
+    s.look_captured = true;
+    s.held_mouse_left = true;
+    applyEvent(&s, keyDown(KEY_ESC));
+    try testing.expect(!s.look_captured);
+    try testing.expect(!s.held_mouse_left);
     try testing.expect(!s.quit_requested);
+    applyEvent(&s, keyUp(KEY_ESC));
     applyEvent(&s, keyDown(KEY_ESC));
     try testing.expect(s.quit_requested);
+}
+
+test "a freed mouse neither aims nor fires, and a click recaptures without firing" {
+    var s: InputState = undefined;
+    initInPlace(&s);
+    try testing.expect(!s.look_captured);
+    applyEvent(&s, mouseMove(40.0, -12.0));
+    try testing.expectEqual(@as(f32, 0), s.mouse_delta_x);
+    applyEvent(&s, leftButton(.mouse_button_down));
+    try testing.expect(s.look_captured);
+    try testing.expect(!s.held_mouse_left);
+    applyEvent(&s, leftButton(.mouse_button_up));
+    applyEvent(&s, leftButton(.mouse_button_down));
+    try testing.expect(s.held_mouse_left);
+    applyEvent(&s, mouseMove(3.0, 0.0));
+    try testing.expectEqual(@as(f32, 3.0), s.mouse_delta_x);
 }
 
 test "mouse_move events accumulate mouse_delta" {
     var s: InputState = undefined;
     initInPlace(&s);
+    s.look_captured = true;
     applyEvent(&s, mouseMove(3.0, -2.0));
     applyEvent(&s, mouseMove(1.5, 0.5));
     try testing.expectEqual(@as(f32, 4.5), s.mouse_delta_x);
@@ -430,6 +496,7 @@ test "mouse_move events accumulate mouse_delta" {
 test "takeFrame zeroes mouse delta but preserves held bits" {
     var s: InputState = undefined;
     initInPlace(&s);
+    s.look_captured = true;
     applyEvent(&s, keyDown(KEY_W));
     applyEvent(&s, mouseMove(10.0, 5.0));
     const cmd = takeFrame(&s);
@@ -466,6 +533,7 @@ test "A+D held simultaneously cancels (move_right = 0)" {
 test "left mouse button down/up flips held_mouse_left" {
     var s: InputState = undefined;
     initInPlace(&s);
+    s.look_captured = true;
     const down: input.Event = .{
         .tag = .mouse_button_down,
         .data = .{ .mouse_button = .{

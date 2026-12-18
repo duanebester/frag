@@ -1155,6 +1155,9 @@ pub noinline fn initInPlace(
     // with cursor visible) — see `mouse.capture`.
     const warp_target = mouse.windowContentCentreScreen(&self.window);
     mouse.capture(&self.mouse_capture, warp_target);
+    // Input follows the capture from here; Escape frees it (see
+    // `InputState.look_captured`) and `frame_loop` re-arms on click.
+    self.input_state.look_captured = true;
 
     diagnostics.logStartupBanner(self);
 }
