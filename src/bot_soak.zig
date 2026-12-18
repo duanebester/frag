@@ -79,7 +79,7 @@ const builtin = @import("builtin");
 
 const bench_util = @import("bench/util.zig");
 const ai_bot = @import("ai/bot.zig");
-const test_arena = @import("maps/test_arena.zig");
+const maps = @import("maps/maps.zig");
 const accel = @import("core/bvh.zig");
 const clock = @import("platform/clock.zig");
 const limits = @import("limits.zig");
@@ -209,12 +209,15 @@ pub fn main(init: std.process.Init) !void {
 
     // Build the shared BVH once. ~150 ms; amortised across every
     // pass below.
-    std.debug.print("\nbuilding shared BVH from box-map mesh...\n", .{});
+    std.debug.print("\nbuilding shared BVH from the active map...\n", .{});
     const t_bvh_start = clock.nowNanoseconds();
     const bvh = try gpa.create(accel.Bvh);
     defer gpa.destroy(bvh);
     accel.initInPlace(bvh);
-    accel.buildFromMesh(bvh, test_arena.map.vertices, test_arena.map.indices);
+    // The active map, the one players spawn and respawn on
+    // (`peerSpawnForSlot`). A different map here put bots inside the
+    // wrong geometry and the soak stopped landing hits.
+    accel.buildFromMesh(bvh, maps.active.vertices, maps.active.indices);
     const bvh_ns = clock.nowNanoseconds() - t_bvh_start;
     {
         const m = bench_util.fmtNs(bvh_ns);

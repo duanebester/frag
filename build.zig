@@ -260,7 +260,7 @@ pub fn build(b: *std.Build) void {
     // The tier 5 hitch gate is deliberately *not* here: it instruments
     // the live windowed engine (`zig build run`) and reports its
     // PASS/FAIL at shutdown — it has no headless, CI-runnable form.
-    const perf_gate_step = b.step("perf-gate", "Run the perf tier 5 regression gate (bench + bot-soak + stress + latency; non-zero exit on any [FAIL])");
+    const perf_gate_step = b.step("perf-gate", "Run the perf tier 5 regression gate (bench + bot-soak + stress + latency + vopr; non-zero exit on any [FAIL])");
 
     const pg_bench = b.addRunArtifact(bench_exe);
     pg_bench.step.dependOn(b.getInstallStep());
@@ -282,6 +282,14 @@ pub fn build(b: *std.Build) void {
     const pg_latency = b.addRunArtifact(latency_exe);
     pg_latency.step.dependOn(b.getInstallStep());
     perf_gate_step.dependOn(&pg_latency.step);
+
+    // The VOPR over a fixed batch: 32 seeds from one pinned base, so a
+    // red gate names a seed that replays exactly. `zig build vopr` keeps
+    // exploring fresh seeds; this keeps known ground from regressing.
+    const pg_vopr = b.addRunArtifact(vopr_exe);
+    pg_vopr.step.dependOn(b.getInstallStep());
+    pg_vopr.addArgs(&.{ "--base-seed", "0xF4A6", "--seeds", "32" });
+    perf_gate_step.dependOn(&pg_vopr.step);
 
     // `zig build check-layers` — architectural rot insurance. Scans every
     // `@import` under `src/` and fails if a lower layer reaches up into a

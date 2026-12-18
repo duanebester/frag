@@ -36,7 +36,8 @@ zig build bench          # job system + sim gate (parallel_for_bench.zig)
 zig build bot-soak       # 8-bot LAN deathmatch, 0% and 5% loss
 zig build stress         # render stress sweep
 zig build latency        # click-to-photon model
-zig build perf-gate      # all four; non-zero exit on any [FAIL]
+zig build vopr           # seeded simulated matches (fresh seeds each run)
+zig build perf-gate      # all of the above, VOPR on 32 pinned seeds; non-zero exit on any [FAIL]
 ```
 
 ### Zig 0.17 port notes
@@ -225,7 +226,9 @@ Grouped by area, most game-relevant first. None blocks Milestone 2.
 - Live sim does not use the SAP broadphase (bench only).
 - Fibers cannot suspend mid-job; `waitForCounter` supports only target 0.
 - Replay harness drives a zero command, not a recorded input stream.
-- `bot-soak` prints `[FAIL]` rows but still exits 0.
+- `bot-soak` had failed since the arena became the default map: it built
+  its BVH and host spawn from the test arena while peers spawned on the
+  arena, so no shot ever landed. It now uses `maps.active` throughout.
 - The job deque could hand the same job to the owner and a thief, which
   wrapped the counter and hung `waitForCounter` (the bench hung about one
   run in eight). `pop`'s Store→Load ordering assumed acquire loads compile

@@ -64,7 +64,7 @@ const assert = std.debug.assert;
 
 const archetype = @import("../ecs/archetype.zig");
 const audio_event = @import("../audio/event_ring.zig");
-const test_arena = @import("../maps/test_arena.zig");
+const maps = @import("../maps/maps.zig");
 const accel = @import("../core/bvh.zig");
 const clock = @import("../platform/clock.zig");
 const components = @import("../sim/components.zig");
@@ -261,7 +261,10 @@ noinline fn soakPeerInitInPlaceOn(
 
     // 5. Sim init. Spawns the local player at test-arena spawn 0
     // facing +Y — same convention as `engine.initInPlace`.
-    const spawn = test_arena.map.spawns[0];
+    // The host spawns like the engine's (`engine.zig` step 8.5): through
+    // `peerSpawnForSlot(0)` on `maps.active`, the same map the peers
+    // spawn on and the caller's BVH is built from.
+    const spawn = peers.peerSpawnForSlot(0);
     tick.simInitInPlace(
         &self.sim,
         self.world,
@@ -271,8 +274,8 @@ noinline fn soakPeerInitInPlaceOn(
         self.decal_ring,
         self.tracer_ring,
         self.audio_event_ring,
-        spawn,
-        std.math.pi * 0.5,
+        spawn.xy,
+        spawn.yaw,
     );
 
     // 6. Net + bot driver. Driver seeding is mixed with the slot
@@ -535,7 +538,7 @@ const testing = std.testing;
 fn freshBvh(gpa: std.mem.Allocator) !*accel.Bvh {
     const b = try gpa.create(accel.Bvh);
     accel.initInPlace(b);
-    accel.buildFromMesh(b, test_arena.map.vertices, test_arena.map.indices);
+    accel.buildFromMesh(b, maps.active.vertices, maps.active.indices);
     return b;
 }
 

@@ -46,6 +46,7 @@
 //!   zig build vopr -- --seeds 200        200 random seeds
 //!   zig build vopr -- --seed 0x1234      replay one seed
 //!   zig build vopr -- --ticks 4096       longer matches (default 2048)
+//!   zig build vopr -- --base-seed 0x7    a fixed batch (perf-gate uses one)
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -54,7 +55,7 @@ const ai_bot = @import("ai/bot.zig");
 const accel = @import("core/bvh.zig");
 const rng = @import("core/rng.zig");
 const limits = @import("limits.zig");
-const test_arena = @import("maps/test_arena.zig");
+const maps = @import("maps/maps.zig");
 const network = @import("net/net.zig");
 const sim_network = @import("net/sim_network.zig");
 const transport = @import("net/transport.zig");
@@ -121,6 +122,9 @@ const Outcome = struct {
 
 const Options = struct {
     seed: ?u64,
+    /// Base the batch's seeds derive from. Null draws one from the clock;
+    /// a fixed value makes the batch reproducible, as a gate needs.
+    base_seed: ?u64,
     seed_count: u32,
     ticks: u32,
 };
@@ -130,7 +134,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const options = parseOptions(args) catch |err| {
         std.debug.print(
-            "vopr: {s}\nusage: vopr [--seed N] [--seeds COUNT] [--ticks N]\n",
+            "vopr: {s}\nusage: vopr [--seed N] [--base-seed N] [--seeds COUNT] [--ticks N]\n",
             .{@errorName(err)},
         );
         std.process.exit(2);
@@ -147,7 +151,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Random seeds, derived from one printed base so a whole batch can be
     // regenerated; each failing seed also prints its own replay line.
-    var state: u64 = clock.nowNanoseconds();
+    var state: u64 = options.base_seed orelse clock.nowNanoseconds();
     std.debug.print("vopr: {d} seeds from base 0x{X}, {d} ticks each\n", .{ options.seed_count, state, options.ticks });
     var index: u32 = 0;
     while (index < options.seed_count) : (index += 1) {
@@ -158,7 +162,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn parseOptions(args: []const []const u8) !Options {
-    var options: Options = .{ .seed = null, .seed_count = DEFAULT_SEED_COUNT, .ticks = DEFAULT_TICKS };
+    var options: Options = .{ .seed = null, .base_seed = null, .seed_count = DEFAULT_SEED_COUNT, .ticks = DEFAULT_TICKS };
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
         const flag = args[index];
@@ -167,6 +171,8 @@ fn parseOptions(args: []const []const u8) !Options {
         const value = args[index];
         if (std.mem.eql(u8, flag, "--seed")) {
             options.seed = try std.fmt.parseInt(u64, value, 0);
+        } else if (std.mem.eql(u8, flag, "--base-seed")) {
+            options.base_seed = try std.fmt.parseInt(u64, value, 0);
         } else if (std.mem.eql(u8, flag, "--seeds")) {
             options.seed_count = try std.fmt.parseInt(u32, value, 0);
         } else if (std.mem.eql(u8, flag, "--ticks")) {
@@ -183,8 +189,9 @@ fn parseOptions(args: []const []const u8) !Options {
 fn buildBvh(gpa: std.mem.Allocator) !*accel.Bvh {
     const bvh = try gpa.create(accel.Bvh);
     accel.initInPlace(bvh);
-    accel.buildFromMesh(bvh, test_arena.map.vertices, test_arena.map.indices);
-    assert(test_arena.map.indices.len > 0);
+    // The active map, the one players spawn and respawn on.
+    accel.buildFromMesh(bvh, maps.active.vertices, maps.active.indices);
+    assert(maps.active.indices.len > 0);
     return bvh;
 }
 
@@ -519,6 +526,9 @@ test "vopr: parseOptions reads every flag and rejects bad input" {
     const options = try parseOptions(&.{ "vopr", "--seed", "0x10", "--ticks", "64" });
     try std.testing.expectEqual(@as(?u64, 16), options.seed);
     try std.testing.expectEqual(@as(u32, 64), options.ticks);
+    const batch = try parseOptions(&.{ "vopr", "--base-seed", "7", "--seeds", "3" });
+    try std.testing.expectEqual(@as(?u64, 7), batch.base_seed);
+    try std.testing.expectEqual(@as(u32, 3), batch.seed_count);
     try std.testing.expectError(error.UnknownFlag, parseOptions(&.{ "vopr", "--sed", "1" }));
     try std.testing.expectError(error.MissingArgument, parseOptions(&.{ "vopr", "--seed" }));
     try std.testing.expectError(error.BadTickCount, parseOptions(&.{ "vopr", "--ticks", "0" }));
