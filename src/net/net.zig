@@ -193,6 +193,50 @@ pub const Counters = struct {
     /// `tick == 0`. Should be zero in v1 (clients never predict
     /// tick 0); non-zero indicates a buggy or hostile peer.
     inputs_dropped_tick_zero_total: u64,
+    /// Server: peer-ticks simulated with that tick's own input.
+    input_lookups_hit_total: u64,
+    /// Server: peer-ticks with no input for the tick, which carry the
+    /// peer's last command forward. Lost packets land here, and so
+    /// does every input that arrives after its tick was simulated.
+    input_lookups_missed_total: u64,
+    /// Client: one-tick timing corrections taken (extra or stall),
+    /// and forward jumps. A steady link settles to a few of each.
+    tick_corrections_total: u64,
+    tick_jumps_total: u64,
+};
+
+/// One sent input: the transport sequence it went out under and the
+/// tick it was labelled with. Tick 0 marks an empty entry.
+pub const InputSend = struct {
+    sequence: u32,
+    tick: u32,
+};
+
+/// What the client's sim owner should do to its tick count this step,
+/// from `clientTakeTickCorrection`.
+pub const TickCorrection = union(enum) {
+    none,
+    /// Simulate one more tick than the clock says.
+    run_extra,
+    /// Simulate one fewer tick than the clock says.
+    stall,
+    /// Renumber: add this many to the tick index without simulating.
+    jump: u32,
+};
+
+/// Client input-timing state (see `limits.INPUT_SLACK_*`).
+pub const InputTiming = struct {
+    /// Ring of recent input sends, indexed by `sequence & mask`.
+    sends: [limits.INPUT_SEND_LOG_ENTRIES]InputSend,
+    /// Smallest slack seen in the current window, in ticks.
+    slack_min_ticks: i32,
+    samples: u32,
+    /// Samples to ignore after a correction: those snapshots were
+    /// already in flight and still measure the old lead.
+    samples_to_skip: u32,
+    /// Corrections still to hand out: > 0 extra ticks, < 0 stalls.
+    pending_ticks: i32,
+    pending_jump_ticks: u32,
 };
 
 // =============================================================================
@@ -329,6 +373,9 @@ pub const NetState = struct {
     /// at zero.
     reconcile_counters: reconcile.Counters,
 
+    /// Client only — how far ahead of the server to run.
+    input_timing: InputTiming,
+
     /// Held for `deinit`. Borrowed.
     gpa: std.mem.Allocator,
 };
@@ -442,6 +489,8 @@ noinline fn initInPlaceOn(
         input_ring.inputRingInitInPlace(&self.input_rings[ring_i]);
     }
     self.last_input_send_tick = 0;
+    self.input_timing = std.mem.zeroes(InputTiming);
+    self.input_timing.slack_min_ticks = std.math.maxInt(i32);
 
     // Client reconciliation surface. The sentinel `MAX_PLAYERS` is
     // set explicitly so a buggy code path that reads
@@ -637,6 +686,8 @@ pub const serverPublishToPeers = server.serverPublishToPeers;
 pub const netLookupInputForSim = server.netLookupInputForSim;
 
 pub const clientSendInput = client.clientSendInput;
+pub const clientSendRecentInputs = client.clientSendRecentInputs;
+pub const clientTakeTickCorrection = client.clientTakeTickCorrection;
 pub const netReconcileLocal = client.netReconcileLocal;
 
 // =============================================================================

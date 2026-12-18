@@ -379,6 +379,41 @@ pub const SIM_NETWORK_MAX_ENDPOINTS: u32 = MAX_NET_PLAYERS + 1;
 /// attributable in the `[net]` diagnostic line.
 pub const INPUT_RING_TICKS_PER_PEER: u32 = 64;
 
+/// Client input timing (`net/client.zig`). The server simulates tick T
+/// with the input labelled T, so a client must run far enough ahead
+/// that input T has arrived before the server reaches T. Slack is how
+/// many ticks early the newest input sat in the server's ring when it
+/// published a snapshot; the client holds the window minimum at the
+/// target by running one extra tick or stalling one.
+/// Two ticks absorbs the poll granularity plus a little jitter;
+/// the window minimum absorbs the rest of the jitter.
+pub const INPUT_SLACK_TARGET_TICKS: i32 = 2;
+/// Slack above target + this counts as too far ahead. Without the band
+/// the client would trim its lead on every window.
+pub const INPUT_SLACK_HYSTERESIS_TICKS: i32 = 2;
+/// Snapshots per measurement window: half a second at 128 Hz, longer
+/// than the worst round trip the VOPR plays, so a correction lands
+/// inside the window it was measured in.
+pub const INPUT_SLACK_WINDOW_SAMPLES: u32 = 64;
+/// Slack this far below target renumbers the client's tick in one jump
+/// rather than catching up a tick at a time. The first sample after
+/// connecting is always this far off: the client counts from 0 while
+/// the server has been running.
+pub const INPUT_SLACK_JUMP_TICKS: i32 = 8;
+/// Outgoing input sequences the client remembers, to map the server's
+/// ack back to the input tick it carried. A power of two for masking.
+pub const INPUT_SEND_LOG_ENTRIES: u32 = 64;
+/// Inputs the client sends per step: one per tick a frame simulated,
+/// plus one so a single extra correction tick is not lost.
+pub const MAX_INPUT_SENDS_PER_STEP: u32 = MAX_SUBSTEPS_PER_FRAME + 1;
+
+comptime {
+    assert(INPUT_SLACK_TARGET_TICKS > 0);
+    assert(INPUT_SLACK_JUMP_TICKS > INPUT_SLACK_HYSTERESIS_TICKS);
+    assert((INPUT_SEND_LOG_ENTRIES & (INPUT_SEND_LOG_ENTRIES - 1)) == 0);
+    assert(MAX_INPUT_SENDS_PER_STEP < INPUT_SEND_LOG_ENTRIES);
+}
+
 comptime {
     assert(INPUT_RING_TICKS_PER_PEER > 0);
     // Power-of-two: enables `index & mask` wrap in `input_ring.zig`.

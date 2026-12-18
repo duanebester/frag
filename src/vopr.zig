@@ -97,8 +97,10 @@ const PREDICTION_TOLERANCE_M: f32 = 0.01;
 
 /// Slack when checking an accepted hit's contact point against the
 /// target's hitbox, and the wall distance against the hit distance.
-/// Float noise from the ray test is far below a millimetre.
-const HIT_TOLERANCE_M: f32 = 0.001;
+/// The ray tests work in f32 relative to the target's axis; at 60 m a
+/// grazing hit's entry point is only good to a few millimetres. A pose
+/// one tick off moves the surface about 5 cm, still ten times this.
+const HIT_TOLERANCE_M: f32 = 0.005;
 
 comptime {
     assert(SETTLE_TICKS > limits.SIM_HZ * 5);
@@ -129,6 +131,10 @@ const Outcome = struct {
     /// Accepted hits the checker rebuilt, and those it could not
     /// justify from the firer's eye and the target's rewound pose.
     hits: HitTally,
+    /// Peer-ticks the server simulated with that tick's own input, and
+    /// those it had to carry the last command forward for.
+    input_lookups_hit: u64,
+    input_lookups_missed: u64,
 };
 
 const HitTally = struct {
@@ -346,13 +352,7 @@ fn stepTick(server: *soak_peer.SoakPeer, clients: []*soak_peer.SoakPeer, t: u32,
     for (clients) |client| {
         assert(!client.is_host);
         const command = commandFor(client, t, phase, client.net.latest_decoded, clientPlayerId(client));
-        tick.tickOnce(&client.sim, tick.TICK_PERIOD_S, &command);
-        network.netTick(client.net, t, soak_peer.soakPeerLatestPublished(client));
-
-        // Same view_tick stamp the engine applies before sending.
-        var stamped = command;
-        stamped.view_tick = client.net.counters.latest_decoded_tick;
-        network.clientSendInput(client.net, t, stamped);
+        soak_peer.soakPeerClientStep(client, &command);
 
         // The bot soak skips this; the VOPR runs it, because client
         // prediction under loss and reordering is what it is here to test.
@@ -474,6 +474,8 @@ fn outcomeOf(
         .prediction_error_m_max = 0,
         .clients_unseen = 0,
         .hits = .{ .checked = 0, .invalid = 0 },
+        .input_lookups_hit = server.net.counters.input_lookups_hit_total,
+        .input_lookups_missed = server.net.counters.input_lookups_missed_total,
     };
     for (clients) |client| {
         const slot = client.net.client_handshake.server_conn_index;
@@ -528,7 +530,7 @@ fn countInvalidHits(server: *const soak_peer.SoakPeer, log: *const damage.HitLog
         };
         const ray = math.Ray.init(pawn.eyePosition(firer), pawn.lookDirection(firer));
         if (!insideHitbox(ray.at(record.distance_m), target, record.region)) invalid += 1;
-        if (!isEntryPoint(ray, record.distance_m, target)) invalid += 1;
+        if (!isEntryPoint(ray, record.distance_m, target, record.region)) invalid += 1;
         // A zero-distance hit (eye inside the target) has no ray for a
         // wall to block, and `traceRay` requires a positive length.
         if (record.distance_m > HIT_TOLERANCE_M) {
@@ -539,21 +541,41 @@ fn countInvalidHits(server: *const soak_peer.SoakPeer, log: *const damage.HitLog
     return invalid;
 }
 
-/// Whether `distance_m` is where `ray` enters the target. Just short of
-/// it the ray must be outside both volumes. "Inside" alone is too weak:
-/// a hit tested against a pose a few ticks off still lands inside the
-/// right hitbox, because players move less than a radius per tick. A
-/// zero distance is an eye already inside the target (players can
-/// overlap at a shared spawn), which the ray test reports as entry at 0.
-fn isEntryPoint(ray: math.Ray, distance_m: f32, target: math.Vec3) bool {
+/// Whether `distance_m` is where `ray` enters the target's `region`
+/// volume: the contact lies on that cylinder's surface and the ray is
+/// moving inward there. Checked in position space on purpose: along a
+/// grazing ray a millimetre of radial error is centimetres of distance,
+/// but moving along the ray barely moves the point off the surface.
+/// A pose a tick stale puts the contact ~5 cm off the true surface.
+/// Distance 0 is an eye already inside the target (players can overlap
+/// at a shared spawn), which the ray test reports as entry at 0.
+fn isEntryPoint(ray: math.Ray, distance_m: f32, target: math.Vec3, region: weapons.HitRegion) bool {
     assert(distance_m >= 0);
     assert(std.math.isFinite(distance_m));
-    if (distance_m <= 2 * HIT_TOLERANCE_M) {
+    if (distance_m <= HIT_TOLERANCE_M) {
         return insideHitbox(ray.origin, target, .body) or insideHitbox(ray.origin, target, .head);
     }
-    const before = ray.at(distance_m - 2 * HIT_TOLERANCE_M);
-    if (insideHitbox(before, target, .body)) return false;
-    return !insideHitbox(before, target, .head);
+    const volume = hitboxVolume(region);
+    const point = ray.at(distance_m);
+    const offset_x = point.x() - target.x();
+    const offset_y = point.y() - target.y();
+    const radial_m = @sqrt(offset_x * offset_x + offset_y * offset_y);
+    const offset_z = point.z() - (target.z() + volume.centre_z_offset_m);
+    const half_height_m = volume.height_m * 0.5;
+    // Side wall: on the radius, within the height, moving inward.
+    const on_side = @abs(radial_m - volume.radius_m) <= HIT_TOLERANCE_M and
+        @abs(offset_z) <= half_height_m + HIT_TOLERANCE_M;
+    if (on_side) {
+        const inward = offset_x * ray.direction.x() + offset_y * ray.direction.y();
+        if (inward <= HIT_TOLERANCE_M) return true;
+    }
+    // Cap: on an end plane, within the radius, moving toward the middle.
+    const on_cap = @abs(@abs(offset_z) - half_height_m) <= HIT_TOLERANCE_M and
+        radial_m <= volume.radius_m + HIT_TOLERANCE_M;
+    if (on_cap) {
+        if (offset_z * ray.direction.z() <= 0) return true;
+    }
+    return false;
 }
 
 fn firerOf(server: *const soak_peer.SoakPeer, firer_id: u8) *const pawn.Player {
@@ -590,16 +612,26 @@ fn targetPositionAtFire(server: *const soak_peer.SoakPeer, record: *const damage
 /// Whether `point` lies inside the region's cylinder for a player
 /// standing at `position`.
 fn insideHitbox(point: math.Vec3, position: math.Vec3, region: weapons.HitRegion) bool {
-    const centre_z_offset_m, const height_m, const radius_m = switch (region) {
-        .body => .{ pawn.BODY_CENTER_Z_OFFSET_M, pawn.BODY_HEIGHT_M, pawn.BODY_RADIUS_M },
-        .head => .{ pawn.HEAD_CENTER_Z_OFFSET_M, pawn.HEAD_HEIGHT_M, pawn.HEAD_RADIUS_M },
-    };
-    assert(radius_m > 0);
+    const volume = hitboxVolume(region);
     const offset_x = point.x() - position.x();
     const offset_y = point.y() - position.y();
     const radial_m = @sqrt(offset_x * offset_x + offset_y * offset_y);
-    const vertical_m = @abs(point.z() - (position.z() + centre_z_offset_m));
-    return radial_m <= radius_m + HIT_TOLERANCE_M and vertical_m <= height_m * 0.5 + HIT_TOLERANCE_M;
+    const vertical_m = @abs(point.z() - (position.z() + volume.centre_z_offset_m));
+    return radial_m <= volume.radius_m + HIT_TOLERANCE_M and vertical_m <= volume.height_m * 0.5 + HIT_TOLERANCE_M;
+}
+
+const HitboxVolume = struct { centre_z_offset_m: f32, height_m: f32, radius_m: f32 };
+
+/// The region's cylinder, from the player model the server's hitboxes
+/// are also built from.
+fn hitboxVolume(region: weapons.HitRegion) HitboxVolume {
+    const volume: HitboxVolume = switch (region) {
+        .body => .{ .centre_z_offset_m = pawn.BODY_CENTER_Z_OFFSET_M, .height_m = pawn.BODY_HEIGHT_M, .radius_m = pawn.BODY_RADIUS_M },
+        .head => .{ .centre_z_offset_m = pawn.HEAD_CENTER_Z_OFFSET_M, .height_m = pawn.HEAD_HEIGHT_M, .radius_m = pawn.HEAD_RADIUS_M },
+    };
+    assert(volume.radius_m > 0);
+    assert(volume.height_m > 0);
+    return volume;
 }
 
 /// The first invariant `outcome` breaks, or null when it holds them all.
@@ -614,6 +646,11 @@ fn violation(outcome: *const Outcome, client_count: u32) ?[]const u8 {
     if (outcome.server_peers_connected != client_count) return "the server lost a client";
     if (outcome.decode_errors != 0) return "a snapshot delta or input packet failed to decode";
     if (outcome.queue_full != 0) return "the simulated network ran out of datagram slots";
+    // Loss (< 10%) and the timing loop's settling cost a few percent;
+    // a client running behind the server costs all of it.
+    if (outcome.input_lookups_hit < outcome.input_lookups_missed * 4) {
+        return "the server simulated over a fifth of peer ticks without that tick's input";
+    }
     if (outcome.hits.invalid != 0) return "the server accepted a hit the target's rewound hitbox does not justify";
     return null;
 }

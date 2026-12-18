@@ -261,6 +261,25 @@ fn runInputPhase(self: *Engine) u64 {
     return drain.newest_latency_input_ns;
 }
 
+/// Apply the client's input-timing correction to the sim clock before
+/// `tickAdvance` reads it. Moving `last_tick_ns` one period back makes
+/// one more tick fit; moving it forward skips one, which is only done
+/// on a frame where a tick was due, so the clock never passes `now_ns`.
+/// A jump renumbers the tick index without simulating; it happens at
+/// connect, before the client's prediction matters.
+fn applyTickCorrection(sim: *tick.SimState, ns: *network.NetState, now_ns: u64) void {
+    if (!sim.initialised) return;
+    assert(now_ns >= sim.last_tick_ns);
+    const tick_due = now_ns - sim.last_tick_ns >= tick.TICK_PERIOD_NS;
+    switch (network.clientTakeTickCorrection(ns, tick_due)) {
+        .none => {},
+        .run_extra => sim.last_tick_ns -= tick.TICK_PERIOD_NS,
+        .stall => sim.last_tick_ns += tick.TICK_PERIOD_NS,
+        .jump => |jump_ticks| sim.tick_index += jump_ticks,
+    }
+    assert(now_ns >= sim.last_tick_ns);
+}
+
 /// Frame phase 2 — sim + net drive. Takes this frame's command, reads
 /// the monotonic clock exactly once (`now_ns`), advances 0..MAX_SUBSTEPS
 /// sim ticks, then drives the tick-paced net pipeline. Returns `now_ns`
@@ -279,6 +298,7 @@ fn runSimPhase(self: *Engine) u64 {
     // so the next frame starts fresh; held-key bits stay live.
     const frame_cmd = commands.takeFrame(&self.input_state);
     const now_ns = clock.nowNanoseconds();
+    if (self.net) |ns| applyTickCorrection(&self.sim, ns, now_ns);
     const ticks_run = tick.tickAdvance(&self.sim, now_ns, &frame_cmd);
     self.sim_tick_total += ticks_run;
 
@@ -343,10 +363,13 @@ fn runSimPhase(self: *Engine) u64 {
         // for free) but stamping a value that sim already passed
         // through `pawn.update` would be a confusing
         // ordering invariant.
-        if (ns.mode == .client and ticks_run > 0) {
-            var stamped = frame_cmd;
-            stamped.view_tick = ns.counters.latest_decoded_tick;
-            network.clientSendInput(ns, now_tick, stamped);
+        //
+        // Each simulated tick's own command goes out, labelled with the
+        // tick it ran on, read back from the input history: the server
+        // simulates tick T with input T, and a multi-tick frame needs
+        // one input per tick.
+        if (ns.mode == .client and self.input_history != null) {
+            network.clientSendRecentInputs(ns, self.input_history.?, self.sim.tick_index);
         }
 
         // Pass 8.7.2 — reconcile sim's `peer_players` against the

@@ -450,17 +450,7 @@ fn drainSoakTicks(
 fn runClientsOneTick(clients: []*soak_peer.SoakPeer, t: u32) void {
     for (clients) |c| {
         const c_cmd = ai_bot.next(&c.driver, t);
-        tick.tickOnce(&c.sim, tick.TICK_PERIOD_S, &c_cmd);
-        const c_latest = soak_peer.soakPeerLatestPublished(c);
-        network.netTick(c.net, t, c_latest);
-
-        // Same view_tick stamp the production engine applies in
-        // `engine.runOneFrame`. Without it the server's lag-comp
-        // rewind has nothing to rewind to.
-        var stamped = c_cmd;
-        stamped.view_tick = c.net.counters.latest_decoded_tick;
-        network.clientSendInput(c.net, t, stamped);
-
+        soak_peer.soakPeerClientStep(c, &c_cmd);
         _ = soak_peer.soakPeerDrainAudio(c);
     }
 }

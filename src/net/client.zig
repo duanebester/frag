@@ -147,6 +147,7 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
     assert(self.decode_scratch != self.latest_decoded);
     self.counters.deltas_decoded_total += 1;
     self.counters.latest_decoded_tick = @intCast(dst.tick);
+    sampleInputSlack(self, self.counters.latest_decoded_tick);
 
     // Cache the decoded snapshot in the history so the *next*
     // delta from the server can baseline against it. Skip
@@ -222,6 +223,9 @@ pub fn clientSendInput(
         self.counters.input_send_errors_total += 1;
         return;
     };
+    // The transport assigns this sequence inside `transportSendTo`.
+    // Logged so the server's ack can be mapped back to this tick.
+    const sequence = c.outgoing_sequence;
     transport.transportSendTo(
         &self.transport,
         conn_index,
@@ -235,6 +239,136 @@ pub fn clientSendInput(
 
     self.counters.inputs_sent_total += 1;
     self.last_input_send_tick = predicted_tick;
+    const log_mask: u32 = limits.INPUT_SEND_LOG_ENTRIES - 1;
+    self.input_timing.sends[sequence & log_mask] = .{ .sequence = sequence, .tick = predicted_tick };
+}
+
+/// Send the command of every tick simulated since the last send, each
+/// labelled with the tick it ran on, from sim's input history. The
+/// server simulates tick T with the input labelled T, and reconcile
+/// compares the prediction recorded at T with the server's snapshot T,
+/// so the label must be the tick the command drove. A frame that ran
+/// several ticks sends several inputs. `sim_tick_index` is sim's next
+/// tick, so the newest simulated tick is one below it.
+pub fn clientSendRecentInputs(
+    self: *NetState,
+    history: *const input_log.InputHistory,
+    sim_tick_index: u64,
+) void {
+    assert(self.mode != .offline);
+    if (self.mode != .client) return;
+    if (sim_tick_index < 2) return; // Tick 0 is never recorded.
+    assert(sim_tick_index - 1 <= std.math.maxInt(u32));
+
+    const newest: u32 = @intCast(sim_tick_index - 1);
+    const window_oldest = newest -| (limits.MAX_INPUT_SENDS_PER_STEP - 1);
+    var tick_label = @max(self.last_input_send_tick + 1, window_oldest);
+    while (tick_label <= newest) : (tick_label += 1) {
+        // Ticks skipped by a jump were never simulated: no entry.
+        const slot = input_log.inputHistoryLookup(history, tick_label) orelse continue;
+        var cmd = slot.cmd;
+        cmd.view_tick = self.counters.latest_decoded_tick;
+        clientSendInput(self, tick_label, cmd);
+    }
+}
+
+/// Take this step's tick correction. `can_stall` is false when the
+/// caller would not simulate a tick this step anyway; a stall then
+/// waits for a step that would. Server and offline: always `.none`.
+pub fn clientTakeTickCorrection(self: *NetState, can_stall: bool) net.TickCorrection {
+    if (self.mode != .client) return .none;
+    const timing = &self.input_timing;
+    assert(timing.samples <= limits.INPUT_SLACK_WINDOW_SAMPLES);
+    if (timing.pending_jump_ticks > 0) {
+        const jump_ticks = timing.pending_jump_ticks;
+        timing.pending_jump_ticks = 0;
+        self.counters.tick_jumps_total += 1;
+        // The connection's timestamps are on the client's tick clock,
+        // which this jump renumbers. Shift them with it, or the jump
+        // reads as `jump_ticks` of silence and times the server out.
+        const c = &self.transport.connections[self.client_handshake.server_conn_index];
+        c.last_recv_tick +%= jump_ticks;
+        c.last_send_tick +%= jump_ticks;
+        return .{ .jump = jump_ticks };
+    }
+    if (timing.pending_ticks > 0) {
+        timing.pending_ticks -= 1;
+        self.counters.tick_corrections_total += 1;
+        return .run_extra;
+    }
+    if (timing.pending_ticks < 0 and can_stall) {
+        timing.pending_ticks += 1;
+        self.counters.tick_corrections_total += 1;
+        return .stall;
+    }
+    return .none;
+}
+
+/// Measure input slack from the snapshot just decoded. The server
+/// polls after simulating `snapshot_tick` and before publishing it, so
+/// the newest input it acked by then, labelled N, was early by
+/// N - snapshot_tick - 1 ticks for the next tick it simulates. The ack
+/// rides on the header of the packet that carried this snapshot, the
+/// newest one, so the two belong together. No wire change: the ack
+/// was already there for baseline selection.
+fn sampleInputSlack(self: *NetState, snapshot_tick: u32) void {
+    assert(self.mode == .client);
+    assert(snapshot_tick > 0);
+    const conn_index = self.client_handshake.server_conn_index;
+    const c = &self.transport.connections[conn_index];
+    if (!c.latest_acked_received_anything) return;
+    const acked = c.latest_acked_outgoing_sequence;
+    const entry = self.input_timing.sends[acked & (limits.INPUT_SEND_LOG_ENTRIES - 1)];
+    // The ack may name a non-input packet (the handshake request).
+    if (entry.tick == 0) return;
+    if (entry.sequence != acked) return;
+    const slack: i64 = @as(i64, entry.tick) - @as(i64, snapshot_tick) - 1;
+    const slack_ticks: i32 = @intCast(std.math.clamp(slack, -(1 << 20), 1 << 20));
+    observeInputSlack(&self.input_timing, slack_ticks);
+}
+
+/// Fold one slack sample into the window and, when the window closes
+/// (or the sample is far behind), queue the correction that brings
+/// slack back to target. After a correction the next window's worth of
+/// samples is skipped, because those snapshots left the server before
+/// the correction could reach it.
+fn observeInputSlack(timing: *net.InputTiming, slack_ticks: i32) void {
+    assert(timing.samples < limits.INPUT_SLACK_WINDOW_SAMPLES);
+    const target = limits.INPUT_SLACK_TARGET_TICKS;
+    if (timing.samples_to_skip > 0) {
+        timing.samples_to_skip -= 1;
+        return;
+    }
+    if (slack_ticks < target - limits.INPUT_SLACK_JUMP_TICKS) {
+        timing.pending_jump_ticks = @intCast(target - slack_ticks);
+        timing.pending_ticks = 0;
+        restartSlackWindow(timing);
+        return;
+    }
+    timing.slack_min_ticks = @min(timing.slack_min_ticks, slack_ticks);
+    timing.samples += 1;
+    if (timing.samples < limits.INPUT_SLACK_WINDOW_SAMPLES) return;
+
+    const slack_min = timing.slack_min_ticks;
+    timing.samples = 0;
+    timing.slack_min_ticks = std.math.maxInt(i32);
+    if (slack_min < target) {
+        timing.pending_ticks = target - slack_min;
+        restartSlackWindow(timing);
+    } else {
+        if (slack_min > target + limits.INPUT_SLACK_HYSTERESIS_TICKS) {
+            timing.pending_ticks = -@min(slack_min - target, limits.INPUT_SLACK_JUMP_TICKS);
+            restartSlackWindow(timing);
+        }
+    }
+    assert(timing.samples == 0);
+}
+
+fn restartSlackWindow(timing: *net.InputTiming) void {
+    timing.samples = 0;
+    timing.slack_min_ticks = std.math.maxInt(i32);
+    timing.samples_to_skip = limits.INPUT_SLACK_WINDOW_SAMPLES;
+    assert(timing.pending_jump_ticks > 0 or timing.pending_ticks != 0);
 }
 
 // =============================================================================

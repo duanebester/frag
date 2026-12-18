@@ -80,6 +80,7 @@ const pose_history = @import("../sim/player_history.zig");
 const snapshot = @import("../core/snapshot.zig");
 const socket = @import("../platform/socket.zig");
 const tick = @import("../sim/tick.zig");
+const input_state = @import("../game/input_state.zig");
 const tracer = @import("../sim/tracer_ring.zig");
 const transport = @import("../net/transport.zig");
 
@@ -402,6 +403,31 @@ pub fn soakPeerLatestPublished(self: *const SoakPeer) ?*const snapshot.WorldSnap
         return null;
     }
     return snapshot.renderClaim(self.snapshots).latest;
+}
+
+/// One client step the way the engine runs it: take the input-timing
+/// correction, simulate (none, one, or two ticks), poll the network on
+/// the client's own tick clock, and send every newly simulated tick's
+/// input. Shared by the bot soak and the VOPR so both drive clients
+/// through the same timing path as `frame_loop.zig`.
+pub fn soakPeerClientStep(client: *SoakPeer, command: *const input_state.FrameCommand) void {
+    assert(!client.is_host);
+    assert(client.input_history != null);
+    switch (network.clientTakeTickCorrection(client.net, true)) {
+        .none => tick.tickOnce(&client.sim, tick.TICK_PERIOD_S, command),
+        .run_extra => {
+            tick.tickOnce(&client.sim, tick.TICK_PERIOD_S, command);
+            tick.tickOnce(&client.sim, tick.TICK_PERIOD_S, command);
+        },
+        .stall => {},
+        .jump => |jump_ticks| {
+            client.sim.tick_index += jump_ticks;
+            tick.tickOnce(&client.sim, tick.TICK_PERIOD_S, command);
+        },
+    }
+    const now_tick: u32 = @intCast(client.sim.tick_index);
+    network.netTick(client.net, now_tick, soakPeerLatestPublished(client));
+    network.clientSendRecentInputs(client.net, client.input_history.?, client.sim.tick_index);
 }
 
 /// Drain the audio event ring inline so it doesn't overrun
@@ -766,12 +792,7 @@ test "SoakPeer: 1 server + 1 client run 256 ticks of sim+net without crashing" {
 
         // Client side.
         const c_cmd = ai_bot.next(&client.driver, t);
-        tick.tickOnce(&client.sim, tick.TICK_PERIOD_S, &c_cmd);
-        const c_latest = soakPeerLatestPublished(client);
-        network.netTick(client.net, t, c_latest);
-        var stamped = c_cmd;
-        stamped.view_tick = client.net.counters.latest_decoded_tick;
-        network.clientSendInput(client.net, t, stamped);
+        soakPeerClientStep(client, &c_cmd);
         _ = soakPeerDrainAudio(client);
 
         // Server side.

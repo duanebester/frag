@@ -269,11 +269,17 @@ pub fn netLookupInputForSim(
     slot: u32,
     tick: u64,
 ) ?input_state.FrameCommand {
-    const self: *const NetState = @ptrCast(@alignCast(ctx));
+    const self: *NetState = @ptrCast(@alignCast(ctx));
     assert(slot < limits.MAX_NET_CONNECTIONS);
     assert(tick <= std.math.maxInt(u32));
 
     if (self.mode != .server) return null;
     if (tick == 0) return null; // Ring's `tick == 0` sentinel.
-    return input_ring.inputRingLookup(&self.input_rings[slot], @intCast(tick));
+    const found = input_ring.inputRingLookup(&self.input_rings[slot], @intCast(tick));
+    if (found == null) {
+        self.counters.input_lookups_missed_total += 1;
+    } else {
+        self.counters.input_lookups_hit_total += 1;
+    }
+    return found;
 }
