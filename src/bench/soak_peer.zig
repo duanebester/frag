@@ -74,6 +74,7 @@ const input_log = @import("../sim/input_history.zig");
 const limits = @import("../limits.zig");
 const net_cli = @import("../net/cli.zig");
 const network = @import("../net/net.zig");
+const sim_network = @import("../net/sim_network.zig");
 const peers = @import("../sim/peer_players.zig");
 const pose_history = @import("../sim/player_history.zig");
 const snapshot = @import("../core/snapshot.zig");
@@ -174,13 +175,41 @@ pub const SoakPeer = struct {
 /// Out-pointer per CLAUDE rule 13.
 ///
 /// CLAUDE rule 5: 56 lines.
-pub noinline fn soakPeerInitInPlace(
+pub fn soakPeerInitInPlace(
     self: *SoakPeer,
     gpa: std.mem.Allocator,
     bvh: *const accel.Bvh,
     cfg: net_cli.Config,
     slot: u32,
     bot_seed: u64,
+) !void {
+    assert(cfg.mode != .offline);
+    return soakPeerInitInPlaceOn(self, gpa, bvh, cfg, slot, bot_seed, null);
+}
+
+/// `soakPeerInitInPlace` over a deterministic simulated network instead
+/// of a UDP socket. The VOPR (`vopr.zig`) builds every peer this way.
+pub fn soakPeerInitInPlaceSimulated(
+    self: *SoakPeer,
+    gpa: std.mem.Allocator,
+    bvh: *const accel.Bvh,
+    cfg: net_cli.Config,
+    slot: u32,
+    bot_seed: u64,
+    simulated: *sim_network.SimNetwork,
+) !void {
+    assert(cfg.mode != .offline);
+    return soakPeerInitInPlaceOn(self, gpa, bvh, cfg, slot, bot_seed, simulated);
+}
+
+noinline fn soakPeerInitInPlaceOn(
+    self: *SoakPeer,
+    gpa: std.mem.Allocator,
+    bvh: *const accel.Bvh,
+    cfg: net_cli.Config,
+    slot: u32,
+    bot_seed: u64,
+    simulated: ?*sim_network.SimNetwork,
 ) !void {
     assert(cfg.mode != .offline);
     assert(slot < limits.MAX_NET_PLAYERS);
@@ -249,7 +278,7 @@ pub noinline fn soakPeerInitInPlace(
     // 6. Net + bot driver. Driver seeding is mixed with the slot
     // so each peer in the run produces an independent command
     // stream from the same global seed (see `ai/bot.zig`).
-    try soakPeerInitNet(self, gpa, cfg);
+    try soakPeerInitNet(self, gpa, cfg, simulated);
     errdefer network.deinit(self.net);
 
     // 7. Wire sim's peer-apply / history attaches based on role.
@@ -292,10 +321,15 @@ fn soakPeerInitNet(
     self: *SoakPeer,
     gpa: std.mem.Allocator,
     cfg: net_cli.Config,
+    simulated: ?*sim_network.SimNetwork,
 ) !void {
     self.net = try gpa.create(network.NetState);
     errdefer gpa.destroy(self.net);
-    try network.initInPlace(self.net, gpa, cfg, 0);
+    if (simulated) |sim_net| {
+        try network.initInPlaceSimulated(self.net, gpa, cfg, 0, sim_net);
+    } else {
+        try network.initInPlace(self.net, gpa, cfg, 0);
+    }
 }
 
 /// Wire sim's optional surfaces onto net + role-specific

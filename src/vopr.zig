@@ -1,0 +1,378 @@
+//! VOPR: the deterministic simulation tester for frag's netcode.
+//!
+//! Why it exists
+//! -------------
+//! Unit tests check the cases someone thought of. The VOPR checks the
+//! ones nobody did: it plays whole matches (a server plus bot clients,
+//! through the real handshake, input, snapshot-delta, lag-comp, and
+//! reconcile code) over a simulated network whose latency, jitter,
+//! loss, and duplication all come from one seed. Every engine assert is
+//! a check, and on top of those it checks invariants at the end of each
+//! run. Because the seed decides everything, a failing seed replays
+//! exactly: `zig build vopr -- --seed 0x...`.
+//!
+//! What one seed does
+//! ------------------
+//! The seed picks a scenario (1–7 clients, 0–39 ms base latency, 0–59 ms
+//! jitter, up to 10% loss, up to 5% duplicates), then runs it twice. The
+//! two runs must end with the same fingerprint: a fold of the server's
+//! published snapshot every tick, each client's last snapshot, and the
+//! network's delivery trace. A mismatch means something outside the seed
+//! (an uninitialised byte, an address, a clock read) leaked into the
+//! simulation, which would also break client/server agreement.
+//!
+//! Invariants checked after each run:
+//!   * every client is still connected, on both ends;
+//!   * no snapshot delta or input packet failed to decode;
+//!   * the simulated network never ran out of datagram slots.
+//!
+//! Usage
+//! -----
+//!   zig build vopr                       16 random seeds
+//!   zig build vopr -- --seeds 200        200 random seeds
+//!   zig build vopr -- --seed 0x1234      replay one seed
+//!   zig build vopr -- --ticks 4096       longer matches (default 2048)
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const ai_bot = @import("ai/bot.zig");
+const accel = @import("core/bvh.zig");
+const rng = @import("core/rng.zig");
+const limits = @import("limits.zig");
+const test_arena = @import("maps/test_arena.zig");
+const network = @import("net/net.zig");
+const sim_network = @import("net/sim_network.zig");
+const transport = @import("net/transport.zig");
+const clock = @import("platform/clock.zig");
+const socket = @import("platform/socket.zig");
+const soak_peer = @import("bench/soak_peer.zig");
+const tick = @import("sim/tick.zig");
+
+/// Most clients one scenario runs. Same as the bot soak's 8-player match;
+/// enough peers to exercise per-peer state without making a seed slow.
+const MAX_CLIENTS: u32 = 7;
+/// Default match length: 16 s of sim time at 128 Hz.
+const DEFAULT_TICKS: u32 = 2048;
+/// Default random seeds per invocation.
+const DEFAULT_SEED_COUNT: u32 = 16;
+/// Hard cap on `--ticks` and `--seeds` (CLAUDE rule 4).
+const MAX_TICKS: u32 = 1 << 20;
+const MAX_SEED_COUNT: u32 = 1 << 20;
+
+comptime {
+    assert(MAX_CLIENTS + 1 <= limits.SIM_NETWORK_MAX_ENDPOINTS);
+    assert(MAX_CLIENTS < limits.MAX_NET_PLAYERS);
+}
+
+const Scenario = struct {
+    client_count: u32,
+    faults: sim_network.Faults,
+};
+
+const Outcome = struct {
+    fingerprint: u64,
+    clients_connected: u32,
+    server_peers_connected: u32,
+    decode_errors: u64,
+    queue_full: u64,
+    damage_total: u64,
+    delivered: u64,
+    dropped: u64,
+};
+
+const Options = struct {
+    seed: ?u64,
+    seed_count: u32,
+    ticks: u32,
+};
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const options = parseOptions(args) catch |err| {
+        std.debug.print(
+            "vopr: {s}\nusage: vopr [--seed N] [--seeds COUNT] [--ticks N]\n",
+            .{@errorName(err)},
+        );
+        std.process.exit(2);
+    };
+    clock.init();
+
+    const bvh = try buildBvh(gpa);
+    defer gpa.destroy(bvh);
+
+    if (options.seed) |seed| {
+        if (!try runAndCheck(gpa, bvh, seed, options.ticks)) std.process.exit(1);
+        return;
+    }
+
+    // Random seeds, derived from one printed base so a whole batch can be
+    // regenerated; each failing seed also prints its own replay line.
+    var state: u64 = clock.nowNanoseconds();
+    std.debug.print("vopr: {d} seeds from base 0x{X}, {d} ticks each\n", .{ options.seed_count, state, options.ticks });
+    var index: u32 = 0;
+    while (index < options.seed_count) : (index += 1) {
+        const seed = rng.splitMix64(&state);
+        if (!try runAndCheck(gpa, bvh, seed, options.ticks)) std.process.exit(1);
+    }
+    std.debug.print("vopr: all {d} seeds passed\n", .{options.seed_count});
+}
+
+fn parseOptions(args: []const []const u8) !Options {
+    var options: Options = .{ .seed = null, .seed_count = DEFAULT_SEED_COUNT, .ticks = DEFAULT_TICKS };
+    var index: usize = 1;
+    while (index < args.len) : (index += 1) {
+        const flag = args[index];
+        if (index + 1 >= args.len) return error.MissingArgument;
+        index += 1;
+        const value = args[index];
+        if (std.mem.eql(u8, flag, "--seed")) {
+            options.seed = try std.fmt.parseInt(u64, value, 0);
+        } else if (std.mem.eql(u8, flag, "--seeds")) {
+            options.seed_count = try std.fmt.parseInt(u32, value, 0);
+        } else if (std.mem.eql(u8, flag, "--ticks")) {
+            options.ticks = try std.fmt.parseInt(u32, value, 0);
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    if (options.ticks == 0 or options.ticks > MAX_TICKS) return error.BadTickCount;
+    if (options.seed_count == 0 or options.seed_count > MAX_SEED_COUNT) return error.BadSeedCount;
+    return options;
+}
+
+fn buildBvh(gpa: std.mem.Allocator) !*accel.Bvh {
+    const bvh = try gpa.create(accel.Bvh);
+    accel.initInPlace(bvh);
+    accel.buildFromMesh(bvh, test_arena.map.vertices, test_arena.map.indices);
+    assert(test_arena.map.indices.len > 0);
+    return bvh;
+}
+
+/// Run `seed` twice, compare fingerprints, check invariants, and print
+/// one line. Returns false on any failure, after printing the replay
+/// command.
+fn runAndCheck(gpa: std.mem.Allocator, bvh: *const accel.Bvh, seed: u64, ticks: u32) !bool {
+    assert(ticks > 0);
+    const scenario = scenarioFromSeed(seed);
+    // Printed before running, so an assert that kills the process still
+    // leaves the seed on screen.
+    std.debug.print(
+        "seed 0x{X:0>16}  clients={d} latency={d}-{d}ms drop={d:.1}% dup={d:.1}%  ",
+        .{
+            seed,
+            scenario.client_count,
+            scenario.faults.latency_ns_min / std.time.ns_per_ms,
+            scenario.faults.latency_ns_max / std.time.ns_per_ms,
+            @as(f64, @floatFromInt(scenario.faults.drop_u16)) / 655.36,
+            @as(f64, @floatFromInt(scenario.faults.duplicate_u16)) / 655.36,
+        },
+    );
+
+    const first = try runSeed(gpa, bvh, seed, ticks);
+    const second = try runSeed(gpa, bvh, seed, ticks);
+    const failure: ?[]const u8 = if (first.fingerprint != second.fingerprint)
+        "the same seed produced two different fingerprints"
+    else
+        violation(&first, scenario.client_count);
+
+    if (failure) |reason| {
+        std.debug.print("FAIL\n  {s}\n  replay: zig build vopr -- --seed 0x{X} --ticks {d}\n", .{ reason, seed, ticks });
+        return false;
+    }
+    std.debug.print(
+        "ok  delivered={d} dropped={d} damage={d}\n",
+        .{ first.delivered, first.dropped, first.damage_total },
+    );
+    return true;
+}
+
+/// The seed decides the scenario. A separate generator from the one the
+/// network uses, so the scenario draw cannot shift the network's rolls.
+fn scenarioFromSeed(seed: u64) Scenario {
+    var random: rng.Rng = undefined;
+    rng.initInPlace(&random, seed ^ 0x5CE7_A210_5CE7_A210);
+    const client_count = 1 + rng.next_u32_below(&random, MAX_CLIENTS);
+    const latency_ms_min: u64 = rng.next_u32_below(&random, 40);
+    const jitter_ms: u64 = rng.next_u32_below(&random, 60);
+    const scenario: Scenario = .{
+        .client_count = client_count,
+        .faults = .{
+            .latency_ns_min = latency_ms_min * std.time.ns_per_ms,
+            .latency_ns_max = (latency_ms_min + jitter_ms) * std.time.ns_per_ms,
+            .drop_u16 = @intCast(rng.next_u32_below(&random, 6554)), // < 10%
+            .duplicate_u16 = @intCast(rng.next_u32_below(&random, 3277)), // < 5%
+        },
+    };
+    assert(scenario.client_count >= 1);
+    assert(scenario.client_count <= MAX_CLIENTS);
+    return scenario;
+}
+
+/// Play one match of `ticks` ticks from `seed` and report what happened.
+fn runSeed(gpa: std.mem.Allocator, bvh: *const accel.Bvh, seed: u64, ticks: u32) !Outcome {
+    assert(ticks > 0);
+    const scenario = scenarioFromSeed(seed);
+
+    const sim_net = try gpa.create(sim_network.SimNetwork);
+    defer gpa.destroy(sim_net);
+    sim_network.initInPlace(sim_net, seed, scenario.faults);
+
+    const server = try gpa.create(soak_peer.SoakPeer);
+    defer gpa.destroy(server);
+    try soak_peer.soakPeerInitInPlaceSimulated(server, gpa, bvh, .{
+        .mode = .server,
+        .listen_endpoint = .{ .host_addr = 0, .host_port = 0, ._pad = 0 },
+        .connect_endpoint = std.mem.zeroes(socket.Endpoint),
+    }, 0, seed, sim_net);
+    defer soak_peer.soakPeerDeinit(server);
+    const server_endpoint = try transport.transportLocalEndpoint(&server.net.transport);
+
+    var client_slots: [MAX_CLIENTS]*soak_peer.SoakPeer = undefined;
+    var built: u32 = 0;
+    defer freeClients(gpa, client_slots[0..built]);
+    while (built < scenario.client_count) : (built += 1) {
+        const client = try gpa.create(soak_peer.SoakPeer);
+        errdefer gpa.destroy(client);
+        try soak_peer.soakPeerInitInPlaceSimulated(client, gpa, bvh, .{
+            .mode = .client,
+            .listen_endpoint = std.mem.zeroes(socket.Endpoint),
+            .connect_endpoint = server_endpoint,
+        }, built + 1, seed, sim_net);
+        client_slots[built] = client;
+    }
+    const clients = client_slots[0..built];
+
+    var fingerprint: u64 = seed;
+    var t: u32 = 1;
+    while (t <= ticks) : (t += 1) {
+        sim_network.advance(sim_net, @as(u64, t) * tick.TICK_PERIOD_NS);
+        stepTick(server, clients, t);
+        if (soak_peer.soakPeerLatestPublished(server)) |snap| {
+            fingerprint = std.hash.XxHash3.hash(fingerprint, std.mem.asBytes(snap));
+        }
+    }
+    return outcomeOf(server, clients, sim_net, fingerprint);
+}
+
+fn freeClients(gpa: std.mem.Allocator, clients: []*soak_peer.SoakPeer) void {
+    assert(clients.len <= MAX_CLIENTS);
+    for (clients) |client| {
+        soak_peer.soakPeerDeinit(client);
+        gpa.destroy(client);
+    }
+}
+
+/// One tick for every peer, in the order the engine runs it: clients
+/// simulate, poll, send input, and reconcile; then the server simulates,
+/// polls, publishes, and admits or retires peers.
+fn stepTick(server: *soak_peer.SoakPeer, clients: []*soak_peer.SoakPeer, t: u32) void {
+    assert(server.is_host);
+    assert(t > 0);
+    for (clients) |client| {
+        assert(!client.is_host);
+        const command = ai_bot.next(&client.driver, t);
+        tick.tickOnce(&client.sim, tick.TICK_PERIOD_S, &command);
+        network.netTick(client.net, t, soak_peer.soakPeerLatestPublished(client));
+
+        // Same view_tick stamp the engine applies before sending.
+        var stamped = command;
+        stamped.view_tick = client.net.counters.latest_decoded_tick;
+        network.clientSendInput(client.net, t, stamped);
+
+        // The bot soak skips this; the VOPR runs it, because client
+        // prediction under loss and reordering is what it is here to test.
+        _ = network.netReconcileLocal(
+            client.net,
+            client.input_history.?,
+            &client.sim.player,
+            client.sim.tick_index,
+            client.bvh,
+        );
+        _ = soak_peer.soakPeerDrainAudio(client);
+    }
+
+    const command = ai_bot.next(&server.driver, t);
+    tick.tickOnce(&server.sim, tick.TICK_PERIOD_S, &command);
+    network.netTick(server.net, t, null);
+    if (soak_peer.soakPeerLatestPublished(server)) |snap| network.serverPublishToPeers(server.net, snap, t);
+    soak_peer.reconcilePeerPlayersHarness(server);
+    _ = soak_peer.soakPeerDrainAudio(server);
+}
+
+fn outcomeOf(
+    server: *const soak_peer.SoakPeer,
+    clients: []const *soak_peer.SoakPeer,
+    sim_net: *const sim_network.SimNetwork,
+    server_fingerprint: u64,
+) Outcome {
+    assert(server.is_host);
+    var outcome: Outcome = .{
+        .fingerprint = server_fingerprint,
+        .clients_connected = 0,
+        .server_peers_connected = network.connectedPeerCount(server.net),
+        .decode_errors = server.net.counters.input_decode_errors_total,
+        .queue_full = sim_net.counters.queue_full_total,
+        .damage_total = server.sim.health.damage_applied_total,
+        .delivered = sim_net.counters.delivered_total,
+        .dropped = sim_net.counters.dropped_total,
+    };
+    for (clients) |client| {
+        const slot = client.net.client_handshake.server_conn_index;
+        assert(slot < limits.MAX_NET_CONNECTIONS);
+        if (client.net.transport.connections[slot].state == .connected) outcome.clients_connected += 1;
+        outcome.decode_errors += client.net.counters.delta_decode_errors_total;
+        if (soak_peer.soakPeerLatestPublished(client)) |snap| {
+            outcome.fingerprint = std.hash.XxHash3.hash(outcome.fingerprint, std.mem.asBytes(snap));
+        }
+    }
+    outcome.fingerprint ^= sim_net.trace_hash;
+    return outcome;
+}
+
+/// The first invariant `outcome` breaks, or null when it holds them all.
+fn violation(outcome: *const Outcome, client_count: u32) ?[]const u8 {
+    assert(client_count >= 1);
+    assert(client_count <= MAX_CLIENTS);
+    if (outcome.clients_connected != client_count) return "a client lost its connection to the server";
+    if (outcome.server_peers_connected != client_count) return "the server lost a client";
+    if (outcome.decode_errors != 0) return "a snapshot delta or input packet failed to decode";
+    if (outcome.queue_full != 0) return "the simulated network ran out of datagram slots";
+    return null;
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+//
+// One short fixed seed through the whole VOPR path, so `zig build test`
+// catches a determinism leak or a broken invariant without anyone running
+// `zig build vopr`. The seed is arbitrary; the test asserts the scenario
+// it draws has faults switched on, so it keeps covering loss and jitter.
+
+test "vopr: a faulty seed replays to the same fingerprint and holds every invariant" {
+    const gpa = std.testing.allocator;
+    const bvh = try buildBvh(gpa);
+    defer gpa.destroy(bvh);
+
+    const seed: u64 = 0xF4A6_5EED;
+    const scenario = scenarioFromSeed(seed);
+    try std.testing.expect(scenario.faults.drop_u16 > 0);
+    try std.testing.expect(scenario.faults.latency_ns_max > scenario.faults.latency_ns_min);
+
+    const first = try runSeed(gpa, bvh, seed, 512);
+    const second = try runSeed(gpa, bvh, seed, 512);
+    try std.testing.expectEqual(first.fingerprint, second.fingerprint);
+    try std.testing.expectEqual(@as(?[]const u8, null), violation(&first, scenario.client_count));
+    try std.testing.expect(first.dropped > 0);
+}
+
+test "vopr: parseOptions reads every flag and rejects bad input" {
+    const options = try parseOptions(&.{ "vopr", "--seed", "0x10", "--ticks", "64" });
+    try std.testing.expectEqual(@as(?u64, 16), options.seed);
+    try std.testing.expectEqual(@as(u32, 64), options.ticks);
+    try std.testing.expectError(error.UnknownFlag, parseOptions(&.{ "vopr", "--sed", "1" }));
+    try std.testing.expectError(error.MissingArgument, parseOptions(&.{ "vopr", "--seed" }));
+    try std.testing.expectError(error.BadTickCount, parseOptions(&.{ "vopr", "--ticks", "0" }));
+}

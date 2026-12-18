@@ -142,6 +142,29 @@ pub fn build(b: *std.Build) void {
     const bot_soak_step = b.step("bot-soak", "Run the Pass 8.9 8-bot LAN deathmatch soak");
     bot_soak_step.dependOn(&run_bot_soak.step);
 
+    // `zig build vopr` — the deterministic simulation tester. Plays
+    // seeded matches over the simulated network (`net/sim_network.zig`)
+    // and prints a replay command for any seed that fails. CPU-only.
+    const vopr_exe = b.addExecutable(.{
+        .name = "vopr",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/vopr.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    vopr_exe.root_module.link_libc = true;
+    const run_vopr = b.addRunArtifact(vopr_exe);
+    run_vopr.step.dependOn(b.getInstallStep());
+    run_vopr.addPassthruArgs();
+    const vopr_step = b.step("vopr", "Run the deterministic simulation tester over random seeds");
+    vopr_step.dependOn(&run_vopr.step);
+
+    // One fixed seed of the VOPR runs under `zig build test`.
+    const vopr_tests = b.addTest(.{ .root_module = vopr_exe.root_module, .filters = test_filters });
+    const run_vopr_tests = b.addRunArtifact(vopr_tests);
+    test_step.dependOn(&run_vopr_tests.step);
+
     // `zig build stress` — the perf tier 3 render stress-scene sweep.
     // Unlike the two CPU benches above, this one *does* link the Metal /
     // Foundation frameworks: it drives the production render graph against
