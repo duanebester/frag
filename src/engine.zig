@@ -64,6 +64,7 @@ const hit_spark = @import("sim/hit_spark_ring.zig");
 const frame_stats = @import("telemetry/frame_stats.zig");
 const gpu_stats = @import("telemetry/gpu_stats.zig");
 const hitch_counter = @import("telemetry/hitch_counter.zig");
+const drawable_pacing = @import("telemetry/drawable_pacing.zig");
 const latency_stats = @import("telemetry/latency_stats.zig");
 const pass_stats = @import("telemetry/pass_stats.zig");
 const tracer = @import("sim/tracer_ring.zig");
@@ -426,6 +427,12 @@ pub const Engine = struct {
     // 9: don't overload a name).
     hitches: hitch_counter.HitchCounter,
 
+    // Late-return detector. Watches frame cadence against engine work and
+    // tells `runOneFrame`, once, to give the layer its spare drawable when
+    // the display holds buffers past vsync (`limits.MAX_DRAWABLES`).
+    // Module is `drawable_pacing`, the instance is `pacing` (CLAUDE rule 9).
+    pacing: drawable_pacing.DrawablePacing,
+
     // Click-to-photon latency (perf tier 2). The render path's present
     // handler pushes the drawable's `presentedTime` onto this ring from a
     // Metal-owned thread; `runOneFrame` pairs each photon with the input
@@ -637,11 +644,6 @@ pub noinline fn initInPlace(
     self.display_link_target = null;
     self.display_link_owner = undefined;
 
-    // perf lever 3: arm the one-shot fullscreen latch. Consumed on
-    // the first display-link tick (`stepThunk`) so the toggle fires
-    // under a pumping `[NSApp run]`, not here mid-init.
-    self.fullscreen_pending = limits.FULLSCREEN_ON_LAUNCH;
-
     // Install a minimal main menu. Without this, AppKit has nowhere
     // to dispatch Cmd+Q (it walks the menu tree looking for a
     // matching `keyEquivalent`), so the keystroke falls through to
@@ -669,6 +671,12 @@ pub noinline fn initInPlace(
     // happens after `setContentView:` because `setLayer:` is what we
     // actually set during init.
     metal.initInPlace(&self.renderer, self.ns_view, content_size, self.window.scale_factor);
+
+    // perf lever 3: arm the one-shot fullscreen latch. Consumed on
+    // the first display-link tick (`stepThunk`) so the toggle fires
+    // under a pumping `[NSApp run]`, not here mid-init. `--windowed`
+    // skips it.
+    self.fullscreen_pending = limits.FULLSCREEN_ON_LAUNCH and !net_config.windowed;
 
     // 5. ECS world + components. Allocated before snapshots so the
     // component IDs (which the snapshot writer reads) exist before
@@ -1051,6 +1059,8 @@ pub noinline fn initInPlace(
         &self.hitches,
         hitch_counter.budgetNanosecondsFromHz(self.renderer.display_refresh_hz),
     );
+    // Same interval: a long frame is measured in refresh intervals.
+    drawable_pacing.initInPlace(&self.pacing, self.hitches.budget_ns);
 
     // Click-to-photon latency (perf tier 2). Same shape as the GPU
     // timer: init the consumer ring, then wire the render path's present
@@ -1169,6 +1179,11 @@ pub fn deinit(self: *Engine) void {
     // `Engine`, so it lives until the whole struct is freed by the
     // caller — unbinding here closes the only cross-thread window.
     gfx_gpu_timer.unbind();
+
+    // Drain the last frame's GPU work and release its command buffer
+    // (the `limits.MAX_FRAMES_IN_FLIGHT` gate's retain), so nothing is
+    // still rendering into engine-owned buffers past this point.
+    _ = gfx_frame.waitForInFlightFrame(&self.renderer);
 
     // Same for the per-pass counter resolver (perf tier 1b): detach
     // it before `self.pass_timing` can be torn down so an in-flight
@@ -1505,5 +1520,8 @@ pub fn run(self: *Engine) void {
     // deterministic harness); this is the live NSEvent measurement a dev
     // sees after actually playing. Like the hitch line we log rather
     // than exit non-zero — a windowed run is not a gated build.
-    _ = latency_stats.flushSummary(&self.latency);
+    _ = latency_stats.flushSummary(
+        &self.latency,
+        latency_stats.gateNanosecondsFromHz(self.renderer.display_refresh_hz),
+    );
 }

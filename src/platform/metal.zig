@@ -87,6 +87,12 @@ pub const Renderer = struct {
     /// Logged at startup so the dev knows whether the engine is
     /// pacing on a 120 Hz or 60 Hz panel.
     display_refresh_hz: f64,
+
+    /// The last frame's committed command buffer, retained, or null
+    /// before the first frame. `gfx/frame.zig` waits on it before the
+    /// next frame acquires a drawable, which is what holds the CPU to
+    /// `limits.MAX_FRAMES_IN_FLIGHT` (1) frame ahead of the GPU.
+    in_flight_command_buffer: objc.Id,
 };
 
 // =============================================================================
@@ -113,6 +119,23 @@ extern "c" fn CVDisplayLinkRelease(link: CVDisplayLinkRef) void;
 extern "c" fn CVDisplayLinkGetNominalOutputVideoRefreshPeriod(
     link: CVDisplayLinkRef,
 ) CVTime;
+
+/// Refresh rate of the screen the view is on. `CVDisplayLinkCreateWithActiveCGDisplays`
+/// reports the first active display (the built-in panel on a laptop), so on
+/// a 60 Hz external monitor it said 120 Hz. `NSScreen.maximumFramesPerSecond`
+/// answers for the window's own screen; the CV probe stays as the fallback
+/// for a view not yet in a window.
+fn screenRefreshHz(ns_view: objc.Id) f64 {
+    assert(ns_view != null);
+    const window = objc.msg0(objc.Id, ns_view, objc.sel("window"));
+    if (window == null) return probeDisplayRefreshHz();
+    const screen = objc.msg0(objc.Id, window, objc.sel("screen"));
+    if (screen == null) return probeDisplayRefreshHz();
+    const fps = objc.msg0(i64, screen, objc.sel("maximumFramesPerSecond"));
+    if (fps <= 0) return probeDisplayRefreshHz();
+    assert(fps < 1000);
+    return @floatFromInt(fps);
+}
 
 fn probeDisplayRefreshHz() f64 {
     var link: CVDisplayLinkRef = null;
@@ -183,8 +206,23 @@ pub noinline fn initInPlace(
     // Probed once so the startup banner can distinguish ProMotion
     // (120 Hz) from vanilla (60 Hz). Phase 6 graduates this to a live
     // callback-driven loop.
-    self.display_refresh_hz = probeDisplayRefreshHz();
+    self.display_refresh_hz = screenRefreshHz(ns_view);
     assert(self.display_refresh_hz > 0);
+
+    // No frame submitted yet; `gfx/frame.zig` owns this from here.
+    self.in_flight_command_buffer = null;
+}
+
+/// Give the layer its spare drawable (`limits.MAX_DRAWABLES`). Called once,
+/// on the main thread, when `telemetry/drawable_pacing.zig` sees the display
+/// returning buffers late. Drawables already handed out stay valid; the
+/// pool simply grows by one.
+pub fn raiseDrawableCount(self: *const Renderer) void {
+    assert(self.layer != null);
+    const set_max_drawables = objc.sel("setMaximumDrawableCount:");
+    objc.msg(void, self.layer, set_max_drawables, .{@as(c_ulong, limits.MAX_DRAWABLES)});
+    const count = objc.msg0(c_ulong, self.layer, objc.sel("maximumDrawableCount"));
+    assert(count == limits.MAX_DRAWABLES);
 }
 
 /// Create the command queue, build the `CAMetalLayer`, configure it, and
@@ -416,12 +454,12 @@ fn configureLayer(
     const set_display_sync = objc.sel("setDisplaySyncEnabled:");
     objc.msg(void, layer, set_display_sync, .{@as(bool, true)});
 
-    // Drawable-pool depth. One shallower than the CAMetalLayer default
-    // of 3: we trade throughput headroom we never use (GPU ~1 ms of an
-    // 8.33 ms frame) for ~1 frame less present-queue latency. See
-    // `limits.MAX_DRAWABLES` for the full rationale.
+    // Drawable-pool depth: start at 2, one under the CAMetalLayer default,
+    // so `nextDrawable` blocks near scanout and input is latched late.
+    // `raiseDrawableCount` adds the spare if the display returns buffers
+    // late. See `limits.MAX_DRAWABLES`.
     const set_max_drawables = objc.sel("setMaximumDrawableCount:");
-    objc.msg(void, layer, set_max_drawables, .{@as(c_ulong, limits.MAX_DRAWABLES)});
+    objc.msg(void, layer, set_max_drawables, .{@as(c_ulong, limits.DRAWABLES_START)});
 
     // Pixel-space drawable size. AppKit geometry is point-based; the
     // GPU operates in pixels.

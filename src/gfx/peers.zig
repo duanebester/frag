@@ -11,7 +11,7 @@
 //!     holding `PeerInstance[]` -- one slot per inflight drawable so
 //!     the GPU can be reading slot N while the CPU writes slot N+1
 //!     (mirrors `gfx/fx.zig:FxBuffers`). `PEER_INFLIGHT_SLOTS =
-//!     MAX_DRAWABLES = 2`, so the ring is double-buffered.
+//!     MAX_DRAWABLES = 3`, so the ring is triple-buffered.
 //!   * One **CPU-side staging frame** (`PeerFrame`) that `produce`
 //!     populates each frame from the latest published snapshot.
 //!

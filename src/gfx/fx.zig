@@ -20,10 +20,9 @@
 //! GPU is no longer using: to acquire frame N+1's drawable, frame
 //! N+1-MAX_DRAWABLES's drawable must already have scanned out and freed
 //! (only `MAX_DRAWABLES` exist), and its GPU reads completed with it —
-//! and that is the only older frame sharing N+1's slot. At
-//! `MAX_DRAWABLES = 2`: frame N is in flight, frame N+1 (CPU) takes the
-//! other slot, and frame N-1 — which shares N+1's slot — has already
-//! retired. CLAUDE rule 22: allocation/deallocation pairs are visually
+//! and that is the only older frame sharing N+1's slot. The
+//! `MAX_FRAMES_IN_FLIGHT = 1` gate makes it stricter still: frame N's
+//! GPU work has completed before frame N+1 writes any slot. CLAUDE rule 22: allocation/deallocation pairs are visually
 //! grouped at the call site (`engine.zig`).
 //!
 //! Why CPU staging instead of writing straight into the GPU buffer

@@ -104,7 +104,14 @@ Click-to-photon went from a windowed ~41 ms model worst case to ~17 ms
 measured, one removed frame at a time:
 
 1. Input stamped with the newest event, not the oldest.
-2. CADisplayLink pacing, `MAX_DRAWABLES` 3 → 2.
+2. CADisplayLink pacing, at most one frame in flight on the GPU
+   (`MAX_FRAMES_IN_FLIGHT`), and 2 drawables. A 60 Hz 6K panel in
+   fullscreen returns buffers late and stuttered at 38–55 fps with 2;
+   3 everywhere cost the 120 Hz panel a frame (median 12 → 20.6 ms). So
+   the layer starts at 2, and `telemetry/drawable_pacing.zig` raises it to
+   3 once when frames keep slipping a vsync while the CPU and GPU idle.
+   The latency gate is 3.5 refresh intervals (29.2 ms at 120 Hz, 58.3 ms
+   at 60 Hz) instead of a flat 50 ms.
 3. Native fullscreen, removing the compositor frame.
 4. View angle rotates at render rate, decoupled from the 128 Hz tick.
 5. Present-at-time (5a) and a bounded late-latch event pump after

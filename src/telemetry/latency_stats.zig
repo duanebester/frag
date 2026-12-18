@@ -158,14 +158,33 @@ const SUMMARY_MASK: u32 = SUMMARY_CAPACITY - 1;
 /// the cadence is not a caller-tuned surface (CLAUDE rule 10).
 const DEFAULT_REPORT_INTERVAL_NS: u64 = 1_000_000_000;
 
-/// PLAN §6 click-to-photon budget for the NSEvent (v1) input path:
-/// 50 ms worst-case. The raw-HID path tightens this to 30 ms once it
-/// lands; the gate constant moves then, not the measurement.
-pub const GATE_NS_NSEVENT: u64 = 50_000_000;
+/// Click-to-photon gate, in refresh intervals. The pipeline is two
+/// frames (the one in flight plus the vsync it presents at), input
+/// lands anywhere inside a third, and half a frame covers present
+/// jitter. Counting frames instead of a fixed 50 ms keeps the gate
+/// honest at both ends: at 120 Hz it is 29.2 ms, tight enough to fail
+/// a build that adds a queued frame (a 3-drawable run measured worst
+/// 32 ms and passed the old 50 ms gate), and at 60 Hz it is 58.3 ms,
+/// because two frames there already cost 33 ms and no engine can
+/// beat the panel.
+const GATE_FRAMES: f64 = 3.5;
 
 comptime {
-    // Blatantly-true unit assertion (CLAUDE rule 3): 50 ms in ns.
-    assert(GATE_NS_NSEVENT == 50 * 1_000_000);
+    // Stricter than the old flat 50 ms at 120 Hz, looser only below
+    // 70 Hz, where 50 ms is under the panel's own floor.
+    assert(GATE_FRAMES * 1.0e9 / 120.0 < 50.0e6);
+    assert(GATE_FRAMES * 1.0e9 / 60.0 > 50.0e6);
+}
+
+/// Convert a display refresh rate (Hz) into the click-to-photon gate in
+/// nanoseconds. Mirrors `hitch_counter.budgetNanosecondsFromHz`; the
+/// engine passes `renderer.display_refresh_hz`, the bench its model rate.
+pub fn gateNanosecondsFromHz(refresh_hz: f64) u64 {
+    assert(refresh_hz > 0.0);
+    assert(refresh_hz < 1000.0); // No panel refreshes faster than 1 kHz.
+    const gate_ns: f64 = GATE_FRAMES * 1.0e9 / refresh_hz;
+    assert(gate_ns > 0.0);
+    return @intFromFloat(gate_ns);
 }
 
 /// Default warm-up window. Correlated samples observed within this span
@@ -601,8 +620,7 @@ fn flushReport(self: *const LatencyStats) void {
 
 /// End-of-run gate. Sorts the recent-sample window for median / p99,
 /// reports the running worst, and returns `true` when the worst-case
-/// stayed within `GATE_NS_NSEVENT` (perf tier 2: "< 50 ms (NSEvent)
-/// worst-case"). Returns `bool` so a caller can thread the verdict to a
+/// stayed within `gate_ns` (from `gateNanosecondsFromHz`). Returns `bool` so a caller can thread the verdict to a
 /// process exit code — the same shape `hitch_counter.flushSummary` and
 /// `bench/util.printRow` use. A run that correlated no samples trivially
 /// passes (nothing was over budget).
@@ -610,7 +628,8 @@ fn flushReport(self: *const LatencyStats) void {
 /// Sorts `recent_ns` in place: the buffer is not read again after the
 /// summary, and ordering is irrelevant to a percentile, so sorting in
 /// place avoids a 32 KiB stack copy (CLAUDE rule 14).
-pub fn flushSummary(self: *LatencyStats) bool {
+pub fn flushSummary(self: *LatencyStats, gate_ns: u64) bool {
+    assert(gate_ns > 0);
     // The four photon outcomes (folded / sentinel / fault / warm-up)
     // each count a disjoint slice of the drained stream, so no single
     // class can exceed their sum. Stated positively (CLAUDE rule 11) as
@@ -642,16 +661,16 @@ pub fn flushSummary(self: *LatencyStats) bool {
     const p99_idx_raw = (window.len * 99 + 99) / 100;
     const p99_ns = window[@min(p99_idx_raw -| 1, window.len - 1)];
 
-    const passed = self.worst_ns <= GATE_NS_NSEVENT;
+    const passed = self.worst_ns <= gate_ns;
     const verdict = if (passed) "PASS" else "FAIL";
 
     const median_ms: f64 = @as(f64, @floatFromInt(median_ns)) / 1e6;
     const p99_ms: f64 = @as(f64, @floatFromInt(p99_ns)) / 1e6;
     const worst_ms: f64 = @as(f64, @floatFromInt(self.worst_ns)) / 1e6;
-    const budget_ms: f64 = @as(f64, @floatFromInt(GATE_NS_NSEVENT)) / 1e6;
+    const budget_ms: f64 = @as(f64, @floatFromInt(gate_ns)) / 1e6;
 
     reportPrint(
-        "[latency] summary: {d} samples, median {d:>6.2} ms, p99 {d:>6.2} ms, worst {d:>6.2} ms (budget {d:.0} ms)  faults={d}  warmup={d}  [{s}]\n",
+        "[latency] summary: {d} samples, median {d:>6.2} ms, p99 {d:>6.2} ms, worst {d:>6.2} ms (budget {d:.1} ms)  faults={d}  warmup={d}  [{s}]\n",
         .{ self.total_samples, median_ms, p99_ms, worst_ms, budget_ms, self.pairing_faults, self.warmup_samples, verdict },
     );
     return passed;
@@ -832,7 +851,7 @@ test "an all-warm-up run reports zero post-warmup samples and passes" {
     try std.testing.expectEqual(@as(u64, 2), s.warmup_samples);
     try std.testing.expectEqual(@as(u64, 0), s.worst_ns);
     // total_samples == 0 → the gate trivially passes (nothing over budget).
-    try std.testing.expect(flushSummary(&s));
+    try std.testing.expect(flushSummary(&s, gateNanosecondsFromHz(120.0)));
 }
 
 test "a non-positive interval (photon at/before input) is dropped" {
@@ -865,14 +884,14 @@ test "a photon with no pending input counts a pairing fault" {
     try std.testing.expectEqual(@as(u64, 1), s.pairing_faults);
 }
 
-test "flushSummary: clean run under budget passes; one over-budget fails" {
+test "flushSummary: the gate passes under budget and scales with refresh" {
     clock.init();
 
     var clean: LatencyStats = undefined;
     initInPlace(&clean);
     clean.report_interval_ns = std.math.maxInt(u64);
     clean.warmup_ns = 0; // gate the synthetic samples, not a warm-up window
-    // Two correlated samples, both well under the 50 ms budget. Use a
+    // Two correlated samples, both under the 120 Hz gate (29.2 ms). Use a
     // non-zero input base (0 is the no-input sentinel) so the intervals
     // are real.
     pushPendingInputNs(&clean, 1_000_000);
@@ -880,23 +899,27 @@ test "flushSummary: clean run under budget passes; one over-budget fails" {
     pushPendingInputNs(&clean, 1_000_000);
     _ = pushPresentedNs(&clean, 21_000_000); // 20 ms
     drainAndReport(&clean);
-    try std.testing.expect(flushSummary(&clean));
+    try std.testing.expect(flushSummary(&clean, gateNanosecondsFromHz(120.0)));
 
     var dirty: LatencyStats = undefined;
     initInPlace(&dirty);
     dirty.report_interval_ns = std.math.maxInt(u64);
     dirty.warmup_ns = 0; // the over-budget sample must reach the gate, not warm-up
     pushPendingInputNs(&dirty, 1_000_000);
-    _ = pushPresentedNs(&dirty, 60_000_000); // 59 ms — over the 50 ms gate
+    _ = pushPresentedNs(&dirty, 41_000_000); // 40 ms
     drainAndReport(&dirty);
-    try std.testing.expect(!flushSummary(&dirty));
+    // The gate scales with refresh: 40 ms is three 60 Hz frames, within
+    // the 58.3 ms gate there, but five 120 Hz frames, over its 29.2 ms.
+    // A flat millisecond gate cannot get both answers right.
+    try std.testing.expect(flushSummary(&dirty, gateNanosecondsFromHz(60.0)));
+    try std.testing.expect(!flushSummary(&dirty, gateNanosecondsFromHz(120.0)));
 }
 
 test "flushSummary: a zero-sample run trivially passes" {
     clock.init();
     var s: LatencyStats = undefined;
     initInPlace(&s);
-    try std.testing.expect(flushSummary(&s));
+    try std.testing.expect(flushSummary(&s, gateNanosecondsFromHz(120.0)));
     try std.testing.expectEqual(@as(u64, 0), s.total_samples);
 }
 

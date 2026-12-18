@@ -128,6 +128,7 @@ comptime {
     // percentiles); the live NSEvent / present wiring lives in
     // `platform/input.zig` + `gfx/present_timer.zig`.
     _ = @import("telemetry/latency_stats.zig");
+    _ = @import("telemetry/drawable_pacing.zig");
     // The present-handler half of Tier 2. Its tests are device-free
     // (Block-ABI layout, bind/unbind, the unbound no-op paths) — the
     // real `addPresentedHandler:` dispatch needs a drawable, which is

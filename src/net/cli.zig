@@ -115,6 +115,8 @@ pub const Config = struct {
     /// Stored as a value (not optional) so the default `0`
     /// flows through the offline path with no extra branches.
     bot_count: u32 = 0,
+    /// `--windowed`. Never enter native fullscreen.
+    windowed: bool = false,
 };
 
 /// Default `Config` for the offline path. Mirrors what `parseArgs`
@@ -303,6 +305,10 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
             if (i + 1 >= args.len) return ParseError.MissingArgument;
             cfg.loss_fraction = try parseLossFraction(args[i + 1]);
             i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--windowed")) {
+            cfg.windowed = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--bots")) {
@@ -631,4 +637,10 @@ test "parseArgs: --bots 0 + --server is allowed (no conflict at zero)" {
     const cfg = try parseArgs(&.{ "frag", "--server", "--bots", "0" });
     try testing.expectEqual(Mode.server, cfg.mode);
     try testing.expectEqual(@as(u32, 0), cfg.bot_count);
+}
+
+test "--windowed sets the flag in any position" {
+    try testing.expect(!(try parseArgs(&.{"frag"})).windowed);
+    try testing.expect((try parseArgs(&.{ "frag", "--windowed" })).windowed);
+    try testing.expect((try parseArgs(&.{ "frag", "--bots", "2", "--windowed" })).windowed);
 }

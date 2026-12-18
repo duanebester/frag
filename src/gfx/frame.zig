@@ -119,6 +119,32 @@ pub const FxContext = struct {
 // Public API
 // =============================================================================
 
+/// Block until the previous frame's command buffer has completed on the
+/// GPU, then release it. Returns the nanoseconds spent waiting.
+///
+/// This is the `limits.MAX_FRAMES_IN_FLIGHT` (1) gate. The frame loop
+/// calls it before `acquireDrawable`, so input is latched only once the
+/// GPU queue is empty and a slow GPU frame delays the next frame's
+/// input instead of queueing behind it. With 3 drawables and no gate a
+/// fast CPU could submit a second frame while the first still rendered,
+/// and the player would see input one frame staler. Teardown also calls
+/// it so no frame is still rendering when the engine goes away.
+pub fn waitForInFlightFrame(renderer: *metal.Renderer) u64 {
+    assert(renderer.command_queue != null);
+    const command_buffer = renderer.in_flight_command_buffer;
+    if (command_buffer == null) return 0;
+
+    const before_ns: u64 = clock.nowNanoseconds();
+    objc.msg0(void, command_buffer, objc.sel("waitUntilCompleted"));
+    const after_ns: u64 = clock.nowNanoseconds();
+    assert(after_ns >= before_ns);
+
+    // Paired with the `retain` in `submitFrame` (CLAUDE rule 22).
+    objc.msg0(void, command_buffer, objc.sel("release"));
+    renderer.in_flight_command_buffer = null;
+    return after_ns - before_ns;
+}
+
 /// Acquire the next drawable, blocking under display sync (lever 5b
 /// split of the former `drawFrame`).
 ///
@@ -190,7 +216,7 @@ pub fn acquireDrawable(renderer: *const metal.Renderer, vsync_wait_ns_out: *u64)
 /// + autoreleased intermediates; inlining would bloat
 /// `engine.runOneFrame`.
 pub noinline fn encodeAndPresent(
-    renderer: *const metal.Renderer,
+    renderer: *metal.Renderer,
     graph: *rg.Graph,
     opaque_ctx: *const OpaqueContext,
     peer_ctx: *const PeerContext,
@@ -253,7 +279,14 @@ pub noinline fn encodeAndPresent(
     // GPU/per-pass/present timers, then present-at-time + commit. The
     // linear submission tail lives in `submitFrame` so this parent
     // stays the skip-logic skeleton (CLAUDE rule 5).
-    submitFrame(renderer, graph, drawable, latency_input_ns, present_at_time_s);
+    assert(renderer.in_flight_command_buffer == null);
+    renderer.in_flight_command_buffer = submitFrame(
+        renderer,
+        graph,
+        drawable,
+        latency_input_ns,
+        present_at_time_s,
+    );
 
     return true;
 }
@@ -414,13 +447,17 @@ fn addHudPass(graph: *rg.Graph, ctx: *const HudContext, targets: *const FrameTar
 /// this frame's input timestamp paired 1:1 with the drawable's
 /// presented photon. `present_at_time_s` is the scanout deadline
 /// (`presentDrawable:atTime:`); 0 is Metal's "present ASAP" sentinel.
+///
+/// Returns the committed command buffer, retained: the autorelease pool
+/// drains at the end of the frame, and `waitForInFlightFrame` needs it
+/// next frame.
 fn submitFrame(
     renderer: *const metal.Renderer,
     graph: *rg.Graph,
     drawable: objc.Id,
     latency_input_ns: u64,
     present_at_time_s: f64,
-) void {
+) objc.Id {
     assert(renderer.command_queue != null);
     assert(drawable != null);
     assert(present_at_time_s >= 0);
@@ -450,6 +487,11 @@ fn submitFrame(
         .{ drawable, present_at_time_s },
     );
     objc.msg0(void, command_buffer, objc.sel("commit"));
+
+    // Released by `waitForInFlightFrame` (CLAUDE rule 22).
+    const retained: objc.Id = objc.msg0(objc.Id, command_buffer, objc.sel("retain"));
+    assert(retained == command_buffer);
+    return retained;
 }
 
 // =============================================================================

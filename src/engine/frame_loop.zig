@@ -32,6 +32,7 @@ const cocoa = @import("../platform/cocoa.zig");
 const frame_stats = @import("../telemetry/frame_stats.zig");
 const gpu_stats = @import("../telemetry/gpu_stats.zig");
 const hitch_counter = @import("../telemetry/hitch_counter.zig");
+const drawable_pacing = @import("../telemetry/drawable_pacing.zig");
 const latency_stats = @import("../telemetry/latency_stats.zig");
 const pass_stats = @import("../telemetry/pass_stats.zig");
 const gfx_camera = @import("../gfx/camera.zig");
@@ -103,8 +104,15 @@ pub fn runOneFrame(self: *Engine, target_timestamp_s: f64) bool {
     // blocking `nextDrawable` vsync wait is paid before we latch input.
     // `acquireDrawable` always writes `vsync_wait_ns` (even on the nil
     // path), so the CPU-work subtraction below stays well-defined.
+    //
+    // The in-flight gate comes first: wait for last frame's GPU work, so
+    // the input latched below is never queued behind a frame still
+    // rendering (`limits.MAX_FRAMES_IN_FLIGHT`). Its wait is slack, not
+    // CPU work, so it joins the vsync wait in the subtraction below.
+    const gpu_wait_ns: u64 = gfx_frame.waitForInFlightFrame(&self.renderer);
     var vsync_wait_ns: u64 = 0;
     const drawable = gfx_frame.acquireDrawable(&self.renderer, &vsync_wait_ns);
+    vsync_wait_ns += gpu_wait_ns;
 
     if (drawable != null) {
         // Bounded late-latch pump: dispatch the NSEvents AppKit queued
@@ -156,6 +164,17 @@ pub fn runOneFrame(self: *Engine, target_timestamp_s: f64) bool {
     // condition that forces a dropped frame under vsync) and tracks
     // the worst one, for the PASS/FAIL summary `run` prints at exit.
     hitch_counter.recordFrame(&self.hitches, cpu_work_ns);
+
+    // 7-ter. Late-return detector. The GPU wait counts as work here: a
+    // frame that slipped because the GPU was slow is ours, and a spare
+    // drawable would not fix it.
+    if (drawable_pacing.recordFrame(&self.pacing, cpu_work_end_ns, cpu_work_ns + gpu_wait_ns)) {
+        metal.raiseDrawableCount(&self.renderer);
+        std.debug.print(
+            "[gfx] drawables {d}→{d}: display returned buffers late at {d:.1} Hz\n",
+            .{ limits.DRAWABLES_START, limits.MAX_DRAWABLES, self.renderer.display_refresh_hz },
+        );
+    }
 
     // 7a. Drain whatever GPU-frame samples the command-buffer
     // completion handlers published since last frame (perf tier

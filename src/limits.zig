@@ -169,28 +169,62 @@ pub const MAX_BVH_NODES: u32 = 1 << 19;
 /// Drawable pool depth — the single bound on how many frames the swap
 /// chain can have in flight at once. Under `setDisplaySyncEnabled:YES`
 /// each in-flight frame holds a drawable, so this *one* number governs
-/// three coupled quantities: the present-queue depth (the latency the
-/// player feels), the GPU per-frame buffer-ring slot count
+/// three coupled quantities: the swap-chain depth, the GPU per-frame
+/// buffer-ring slot count
 /// (`gfx/fx.zig`, `gfx/peers.zig`), and the GPU-counter region count
 /// (`gfx/gpu_counters.zig`). They track it precisely because they are
 /// the same quantity (CLAUDE rule 10: one source of truth, no aliases).
 ///
-/// Why 2 and not the CAMetalLayer default of 3: measured
-/// live click-to-photon at ~62 ms median against a 50 ms budget, and a
-/// triple-deep present queue is ~8.33 ms (one 120 Hz frame) of that —
-/// the CPU may run two frames ahead of scanout. We have that throughput
-/// headroom in abundance (GPU ~1 ms of the 8.33 ms budget, ~8×), so the
-/// queue never fills for *throughput*; it only adds *latency*. Dropping
-/// to a double-deep queue trades headroom we never use for one frame
-/// less latency. Two is also the floor for any CPU/GPU overlap at all
-/// (one frame on screen, one being produced), asserted below.
-pub const MAX_DRAWABLES: u32 = 2;
+/// Why the pool tops out at 3 but starts at 2 (`DRAWABLES_START`): on a
+/// 60 Hz 6K external (two-tile Thunderbolt panel, Dec 2026) native
+/// fullscreen with 2 drawables paced at 38–55 fps, frames alternating
+/// 16.6 and 33 ms with the CPU and GPU idle, because the display returned
+/// the on-screen buffer past the next vsync. With 3 it locked 60.0 fps.
+/// But on the built-in 120 Hz panel 3 drawables cost a frame: median
+/// click-to-photon rose from 12 to 20.6 ms, because `nextDrawable` stops
+/// blocking near scanout and input is latched a vsync earlier. So every
+/// screen starts at 2, and `telemetry/drawable_pacing.zig` raises the
+/// layer to 3 once if frames keep missing vsync while the CPU and GPU sit
+/// idle. This cap sizes the per-frame buffer rings for the larger count.
+pub const MAX_DRAWABLES: u32 = 3;
+
+/// Drawables the layer starts with. See `MAX_DRAWABLES`.
+pub const DRAWABLES_START: u32 = 2;
+
+/// Late-return detector (`telemetry/drawable_pacing.zig`). It judges
+/// windows of this many post-warmup frames: 0.25 s at 120 Hz, 0.5 s at
+/// 60 Hz. Short on purpose: until the detector acts, a late-returning
+/// display stutters, and a 120-frame window left the 6K visibly
+/// stuttering for ~3 s at startup.
+pub const PACING_WINDOW_FRAMES: u32 = 30;
+
+/// Long frames (≥ 1.5 refresh intervals with the CPU and GPU under half
+/// a frame of work) a window may hold before the layer gets its spare
+/// drawable. 3 of 30 (10%): the 6K showed 30–50%, a healthy 120 Hz run
+/// ~0%, and a single stall of up to three frames stays under it.
+pub const PACING_LONG_FRAMES_MAX: u32 = 3;
+
+/// Frames the CPU may have submitted to the GPU and not seen complete.
+/// One: the frame loop waits for the previous frame's command buffer
+/// before acquiring a drawable and latching input, so input is sampled
+/// against an empty GPU queue. Our GPU frame is ~0.5 ms of an 8.33 ms
+/// budget, so the wait is free; it only bites when the GPU is slow, and
+/// then it trades throughput for latency, which is the trade a
+/// competitive shooter wants.
+pub const MAX_FRAMES_IN_FLIGHT: u32 = 1;
 
 comptime {
     // Two is the minimum that still overlaps CPU production with GPU
     // scanout; one would serialize them and stall every frame. Asserted
     // positively (CLAUDE rule 11) so a future drop to 1 lights up here.
     assert(MAX_DRAWABLES >= 2);
+    assert(DRAWABLES_START >= 2);
+    assert(DRAWABLES_START < MAX_DRAWABLES);
+    assert(PACING_LONG_FRAMES_MAX < PACING_WINDOW_FRAMES);
+    // `gfx/frame.zig` tracks the in-flight frame as one retained command
+    // buffer. Raising this cap needs a ring of them.
+    assert(MAX_FRAMES_IN_FLIGHT == 1);
+    assert(MAX_FRAMES_IN_FLIGHT < DRAWABLES_START);
 }
 
 // =============================================================================
