@@ -263,6 +263,29 @@ fn runInputPhase(self: *Engine) u64 {
     return drain.newest_latency_input_ns;
 }
 
+/// `tick.tickAdvance`, unrolled so a server can poll and publish after
+/// every tick. Publishing once per frame tied the snapshot rate to the
+/// render rate: a server drawing at 52 fps sent 52 snapshots a second
+/// however fast it simulated, and a frame that ran several ticks sent
+/// only the newest. Polling between ticks also gets inputs that arrived
+/// mid-frame to the very next tick. The frame's own net block still
+/// runs afterwards; its repeat publish is dropped by the send gate.
+fn runTicks(self: *Engine, now_ns: u64, frame_cmd: *const commands.FrameCommand) u32 {
+    var per_tick_cmd: commands.FrameCommand = undefined;
+    const ticks_planned = tick.tickPlan(&self.sim, now_ns, frame_cmd, &per_tick_cmd);
+    var ticks_run: u32 = 0;
+    while (ticks_run < ticks_planned) : (ticks_run += 1) {
+        tick.tickRunOne(&self.sim, &per_tick_cmd);
+        const ns = self.net orelse continue;
+        if (ns.mode != .server) continue;
+        const latest = snapshot.renderClaim(self.snapshots).latest;
+        network.netTick(ns, @intCast(self.sim.tick_index), latest);
+    }
+    tick.tickFinish(&self.sim, now_ns, ticks_run);
+    assert(ticks_run <= limits.MAX_SUBSTEPS_PER_FRAME);
+    return ticks_run;
+}
+
 /// Bring the OS mouse capture in line with `input_state.look_captured`,
 /// which Escape clears and a click sets during the drain. Re-arming
 /// warps to the window centre, like the first capture at init.
@@ -315,7 +338,7 @@ fn runSimPhase(self: *Engine) u64 {
     const frame_cmd = commands.takeFrame(&self.input_state);
     const now_ns = clock.nowNanoseconds();
     if (self.net) |ns| applyTickCorrection(&self.sim, ns, now_ns);
-    const ticks_run = tick.tickAdvance(&self.sim, now_ns, &frame_cmd);
+    const ticks_run = runTicks(self, now_ns, &frame_cmd);
     self.sim_tick_total += ticks_run;
 
     // A tickless frame (render outpacing the 128 Hz sim) consumed no look

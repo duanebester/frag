@@ -946,6 +946,28 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
 /// Behaviour on the first call: seeds `last_tick_ns` and returns 0.
 /// This avoids charging engine startup time as sim time.
 pub fn tickAdvance(self: *SimState, now_ns: u64, frame_cmd: *const input_state.FrameCommand) u32 {
+    var per_tick_cmd: input_state.FrameCommand = undefined;
+    const ticks_planned = tickPlan(self, now_ns, frame_cmd, &per_tick_cmd);
+    var ticks_run: u32 = 0;
+    while (ticks_run < ticks_planned) : (ticks_run += 1) tickRunOne(self, &per_tick_cmd);
+    tickFinish(self, now_ns, ticks_run);
+    return ticks_run;
+}
+
+/// The first third of `tickAdvance`, for a caller that needs to act
+/// between ticks (the engine polls and publishes after each one on a
+/// server). Returns how many ticks fit since the last one, capped at
+/// `MAX_SUBSTEPS_PER_FRAME`, and writes the command each should run:
+/// the frame's, with its mouse delta split evenly across them. Seeds
+/// the clock and returns 0 on the first call, so engine startup is not
+/// charged as sim time.
+pub fn tickPlan(
+    self: *SimState,
+    now_ns: u64,
+    frame_cmd: *const input_state.FrameCommand,
+    per_tick_cmd: *input_state.FrameCommand,
+) u32 {
+    per_tick_cmd.* = frame_cmd.*;
     if (!self.initialised) {
         self.last_tick_ns = now_ns;
         self.initialised = true;
@@ -956,34 +978,37 @@ pub fn tickAdvance(self: *SimState, now_ns: u64, frame_cmd: *const input_state.F
     // statement, not a defensive guard. CLAUDE rule 11.
     assert(now_ns >= self.last_tick_ns);
 
-    // Pre-compute how many ticks we'll run so we can divide the
-    // accumulated mouse delta evenly across substeps. Without this,
-    // a 4-substep frame would apply the *same* mouse delta four
-    // times — a jarring 4× rotation overshoot. Held WASD bits
-    // don't have this problem (they apply the same desired-velocity
-    // each substep, which is what we want).
+    // Divide the accumulated mouse delta evenly across substeps.
+    // Without this, a 4-substep frame would apply the *same* mouse
+    // delta four times — a jarring 4× rotation overshoot. Held WASD
+    // bits don't have this problem (they apply the same desired
+    // velocity each substep, which is what we want).
     const elapsed = now_ns - self.last_tick_ns;
     const fitting = @min(elapsed / TICK_PERIOD_NS, @as(u64, limits.MAX_SUBSTEPS_PER_FRAME));
     const ticks_planned: u32 = @intCast(fitting);
-
-    var per_tick_cmd: input_state.FrameCommand = frame_cmd.*;
     if (ticks_planned > 0) {
         const denom: f32 = @floatFromInt(ticks_planned);
         per_tick_cmd.mouse_delta_x = frame_cmd.mouse_delta_x / denom;
         per_tick_cmd.mouse_delta_y = frame_cmd.mouse_delta_y / denom;
     }
+    assert(ticks_planned <= limits.MAX_SUBSTEPS_PER_FRAME);
+    return ticks_planned;
+}
 
-    var ticks_run: u32 = 0;
-    while (ticks_run < ticks_planned) : (ticks_run += 1) {
-        tickOnce(self, TICK_PERIOD_S, &per_tick_cmd);
-        self.last_tick_ns += TICK_PERIOD_NS;
-    }
+/// Run one planned tick and advance the sim clock by one period.
+pub fn tickRunOne(self: *SimState, per_tick_cmd: *const input_state.FrameCommand) void {
+    assert(self.initialised);
+    tickOnce(self, TICK_PERIOD_S, per_tick_cmd);
+    self.last_tick_ns += TICK_PERIOD_NS;
+}
 
-    // If we hit the substep cap, snap `last_tick_ns` forward to
-    // bound the next-frame catch-up. Without this, a multi-second
-    // pause would leave us trying to run thousands of ticks over
-    // many frames; we'd never recover. The lost time is the cost
-    // of survival.
+/// Close out a frame's ticks. If the substep cap was hit, snap
+/// `last_tick_ns` forward to bound the next frame's catch-up: without
+/// this, a multi-second pause would leave us trying to run thousands of
+/// ticks over many frames and never recover. The lost time is the cost
+/// of survival.
+pub fn tickFinish(self: *SimState, now_ns: u64, ticks_run: u32) void {
+    assert(ticks_run <= limits.MAX_SUBSTEPS_PER_FRAME);
     if (ticks_run == limits.MAX_SUBSTEPS_PER_FRAME) {
         const remaining = now_ns - self.last_tick_ns;
         if (remaining >= TICK_PERIOD_NS) {
@@ -991,7 +1016,7 @@ pub fn tickAdvance(self: *SimState, now_ns: u64, frame_cmd: *const input_state.F
             self.last_tick_ns += skipped * TICK_PERIOD_NS;
         }
     }
-    return ticks_run;
+    if (self.initialised) assert(self.last_tick_ns <= now_ns);
 }
 
 // =============================================================================

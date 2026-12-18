@@ -409,6 +409,11 @@ pub const INPUT_SLACK_HYSTERESIS_TICKS: i32 = 2;
 /// cadence, longer than the worst round trip the VOPR plays, so a
 /// correction lands inside the window it was measured in.
 pub const INPUT_SLACK_WINDOW_SAMPLES: u32 = 64;
+/// Snapshots to ignore after a correction: those already in flight,
+/// which still measure the old lead. A quarter second at 128 Hz covers
+/// round trips up to 250 ms (the VOPR plays up to ~200 ms). Skipping a
+/// whole window instead made each correction cost a second.
+pub const INPUT_SLACK_SKIP_SAMPLES: u32 = 32;
 /// Slack this far below target renumbers the client's tick in one jump
 /// rather than catching up a tick at a time. The first sample after
 /// connecting is always this far off: the client counts from 0 while
@@ -424,6 +429,7 @@ pub const MAX_INPUT_SENDS_PER_STEP: u32 = MAX_SUBSTEPS_PER_FRAME + 1;
 comptime {
     assert(INPUT_SLACK_TARGET_TICKS > 0);
     assert(INPUT_SLACK_JUMP_TICKS > INPUT_SLACK_HYSTERESIS_TICKS);
+    assert(INPUT_SLACK_SKIP_SAMPLES <= INPUT_SLACK_WINDOW_SAMPLES);
     assert((INPUT_SEND_LOG_ENTRIES & (INPUT_SEND_LOG_ENTRIES - 1)) == 0);
     assert(MAX_INPUT_SENDS_PER_STEP < INPUT_SEND_LOG_ENTRIES);
 }

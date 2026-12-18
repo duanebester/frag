@@ -329,9 +329,9 @@ fn sampleInputSlack(self: *NetState, snapshot_tick: u32) void {
 
 /// Fold one slack sample into the window and, when the window closes
 /// (or the sample is far behind), queue the correction that brings
-/// slack back to target. After a correction the next window's worth of
-/// samples is skipped, because those snapshots left the server before
-/// the correction could reach it.
+/// slack back to target. After a correction the next
+/// `INPUT_SLACK_SKIP_SAMPLES` samples are skipped, because those
+/// snapshots left the server before the correction could reach it.
 fn observeInputSlack(timing: *net.InputTiming, slack_ticks: i32) void {
     assert(timing.samples < limits.INPUT_SLACK_WINDOW_SAMPLES);
     const target = limits.INPUT_SLACK_TARGET_TICKS;
@@ -367,7 +367,7 @@ fn observeInputSlack(timing: *net.InputTiming, slack_ticks: i32) void {
 fn restartSlackWindow(timing: *net.InputTiming) void {
     timing.samples = 0;
     timing.slack_min_ticks = std.math.maxInt(i32);
-    timing.samples_to_skip = limits.INPUT_SLACK_WINDOW_SAMPLES;
+    timing.samples_to_skip = limits.INPUT_SLACK_SKIP_SAMPLES;
     assert(timing.pending_jump_ticks > 0 or timing.pending_ticks != 0);
 }
 
