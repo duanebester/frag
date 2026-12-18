@@ -134,9 +134,9 @@ const IDS_BYTES: u32 = limits.MAX_PLAYERS;
 
 /// Offset (in bytes) where the first per-player block begins.
 /// Equals `HEADER_BYTES + IDS_BYTES` — named so callers reading
-/// the encoded buffer don't have to recompute it. Module-private:
-/// only the encoder/decoder use it (CLAUDE rule 10).
-const PLAYER_BLOCKS_OFFSET: u32 = HEADER_BYTES + IDS_BYTES;
+/// the encoded buffer don't have to recompute it. Public so tests can
+/// size a header-plus-ids buffer without restating the layout.
+pub const PLAYER_BLOCKS_OFFSET: u32 = HEADER_BYTES + IDS_BYTES;
 
 /// Maximum bytes a single player block can occupy (changed_mask=0xFF,
 /// every field present). 1 (mask) + 12 + 8 + 6 + 2 + 2 + 2 + 2 + 4 = 39.

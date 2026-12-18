@@ -95,13 +95,13 @@ pub fn clientHandler(
 /// Decode a snapshot delta payload from the server. Picks the
 /// baseline by tick (the header's `baseline_tick` field; 0 ==
 /// full snapshot) from our own history, decodes into
-/// `latest_decoded`, then records the freshly-decoded snapshot
-/// into the history so subsequent deltas can use it.
-///
-/// CLAUDE rule 5: 30 lines.
+/// `decode_scratch`, and on success swaps it into `latest_decoded`
+/// and records it into the history so subsequent deltas can use it.
+/// A malformed payload leaves `latest_decoded` exactly as it was.
 fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
     assert(self.mode == .client);
-    const dst = self.latest_decoded orelse return;
+    const dst = self.decode_scratch orelse return;
+    assert(self.latest_decoded != null);
 
     // Peek the baseline_tick from the header to look up our own
     // history. CLAUDE rule 18: this exact field offset is pinned
@@ -140,6 +140,11 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
         return;
     };
 
+    // Fully decoded: publish it. The old snapshot becomes the next
+    // decode's scratch, so this is a pointer swap, not a 75 KiB copy.
+    self.decode_scratch = self.latest_decoded;
+    self.latest_decoded = dst;
+    assert(self.decode_scratch != self.latest_decoded);
     self.counters.deltas_decoded_total += 1;
     self.counters.latest_decoded_tick = @intCast(dst.tick);
 

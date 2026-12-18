@@ -29,6 +29,7 @@ const socket = @import("../platform/socket.zig");
 const cli = @import("cli.zig");
 const input_packet = @import("input_packet.zig");
 const input_state = @import("../game/input_state.zig");
+const snapshot_delta = @import("snapshot_delta.zig");
 const transport = @import("transport.zig");
 const reconcile = @import("reconcile.zig");
 const accel = @import("../core/bvh.zig");
@@ -360,6 +361,70 @@ test "NetState end-to-end: an older snapshot arriving late does not rewind the c
     try testing.expectEqual(@as(u64, 100), client.latest_decoded.?.tick);
     try testing.expect(client.counters.deltas_dropped_stale_total >= 8);
     try testing.expectEqual(@as(u64, 0), client.counters.delta_decode_errors_total);
+}
+
+test "NetState end-to-end: a malformed snapshot leaves the last good one intact" {
+    // `decodeDelta` seeds its output from the baseline before it walks
+    // the player blocks, so a body that turns out truncated fails after
+    // the output is already half-written. The client must keep showing
+    // the last snapshot that decoded cleanly. Method: decode tick 100,
+    // then have the server send a tick-200 delta whose header promises
+    // one player block and whose body is empty.
+    resetNetwork();
+    const gpa = testing.allocator;
+
+    const server = try gpa.create(NetState);
+    defer gpa.destroy(server);
+    try initInPlace(server, gpa, .{
+        .mode = .server,
+        .listen_endpoint = std.mem.zeroes(socket.Endpoint),
+        .connect_endpoint = std.mem.zeroes(socket.Endpoint),
+    }, 0);
+    defer deinit(server);
+    const server_ep = try transport.transportLocalEndpoint(&server.transport);
+
+    const client = try gpa.create(NetState);
+    defer gpa.destroy(client);
+    try initInPlace(client, gpa, .{
+        .mode = .client,
+        .listen_endpoint = std.mem.zeroes(socket.Endpoint),
+        .connect_endpoint = server_ep,
+    }, 0);
+    defer deinit(client);
+
+    const result = driveHandshake(client, server, 1);
+    try testing.expect(result.ok);
+
+    const good = try makeServerSnapshot(gpa, 100);
+    defer gpa.destroy(good);
+    var t = result.final_tick;
+    for (0..8) |_| {
+        t += 1;
+        netTick(server, t, good);
+        netTick(client, t, null);
+    }
+    try testing.expectEqual(@as(u32, 100), client.counters.latest_decoded_tick);
+
+    // Header: tick 200, full snapshot (baseline 0), one player, slot 0
+    // present. Then the player-id block, and no player block at all.
+    var malformed: [snapshot_delta.PLAYER_BLOCKS_OFFSET]u8 = @splat(0);
+    std.mem.writeInt(u32, malformed[0..4], 200, .little);
+    std.mem.writeInt(u32, malformed[8..12], 1, .little);
+    std.mem.writeInt(u32, malformed[12..16], 1, .little);
+    const errors_before = client.counters.delta_decode_errors_total;
+    // The server's only peer is the client, in connection slot 0.
+    try transport.transportSendTo(&server.transport, 0, .snapshot, &malformed, t + 1);
+    for (0..8) |_| {
+        t += 1;
+        netTick(client, t, null);
+    }
+
+    try testing.expect(client.counters.delta_decode_errors_total > errors_before);
+    try testing.expectEqual(@as(u32, 100), client.counters.latest_decoded_tick);
+    const decoded = client.latest_decoded.?;
+    try testing.expectEqual(@as(u64, 100), decoded.tick);
+    try testing.expectEqual(@as(u32, 1), decoded.player_count);
+    try testing.expectEqual(@as(u16, 100), decoded.players[0].health);
 }
 
 test "NetState end-to-end: subsequent snapshots arrive as deltas (baseline hit)" {

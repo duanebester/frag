@@ -259,6 +259,12 @@ pub const NetState = struct {
     /// this into a ring keyed by `server_tick` so reconciliation
     /// can replay inputs from the matching tick.
     latest_decoded: ?*snapshot.WorldSnapshot,
+    /// Client only: where the next snapshot decodes. `decodeDelta`
+    /// writes its output before it has validated the whole body, so
+    /// decoding straight into `latest_decoded` could leave it
+    /// half-written on a malformed packet. On success the two
+    /// pointers swap. Heap-allocated (~75 KiB) beside it; server: null.
+    decode_scratch: ?*snapshot.WorldSnapshot,
 
     // -- Reusable wire buffers (avoid `[1400]u8` stack frames on the   -
     //    hot path; CLAUDE rule 14) -------------------------------------
@@ -406,13 +412,20 @@ noinline fn initInPlaceOn(
     errdefer gpa.destroy(self.history);
     snapshot_history.initInPlace(self.history);
 
-    // 4. Client only: scratch buffer for decoded deltas.
+    // 4. Client only: the decoded snapshot and its decode scratch.
     self.latest_decoded = null;
+    self.decode_scratch = null;
     if (config.mode == .client) {
-        const buf = try gpa.create(snapshot.WorldSnapshot);
-        errdefer gpa.destroy(buf);
-        buf.* = std.mem.zeroes(snapshot.WorldSnapshot);
-        self.latest_decoded = buf;
+        // Two allocations, not one `[2]`: the pointers swap on every
+        // decode, so `deinit` frees each through its current owner.
+        const decoded = try gpa.create(snapshot.WorldSnapshot);
+        errdefer gpa.destroy(decoded);
+        decoded.* = std.mem.zeroes(snapshot.WorldSnapshot);
+        const scratch = try gpa.create(snapshot.WorldSnapshot);
+        errdefer gpa.destroy(scratch);
+        scratch.* = std.mem.zeroes(snapshot.WorldSnapshot);
+        self.latest_decoded = decoded;
+        self.decode_scratch = scratch;
     }
 
     // 4b. Per-peer input rings — one bulk heap allocation
@@ -527,6 +540,10 @@ pub fn deinit(self: *NetState) void {
     if (self.latest_decoded) |buf| {
         self.gpa.destroy(buf);
         self.latest_decoded = null;
+    }
+    if (self.decode_scratch) |buf| {
+        self.gpa.destroy(buf);
+        self.decode_scratch = null;
     }
     self.gpa.destroy(self.history);
     self.gpa.destroy(self.input_rings);
