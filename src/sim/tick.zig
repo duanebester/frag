@@ -215,6 +215,12 @@ pub const SimState = struct {
     /// pointer exists only where it's drawn.
     hit_spark_ring: ?*hit_spark.HitSparkRing,
 
+    /// Accepted capsule hits, for a checker to validate (the VOPR).
+    /// Null everywhere else. Attached via `simAttachHitLog`; written
+    /// by `damage.applyDamageFromCapsuleHit`, the one place every
+    /// host, peer, and bot hit passes through.
+    hit_log: ?*damage.HitLog,
+
     /// Lock-free SPSC ring of audio events (Pass 7.5.1). Borrowed
     /// pointer; the engine heap-allocates the 12 KiB ring once at
     /// startup. Sim is the sole producer (writes happen here in
@@ -456,6 +462,7 @@ pub fn simInitInPlace(
     // `weapons.update` skips the spark push when the ring is null,
     // and `writeSnapshot` writes `hit_spark_count = 0`.
     self.hit_spark_ring = null;
+    self.hit_log = null;
     // Hit-feedback #1 — local-player connect counter starts at 0 so
     // the render watcher's first observation is a clean baseline,
     // and stays 0 across every headless run (no `.capsule` hit ever
@@ -561,6 +568,14 @@ pub fn simAttachHitSparkRing(
     // Post: subsequent reads see what we just stored. Asserted
     // positively per CLAUDE rule 11.
     assert(self.hit_spark_ring == ring);
+}
+
+/// Attach (or detach, with null) the accepted-hit log. The reader
+/// clears `count` after each tick; sim only appends.
+pub fn simAttachHitLog(self: *SimState, log: ?*damage.HitLog) void {
+    if (log) |l| assert(l.count == 0);
+    self.hit_log = log;
+    assert(self.hit_log == log);
 }
 
 // =============================================================================

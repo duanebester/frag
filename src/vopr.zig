@@ -63,6 +63,9 @@ const clock = @import("platform/clock.zig");
 const socket = @import("platform/socket.zig");
 const soak_peer = @import("bench/soak_peer.zig");
 const tick = @import("sim/tick.zig");
+const damage = @import("sim/systems/damage.zig");
+const weapons = @import("sim/weapons.zig");
+const pose_history = @import("sim/player_history.zig");
 const math = @import("core/math.zig");
 const snapshot = @import("core/snapshot.zig");
 const pawn = @import("game/player.zig");
@@ -92,6 +95,11 @@ const Phase = enum { fight, settle };
 /// that band was ~22 cm, this check caught clients parked 10-22 cm off.
 const PREDICTION_TOLERANCE_M: f32 = 0.01;
 
+/// Slack when checking an accepted hit's contact point against the
+/// target's hitbox, and the wall distance against the hit distance.
+/// Float noise from the ray test is far below a millimetre.
+const HIT_TOLERANCE_M: f32 = 0.001;
+
 comptime {
     assert(SETTLE_TICKS > limits.SIM_HZ * 5);
     assert(MAX_CLIENTS + 1 <= limits.SIM_NETWORK_MAX_ENDPOINTS);
@@ -118,6 +126,14 @@ const Outcome = struct {
     prediction_error_m_max: f32,
     /// Clients that never found themselves in a decoded snapshot.
     clients_unseen: u32,
+    /// Accepted hits the checker rebuilt, and those it could not
+    /// justify from the firer's eye and the target's rewound pose.
+    hits: HitTally,
+};
+
+const HitTally = struct {
+    checked: u64,
+    invalid: u64,
 };
 
 const Options = struct {
@@ -228,7 +244,7 @@ fn runAndCheck(gpa: std.mem.Allocator, bvh: *const accel.Bvh, seed: u64, ticks: 
     }
     std.debug.print(
         "ok  delivered={d} dropped={d} hits={d} deaths={d} prediction_error={d:.4}m\n",
-        .{ first.delivered, first.dropped, first.damage_total, first.deaths_total, first.prediction_error_m_max },
+        .{ first.delivered, first.dropped, first.hits.checked, first.deaths_total, first.prediction_error_m_max },
     );
     return true;
 }
@@ -289,6 +305,11 @@ fn runSeed(gpa: std.mem.Allocator, bvh: *const accel.Bvh, seed: u64, ticks: u32)
     }
     const clients = client_slots[0..built];
 
+    var hit_log: damage.HitLog = undefined;
+    hit_log.count = 0;
+    tick.simAttachHitLog(&server.sim, &hit_log);
+    var hits: HitTally = .{ .checked = 0, .invalid = 0 };
+
     var fingerprint: u64 = seed;
     var t: u32 = 1;
     while (t <= ticks + SETTLE_TICKS) : (t += 1) {
@@ -296,11 +317,16 @@ fn runSeed(gpa: std.mem.Allocator, bvh: *const accel.Bvh, seed: u64, ticks: u32)
         if (t == ticks + 1) sim_network.setFaults(sim_net, sim_network.FAULTS_NONE);
         sim_network.advance(sim_net, @as(u64, t) * tick.TICK_PERIOD_NS);
         stepTick(server, clients, t, phase);
+        hits.checked += hit_log.count;
+        hits.invalid += countInvalidHits(server, &hit_log);
+        hit_log.count = 0;
         if (soak_peer.soakPeerLatestPublished(server)) |snap| {
             fingerprint = std.hash.XxHash3.hash(fingerprint, std.mem.asBytes(snap));
         }
     }
-    return outcomeOf(server, clients, sim_net, fingerprint);
+    var outcome = outcomeOf(server, clients, sim_net, fingerprint);
+    outcome.hits = hits;
+    return outcome;
 }
 
 fn freeClients(gpa: std.mem.Allocator, clients: []*soak_peer.SoakPeer) void {
@@ -447,6 +473,7 @@ fn outcomeOf(
         .dropped = sim_net.counters.dropped_total,
         .prediction_error_m_max = 0,
         .clients_unseen = 0,
+        .hits = .{ .checked = 0, .invalid = 0 },
     };
     for (clients) |client| {
         const slot = client.net.client_handshake.server_conn_index;
@@ -481,6 +508,100 @@ fn predictionErrorM(client: *const soak_peer.SoakPeer) ?f32 {
     return null;
 }
 
+/// Hits in `log`, from the server tick just run, that the checker
+/// cannot justify. It rebuilds each shot without the capsule packing or
+/// ray test that accepted it: the ray from the firer's eye along its
+/// look direction, the target's pose (live for the host's fire, else
+/// the history slot the firer's view tick selects), and the hitbox from
+/// the player model's constants. A valid hit rewound within the history
+/// window, its contact point is where the ray enters the target's
+/// hitbox, and no wall comes first.
+fn countInvalidHits(server: *const soak_peer.SoakPeer, log: *const damage.HitLog) u64 {
+    assert(server.is_host);
+    assert(log.count <= log.records.len);
+    var invalid: u64 = 0;
+    for (log.records[0..log.count]) |*record| {
+        const firer = firerOf(server, record.firer_id);
+        const target = targetPositionAtFire(server, record) orelse {
+            invalid += 1;
+            continue;
+        };
+        const ray = math.Ray.init(pawn.eyePosition(firer), pawn.lookDirection(firer));
+        if (!insideHitbox(ray.at(record.distance_m), target, record.region)) invalid += 1;
+        if (!isEntryPoint(ray, record.distance_m, target)) invalid += 1;
+        // A zero-distance hit (eye inside the target) has no ray for a
+        // wall to block, and `traceRay` requires a positive length.
+        if (record.distance_m > HIT_TOLERANCE_M) {
+            const wall = accel.traceRay(server.bvh, ray, record.distance_m);
+            if (wall.hit and wall.t < record.distance_m - HIT_TOLERANCE_M) invalid += 1;
+        }
+    }
+    return invalid;
+}
+
+/// Whether `distance_m` is where `ray` enters the target. Just short of
+/// it the ray must be outside both volumes. "Inside" alone is too weak:
+/// a hit tested against a pose a few ticks off still lands inside the
+/// right hitbox, because players move less than a radius per tick. A
+/// zero distance is an eye already inside the target (players can
+/// overlap at a shared spawn), which the ray test reports as entry at 0.
+fn isEntryPoint(ray: math.Ray, distance_m: f32, target: math.Vec3) bool {
+    assert(distance_m >= 0);
+    assert(std.math.isFinite(distance_m));
+    if (distance_m <= 2 * HIT_TOLERANCE_M) {
+        return insideHitbox(ray.origin, target, .body) or insideHitbox(ray.origin, target, .head);
+    }
+    const before = ray.at(distance_m - 2 * HIT_TOLERANCE_M);
+    if (insideHitbox(before, target, .body)) return false;
+    return !insideHitbox(before, target, .head);
+}
+
+fn firerOf(server: *const soak_peer.SoakPeer, firer_id: u8) *const pawn.Player {
+    if (firer_id == snapshot.PLAYER_ID_HOST) return &server.sim.player;
+    assert(firer_id < limits.MAX_NET_PLAYERS);
+    return &server.peer_players.players[firer_id];
+}
+
+/// The target's position the shot should have been tested against, or
+/// null when the rewind was out of bounds. The host fires at live
+/// poses, which nothing has moved since. A peer fires at its view tick,
+/// clamped to the newest recorded tick, which during the fire was the
+/// previous one: sim records each tick's poses after its shots.
+fn targetPositionAtFire(server: *const soak_peer.SoakPeer, record: *const damage.HitRecord) ?math.Vec3 {
+    assert(record.target_id != record.firer_id);
+    if (record.firer_id == snapshot.PLAYER_ID_HOST) {
+        assert(record.target_id < limits.MAX_NET_PLAYERS);
+        return server.peer_players.players[record.target_id].position;
+    }
+    const history = server.player_history.?;
+    if (record.view_tick == 0) return null;
+    if (record.tick < 2) return null;
+    const latest_tick: u32 = @intCast(record.tick - 1);
+    const pose_tick = @min(record.view_tick, latest_tick);
+    if (latest_tick - pose_tick > limits.SNAPSHOT_HISTORY_TICKS - 1) return null;
+    const slot = pose_history.playerHistoryLookup(history, pose_tick) orelse return null;
+    assert(slot.player_count <= limits.MAX_PLAYERS);
+    for (0..slot.player_count) |index| {
+        if (slot.player_ids[index] == record.target_id) return slot.players[index].position;
+    }
+    return null;
+}
+
+/// Whether `point` lies inside the region's cylinder for a player
+/// standing at `position`.
+fn insideHitbox(point: math.Vec3, position: math.Vec3, region: weapons.HitRegion) bool {
+    const centre_z_offset_m, const height_m, const radius_m = switch (region) {
+        .body => .{ pawn.BODY_CENTER_Z_OFFSET_M, pawn.BODY_HEIGHT_M, pawn.BODY_RADIUS_M },
+        .head => .{ pawn.HEAD_CENTER_Z_OFFSET_M, pawn.HEAD_HEIGHT_M, pawn.HEAD_RADIUS_M },
+    };
+    assert(radius_m > 0);
+    const offset_x = point.x() - position.x();
+    const offset_y = point.y() - position.y();
+    const radial_m = @sqrt(offset_x * offset_x + offset_y * offset_y);
+    const vertical_m = @abs(point.z() - (position.z() + centre_z_offset_m));
+    return radial_m <= radius_m + HIT_TOLERANCE_M and vertical_m <= height_m * 0.5 + HIT_TOLERANCE_M;
+}
+
 /// The first invariant `outcome` breaks, or null when it holds them all.
 fn violation(outcome: *const Outcome, client_count: u32) ?[]const u8 {
     assert(client_count >= 1);
@@ -493,6 +614,7 @@ fn violation(outcome: *const Outcome, client_count: u32) ?[]const u8 {
     if (outcome.server_peers_connected != client_count) return "the server lost a client";
     if (outcome.decode_errors != 0) return "a snapshot delta or input packet failed to decode";
     if (outcome.queue_full != 0) return "the simulated network ran out of datagram slots";
+    if (outcome.hits.invalid != 0) return "the server accepted a hit the target's rewound hitbox does not justify";
     return null;
 }
 
@@ -520,6 +642,7 @@ test "vopr: a faulty seed replays to the same fingerprint and holds every invari
     try std.testing.expectEqual(first.fingerprint, second.fingerprint);
     try std.testing.expectEqual(@as(?[]const u8, null), violation(&first, scenario.client_count));
     try std.testing.expect(first.dropped > 0);
+    try std.testing.expect(first.hits.checked > 0);
 }
 
 test "vopr: parseOptions reads every flag and rejects bad input" {

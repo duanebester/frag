@@ -10,11 +10,37 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const limits = @import("../../limits.zig");
+const snapshot = @import("../../core/snapshot.zig");
 const vitals = @import("../health.zig");
 const tick = @import("../tick.zig");
 const weapons = @import("../weapons.zig");
 
 const SimState = tick.SimState;
+
+/// One accepted capsule hit, as sim resolved it. Enough for a checker
+/// to rebuild the shot from the firer's eye and look direction and the
+/// target's pose, without trusting the capsule packing or the ray test
+/// that produced it.
+pub const HitRecord = struct {
+    tick: u64,
+    /// Firer's view tick, the rewind target. 0 for the host, which
+    /// fires against live poses.
+    view_tick: u32,
+    distance_m: f32,
+    firer_id: u8,
+    target_id: u8,
+    region: weapons.HitRegion,
+};
+
+/// Every capsule hit accepted since the reader last cleared it. Only
+/// a checker attaches one (the VOPR); everywhere else it is null and
+/// costs one branch per hit. A player fires at most once per tick, so
+/// a reader that clears it every tick never sees it fill.
+pub const HitLog = struct {
+    records: [limits.MAX_PLAYERS]HitRecord,
+    count: u32,
+};
 
 /// Apply damage from a resolved capsule shot. No-op when
 /// `last_shot_kind != .capsule` — callers don't need to wrap the
@@ -49,6 +75,7 @@ pub fn applyDamageFromCapsuleHit(
     assert(weapon_out.last_shot_capsule_id <= 0xFF);
     const target_id: u8 = @intCast(weapon_out.last_shot_capsule_id);
     assert(target_id != firer_id);
+    if (self.hit_log) |log| recordHit(self, log, firer_id, target_id, weapon_out);
 
     // Region selects the damage magnitude. The switch is total over
     // `HitRegion` (CLAUDE rule 11: every case handled), so adding a
@@ -87,4 +114,34 @@ pub fn applyDamageFromCapsuleHit(
             self.match.recordFrag(firer_slot, victim_slot);
         }
     }
+}
+
+/// Append one accepted hit to `log`. The host's view tick is 0 (live
+/// fire); a peer's is the one its last input carried, which is what
+/// `lagcomp.buildLagcompCapsules` rewound to.
+fn recordHit(
+    self: *const SimState,
+    log: *HitLog,
+    firer_id: u8,
+    target_id: u8,
+    weapon_out: *const weapons.UpdateOutputs,
+) void {
+    assert(weapon_out.last_shot_kind == .capsule);
+    // Rule 4: a full log means the reader stopped clearing it.
+    if (log.count >= log.records.len) @panic("HitLog full: its reader must clear it every tick");
+
+    const view_tick: u32 = if (firer_id == snapshot.PLAYER_ID_HOST)
+        0
+    else
+        self.peer_players.?.last_input_view_tick[firer_id];
+    log.records[log.count] = .{
+        .tick = self.tick_index,
+        .view_tick = view_tick,
+        .distance_m = weapon_out.last_shot_distance_m,
+        .firer_id = firer_id,
+        .target_id = target_id,
+        .region = weapon_out.last_shot_region,
+    };
+    log.count += 1;
+    assert(log.count <= log.records.len);
 }

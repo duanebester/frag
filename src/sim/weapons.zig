@@ -806,6 +806,11 @@ pub const UpdateOutputs = struct {
     /// `applyDamageFromCapsuleHit` reads it to choose the body TTK
     /// (`DAMAGE_PER_HIT`) or the headshot one-tap (`HEADSHOT_DAMAGE`).
     last_shot_region: HitRegion,
+    /// Distance along the shot ray to this tick's contact. Valid iff
+    /// `last_shot_kind != .miss`; 0 otherwise. Sim's hit log carries
+    /// it so a checker can rebuild the contact point from the firer's
+    /// eye and look direction.
+    last_shot_distance_m: f32,
 };
 
 /// Per-tick weapon driver. Wires `cmd.fire` to the cooldown gate;
@@ -848,6 +853,7 @@ pub fn update(
     out.last_shot_kind = .miss;
     out.last_shot_capsule_id = HIT_ID_NONE;
     out.last_shot_region = .body;
+    out.last_shot_distance_m = 0;
 
     // 3. Fire gate. `cmd.fire` is the held bit (1.0 == held); we
     // treat any positive value as "trigger pulled" so a future
@@ -906,6 +912,7 @@ fn tryFireShot(
     out.last_shot_kind = shot.kind;
     out.last_shot_capsule_id = shot.capsule_id;
     out.last_shot_region = shot.region;
+    out.last_shot_distance_m = shot.distance;
 
     // Emission stages. Each is split into a pure-ish leaf (CLAUDE
     // rule 5 / rule 20) so this function stays the fire control-flow:
@@ -2041,6 +2048,7 @@ fn capsuleHitOutputs(region: HitRegion) UpdateOutputs {
     out.last_shot_kind = .capsule;
     out.last_shot_capsule_id = 0;
     out.last_shot_region = region;
+    out.last_shot_distance_m = 20.0;
     out.audio_events_out[0] = makeAudioEvent(SOUND_ID_FIRE, FIRE_VOICE_PRIORITY, math.Vec3.zero, 7);
     out.audio_events_out[1] = makeAudioEvent(SOUND_ID_IMPACT, IMPACT_VOICE_PRIORITY, contact, 7);
     out.audio_event_count = 2;
