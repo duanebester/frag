@@ -255,7 +255,7 @@ pub const InputTiming = struct {
 ///   * `wire_buf`             ≈ 1.3 KiB
 ///   * counters + bookkeeping ≈ 128 B
 ///
-/// Total: ~19 KiB inline. The `SnapshotHistory` (≈ 2.4 MiB) and
+/// Total: ~19 KiB inline. The `SnapshotHistory` (≈ 4.8 MiB) and
 /// the client's `latest_decoded` (≈ 75 KiB) live behind heap
 /// pointers; CLAUDE rule 14 (no >50 KiB structs on the stack).
 pub const NetState = struct {
@@ -294,7 +294,7 @@ pub const NetState = struct {
     /// every published snapshot into it; encoder reads it via
     /// `pickBaseline`. Allocated on both server and client to keep
     /// `netTick` branch-free at the record site — the client just
-    /// never calls record. ≈ 2.4 MiB heap.
+    /// never calls record. ≈ 4.8 MiB heap.
     history: *snapshot_history.SnapshotHistory,
 
     /// Client only: the most recently decoded server snapshot.

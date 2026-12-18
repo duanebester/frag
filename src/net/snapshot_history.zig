@@ -33,8 +33,8 @@
 //!
 //! Sizing rationale (CLAUDE rule 7, back-of-envelope)
 //! --------------------------------------------------
-//! * `WorldSnapshot` is ~75 KiB. 32 copies = ~2.4 MiB inline.
-//! * 32 slots at the server's 128 Hz send cadence = 250 ms of
+//! * `WorldSnapshot` is ~75 KiB. 64 copies = ~4.8 MiB inline.
+//! * 64 slots at the server's 128 Hz send cadence = 500 ms of
 //!   history. Sufficient for any plausible LAN/NAT RTT
 //!   (typical 1–100 ms; worst-case ≤500 ms before the
 //!   `BaselineRing` lookup also misses and we fall back to a
@@ -79,10 +79,10 @@ const snapshot = @import("../core/snapshot.zig");
 /// `index & MASK`. The depth itself lives in `limits.zig`
 /// (`SNAPSHOT_DELTA_HISTORY_SLOTS`) per CLAUDE rule 4 — all caps in
 /// one place; it is re-exported here under the module-local name the
-/// ring internals and `engine/diagnostics.zig` already use. 32 copies
-/// ≈ 250 ms at the 128 Hz send cadence — long enough to find any
-/// baseline a healthy peer would ack, bounded so the ~2.4 MiB
-/// footprint (32 × ~75 KiB) doesn't balloon.
+/// ring internals and `engine/diagnostics.zig` already use. 64 copies
+/// ≈ 500 ms at the 128 Hz send cadence — long enough to find any
+/// baseline a healthy peer would ack, at a ~4.8 MiB footprint
+/// (64 × ~75 KiB).
 pub const SNAPSHOT_HISTORY_CAPACITY: u32 = limits.SNAPSHOT_DELTA_HISTORY_SLOTS;
 
 /// Wrap mask. Computed once and pinned via the power-of-two
@@ -97,9 +97,8 @@ comptime {
     // for snapshots still live in `Snapshots`. Asserted positively
     // per CLAUDE rule 11.
     assert(SNAPSHOT_HISTORY_CAPACITY >= snapshot.N_SNAPSHOTS);
-    // Protect the ~2.4 MiB upper bound: 64 slots would push us to
-    // ~4.8 MiB, which crosses an arbitrary line we'd want a code
-    // review to cross.
+    // Protect the ~4.8 MiB upper bound. 64 slots is half a second at
+    // 128 Hz; going past it should be a deliberate review decision.
     assert(SNAPSHOT_HISTORY_CAPACITY <= 64);
 }
 
@@ -115,7 +114,7 @@ comptime {
 /// the `*SnapshotHistory` plus extra-arg shape doesn't benefit
 /// from method sugar.
 ///
-/// Total size (32 slots): 32 × 75 KiB + 32 × 4 + 4 + 8 ≈ 2.4 MiB.
+/// Total size (64 slots): 64 × 75 KiB + 64 × 4 + 4 + 8 ≈ 4.8 MiB.
 /// CLAUDE rule 14: must be heap-allocated by the engine, never
 /// stack-allocated.
 pub const SnapshotHistory = struct {

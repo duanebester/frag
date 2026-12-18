@@ -293,12 +293,13 @@ pub const SNAPSHOT_HISTORY_TICKS: u32 = 128;
 /// Snapshot delta-baseline ring depth: how many recently-published
 /// `WorldSnapshot` copies the server retains so an acked sequence can
 /// be resolved back to a baseline tick for delta encoding. Consumed
-/// by `net/snapshot_history.zig`. Power-of-two for a masked wrap; 32
-/// copies ≈ 250 ms at the 128 Hz send cadence — enough for any baseline
-/// a peer under a 250 ms round trip would ack (a slower peer gets full
-/// snapshots, bigger but correct), bounded so the ~2.4 MiB
-/// footprint (32 × ~75 KiB) doesn't balloon.
-pub const SNAPSHOT_DELTA_HISTORY_SLOTS: u32 = 32;
+/// by `net/snapshot_history.zig`. Power-of-two for a masked wrap; 64
+/// copies ≈ 500 ms at the 128 Hz send cadence — enough for any baseline
+/// a peer under a 500 ms round trip would ack (a slower peer gets full
+/// snapshots, bigger but correct). Costs ~4.8 MiB (64 × ~75 KiB) on the
+/// server and on each client, which records decoded snapshots to
+/// resolve the server's baselines.
+pub const SNAPSHOT_DELTA_HISTORY_SLOTS: u32 = 64;
 
 /// Sim ticks between snapshot sends. 1 sends every sim tick (128 Hz):
 /// the freshest view of other players, at about 4 MB/s upload for 31

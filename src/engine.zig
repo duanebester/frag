@@ -463,7 +463,7 @@ pub const Engine = struct {
     /// (single-player, no socket). Allocated alongside the
     /// other large-on-heap state during `initInPlace` when
     /// `config.mode != .offline`. The whole struct is ~19 KiB
-    /// inline + ~2.4 MiB for its heap-allocated SnapshotHistory.
+    /// inline + ~4.8 MiB for its heap-allocated SnapshotHistory.
     ///
     /// Why optional vs. a sentinel value: the cost of net is the
     /// socket+history allocation, both of which a hostile

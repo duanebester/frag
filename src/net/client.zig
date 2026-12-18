@@ -114,7 +114,7 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
     // reorders packets, and decoding a late one would move
     // `latest_decoded` (and the `view_tick` lag-comp rewinds to) back in
     // time, and record an old tick into the history. Its baseline may
-    // also have aged out of our 32-slot history by then: the VOPR found
+    // also have aged out of our history by then (32 slots at the time): the VOPR found
     // exactly that as a `BaselineMissing` decode error (seed
     // 0xB1ED52617467A76B, 37-90 ms latency). Duplicates take this path
     // too, so they no longer use up history slots.
