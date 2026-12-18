@@ -226,6 +226,12 @@ Grouped by area, most game-relevant first. None blocks Milestone 2.
 - Fibers cannot suspend mid-job; `waitForCounter` supports only target 0.
 - Replay harness drives a zero command, not a recorded input stream.
 - `bot-soak` prints `[FAIL]` rows but still exits 0.
+- The job deque could hand the same job to the owner and a thief, which
+  wrapped the counter and hung `waitForCounter` (the bench hung about one
+  run in eight). `pop`'s Store→Load ordering assumed acquire loads compile
+  to `LDAR`; on Apple Silicon LLVM emits `LDAPR`, which can pass the
+  preceding `STLR`. The index accesses are now `seq_cst` (still `STLR`/`LDAR`,
+  no `DMB`), and a threaded race test in `jobs/deque.zig` catches the bug.
 - `zig build vopr` plays seeded matches (1–7 bot clients, latency, jitter,
   loss, duplicates) twice per seed and checks they replay identically, stay
   connected, and decode cleanly. Its bots aim at the nearest live player in

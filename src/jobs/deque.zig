@@ -10,19 +10,18 @@
 //!
 //! Algorithm: Lê et al. 2013 "Correct and Efficient Work-Stealing for
 //! Weak Memory Models" ([fzn.fr/readings/ppopp13.pdf][lele]). We use
-//! their ARM/POWER variant directly: acquire/release only on the
-//! shared atomics, no `seq_cst` fences. Why this is sound on arm64
-//! specifically:
+//! their algorithm with `seq_cst` on the index accesses in `pop` and
+//! `steal`, in place of the paper's explicit fences. Why `seq_cst`:
 //!
-//!   * Apple Silicon defaults to ARMv8.x **RCsc** (sequentially-
-//!     consistent release consistency). An `STLR` (`.release` store)
-//!     followed by an `LDAR` (`.acquire` load) provides the
-//!     Store→Load ordering that the algorithm needs in `pop`. On
-//!     x86, the equivalent shape requires a `mfence`; on arm64 the
-//!     pair *is* the fence.
-//!   * PLAN.md §7 Phase 3 tuning 2: "no `seq_cst` on the hot path."
-//!     A `seq_cst` store on arm64 emits `DMB ISH` (50–100 cycles,
-//!     drains the store buffer). The algorithm doesn't need it.
+//!   * The algorithm needs Store→Load ordering in `pop`. On arm64 an
+//!     `STLR` followed by an `LDAR` provides it (RCsc). But
+//!     `.acquire` does not guarantee `LDAR`: Apple Silicon has
+//!     FEAT_LRCPC, so LLVM lowers acquire loads to `LDAPR`, which may
+//!     pass an earlier `STLR`. That reordering double-claimed jobs
+//!     and hung `waitForCounter` (the race test below catches it).
+//!   * `seq_cst` loads and stores lower to plain `LDAR`/`STLR` on
+//!     arm64, with no `DMB`, so this costs nothing over the
+//!     acquire/release shape PLAN.md §7 Phase 3 tuning 2 asked for.
 //!
 //! Memory model walk-through
 //! -------------------------
@@ -31,15 +30,15 @@
 //!                  its `bottom.load(.acquire)` is guaranteed to see
 //!                  the buffer write — this is the standard publish
 //!                  pattern.
-//!   pop   (owner): `b = bottom - 1; bottom.store(b, .release);
-//!                   t = top.load(.acquire);`
+//!   pop   (owner): `b = bottom - 1; bottom.store(b, .seq_cst);
+//!                   t = top.load(.seq_cst);`
 //!                  STLR then LDAR is sequentially consistent
 //!                  between this thread and any thief — the thief
 //!                  cannot have CAS'd `top` past the old `bottom`
 //!                  value while still observing the *old* `bottom`.
-//!   steal (thief): `t = top.load(.acquire);
-//!                   b = bottom.load(.acquire); ... CAS top.`
-//!                  The acquire on `bottom` synchronises with the
+//!   steal (thief): `t = top.load(.seq_cst);
+//!                   b = bottom.load(.seq_cst); ... CAS top.`
+//!                  The load of `bottom` synchronises with the
 //!                  owner's release-store of `bottom` in `push`.
 //!
 //! Index width: `i64`
@@ -171,12 +170,16 @@ pub fn WorkStealingDeque(comptime T: type, comptime N: u32) type {
         /// element from under us.
         pub fn pop(self: *Self) Result {
             const b = self.bottom.load(.monotonic) - 1;
-            // STLR. Pairs with the LDAR on `top` below to provide
-            // Store→Load ordering on arm64 — the thief cannot CAS
-            // top past the old bottom while observing the old
-            // bottom value.
-            self.bottom.store(b, .release);
-            const t = self.top.load(.acquire);
+            // Store→Load ordering: the load of `top` must not move
+            // ahead of the store to `bottom`, or the owner can read a
+            // stale `top`, take the item without a CAS, and race a
+            // thief that still sees the old `bottom`. Both double-
+            // claim it. `.seq_cst` lowers to STLR then LDAR, which
+            // arm64 keeps in order. `.release`/`.acquire` does not:
+            // on Apple Silicon LLVM emits LDAPR for an acquire load,
+            // and LDAPR may pass an earlier STLR.
+            self.bottom.store(b, .seq_cst);
+            const t = self.top.load(.seq_cst);
 
             if (t > b) {
                 // Empty. Restore bottom = top so the next push
@@ -204,7 +207,7 @@ pub fn WorkStealingDeque(comptime T: type, comptime N: u32) type {
             // Last element race. CAS `top` to claim it; either way,
             // restore bottom = old_bottom = b + 1 (because b is the
             // old bottom minus one).
-            const cas = self.top.cmpxchgStrong(t, t + 1, .acq_rel, .acquire);
+            const cas = self.top.cmpxchgStrong(t, t + 1, .seq_cst, .seq_cst);
             self.bottom.store(b + 1, .monotonic);
             if (cas == null) {
                 // We won the CAS — the item is ours.
@@ -217,11 +220,12 @@ pub fn WorkStealingDeque(comptime T: type, comptime N: u32) type {
         /// Thief-side. Steal the oldest-pushed item (FIFO). May be
         /// called from any thread except the owner.
         pub fn steal(self: *Self) Result {
-            const t = self.top.load(.acquire);
-            // Acquire on `bottom` — must synchronise with the
-            // owner's release-store of `bottom` in `push` so we
+            // `.seq_cst` on both loads joins them to `pop`'s store and
+            // load in one total order, the fence Lê et al. place here.
+            // It also acquires `push`'s release of `bottom`, so we
             // observe the buffer write.
-            const b = self.bottom.load(.acquire);
+            const t = self.top.load(.seq_cst);
+            const b = self.bottom.load(.seq_cst);
             if (t >= b) return .empty;
 
             // Past the empty check at least one element is live, so
@@ -235,7 +239,7 @@ pub fn WorkStealingDeque(comptime T: type, comptime N: u32) type {
 
             // CAS `top` to claim. If we lose, another thief or the
             // owner's last-element pop got there first.
-            const cas = self.top.cmpxchgStrong(t, t + 1, .acq_rel, .acquire);
+            const cas = self.top.cmpxchgStrong(t, t + 1, .seq_cst, .seq_cst);
             if (cas == null) return .{ .item = item };
             return .abort;
         }
@@ -259,7 +263,7 @@ pub fn WorkStealingDeque(comptime T: type, comptime N: u32) type {
 // Tests
 // =============================================================================
 //
-// Multi-threaded contention tests live in `workers.zig` (real pthread
+// Scheduler-level contention tests live in `workers.zig` (real pthread
 // spawning + QoS attachment). This module covers every single-thread
 // state transition: empty/non-empty, first/last/middle pop,
 // steal-on-empty, steal-on-last-element race.
@@ -428,4 +432,71 @@ test "WorkStealingDeque: layout has buffer/bottom/top on separate cache lines" {
     // Both bottom and top are aligned.
     try std.testing.expectEqual(@as(usize, 0), bottom_addr % CACHE_LINE_BYTES);
     try std.testing.expectEqual(@as(usize, 0), top_addr % CACHE_LINE_BYTES);
+}
+
+// Goal: catch the owner and a thief both claiming the deque's last
+// item, the race the StoreLoad ordering in `pop` exists to prevent.
+// Method: each round the owner pushes two items and pops until empty
+// while three thieves hammer `steal`. Two items, because the double
+// claim needs one thief to take the first while the owner, reading a
+// stale `top`, takes the second without a CAS and a second thief that
+// still sees the old `bottom` steals it too. Every item must be claimed
+// exactly once.
+// Real threads, because no single-threaded schedule can reorder a load
+// ahead of a store.
+const RACE_ROUNDS: u32 = 100_000;
+const RACE_ITEMS: u32 = RACE_ROUNDS * 2;
+const RACE_THIEVES: u32 = 3;
+
+const RaceState = struct {
+    deque: TestDeque,
+    claims: [RACE_ITEMS]std.atomic.Value(u8),
+    done: std.atomic.Value(bool),
+};
+
+fn raceThief(state: *RaceState) void {
+    assert(TestDeque.CAPACITY >= 2); // A round's two items fit.
+    while (!state.done.load(.acquire)) {
+        switch (state.deque.steal()) {
+            .item => |item| _ = state.claims[@intCast(item)].fetchAdd(1, .monotonic),
+            .empty, .abort => std.atomic.spinLoopHint(),
+        }
+    }
+}
+
+test "WorkStealingDeque: owner and thieves never both claim one item" {
+    const state = try std.testing.allocator.create(RaceState);
+    defer std.testing.allocator.destroy(state);
+
+    state.deque.initInPlace();
+    for (&state.claims) |*claim| claim.* = .init(0);
+    state.done = .init(false);
+
+    var thieves: [RACE_THIEVES]std.Thread = undefined;
+    for (&thieves) |*thief| thief.* = try std.Thread.spawn(.{}, raceThief, .{state});
+
+    var round: u32 = 0;
+    while (round < RACE_ROUNDS) : (round += 1) {
+        state.deque.push(round * 2);
+        state.deque.push(round * 2 + 1);
+        var pops: u32 = 0;
+        while (pops < 2) : (pops += 1) {
+            switch (state.deque.pop()) {
+                .item => |item| _ = state.claims[@intCast(item)].fetchAdd(1, .monotonic),
+                .empty, .abort => break,
+            }
+        }
+    }
+    state.done.store(true, .release);
+    for (thieves) |thief| thief.join();
+
+    var double_claims: u32 = 0;
+    var lost_items: u32 = 0;
+    for (&state.claims) |*claim| {
+        const count = claim.load(.monotonic);
+        if (count > 1) double_claims += 1;
+        if (count == 0) lost_items += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 0), double_claims);
+    try std.testing.expectEqual(@as(u32, 0), lost_items);
 }
