@@ -79,8 +79,8 @@ const limits = @import("../limits.zig");
 /// Number of (sequence, tick) pairs we retain per peer. Power-of-two
 /// so the ring's wrap is `index & MASK` rather than `index % CAP`.
 ///
-/// 64 covers ~1 second of outgoing snapshots at the server's 64 Hz
-/// send cadence — sufficient for any plausible LAN/NAT RTT
+/// 64 covers ~half a second of outgoing snapshots at the server's
+/// 128 Hz send cadence — sufficient for any plausible LAN/NAT RTT
 /// (typical 1–100 ms; worst-case ≤500 ms). The depth lives in
 /// `limits.zig` (`BASELINE_RING_SLOTS`) per CLAUDE rule 4 — all caps
 /// in one place; re-exported here under the module-local name the

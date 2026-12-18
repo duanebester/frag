@@ -499,11 +499,10 @@ test "NetState end-to-end: subsequent snapshots arrive as deltas (baseline hit)"
 test "NetState: snapshots go out at the send cadence, keyed on the snapshot's tick" {
     // The engine publishes every render frame, so the server sees the
     // same snapshot repeated and, on a frame that ran two ticks, a tick
-    // skipped. Publishing ticks 100, 101, 103, 105, 105 must send 100,
-    // 103, and 105: not 101 (too soon), not 105 twice (a resend). A
-    // `tick % 2` gate would send only 100, and a per-call gate would
-    // resend; both fail the count.
-    comptime assert(limits.SNAPSHOT_SEND_INTERVAL_TICKS == 2);
+    // skipped. At one send per tick, publishing 100, 101, 103, 105, 105
+    // must send four: every new tick, never 105 twice. A per-call gate
+    // would resend 105.
+    comptime assert(limits.SNAPSHOT_SEND_INTERVAL_TICKS == 1);
     resetNetwork();
     const gpa = testing.allocator;
 
@@ -538,7 +537,7 @@ test "NetState: snapshots go out at the send cadence, keyed on the snapshot's ti
         netTick(server, t, snap);
         netTick(client, t, null);
     }
-    try testing.expectEqual(@as(u64, 3), server.counters.deltas_sent_total - sent_before);
+    try testing.expectEqual(@as(u64, 4), server.counters.deltas_sent_total - sent_before);
     try testing.expectEqual(@as(u32, 105), server.last_sent_snapshot_tick);
 }
 

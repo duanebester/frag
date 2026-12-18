@@ -34,7 +34,7 @@
 //! Sizing rationale (CLAUDE rule 7, back-of-envelope)
 //! --------------------------------------------------
 //! * `WorldSnapshot` is ~75 KiB. 32 copies = ~2.4 MiB inline.
-//! * 32 slots at the server's 64 Hz send cadence = 500 ms of
+//! * 32 slots at the server's 128 Hz send cadence = 250 ms of
 //!   history. Sufficient for any plausible LAN/NAT RTT
 //!   (typical 1–100 ms; worst-case ≤500 ms before the
 //!   `BaselineRing` lookup also misses and we fall back to a
@@ -80,7 +80,7 @@ const snapshot = @import("../core/snapshot.zig");
 /// (`SNAPSHOT_DELTA_HISTORY_SLOTS`) per CLAUDE rule 4 — all caps in
 /// one place; it is re-exported here under the module-local name the
 /// ring internals and `engine/diagnostics.zig` already use. 32 copies
-/// ≈ 500 ms at the 64 Hz send cadence — long enough to find any
+/// ≈ 250 ms at the 128 Hz send cadence — long enough to find any
 /// baseline a healthy peer would ack, bounded so the ~2.4 MiB
 /// footprint (32 × ~75 KiB) doesn't balloon.
 pub const SNAPSHOT_HISTORY_CAPACITY: u32 = limits.SNAPSHOT_DELTA_HISTORY_SLOTS;

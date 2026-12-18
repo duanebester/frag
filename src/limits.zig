@@ -294,20 +294,22 @@ pub const SNAPSHOT_HISTORY_TICKS: u32 = 128;
 /// `WorldSnapshot` copies the server retains so an acked sequence can
 /// be resolved back to a baseline tick for delta encoding. Consumed
 /// by `net/snapshot_history.zig`. Power-of-two for a masked wrap; 32
-/// copies ≈ 500 ms at the 64 Hz send cadence — long enough to find any
-/// baseline a healthy peer would ack, bounded so the ~2.4 MiB
+/// copies ≈ 250 ms at the 128 Hz send cadence — enough for any baseline
+/// a peer under a 250 ms round trip would ack (a slower peer gets full
+/// snapshots, bigger but correct), bounded so the ~2.4 MiB
 /// footprint (32 × ~75 KiB) doesn't balloon.
 pub const SNAPSHOT_DELTA_HISTORY_SLOTS: u32 = 32;
 
-/// Sim ticks between snapshot sends: 2 at the 128 Hz sim is the 64 Hz
-/// send cadence the rings above are sized for. Halves server upload
-/// (one ~1 KiB delta per peer per send) and client decode work, at the
-/// cost of one more tick of snapshot age on average.
-pub const SNAPSHOT_SEND_INTERVAL_TICKS: u32 = 2;
+/// Sim ticks between snapshot sends. 1 sends every sim tick (128 Hz):
+/// the freshest view of other players, at about 4 MB/s upload for 31
+/// peers (one ~1 KiB delta each per send). 2 would halve that for one
+/// more tick of snapshot age. The gate still drops repeats, so a
+/// render-rate caller never resends a snapshot.
+pub const SNAPSHOT_SEND_INTERVAL_TICKS: u32 = 1;
 
 comptime {
     assert(SNAPSHOT_SEND_INTERVAL_TICKS >= 1);
-    assert(@divExact(SIM_HZ, SNAPSHOT_SEND_INTERVAL_TICKS) == 64);
+    assert(SIM_HZ % SNAPSHOT_SEND_INTERVAL_TICKS == 0);
 }
 
 /// IPv4 + UDP overhead per datagram, in bytes. Pinned for the
@@ -402,10 +404,10 @@ pub const INPUT_SLACK_TARGET_TICKS: i32 = 2;
 /// Slack above target + this counts as too far ahead. Without the band
 /// the client would trim its lead on every window.
 pub const INPUT_SLACK_HYSTERESIS_TICKS: i32 = 2;
-/// Snapshots per measurement window: half a second at the 64 Hz send
+/// Snapshots per measurement window: half a second at the 128 Hz send
 /// cadence, longer than the worst round trip the VOPR plays, so a
 /// correction lands inside the window it was measured in.
-pub const INPUT_SLACK_WINDOW_SAMPLES: u32 = 32;
+pub const INPUT_SLACK_WINDOW_SAMPLES: u32 = 64;
 /// Slack this far below target renumbers the client's tick in one jump
 /// rather than catching up a tick at a time. The first sample after
 /// connecting is always this far off: the client counts from 0 while
@@ -436,8 +438,8 @@ comptime {
 /// Per-connection baseline ring capacity (`net/baseline_ring.zig`):
 /// how many (outgoing sequence → snapshot tick) pairs the server
 /// retains per connection so a peer's ack can be resolved back to the
-/// baseline tick the delta encoder should diff against. 64 pairs ≈ 1
-/// second of sends at the 64 Hz snapshot cadence.
+/// baseline tick the delta encoder should diff against. 64 pairs ≈
+/// half a second of sends at the 128 Hz snapshot cadence.
 ///
 /// Coincidentally equal to `INPUT_RING_TICKS_PER_PEER` (also 64) but a
 /// distinct concept — that ring is keyed by *input tick*, this one by
