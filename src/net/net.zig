@@ -143,6 +143,10 @@ pub const Counters = struct {
     /// Surfaced in the diagnostic line so a developer can see
     /// "client is N ticks behind server" at a glance.
     latest_decoded_tick: u32,
+    /// Client: snapshot deltas dropped because their tick was not newer
+    /// than `latest_decoded_tick`: duplicates, and deltas the network
+    /// reordered behind a newer one. Expected under jitter; not errors.
+    deltas_dropped_stale_total: u64,
     /// Server: how many times `pickBaseline` returned `none`
     /// (i.e. found a valid baseline). Equal to
     /// `deltas_sent_total - baseline_misses_total`.

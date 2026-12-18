@@ -110,6 +110,20 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
         self.counters.delta_decode_errors_total += 1;
         return;
     }
+    // Drop a delta that is not newer than the last one decoded. Jitter
+    // reorders packets, and decoding a late one would move
+    // `latest_decoded` (and the `view_tick` lag-comp rewinds to) back in
+    // time, and record an old tick into the history. Its baseline may
+    // also have aged out of our 32-slot history by then: the VOPR found
+    // exactly that as a `BaselineMissing` decode error (seed
+    // 0xB1ED52617467A76B, 37-90 ms latency). Duplicates take this path
+    // too, so they no longer use up history slots.
+    const delta_tick = std.mem.readInt(u32, payload[0..4], .little);
+    if (delta_tick <= self.counters.latest_decoded_tick) {
+        self.counters.deltas_dropped_stale_total += 1;
+        return;
+    }
+    assert(delta_tick != 0);
     const baseline_tick = std.mem.readInt(u32, payload[4..8], .little);
     const baseline_opt: ?*const snapshot.WorldSnapshot = if (baseline_tick == 0)
         null

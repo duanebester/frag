@@ -307,6 +307,61 @@ test "NetState end-to-end: server-published snapshot lands on client" {
     try testing.expectEqual(@as(u16, 0), dst.players[0].flags); // t=100 even
 }
 
+test "NetState end-to-end: an older snapshot arriving late does not rewind the client" {
+    // Jitter can deliver tick N after tick N+k. The client must keep its
+    // newest view instead of decoding the late one: otherwise
+    // `latest_decoded` and the lag-comp `view_tick` move back in time,
+    // and the late delta's baseline may already be gone from history.
+    // Publishing tick 100 and then tick 50 reproduces the arrival order.
+    resetNetwork();
+    const gpa = testing.allocator;
+
+    const server = try gpa.create(NetState);
+    defer gpa.destroy(server);
+    try initInPlace(server, gpa, .{
+        .mode = .server,
+        .listen_endpoint = std.mem.zeroes(socket.Endpoint),
+        .connect_endpoint = std.mem.zeroes(socket.Endpoint),
+    }, 0);
+    defer deinit(server);
+    const server_ep = try transport.transportLocalEndpoint(&server.transport);
+
+    const client = try gpa.create(NetState);
+    defer gpa.destroy(client);
+    try initInPlace(client, gpa, .{
+        .mode = .client,
+        .listen_endpoint = std.mem.zeroes(socket.Endpoint),
+        .connect_endpoint = server_ep,
+    }, 0);
+    defer deinit(client);
+
+    const result = driveHandshake(client, server, 1);
+    try testing.expect(result.ok);
+
+    const newer = try makeServerSnapshot(gpa, 100);
+    defer gpa.destroy(newer);
+    const older = try makeServerSnapshot(gpa, 50);
+    defer gpa.destroy(older);
+
+    var t = result.final_tick;
+    for (0..8) |_| {
+        t += 1;
+        netTick(server, t, newer);
+        netTick(client, t, null);
+    }
+    try testing.expectEqual(@as(u32, 100), client.counters.latest_decoded_tick);
+
+    for (0..8) |_| {
+        t += 1;
+        netTick(server, t, older);
+        netTick(client, t, null);
+    }
+    try testing.expectEqual(@as(u32, 100), client.counters.latest_decoded_tick);
+    try testing.expectEqual(@as(u64, 100), client.latest_decoded.?.tick);
+    try testing.expect(client.counters.deltas_dropped_stale_total >= 8);
+    try testing.expectEqual(@as(u64, 0), client.counters.delta_decode_errors_total);
+}
+
 test "NetState end-to-end: subsequent snapshots arrive as deltas (baseline hit)" {
     resetNetwork();
     const gpa = testing.allocator;
