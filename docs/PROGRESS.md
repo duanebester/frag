@@ -29,6 +29,11 @@ zig build check-layers          # tools/check_layers.zig
 zig fmt --check src/ tools/ build.zig
 ```
 
+Local multiplayer: `zig-out/bin/frag-server` is the headless dedicated
+server (128 Hz, default port 24816; idle host slot at spawn 0), and
+`zig-out/bin/frag --client 127.0.0.1:24816 --windowed` joins it. Escape
+frees the mouse, a click recaptures, a second Escape quits.
+
 Benchmarks and soaks, run on demand rather than per change:
 
 ```

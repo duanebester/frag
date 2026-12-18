@@ -142,6 +142,26 @@ pub fn build(b: *std.Build) void {
     const bot_soak_step = b.step("bot-soak", "Run the Pass 8.9 8-bot LAN deathmatch soak");
     bot_soak_step.dependOn(&run_bot_soak.step);
 
+    // `frag-server` — the headless dedicated server. Installed next to
+    // `frag` so `zig build` produces both; no AppKit or Metal, so it
+    // runs from a terminal at exactly the sim rate.
+    const server_exe = b.addExecutable(.{
+        .name = "frag-server",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/dedicated_server.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    server_exe.root_module.link_libc = true;
+    b.installArtifact(server_exe);
+    const run_server = b.addRunArtifact(server_exe);
+    run_server.addPassthruArgs();
+    const server_step = b.step("server", "Run the headless dedicated server");
+    server_step.dependOn(&run_server.step);
+    const server_tests = b.addTest(.{ .root_module = server_exe.root_module, .filters = test_filters });
+    test_step.dependOn(&b.addRunArtifact(server_tests).step);
+
     // `zig build vopr` — the deterministic simulation tester. Plays
     // seeded matches over the simulated network (`net/sim_network.zig`)
     // and prints a replay command for any seed that fails. CPU-only.
