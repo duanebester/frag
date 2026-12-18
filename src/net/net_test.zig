@@ -354,6 +354,9 @@ test "NetState end-to-end: an older snapshot arriving late does not rewind the c
 
     for (0..8) |_| {
         t += 1;
+        // The server never sends an older tick itself; clearing its
+        // send gate stands in for a network that delivers tick 50 late.
+        server.last_sent_snapshot_tick = 0;
         netTick(server, t, older);
         netTick(client, t, null);
     }
@@ -474,7 +477,8 @@ test "NetState end-to-end: subsequent snapshots arrive as deltas (baseline hit)"
     var i: u32 = 0;
     var saw_baseline_hit: bool = false;
     while (i < STEP_RETRY_CAP) : (i += 1) {
-        const tick_value = 100 + i;
+        // Spaced at the send cadence so every publish goes out.
+        const tick_value = 100 + i * limits.SNAPSHOT_SEND_INTERVAL_TICKS;
         const snap = try makeServerSnapshot(gpa, tick_value);
         defer gpa.destroy(snap);
         netTick(server, t, snap);
@@ -490,6 +494,52 @@ test "NetState end-to-end: subsequent snapshots arrive as deltas (baseline hit)"
     try testing.expect(server.counters.deltas_sent_total >= 10);
     try testing.expect(client.counters.deltas_decoded_total >= 10);
     try testing.expect(client.counters.latest_decoded_tick >= 100);
+}
+
+test "NetState: snapshots go out at the send cadence, keyed on the snapshot's tick" {
+    // The engine publishes every render frame, so the server sees the
+    // same snapshot repeated and, on a frame that ran two ticks, a tick
+    // skipped. Publishing ticks 100, 101, 103, 105, 105 must send 100,
+    // 103, and 105: not 101 (too soon), not 105 twice (a resend). A
+    // `tick % 2` gate would send only 100, and a per-call gate would
+    // resend; both fail the count.
+    comptime assert(limits.SNAPSHOT_SEND_INTERVAL_TICKS == 2);
+    resetNetwork();
+    const gpa = testing.allocator;
+
+    const server = try gpa.create(NetState);
+    defer gpa.destroy(server);
+    try initInPlace(server, gpa, .{
+        .mode = .server,
+        .listen_endpoint = std.mem.zeroes(socket.Endpoint),
+        .connect_endpoint = std.mem.zeroes(socket.Endpoint),
+    }, 0);
+    defer deinit(server);
+    const server_ep = try transport.transportLocalEndpoint(&server.transport);
+
+    const client = try gpa.create(NetState);
+    defer gpa.destroy(client);
+    try initInPlace(client, gpa, .{
+        .mode = .client,
+        .listen_endpoint = std.mem.zeroes(socket.Endpoint),
+        .connect_endpoint = server_ep,
+    }, 0);
+    defer deinit(client);
+
+    const result = driveHandshake(client, server, 1);
+    try testing.expect(result.ok);
+
+    const sent_before = server.counters.deltas_sent_total;
+    var t = result.final_tick;
+    for ([_]u32{ 100, 101, 103, 105, 105 }) |tick_value| {
+        const snap = try makeServerSnapshot(gpa, tick_value);
+        defer gpa.destroy(snap);
+        t += 1;
+        netTick(server, t, snap);
+        netTick(client, t, null);
+    }
+    try testing.expectEqual(@as(u64, 3), server.counters.deltas_sent_total - sent_before);
+    try testing.expectEqual(@as(u32, 105), server.last_sent_snapshot_tick);
 }
 
 test "NetState: tick==0 snapshot is skipped by serverPublishToPeers" {
@@ -1752,7 +1802,8 @@ test "NetState loss: 5% loss — snapshot pipeline delivers most deltas" {
     var t: u32 = result.final_tick + 1;
     var i: u32 = 0;
     while (i < snapshot_count) : (i += 1) {
-        const tick_value = 100 + i;
+        // Spaced at the send cadence so every publish goes out.
+        const tick_value = 100 + i * limits.SNAPSHOT_SEND_INTERVAL_TICKS;
         const snap = try makeServerSnapshot(gpa, tick_value);
         defer gpa.destroy(snap);
         netTick(server, t, snap);
@@ -1848,7 +1899,8 @@ test "NetState loss: 50% loss — pipeline survives heavy drop" {
     var t: u32 = result.final_tick + 1;
     var i: u32 = 0;
     while (i < snapshot_count) : (i += 1) {
-        const tick_value = 100 + i;
+        // Spaced at the send cadence so every publish goes out.
+        const tick_value = 100 + i * limits.SNAPSHOT_SEND_INTERVAL_TICKS;
         const snap = try makeServerSnapshot(gpa, tick_value);
         defer gpa.destroy(snap);
         netTick(server, t, snap);

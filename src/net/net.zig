@@ -330,6 +330,13 @@ pub const NetState = struct {
     /// activity is easy to attribute to either no-peer or send-fail.
     last_send_tick: u32,
 
+    /// Server: tick of the last snapshot sent to peers. Sends wait
+    /// until the published snapshot is `SNAPSHOT_SEND_INTERVAL_TICKS`
+    /// newer, keyed on the snapshot's tick rather than the call, so a
+    /// caller that publishes every render frame neither resends a
+    /// snapshot nor skips one when a frame ran two ticks.
+    last_sent_snapshot_tick: u32,
+
     /// Last tick at which the client sent an input packet. 0
     /// until the first send. Used by `clientSendInput` to gate
     /// duplicate-tick sends (one input per tick, regardless of
@@ -438,6 +445,7 @@ noinline fn initInPlaceOn(
     self.mode = config.mode;
     self.last_tick = now_tick;
     self.last_send_tick = 0;
+    self.last_sent_snapshot_tick = 0;
     self.counters = std.mem.zeroes(Counters);
 
     // 1. Transport: bind the socket for the role and install any

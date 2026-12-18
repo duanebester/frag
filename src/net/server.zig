@@ -174,6 +174,13 @@ pub fn serverPublishToPeers(
     // a real publish".
     if (latest_snapshot.tick == 0) return;
     assert(latest_snapshot.tick <= std.math.maxInt(u32));
+    // Send cadence (`limits.SNAPSHOT_SEND_INTERVAL_TICKS`). The first
+    // snapshot always goes: `last_sent_snapshot_tick` starts at 0.
+    const snapshot_tick: u32 = @intCast(latest_snapshot.tick);
+    if (self.last_sent_snapshot_tick > 0) {
+        if (snapshot_tick < self.last_sent_snapshot_tick + limits.SNAPSHOT_SEND_INTERVAL_TICKS) return;
+    }
+    self.last_sent_snapshot_tick = snapshot_tick;
     // The connection scan below is bounded by the high-water mark,
     // which never exceeds the table size (CLAUDE rule 4/11).
     assert(self.transport.connection_high_water <= limits.MAX_NET_CONNECTIONS);

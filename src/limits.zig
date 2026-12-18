@@ -299,6 +299,17 @@ pub const SNAPSHOT_HISTORY_TICKS: u32 = 128;
 /// footprint (32 × ~75 KiB) doesn't balloon.
 pub const SNAPSHOT_DELTA_HISTORY_SLOTS: u32 = 32;
 
+/// Sim ticks between snapshot sends: 2 at the 128 Hz sim is the 64 Hz
+/// send cadence the rings above are sized for. Halves server upload
+/// (one ~1 KiB delta per peer per send) and client decode work, at the
+/// cost of one more tick of snapshot age on average.
+pub const SNAPSHOT_SEND_INTERVAL_TICKS: u32 = 2;
+
+comptime {
+    assert(SNAPSHOT_SEND_INTERVAL_TICKS >= 1);
+    assert(@divExact(SIM_HZ, SNAPSHOT_SEND_INTERVAL_TICKS) == 64);
+}
+
 /// IPv4 + UDP overhead per datagram, in bytes. Pinned for the
 /// `MAX_PACKET_PAYLOAD_BYTES` derivation below: subtracting it
 /// from `NETWORK_MTU` gives the application payload budget per
@@ -391,10 +402,10 @@ pub const INPUT_SLACK_TARGET_TICKS: i32 = 2;
 /// Slack above target + this counts as too far ahead. Without the band
 /// the client would trim its lead on every window.
 pub const INPUT_SLACK_HYSTERESIS_TICKS: i32 = 2;
-/// Snapshots per measurement window: half a second at 128 Hz, longer
-/// than the worst round trip the VOPR plays, so a correction lands
-/// inside the window it was measured in.
-pub const INPUT_SLACK_WINDOW_SAMPLES: u32 = 64;
+/// Snapshots per measurement window: half a second at the 64 Hz send
+/// cadence, longer than the worst round trip the VOPR plays, so a
+/// correction lands inside the window it was measured in.
+pub const INPUT_SLACK_WINDOW_SAMPLES: u32 = 32;
 /// Slack this far below target renumbers the client's tick in one jump
 /// rather than catching up a tick at a time. The first sample after
 /// connecting is always this far off: the client counts from 0 while

@@ -522,10 +522,26 @@ pub fn driveHandshakeMultiPeer(
         for (clients) |c| network.netTick(c.net, now_tick, null);
 
         if (allConnected(server, clients)) {
+            alignSimTicks(server, clients, now_tick);
             return .{ .ok = true, .final_tick = now_tick };
         }
     }
     return .{ .ok = false, .final_tick = start_tick + HANDSHAKE_STEP_CAP };
+}
+
+/// Start every sim at `net_tick`, the tick the handshake left the
+/// connections stamped with. In the engine sim and net share one tick
+/// clock; the handshake here drives net alone, so without this the
+/// first client step would poll hundreds of ticks in the past (a
+/// wrapped silence that times the server out), and the server would
+/// look up inputs by a tick far below the labels clients send.
+fn alignSimTicks(server: *SoakPeer, clients: []*SoakPeer, net_tick: u32) void {
+    assert(server.sim.tick_index <= net_tick);
+    server.sim.tick_index = net_tick;
+    for (clients) |c| {
+        assert(c.sim.tick_index <= net_tick);
+        c.sim.tick_index = net_tick;
+    }
 }
 
 /// Outcome of `driveHandshakeMultiPeer`. `final_tick` is the
