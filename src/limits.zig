@@ -348,6 +348,17 @@ comptime {
 /// branching on role.
 pub const MAX_NET_CONNECTIONS: u32 = MAX_NET_PLAYERS;
 
+/// Datagrams the deterministic simulated network (`net/sim_network.zig`)
+/// can hold in flight across all endpoints. Sketch: 32 peers each send
+/// ~2 packets a tick; at the 250 ms worst simulated latency (32 ticks)
+/// that is ~2048 in flight, doubled for duplication. A full queue
+/// refuses the send with `WouldBlock`, as a full kernel buffer does.
+/// 4096 × ~1.4 KiB ≈ 5.8 MiB, heap-allocated once per simulation.
+pub const SIM_NETWORK_MAX_DATAGRAMS: u32 = 4096;
+
+/// Endpoints one simulated network can bind: a server plus every peer.
+pub const SIM_NETWORK_MAX_ENDPOINTS: u32 = MAX_NET_PLAYERS + 1;
+
 /// Per-peer ring capacity for server-side input commands
 /// (`net/input_ring.zig`, Phase 8 Pass 8.7.1). Sized in ticks
 /// at `SIM_HZ = 128` so the ring buffers ~500 ms of inputs:

@@ -50,6 +50,7 @@ const rng = @import("../core/rng.zig");
 const socket = @import("../platform/socket.zig");
 const packet = @import("packet.zig");
 const connection = @import("connection.zig");
+const sim_network = @import("sim_network.zig");
 
 // =============================================================================
 // Caps
@@ -248,6 +249,13 @@ pub const Transport = struct {
     /// `transportInitClient`.
     socket: socket.Socket,
 
+    /// Set instead of `socket` for a deterministic simulation: datagrams
+    /// go through this in-memory network from `sim_endpoint`, so every
+    /// delivery comes from the network's seed (`net/sim_network.zig`).
+    /// Null on the real-UDP path; exactly one backend is live.
+    simulated: ?*sim_network.SimNetwork,
+    sim_endpoint: socket.Endpoint,
+
     role: TransportRole,
 
     /// Connection table. Slots with `state == invalid` are unused
@@ -319,6 +327,8 @@ pub const Transport = struct {
 /// returning a `Transport` by value (the struct is ~1.6 KiB).
 fn initInPlace(self: *Transport, role: TransportRole) void {
     self.socket = .{ .fd = socket.Socket.invalid_fd };
+    self.simulated = null;
+    self.sim_endpoint = std.mem.zeroes(socket.Endpoint);
     self.role = role;
     for (&self.connections) |*c| {
         connection.connectionReset(c);
@@ -385,6 +395,28 @@ pub fn transportInitClient(self: *Transport) InitError!void {
     assert(self.connection_high_water == 0);
 }
 
+/// Bind a transport to a simulated network instead of a UDP socket.
+/// `host_port == 0` picks an ephemeral port, as the client path does.
+/// Deinit is the same call: the socket stays invalid, so closing it is
+/// a no-op, and the network outlives every transport bound to it.
+pub fn transportInitSimulated(
+    self: *Transport,
+    role: TransportRole,
+    network: *sim_network.SimNetwork,
+    host_port: u16,
+) void {
+    initInPlace(self, role);
+    self.simulated = network;
+    self.sim_endpoint = sim_network.bind(network, host_port);
+    assert(isBound(self));
+    assert(self.socket.fd == socket.Socket.invalid_fd);
+}
+
+/// True once either backend is bound.
+fn isBound(self: *const Transport) bool {
+    return self.socket.fd != socket.Socket.invalid_fd or self.simulated != null;
+}
+
 /// Close the underlying socket. Idempotent — safe to call on a
 /// never-initialised transport.
 pub fn transportDeinit(self: *Transport) void {
@@ -403,7 +435,8 @@ pub fn transportDeinit(self: *Transport) void {
 pub fn transportLocalEndpoint(
     self: *const Transport,
 ) socket.SocketError!socket.Endpoint {
-    assert(self.socket.fd != socket.Socket.invalid_fd);
+    assert(isBound(self));
+    if (self.simulated != null) return self.sim_endpoint;
     return socket.localEndpoint(&self.socket);
 }
 
@@ -518,14 +551,18 @@ pub fn transportPollOnce(
     ctx: ?*anyopaque,
     handler: PacketHandler,
 ) u32 {
-    assert(self.socket.fd != socket.Socket.invalid_fd);
+    assert(isBound(self));
 
     var buffer: [limits.MAX_PACKET_BYTES]u8 = undefined;
     var dispatched: u32 = 0;
     var attempts: u32 = 0;
 
     while (attempts < MAX_DRAIN_PER_POLL) : (attempts += 1) {
-        const result = socket.recv(&self.socket, &buffer) catch |err| switch (err) {
+        const received = if (self.simulated) |network|
+            sim_network.recv(network, self.sim_endpoint, &buffer)
+        else
+            socket.recv(&self.socket, &buffer);
+        const result = received catch |err| switch (err) {
             // Empty queue — the success path. Stop draining.
             error.WouldBlock => break,
             // Rare on macOS for non-blocking sockets, but the
@@ -595,7 +632,7 @@ pub fn transportPollOnce(
 ///
 /// CLAUDE rule 5: 9 lines.
 pub fn transportSetLoss(self: *Transport, cfg: LossConfig) void {
-    assert(self.socket.fd != socket.Socket.invalid_fd or cfg.send_drop_u16 == 0);
+    assert(isBound(self) or cfg.send_drop_u16 == 0);
     self.loss_config = cfg;
     rng.initInPlace(&self.loss_rng, cfg.rng_seed);
     // Counter is *not* reset — a CLI run that reconfigures loss
@@ -656,7 +693,7 @@ pub fn transportSendTo(
     payload: []const u8,
     sim_tick: u32,
 ) SendError!void {
-    assert(self.socket.fd != socket.Socket.invalid_fd);
+    assert(isBound(self));
     assert(conn_index < self.connection_high_water);
     assert(payload.len <= limits.MAX_PACKET_PAYLOAD_BYTES);
 
@@ -693,7 +730,12 @@ pub fn transportSendTo(
     if (drop) {
         self.synthetic_send_drops_total += 1;
     } else {
-        try socket.send(&self.socket, wire_buf[0..wire_len], c.endpoint);
+        const wire = wire_buf[0..wire_len];
+        if (self.simulated) |network| {
+            try sim_network.send(network, self.sim_endpoint, c.endpoint, wire);
+        } else {
+            try socket.send(&self.socket, wire, c.endpoint);
+        }
     }
 
     // Wrap is intentional — `sequenceGreaterThan` handles the

@@ -321,6 +321,7 @@ comptime {
     // Mechanism only — handshake **policy** lives in Pass 8.3.
     _ = @import("net/connection.zig");
     _ = @import("net/transport.zig");
+    _ = @import("net/sim_network.zig");
 
     // Phase 8 Pass 8.3 — handshake state machine + heartbeat
     // scheduler. `net/handshake.zig` carries the four-message

@@ -76,6 +76,7 @@ const snapshot_delta = @import("snapshot_delta.zig");
 const snapshot_history = @import("snapshot_history.zig");
 const reconcile = @import("reconcile.zig");
 const transport = @import("transport.zig");
+const sim_network = @import("sim_network.zig");
 
 // Role-specific orchestration lives in sibling files; `net.zig`
 // owns `NetState` and dispatches into them from `netTick`. The
@@ -339,11 +340,37 @@ pub const NetState = struct {
 /// CLAUDE rule 5: the role-specific transport and handshake setup
 /// are extracted into `initTransport` / `initHandshake` leaves so
 /// this stays a flat sequence of allocation steps (rule 5/20).
-pub noinline fn initInPlace(
+pub fn initInPlace(
     self: *NetState,
     gpa: std.mem.Allocator,
     config: cli.Config,
     now_tick: u32,
+) InitError!void {
+    assert(config.mode != .offline);
+    return initInPlaceOn(self, gpa, config, now_tick, null);
+}
+
+/// `initInPlace` over a deterministic simulated network instead of a
+/// UDP socket (`net/sim_network.zig`), for the VOPR and for net tests
+/// that must replay exactly. `config.listen_endpoint.host_port` still
+/// picks the server's port; the host address comes from the network.
+pub fn initInPlaceSimulated(
+    self: *NetState,
+    gpa: std.mem.Allocator,
+    config: cli.Config,
+    now_tick: u32,
+    network: *sim_network.SimNetwork,
+) InitError!void {
+    assert(config.mode != .offline);
+    return initInPlaceOn(self, gpa, config, now_tick, network);
+}
+
+noinline fn initInPlaceOn(
+    self: *NetState,
+    gpa: std.mem.Allocator,
+    config: cli.Config,
+    now_tick: u32,
+    network: ?*sim_network.SimNetwork,
 ) InitError!void {
     // Pre: caller decided to instantiate; the offline mode never
     // reaches this function (engine.zig branches before the
@@ -358,7 +385,7 @@ pub noinline fn initInPlace(
 
     // 1. Transport: bind the socket for the role and install any
     //    synthetic packet loss.
-    try initTransport(self, config);
+    try initTransport(self, config, network);
     errdefer transport.transportDeinit(&self.transport);
 
     // 2. Reset every per-peer baseline ring up-front so a freshly
@@ -424,11 +451,22 @@ pub noinline fn initInPlace(
 /// packet loss if the CLI requested it. Leaf extracted from
 /// `initInPlace` (CLAUDE rule 5/20) so the parent stays a flat list
 /// of steps and the `.offline => unreachable` arm lives in one place.
-fn initTransport(self: *NetState, config: cli.Config) InitError!void {
+fn initTransport(
+    self: *NetState,
+    config: cli.Config,
+    network: ?*sim_network.SimNetwork,
+) InitError!void {
     assert(config.mode != .offline);
     // Server binds the configured endpoint; client binds 0.0.0.0:0
-    // (kernel-assigned ephemeral source port).
-    switch (config.mode) {
+    // (kernel-assigned ephemeral source port). A simulated network
+    // stands in for the socket with the same ports.
+    if (network) |simulated| {
+        switch (config.mode) {
+            .server => transport.transportInitSimulated(&self.transport, .server, simulated, config.listen_endpoint.host_port),
+            .client => transport.transportInitSimulated(&self.transport, .client, simulated, 0),
+            .offline => unreachable,
+        }
+    } else switch (config.mode) {
         .server => transport.transportInitServer(&self.transport, config.listen_endpoint) catch
             return InitError.TransportFailed,
         .client => transport.transportInitClient(&self.transport) catch
