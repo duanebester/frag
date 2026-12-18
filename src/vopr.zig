@@ -28,7 +28,14 @@
 //! aims at where it *sees* a target, so its hits depend on lag-comp
 //! rewinding to that view, which is the path worth stressing.
 //!
+//! After the fight comes a settle phase: the network heals and every bot
+//! stands still, with no look or fire, for `SETTLE_TICKS`, longer than a
+//! respawn. Then each client's predicted position must match its own
+//! entry in the server's latest snapshot: once inputs stop and packets
+//! flow, prediction has to converge, whatever happened during the fight.
+//!
 //! Invariants checked after each run:
+//!   * every client's prediction converged on the server's position;
 //!   * every client is still connected, on both ends;
 //!   * no snapshot delta or input packet failed to decode;
 //!   * the simulated network never ran out of datagram slots.
@@ -71,7 +78,21 @@ const DEFAULT_SEED_COUNT: u32 = 16;
 const MAX_TICKS: u32 = 1 << 20;
 const MAX_SEED_COUNT: u32 = 1 << 20;
 
+/// Settle phase length: 6 s, longer than the 4 s respawn so a player who
+/// died at the bell is back on its feet and reconciled before the check.
+const SETTLE_TICKS: u32 = 6 * limits.SIM_HZ;
+
+const Phase = enum { fight, settle };
+
+/// How far a settled client's prediction may sit from the server's
+/// position. 1 cm is 40 wire quanta (1/4096 m), far above rounding
+/// noise; a standing client with an idle network has no other excuse.
+/// It matches reconcile's own "in sync" band (`reconcile.zig`); when
+/// that band was ~22 cm, this check caught clients parked 10-22 cm off.
+const PREDICTION_TOLERANCE_M: f32 = 0.01;
+
 comptime {
+    assert(SETTLE_TICKS > limits.SIM_HZ * 5);
     assert(MAX_CLIENTS + 1 <= limits.SIM_NETWORK_MAX_ENDPOINTS);
     assert(MAX_CLIENTS < limits.MAX_NET_PLAYERS);
 }
@@ -91,6 +112,11 @@ const Outcome = struct {
     deaths_total: u64,
     delivered: u64,
     dropped: u64,
+    /// Worst distance between a client's predicted position and its
+    /// entry in the server's latest snapshot, after the settle phase.
+    prediction_error_m_max: f32,
+    /// Clients that never found themselves in a decoded snapshot.
+    clients_unseen: u32,
 };
 
 const Options = struct {
@@ -194,8 +220,8 @@ fn runAndCheck(gpa: std.mem.Allocator, bvh: *const accel.Bvh, seed: u64, ticks: 
         return false;
     }
     std.debug.print(
-        "ok  delivered={d} dropped={d} hits={d} deaths={d}\n",
-        .{ first.delivered, first.dropped, first.damage_total, first.deaths_total },
+        "ok  delivered={d} dropped={d} hits={d} deaths={d} prediction_error={d:.4}m\n",
+        .{ first.delivered, first.dropped, first.damage_total, first.deaths_total, first.prediction_error_m_max },
     );
     return true;
 }
@@ -258,9 +284,11 @@ fn runSeed(gpa: std.mem.Allocator, bvh: *const accel.Bvh, seed: u64, ticks: u32)
 
     var fingerprint: u64 = seed;
     var t: u32 = 1;
-    while (t <= ticks) : (t += 1) {
+    while (t <= ticks + SETTLE_TICKS) : (t += 1) {
+        const phase: Phase = if (t <= ticks) .fight else .settle;
+        if (t == ticks + 1) sim_network.setFaults(sim_net, sim_network.FAULTS_NONE);
         sim_network.advance(sim_net, @as(u64, t) * tick.TICK_PERIOD_NS);
-        stepTick(server, clients, t);
+        stepTick(server, clients, t, phase);
         if (soak_peer.soakPeerLatestPublished(server)) |snap| {
             fingerprint = std.hash.XxHash3.hash(fingerprint, std.mem.asBytes(snap));
         }
@@ -279,17 +307,12 @@ fn freeClients(gpa: std.mem.Allocator, clients: []*soak_peer.SoakPeer) void {
 /// One tick for every peer, in the order the engine runs it: clients
 /// simulate, poll, send input, and reconcile; then the server simulates,
 /// polls, publishes, and admits or retires peers.
-fn stepTick(server: *soak_peer.SoakPeer, clients: []*soak_peer.SoakPeer, t: u32) void {
+fn stepTick(server: *soak_peer.SoakPeer, clients: []*soak_peer.SoakPeer, t: u32, phase: Phase) void {
     assert(server.is_host);
     assert(t > 0);
     for (clients) |client| {
         assert(!client.is_host);
-        const command = aimedCommand(
-            ai_bot.next(&client.driver, t),
-            &client.sim.player,
-            client.net.latest_decoded,
-            clientPlayerId(client),
-        );
+        const command = commandFor(client, t, phase, client.net.latest_decoded, clientPlayerId(client));
         tick.tickOnce(&client.sim, tick.TICK_PERIOD_S, &command);
         network.netTick(client.net, t, soak_peer.soakPeerLatestPublished(client));
 
@@ -310,17 +333,41 @@ fn stepTick(server: *soak_peer.SoakPeer, clients: []*soak_peer.SoakPeer, t: u32)
         _ = soak_peer.soakPeerDrainAudio(client);
     }
 
-    const command = aimedCommand(
-        ai_bot.next(&server.driver, t),
-        &server.sim.player,
-        soak_peer.soakPeerLatestPublished(server),
-        snapshot.PLAYER_ID_HOST,
-    );
+    const command = commandFor(server, t, phase, soak_peer.soakPeerLatestPublished(server), snapshot.PLAYER_ID_HOST);
     tick.tickOnce(&server.sim, tick.TICK_PERIOD_S, &command);
     network.netTick(server.net, t, null);
     if (soak_peer.soakPeerLatestPublished(server)) |snap| network.serverPublishToPeers(server.net, snap, t);
     soak_peer.reconcilePeerPlayersHarness(server);
     _ = soak_peer.soakPeerDrainAudio(server);
+}
+
+/// A bot's command this tick: aimed fighting, or standing still during
+/// the settle phase. The driver still advances while settling, so its
+/// random stream does not depend on which phase a tick falls in.
+fn commandFor(
+    peer: *soak_peer.SoakPeer,
+    t: u32,
+    phase: Phase,
+    view: ?*const snapshot.WorldSnapshot,
+    my_id: u8,
+) input_state.FrameCommand {
+    assert(t > 0);
+    const driver_command = ai_bot.next(&peer.driver, t);
+    switch (phase) {
+        .fight => return aimedCommand(driver_command, &peer.sim.player, view, my_id),
+        .settle => {
+            const still: input_state.FrameCommand = .{
+                .move_forward = 0,
+                .move_right = 0,
+                .jump = 0,
+                .fire = 0,
+                .mouse_delta_x = 0,
+                .mouse_delta_y = 0,
+            };
+            assert(still.fire == 0.0);
+            return still;
+        },
+    }
 }
 
 /// The driver's command with its look and trigger replaced by aim at the
@@ -391,12 +438,19 @@ fn outcomeOf(
         .deaths_total = server.sim.health.deaths_total,
         .delivered = sim_net.counters.delivered_total,
         .dropped = sim_net.counters.dropped_total,
+        .prediction_error_m_max = 0,
+        .clients_unseen = 0,
     };
     for (clients) |client| {
         const slot = client.net.client_handshake.server_conn_index;
         assert(slot < limits.MAX_NET_CONNECTIONS);
         if (client.net.transport.connections[slot].state == .connected) outcome.clients_connected += 1;
         outcome.decode_errors += client.net.counters.delta_decode_errors_total;
+        if (predictionErrorM(client)) |error_m| {
+            outcome.prediction_error_m_max = @max(outcome.prediction_error_m_max, error_m);
+        } else {
+            outcome.clients_unseen += 1;
+        }
         if (soak_peer.soakPeerLatestPublished(client)) |snap| {
             outcome.fingerprint = std.hash.XxHash3.hash(outcome.fingerprint, std.mem.asBytes(snap));
         }
@@ -405,11 +459,30 @@ fn outcomeOf(
     return outcome;
 }
 
+/// Distance between the client's predicted position and its own entry in
+/// the last snapshot it decoded, or null when that snapshot lacks it.
+fn predictionErrorM(client: *const soak_peer.SoakPeer) ?f32 {
+    assert(!client.is_host);
+    const decoded = client.net.latest_decoded orelse return null;
+    const my_id = clientPlayerId(client);
+    assert(decoded.player_count <= limits.MAX_PLAYERS);
+    for (0..decoded.player_count) |index| {
+        if (decoded.player_ids[index] != my_id) continue;
+        const authoritative = decoded.players[index].transform.position;
+        return authoritative.sub(client.sim.player.position).length();
+    }
+    return null;
+}
+
 /// The first invariant `outcome` breaks, or null when it holds them all.
 fn violation(outcome: *const Outcome, client_count: u32) ?[]const u8 {
     assert(client_count >= 1);
     assert(client_count <= MAX_CLIENTS);
     if (outcome.clients_connected != client_count) return "a client lost its connection to the server";
+    if (outcome.clients_unseen != 0) return "a client never found itself in a decoded snapshot";
+    if (outcome.prediction_error_m_max > PREDICTION_TOLERANCE_M) {
+        return "a settled client's prediction did not converge on the server's position";
+    }
     if (outcome.server_peers_connected != client_count) return "the server lost a client";
     if (outcome.decode_errors != 0) return "a snapshot delta or input packet failed to decode";
     if (outcome.queue_full != 0) return "the simulated network ran out of datagram slots";

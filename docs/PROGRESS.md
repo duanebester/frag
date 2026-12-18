@@ -231,6 +231,11 @@ Grouped by area, most game-relevant first. None blocks Milestone 2.
   connected, and decode cleanly. Its bots aim at the nearest live player in
   their own view with the gameplay bot's aim, so every seed has kills that
   go through lag-comp and respawn.
+  After a settle phase each client's prediction must sit within 1 cm of
+  the server. Bugs it found, both fixed: a late (reordered) snapshot
+  rewound the client's view and could fail to decode; and reconcile's
+  "in sync" band was ~22 cm, not the 5 cm its comment claimed, leaving
+  clients parked up to 22 cm off. The band is now 1 cm.
 - `net_test` and `handshake.zig` tests run on the seeded simulated network
   (`net/sim_network.zig`) and no longer flake. `transport.zig` tests still
   use loopback UDP on purpose: they are the real socket path's coverage.

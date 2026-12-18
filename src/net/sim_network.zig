@@ -153,6 +153,14 @@ pub fn bind(self: *SimNetwork, host_port: u16) socket.Endpoint {
     return endpoint;
 }
 
+/// Replace the fault model mid-run, e.g. to heal the network before a
+/// convergence check. Datagrams already queued keep their due times.
+pub fn setFaults(self: *SimNetwork, faults: Faults) void {
+    assert(faults.latency_ns_min <= faults.latency_ns_max);
+    assert(faults.latency_ns_max < std.time.ns_per_s);
+    self.faults = faults;
+}
+
 /// Move simulated time forward. Datagrams due at or before `now_ns`
 /// become receivable.
 pub fn advance(self: *SimNetwork, now_ns: u64) void {

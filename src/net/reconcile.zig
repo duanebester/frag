@@ -83,26 +83,33 @@ const simtick = @import("../sim/tick.zig");
 // Tuning constants
 // =============================================================================
 
-/// Position mismatch threshold (squared distance in metres²). A
-/// 5 cm divergence is well within prediction error for a 128 Hz
-/// tick under typical LAN RTT; beyond that we treat the prediction
-/// as wrong and snap.
+/// Position mismatch threshold (squared distance in metres²):
+/// (1 cm)². Client and server run the same deterministic sim on the
+/// same inputs, so an honest prediction lands on the authoritative
+/// position to within the wire quantum (1/4096 m ≈ 0.25 mm); anything
+/// past 1 cm is a real divergence (a lost input, a hit, a respawn) and
+/// gets snapped and replayed. Replay is cheap and deterministic, so
+/// snapping often costs little.
 ///
-/// The number is squared so we compare against `lenSq()` directly
-/// — no `sqrt` in the hot path (CLAUDE rule 7: back-of-envelope —
-/// reconcile runs at most once per snapshot decode, so the sqrt
-/// would be free, but the squared form pins the intent that
-/// the comparison is geometric distance).
+/// This used to be 0.05 m², which reads like "5 cm" but is ~22 cm.
+/// The VOPR (`vopr.zig`) showed what that band does: divergences under
+/// it were never corrected, and about one seed in four ended with a
+/// client parked 10–22 cm from its server position after six idle
+/// seconds on a healed network. At (1 cm)² every seed converges.
 ///
-/// 0.05 m^2 = (0.224 m)^2 ≈ 22 cm — comfortably above the
-/// quantisation error of `quantise.encodePos` (1/4096 m ≈ 0.25 mm)
-/// but tight enough to detect a wall-clip divergence (typical:
-/// 50+ cm where the client thinks it slipped through a corner
-/// but the server's sweep blocked it).
+/// The number is squared so we compare against `lengthSquared()`
+/// directly and the comparison stays plainly geometric.
 ///
 /// Module-private: only `reconcile` reads it. A regression that
 /// bumps it is a review event inside this file (CLAUDE rule 10).
-const POSITION_MISMATCH_THRESHOLD_SQ_M2: f32 = 0.05;
+const POSITION_MISMATCH_THRESHOLD_SQ_M2: f32 = 0.01 * 0.01;
+
+comptime {
+    // Above the wire quantum (with margin for float noise), so an honest
+    // prediction never snaps on rounding alone.
+    const quantum_m: f32 = 1.0 / 4096.0;
+    assert(POSITION_MISMATCH_THRESHOLD_SQ_M2 > (4.0 * quantum_m) * (4.0 * quantum_m));
+}
 
 /// Hard cap on how many ticks the replay loop can re-run. Bounded
 /// by the history ring's window (`INPUT_RING_TICKS_PER_PEER = 64`)
@@ -445,8 +452,8 @@ test "in_sync: predicted matches authoritative within threshold" {
     predicted.position = math.Vec3.init(5, 0, 0.9);
     _ = input_history.inputHistoryRecord(h, 10, zeroCmd(), &predicted);
 
-    // Authoritative differs by 1 cm — within the threshold.
-    populateSnapshotPlayer(snap, 10, 1, math.Vec3.init(5.01, 0, 0.9));
+    // Authoritative differs by 1 mm — within the 1 cm threshold.
+    populateSnapshotPlayer(snap, 10, 1, math.Vec3.init(5.001, 0, 0.9));
 
     // Local player matches the prediction (no mutation expected).
     var player = predicted;
