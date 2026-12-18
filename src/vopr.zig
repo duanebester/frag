@@ -21,6 +21,13 @@
 //! (an uninitialised byte, an address, a clock read) leaked into the
 //! simulation, which would also break client/server agreement.
 //!
+//! Bots fight: each one walks the soak driver's random path, but turns
+//! toward the nearest live player in its own view of the world (the
+//! server's sim, or the snapshot a client last decoded) with the gameplay
+//! bot's aim (`ai_bot.aimAt`), and fires when the aim settles. A client
+//! aims at where it *sees* a target, so its hits depend on lag-comp
+//! rewinding to that view, which is the path worth stressing.
+//!
 //! Invariants checked after each run:
 //!   * every client is still connected, on both ends;
 //!   * no snapshot delta or input packet failed to decode;
@@ -48,6 +55,10 @@ const clock = @import("platform/clock.zig");
 const socket = @import("platform/socket.zig");
 const soak_peer = @import("bench/soak_peer.zig");
 const tick = @import("sim/tick.zig");
+const math = @import("core/math.zig");
+const snapshot = @import("core/snapshot.zig");
+const pawn = @import("game/player.zig");
+const input_state = @import("game/input_state.zig");
 
 /// Most clients one scenario runs. Same as the bot soak's 8-player match;
 /// enough peers to exercise per-peer state without making a seed slow.
@@ -77,6 +88,7 @@ const Outcome = struct {
     decode_errors: u64,
     queue_full: u64,
     damage_total: u64,
+    deaths_total: u64,
     delivered: u64,
     dropped: u64,
 };
@@ -182,8 +194,8 @@ fn runAndCheck(gpa: std.mem.Allocator, bvh: *const accel.Bvh, seed: u64, ticks: 
         return false;
     }
     std.debug.print(
-        "ok  delivered={d} dropped={d} damage={d}\n",
-        .{ first.delivered, first.dropped, first.damage_total },
+        "ok  delivered={d} dropped={d} hits={d} deaths={d}\n",
+        .{ first.delivered, first.dropped, first.damage_total, first.deaths_total },
     );
     return true;
 }
@@ -272,7 +284,12 @@ fn stepTick(server: *soak_peer.SoakPeer, clients: []*soak_peer.SoakPeer, t: u32)
     assert(t > 0);
     for (clients) |client| {
         assert(!client.is_host);
-        const command = ai_bot.next(&client.driver, t);
+        const command = aimedCommand(
+            ai_bot.next(&client.driver, t),
+            &client.sim.player,
+            client.net.latest_decoded,
+            clientPlayerId(client),
+        );
         tick.tickOnce(&client.sim, tick.TICK_PERIOD_S, &command);
         network.netTick(client.net, t, soak_peer.soakPeerLatestPublished(client));
 
@@ -293,12 +310,68 @@ fn stepTick(server: *soak_peer.SoakPeer, clients: []*soak_peer.SoakPeer, t: u32)
         _ = soak_peer.soakPeerDrainAudio(client);
     }
 
-    const command = ai_bot.next(&server.driver, t);
+    const command = aimedCommand(
+        ai_bot.next(&server.driver, t),
+        &server.sim.player,
+        soak_peer.soakPeerLatestPublished(server),
+        snapshot.PLAYER_ID_HOST,
+    );
     tick.tickOnce(&server.sim, tick.TICK_PERIOD_S, &command);
     network.netTick(server.net, t, null);
     if (soak_peer.soakPeerLatestPublished(server)) |snap| network.serverPublishToPeers(server.net, snap, t);
     soak_peer.reconcilePeerPlayersHarness(server);
     _ = soak_peer.soakPeerDrainAudio(server);
+}
+
+/// The driver's command with its look and trigger replaced by aim at the
+/// nearest live player in `view`. Movement stays the driver's, so bots
+/// keep wandering the map. Without a view or a target (before the first
+/// snapshot, or when everyone else is dead) the driver's command stands.
+fn aimedCommand(
+    driver_command: input_state.FrameCommand,
+    me: *const pawn.Player,
+    view: ?*const snapshot.WorldSnapshot,
+    my_id: u8,
+) input_state.FrameCommand {
+    assert(me.position.isFinite());
+    var command = driver_command;
+    const world = view orelse return command;
+    const target = nearestTarget(world, my_id, me.position) orelse return command;
+    const aim = ai_bot.aimAt(me, target);
+    command.mouse_delta_x = aim.dx;
+    command.mouse_delta_y = aim.dy;
+    command.fire = aim.fire;
+    assert(command.fire == 0.0 or command.fire == 1.0);
+    return command;
+}
+
+/// Body centre of the nearest live player in `world` other than `my_id`.
+fn nearestTarget(world: *const snapshot.WorldSnapshot, my_id: u8, from: math.Vec3) ?math.Vec3 {
+    assert(world.player_count <= limits.MAX_PLAYERS);
+    assert(from.isFinite());
+    var best: ?math.Vec3 = null;
+    var best_distance_squared: f32 = std.math.inf(f32);
+    for (0..world.player_count) |index| {
+        if (world.player_ids[index] == my_id) continue;
+        if (world.players[index].health == 0) continue;
+        const position = world.players[index].transform.position;
+        const distance_squared = position.sub(from).lengthSquared();
+        if (distance_squared < best_distance_squared) {
+            best_distance_squared = distance_squared;
+            best = math.Vec3.init(position.x(), position.y(), position.z() + pawn.BODY_CENTER_Z_OFFSET_M);
+        }
+    }
+    return best;
+}
+
+/// The client's id in `player_ids`, or `PLAYER_ID_NONE` before the
+/// handshake response (when it has no decoded snapshot to aim from).
+fn clientPlayerId(client: *const soak_peer.SoakPeer) u8 {
+    assert(!client.is_host);
+    const handshake = &client.net.client_handshake;
+    if (!handshake.response_received) return snapshot.PLAYER_ID_NONE;
+    assert(handshake.response.client_id < limits.MAX_NET_PLAYERS);
+    return @intCast(handshake.response.client_id);
 }
 
 fn outcomeOf(
@@ -315,6 +388,7 @@ fn outcomeOf(
         .decode_errors = server.net.counters.input_decode_errors_total,
         .queue_full = sim_net.counters.queue_full_total,
         .damage_total = server.sim.health.damage_applied_total,
+        .deaths_total = server.sim.health.deaths_total,
         .delivered = sim_net.counters.delivered_total,
         .dropped = sim_net.counters.dropped_total,
     };

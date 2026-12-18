@@ -228,8 +228,9 @@ Grouped by area, most game-relevant first. None blocks Milestone 2.
 - `bot-soak` prints `[FAIL]` rows but still exits 0.
 - `zig build vopr` plays seeded matches (1–7 bot clients, latency, jitter,
   loss, duplicates) twice per seed and checks they replay identically, stay
-  connected, and decode cleanly. Bots rarely land hits in its 16 s matches
-  (they fire once per 10 s), so combat paths get little coverage yet.
+  connected, and decode cleanly. Its bots aim at the nearest live player in
+  their own view with the gameplay bot's aim, so every seed has kills that
+  go through lag-comp and respawn.
 - `net_test` and `handshake.zig` tests run on the seeded simulated network
   (`net/sim_network.zig`) and no longer flake. `transport.zig` tests still
   use loopback UDP on purpose: they are the real socket path's coverage.

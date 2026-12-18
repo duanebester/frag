@@ -899,31 +899,60 @@ fn chaseAndShoot(
     me: *const pawn.Player,
     target: *const pawn.Player,
 ) input_state.FrameCommand {
-    const eye = pawn.eyePosition(me);
     // Aim at the target's body centre, not its eye. The eye line sits
     // in the head band of the two-cylinder model, so aiming there
     // would make the bot land one-tap headshots; the torso aim gives
     // the intended 4-shot body TTK. Perception (`checkLineOfSight`)
     // still probes the eye — that's a visibility question, not where
     // the shot lands.
-    const target_aim = pawn.bodyCenterPosition(target);
-    const delta = target_aim.sub(eye);
+    const aim = aimAt(me, pawn.bodyCenterPosition(target));
+    assert(aim.fire == 0.0 or aim.fire == 1.0);
+    assert(aim.horizontal_distance_m >= 0.0);
+
+    // Approach: advance until close. Strafe is zero in chase
+    // mode — straight-line approach simplifies the AI without
+    // making it visibly trivial (the host can still juke
+    // because the rate-limited aim doesn't track instantly).
+    const move_forward: f32 = if (aim.horizontal_distance_m > APPROACH_DISTANCE_M) 1.0 else 0.0;
+
+    return .{
+        .move_forward = move_forward,
+        .move_right = 0,
+        .jump = 0,
+        .fire = aim.fire,
+        .mouse_delta_x = aim.dx,
+        .mouse_delta_y = aim.dy,
+    };
+}
+
+/// One tick of turning toward `aim_point` from `me`'s eye, rate-limited
+/// like a human wrist, with the trigger pulled once the aim settles.
+pub const Aim = struct {
+    dx: f32,
+    dy: f32,
+    fire: f32,
+    horizontal_distance_m: f32,
+};
+
+/// Turn toward `aim_point` and decide whether to fire. Shared by the
+/// gameplay bot and the VOPR (`vopr.zig`), so the VOPR's fights use the
+/// same aim the game does.
+pub fn aimAt(me: *const pawn.Player, aim_point: math.Vec3) Aim {
+    const delta = aim_point.sub(pawn.eyePosition(me));
     const dx = delta.x();
     const dy = delta.y();
     const dz = delta.z();
-    const horizontal_dist_sq = dx * dx + dy * dy;
-    // Two assertions per CLAUDE rule 3.
     assert(std.math.isFinite(dx));
     assert(std.math.isFinite(dz));
 
     const desired_yaw = std.math.atan2(dy, dx);
-    const horizontal_dist = std.math.sqrt(horizontal_dist_sq);
-    const desired_pitch: f32 = if (horizontal_dist > 1e-6)
-        std.math.atan2(dz, horizontal_dist)
+    const horizontal_distance = std.math.sqrt(dx * dx + dy * dy);
+    const desired_pitch: f32 = if (horizontal_distance > 1e-6)
+        std.math.atan2(dz, horizontal_distance)
     else
         0.0;
 
-    const aim = computeAimDeltas(
+    const turn = computeAimDeltas(
         me.yaw,
         me.pitch,
         desired_yaw,
@@ -937,24 +966,11 @@ fn chaseAndShoot(
     // moment the reticle settles. CLAUDE rule 11: positive form.
     const yaw_err = wrapToPi(desired_yaw - me.yaw);
     const pitch_err = desired_pitch - me.pitch;
-    const fire: f32 = if (fireGate(yaw_err, pitch_err)) 1.0 else 0.0;
-    // Two assertions per CLAUDE rule 3.
-    assert(fire == 0.0 or fire == 1.0);
-    assert(std.math.isFinite(yaw_err));
-
-    // Approach: advance until close. Strafe is zero in chase
-    // mode — straight-line approach simplifies the AI without
-    // making it visibly trivial (the host can still juke
-    // because the rate-limited aim doesn't track instantly).
-    const move_forward: f32 = if (horizontal_dist > APPROACH_DISTANCE_M) 1.0 else 0.0;
-
     return .{
-        .move_forward = move_forward,
-        .move_right = 0,
-        .jump = 0,
-        .fire = fire,
-        .mouse_delta_x = aim.dx,
-        .mouse_delta_y = aim.dy,
+        .dx = turn.dx,
+        .dy = turn.dy,
+        .fire = if (fireGate(yaw_err, pitch_err)) 1.0 else 0.0,
+        .horizontal_distance_m = horizontal_distance,
     };
 }
 
