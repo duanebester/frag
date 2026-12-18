@@ -436,7 +436,7 @@ pub fn logNetDiagnostic(self: *Engine) void {
             // can confirm the no-loss path is wired correctly.
             const loss_send_total = ns.transport.synthetic_send_drops_total;
             std.debug.print(
-                "[net] server peers={d}/{d} pending={d} sent={d} bytes={d} errors={d} baseline_hit={d:.1}% inputs_in={d} accepted={d} dec_err={d} stale={d} dup={d} peer_sim={d} lagcomp latest={d} rewound={d} cap_hits={d} oow={d} dmg={d} deaths={d} respawns={d} host_hp={d} loss_send={d}\n",
+                "[net] server peers={d}/{d} pending={d} sent={d} bytes={d} errors={d} baseline_hit={d:.1}% inputs_in={d} accepted={d} dec_err={d} stale={d} dup={d} peer_sim={d} lagcomp latest={d} rewound={d} cap_hits={d} oow={d} dmg={d} deaths={d} respawns={d} host_hp={d} loss_send={d} input_on_time={d} input_late_or_lost={d}\n",
                 .{
                     connected,
                     limits.MAX_NET_CONNECTIONS,
@@ -460,6 +460,8 @@ pub fn logNetDiagnostic(self: *Engine) void {
                     respawns_total,
                     host_hp,
                     loss_send_total,
+                    c.input_lookups_hit_total,
+                    c.input_lookups_missed_total,
                 },
             );
         },
@@ -489,7 +491,7 @@ pub fn logNetDiagnostic(self: *Engine) void {
             // running both ends sees symmetric loss accounting.
             const loss_send_total = ns.transport.synthetic_send_drops_total;
             std.debug.print(
-                "[net] client {s} decoded={d} errors={d} latest_tick={d} handshake_reqs={d} inputs_out={d} send_err={d} my_slot={d} reconcile invocs={d} in_sync={d} snapped={d} replay_ticks={d} too_long={d} loss_send={d}\n",
+                "[net] client {s} decoded={d} errors={d} latest_tick={d} handshake_reqs={d} inputs_out={d} send_err={d} my_slot={d} reconcile invocs={d} in_sync={d} snapped={d} replay_ticks={d} too_long={d} loss_send={d} tick_corrections={d} tick_jumps={d}\n",
                 .{
                     state_str,
                     c.deltas_decoded_total,
@@ -505,6 +507,8 @@ pub fn logNetDiagnostic(self: *Engine) void {
                     rc.replay_ticks_total,
                     rc.replay_too_long_total,
                     loss_send_total,
+                    c.tick_corrections_total,
+                    c.tick_jumps_total,
                 },
             );
         },
