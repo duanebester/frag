@@ -226,8 +226,9 @@ Grouped by area, most game-relevant first. None blocks Milestone 2.
 - Fibers cannot suspend mid-job; `waitForCounter` supports only target 0.
 - Replay harness drives a zero command, not a recorded input stream.
 - `bot-soak` prints `[FAIL]` rows but still exits 0.
-- `net_test` "malformed payload bumps decode-errors counter" failed once
-  in December 2026 and passed 5 fresh reruns; it uses real UDP sockets.
+- `net_test` and `handshake.zig` tests run on the seeded simulated network
+  (`net/sim_network.zig`) and no longer flake. `transport.zig` tests still
+  use loopback UDP on purpose: they are the real socket path's coverage.
 - `--bot-seed` and `--loss-seed` flags; a 32-peer soak.
 - Bump `minimum_zig_version` to 0.17.
 

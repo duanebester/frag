@@ -117,6 +117,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const limits = @import("../limits.zig");
+const sim_network = @import("sim_network.zig");
 const socket = @import("../platform/socket.zig");
 const packet = @import("packet.zig");
 const connection = @import("connection.zig");
@@ -756,24 +757,39 @@ pub fn clientTick(self: *ClientHandshake, now_tick: u32) void {
 const testing = std.testing;
 
 // -----------------------------------------------------------------------------
-// Shared test harness — two real localhost transports talking to
-// each other. We bound every "drain until X" loop with a retry
-// cap (CLAUDE rule 4), same pattern as transport.zig's tests.
+// Shared test harness — two transports talking over a seeded simulated
+// network (`net/sim_network.zig`), not loopback UDP, so a test delivers
+// the same datagrams on every run instead of whenever the kernel gets
+// to them. Each test resets the network first. We still bound every
+// "drain until X" loop with a retry cap (CLAUDE rule 4).
 // -----------------------------------------------------------------------------
 
 const STEP_RETRY_CAP: u32 = 10_000;
 
-fn bindLoopbackServer(t: *transport.Transport) !socket.Endpoint {
-    try transport.transportInitServer(t, .{
-        .host_addr = socket.INADDR_LOOPBACK,
-        .host_port = 0,
-        ._pad = 0,
-    });
+/// Static (~5.8 MiB in .bss) so the tests allocate nothing for it.
+/// Tests run one at a time on one thread, so sharing it is safe once
+/// each test resets it.
+var test_network: sim_network.SimNetwork = undefined;
+
+/// Fixed seed with perfect delivery: these tests check protocol logic,
+/// not fault handling, and must not change between runs.
+const TEST_NETWORK_SEED: u64 = 0x6861_6E64_7368_616B;
+
+fn resetNetwork() void {
+    sim_network.initInPlace(&test_network, TEST_NETWORK_SEED, sim_network.FAULTS_NONE);
+    assert(test_network.endpoint_count == 0);
+    assert(sim_network.inFlightCount(&test_network) == 0);
+}
+
+fn bindSimulatedServer(t: *transport.Transport) !socket.Endpoint {
+    assert(test_network.endpoint_count < limits.SIM_NETWORK_MAX_ENDPOINTS);
+    transport.transportInitSimulated(t, .server, &test_network, 0);
     return try transport.transportLocalEndpoint(t);
 }
 
-fn bindLoopbackClient(t: *transport.Transport) !void {
-    try transport.transportInitClient(t);
+fn bindSimulatedClient(t: *transport.Transport) void {
+    assert(test_network.endpoint_count < limits.SIM_NETWORK_MAX_ENDPOINTS);
+    transport.transportInitSimulated(t, .client, &test_network, 0);
 }
 
 /// Drain both transports until each side has dispatched at least
@@ -812,7 +828,7 @@ fn drainPair(
             return attempts;
         }
     }
-    return error.LoopbackDeliveryTimeout;
+    return error.DeliveryTimeout;
 }
 
 // -----------------------------------------------------------------------------
@@ -820,6 +836,7 @@ fn drainPair(
 // -----------------------------------------------------------------------------
 
 test "encode/decode handshake_response round-trips" {
+    resetNetwork();
     const original: HandshakeResponse = .{
         .client_id = 7,
         .server_start_tick = 123_456,
@@ -834,6 +851,7 @@ test "encode/decode handshake_response round-trips" {
 }
 
 test "decode handshake_response rejects wrong-size payload" {
+    resetNetwork();
     const too_short: [4]u8 = .{ 1, 2, 3, 4 };
     try testing.expectError(
         DecodeHandshakeError.PayloadSizeMismatch,
@@ -848,6 +866,7 @@ test "decode handshake_response rejects wrong-size payload" {
 }
 
 test "DEFAULT_CONFIG values are positive and the heartbeat fits the timeout" {
+    resetNetwork();
     try testing.expect(DEFAULT_CONFIG.handshake_resend_interval_ticks > 0);
     try testing.expect(DEFAULT_CONFIG.heartbeat_interval_ticks > 0);
     try testing.expect(DEFAULT_CONFIG.timeout_ticks > 0);
@@ -861,8 +880,9 @@ test "DEFAULT_CONFIG values are positive and the heartbeat fits the timeout" {
 // -----------------------------------------------------------------------------
 
 test "serverInit zeroes counters and pins the transport role" {
+    resetNetwork();
     var server: transport.Transport = undefined;
-    _ = try bindLoopbackServer(&server);
+    _ = try bindSimulatedServer(&server);
     defer transport.transportDeinit(&server);
 
     var sh: ServerHandshake = undefined;
@@ -877,12 +897,13 @@ test "serverInit zeroes counters and pins the transport role" {
 }
 
 test "clientInit allocates server slot, sends first handshake_request" {
+    resetNetwork();
     var server: transport.Transport = undefined;
-    const server_ep = try bindLoopbackServer(&server);
+    const server_ep = try bindSimulatedServer(&server);
     defer transport.transportDeinit(&server);
 
     var client: transport.Transport = undefined;
-    try bindLoopbackClient(&client);
+    bindSimulatedClient(&client);
     defer transport.transportDeinit(&client);
 
     var ch: ClientHandshake = undefined;
@@ -906,12 +927,13 @@ test "clientInit allocates server slot, sends first handshake_request" {
 // -----------------------------------------------------------------------------
 
 test "end-to-end handshake: client and server both reach connected" {
+    resetNetwork();
     var server: transport.Transport = undefined;
-    const server_ep = try bindLoopbackServer(&server);
+    const server_ep = try bindSimulatedServer(&server);
     defer transport.transportDeinit(&server);
 
     var client: transport.Transport = undefined;
-    try bindLoopbackClient(&client);
+    bindSimulatedClient(&client);
     defer transport.transportDeinit(&client);
 
     var sh: ServerHandshake = undefined;
@@ -990,12 +1012,13 @@ test "end-to-end handshake: client and server both reach connected" {
 // -----------------------------------------------------------------------------
 
 test "duplicate handshake_request from a known peer triggers a resend" {
+    resetNetwork();
     var server: transport.Transport = undefined;
-    const server_ep = try bindLoopbackServer(&server);
+    const server_ep = try bindSimulatedServer(&server);
     defer transport.transportDeinit(&server);
 
     var client: transport.Transport = undefined;
-    try bindLoopbackClient(&client);
+    bindSimulatedClient(&client);
     defer transport.transportDeinit(&client);
 
     var sh: ServerHandshake = undefined;
@@ -1043,8 +1066,9 @@ test "duplicate handshake_request from a known peer triggers a resend" {
 // -----------------------------------------------------------------------------
 
 test "serverTick emits a ping when last_send_tick is stale on a connected peer" {
+    resetNetwork();
     var server: transport.Transport = undefined;
-    _ = try bindLoopbackServer(&server);
+    _ = try bindSimulatedServer(&server);
     defer transport.transportDeinit(&server);
 
     var sh: ServerHandshake = undefined;
@@ -1066,18 +1090,18 @@ test "serverTick emits a ping when last_send_tick is stale on a connected peer" 
     const stale_tick: u32 = DEFAULT_CONFIG.heartbeat_interval_ticks + 1;
     serverTick(&sh, stale_tick);
 
-    // Heartbeat sent (or attempted; sendto may fail to an
-    // unreachable port but we count failures separately).
-    try testing.expect(sh.pings_sent_total + sh.ping_send_errors_total >= 1);
-    // last_send_tick refreshed (only if the send succeeded).
-    if (sh.pings_sent_total >= 1) {
-        try testing.expect(server.connections[idx].last_send_tick == stale_tick);
-    }
+    // Exactly one heartbeat, and it refreshed last_send_tick. The fake
+    // peer is not bound, so the network loses the datagram quietly, as
+    // UDP to a closed port does; the send itself succeeds.
+    try testing.expectEqual(@as(u64, 1), sh.pings_sent_total);
+    try testing.expectEqual(@as(u64, 0), sh.ping_send_errors_total);
+    try testing.expectEqual(stale_tick, server.connections[idx].last_send_tick);
 }
 
 test "serverTick does not emit a ping when last_send_tick is fresh" {
+    resetNetwork();
     var server: transport.Transport = undefined;
-    _ = try bindLoopbackServer(&server);
+    _ = try bindSimulatedServer(&server);
     defer transport.transportDeinit(&server);
 
     var sh: ServerHandshake = undefined;
@@ -1101,12 +1125,13 @@ test "serverTick does not emit a ping when last_send_tick is fresh" {
 // -----------------------------------------------------------------------------
 
 test "clientTick retransmits handshake_request when the resend interval elapses" {
+    resetNetwork();
     var server: transport.Transport = undefined;
-    const server_ep = try bindLoopbackServer(&server);
+    const server_ep = try bindSimulatedServer(&server);
     defer transport.transportDeinit(&server);
 
     var client: transport.Transport = undefined;
-    try bindLoopbackClient(&client);
+    bindSimulatedClient(&client);
     defer transport.transportDeinit(&client);
 
     var ch: ClientHandshake = undefined;
@@ -1128,12 +1153,13 @@ test "clientTick retransmits handshake_request when the resend interval elapses"
 }
 
 test "clientTick aborts after max_handshake_attempts and disconnects the slot" {
+    resetNetwork();
     var server: transport.Transport = undefined;
-    const server_ep = try bindLoopbackServer(&server);
+    const server_ep = try bindSimulatedServer(&server);
     defer transport.transportDeinit(&server);
 
     var client: transport.Transport = undefined;
-    try bindLoopbackClient(&client);
+    bindSimulatedClient(&client);
     defer transport.transportDeinit(&client);
 
     var local_config = DEFAULT_CONFIG;
@@ -1165,12 +1191,13 @@ test "clientTick aborts after max_handshake_attempts and disconnects the slot" {
 }
 
 test "clientTick emits a ping when connected and last_send_tick is stale" {
+    resetNetwork();
     var server: transport.Transport = undefined;
-    const server_ep = try bindLoopbackServer(&server);
+    const server_ep = try bindSimulatedServer(&server);
     defer transport.transportDeinit(&server);
 
     var client: transport.Transport = undefined;
-    try bindLoopbackClient(&client);
+    bindSimulatedClient(&client);
     defer transport.transportDeinit(&client);
 
     var ch: ClientHandshake = undefined;
@@ -1183,7 +1210,8 @@ test "clientTick emits a ping when connected and last_send_tick is stale" {
 
     const stale_tick: u32 = DEFAULT_CONFIG.heartbeat_interval_ticks + 1;
     clientTick(&ch, stale_tick);
-    try testing.expect(ch.pings_sent_total + ch.ping_send_errors_total >= 1);
+    try testing.expectEqual(@as(u64, 1), ch.pings_sent_total);
+    try testing.expectEqual(@as(u64, 0), ch.ping_send_errors_total);
 }
 
 // -----------------------------------------------------------------------------
@@ -1191,8 +1219,9 @@ test "clientTick emits a ping when connected and last_send_tick is stale" {
 // -----------------------------------------------------------------------------
 
 test "serverHandlePacket bumps the table-full counter when no slots are free" {
+    resetNetwork();
     var server: transport.Transport = undefined;
-    _ = try bindLoopbackServer(&server);
+    _ = try bindSimulatedServer(&server);
     defer transport.transportDeinit(&server);
 
     var sh: ServerHandshake = undefined;
@@ -1237,12 +1266,13 @@ test "serverHandlePacket bumps the table-full counter when no slots are free" {
 // -----------------------------------------------------------------------------
 
 test "clientHandlePacket ignores packets from sources other than the server slot" {
+    resetNetwork();
     var server: transport.Transport = undefined;
-    const server_ep = try bindLoopbackServer(&server);
+    const server_ep = try bindSimulatedServer(&server);
     defer transport.transportDeinit(&server);
 
     var client: transport.Transport = undefined;
-    try bindLoopbackClient(&client);
+    bindSimulatedClient(&client);
     defer transport.transportDeinit(&client);
 
     var ch: ClientHandshake = undefined;
@@ -1272,12 +1302,13 @@ test "clientHandlePacket ignores packets from sources other than the server slot
 }
 
 test "clientHandlePacket ignores non-response packets from the server slot" {
+    resetNetwork();
     var server: transport.Transport = undefined;
-    const server_ep = try bindLoopbackServer(&server);
+    const server_ep = try bindSimulatedServer(&server);
     defer transport.transportDeinit(&server);
 
     var client: transport.Transport = undefined;
-    try bindLoopbackClient(&client);
+    bindSimulatedClient(&client);
     defer transport.transportDeinit(&client);
 
     var ch: ClientHandshake = undefined;
@@ -1303,12 +1334,13 @@ test "clientHandlePacket ignores non-response packets from the server slot" {
 // -----------------------------------------------------------------------------
 
 test "duplicate handshake_response is absorbed silently after the first" {
+    resetNetwork();
     var server: transport.Transport = undefined;
-    const server_ep = try bindLoopbackServer(&server);
+    const server_ep = try bindSimulatedServer(&server);
     defer transport.transportDeinit(&server);
 
     var client: transport.Transport = undefined;
-    try bindLoopbackClient(&client);
+    bindSimulatedClient(&client);
     defer transport.transportDeinit(&client);
 
     var ch: ClientHandshake = undefined;
@@ -1343,12 +1375,13 @@ test "duplicate handshake_response is absorbed silently after the first" {
 }
 
 test "malformed handshake_response is dropped silently and does not promote" {
+    resetNetwork();
     var server: transport.Transport = undefined;
-    const server_ep = try bindLoopbackServer(&server);
+    const server_ep = try bindSimulatedServer(&server);
     defer transport.transportDeinit(&server);
 
     var client: transport.Transport = undefined;
-    try bindLoopbackClient(&client);
+    bindSimulatedClient(&client);
     defer transport.transportDeinit(&client);
 
     var ch: ClientHandshake = undefined;

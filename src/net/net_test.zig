@@ -8,8 +8,18 @@
 //! scope so each test reads exactly as before. Server- and client-role
 //! functions now live in `server.zig` / `client.zig` and are
 //! re-exported by `net.zig`.
+//!
+//! Every test runs on one seeded simulated network
+//! (`net/sim_network.zig`) instead of loopback UDP. Over real sockets
+//! a test that drained "16 ticks" saw the packet only if the kernel had
+//! delivered it by then, so tests like "malformed payload bumps
+//! decode-errors counter" failed now and then and could not be replayed.
+//! Each test resets the network first, so it starts from the same state
+//! and delivers the same datagrams on every run. The one test that
+//! checks the real socket path calls `net.initInPlace` directly.
 
 const std = @import("std");
+const assert = std.debug.assert;
 
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
@@ -22,13 +32,13 @@ const input_state = @import("../game/input_state.zig");
 const transport = @import("transport.zig");
 const reconcile = @import("reconcile.zig");
 const accel = @import("../core/bvh.zig");
+const sim_network = @import("sim_network.zig");
 
 const net = @import("net.zig");
 
 // Production symbols under test, aliased so the moved test bodies
 // match their original inline form verbatim.
 const NetState = net.NetState;
-const initInPlace = net.initInPlace;
 const deinit = net.deinit;
 const netTick = net.netTick;
 const connectedPeerCount = net.connectedPeerCount;
@@ -37,6 +47,38 @@ const netLookupInputForSim = net.netLookupInputForSim;
 const netReconcileLocal = net.netReconcileLocal;
 
 const testing = std.testing;
+
+/// The network every test's `NetState`s bind to. Static rather than
+/// heap (~5.8 MiB in .bss) so tests allocate nothing for it and
+/// `testing.allocator` sees no leak. Tests run one at a time on one
+/// thread, so sharing it is safe once each test resets it.
+var test_network: sim_network.SimNetwork = undefined;
+
+/// Seed for every test. Fixed: a test's deliveries must not change
+/// between runs. The fault model is perfect delivery, so behaviour
+/// matches what these tests always assumed of loopback; synthetic loss
+/// still comes from the transport's own `--loss` path.
+const TEST_NETWORK_SEED: u64 = 0x6E65_745F_7465_7374;
+
+/// Start the test from an empty network: no endpoints, nothing queued.
+fn resetNetwork() void {
+    sim_network.initInPlace(&test_network, TEST_NETWORK_SEED, sim_network.FAULTS_NONE);
+    assert(test_network.endpoint_count == 0);
+    assert(sim_network.inFlightCount(&test_network) == 0);
+}
+
+/// `net.initInPlace` over `test_network`. Shadows the production name
+/// so the moved test bodies read as before.
+fn initInPlace(
+    self: *NetState,
+    gpa: std.mem.Allocator,
+    config: cli.Config,
+    now_tick: u32,
+) net.InitError!void {
+    assert(config.mode != .offline);
+    assert(test_network.endpoint_count < limits.SIM_NETWORK_MAX_ENDPOINTS);
+    return net.initInPlaceSimulated(self, gpa, config, now_tick, &test_network);
+}
 
 /// Hard cap on the per-step drain loop used by integration tests.
 /// CLAUDE rule 4: every loop has a limit; this matches the cap
@@ -112,11 +154,13 @@ fn makeServerSnapshot(allocator: std.mem.Allocator, t: u32) !*snapshot.WorldSnap
 }
 
 test "NetState init: server binds and exposes a non-zero local port" {
+    // Real loopback UDP on purpose: the only test of `NetState`'s socket
+    // path. It binds and never waits on a delivery, so it cannot flake.
     const gpa = testing.allocator;
     const ns = try gpa.create(NetState);
     defer gpa.destroy(ns);
 
-    try initInPlace(
+    try net.initInPlace(
         ns,
         gpa,
         .{
@@ -138,6 +182,7 @@ test "NetState init: server binds and exposes a non-zero local port" {
 }
 
 test "NetState init: offline mode is rejected (asserts)" {
+    resetNetwork();
     // Calling `initInPlace` with `.offline` would assert. We
     // verify the assertion by going through the
     // safe alternative: the engine path branches and never reaches
@@ -151,6 +196,7 @@ test "NetState init: offline mode is rejected (asserts)" {
 }
 
 test "NetState end-to-end: client + server reach connected via netTick" {
+    resetNetwork();
     const gpa = testing.allocator;
 
     const server = try gpa.create(NetState);
@@ -198,6 +244,7 @@ test "NetState end-to-end: client + server reach connected via netTick" {
 }
 
 test "NetState end-to-end: server-published snapshot lands on client" {
+    resetNetwork();
     const gpa = testing.allocator;
 
     const server = try gpa.create(NetState);
@@ -261,6 +308,7 @@ test "NetState end-to-end: server-published snapshot lands on client" {
 }
 
 test "NetState end-to-end: subsequent snapshots arrive as deltas (baseline hit)" {
+    resetNetwork();
     const gpa = testing.allocator;
 
     const server = try gpa.create(NetState);
@@ -325,6 +373,7 @@ test "NetState end-to-end: subsequent snapshots arrive as deltas (baseline hit)"
 }
 
 test "NetState: tick==0 snapshot is skipped by serverPublishToPeers" {
+    resetNetwork();
     // Regression pin for the "tick==0 is the empty-slot
     // sentinel" invariant. The very first sim publish has
     // tick==0; the server must not record it (`record`
@@ -369,6 +418,7 @@ fn makeInput(forward: f32, fire: f32, mouse_x: f32) input_state.FrameCommand {
 }
 
 test "NetState input: client send before connected is a no-op" {
+    resetNetwork();
     // Pre-handshake, the client must not emit input packets;
     // they'd land on the server as input-from-stranger and be
     // dropped. CLAUDE rule 11: positive form — "send iff
@@ -407,6 +457,7 @@ test "NetState input: client send before connected is a no-op" {
 }
 
 test "NetState input: client send with tick==0 is a no-op" {
+    resetNetwork();
     // The sentinel guard at the source. Server-side
     // `serverRecordInput` would also reject it, but skipping at
     // the client saves a wire round-trip.
@@ -444,6 +495,7 @@ test "NetState input: client send with tick==0 is a no-op" {
 }
 
 test "NetState input: end-to-end client send → server ring record" {
+    resetNetwork();
     // The happy path: handshake completes, client emits an input,
     // server drains it and the ring lookup returns the exact
     // command we sent. CLAUDE rule 11: positive form —
@@ -511,6 +563,7 @@ test "NetState input: end-to-end client send → server ring record" {
 }
 
 test "NetState input: duplicate send for same tick is a no-op on the client" {
+    resetNetwork();
     // The dedup at the source: if `runOneFrame` calls
     // `clientSendInput` twice within one sim tick (the engine
     // shouldn't, but defensively), the second call returns
@@ -553,6 +606,7 @@ test "NetState input: duplicate send for same tick is a no-op on the client" {
 }
 
 test "NetState input: multiple distinct ticks all land on the server" {
+    resetNetwork();
     // Verify the ring covers the multi-tick case end-to-end. The
     // server must see each unique tick exactly once.
     const gpa = testing.allocator;
@@ -618,6 +672,7 @@ test "NetState input: multiple distinct ticks all land on the server" {
 }
 
 test "NetState input: server rejects an input packet from an unconnected source" {
+    resetNetwork();
     // The transport's poll layer drops strangers (conn_index ==
     // null) before `serverHandler` runs, but the `.input` branch
     // also guards on `conn_index != null`. Verify the server's
@@ -647,7 +702,7 @@ test "NetState input: server rejects an input packet from an unconnected source"
 
     // A rogue transport in client role, never handshook.
     var rogue: transport.Transport = undefined;
-    try transport.transportInitClient(&rogue);
+    transport.transportInitSimulated(&rogue, .client, &test_network, 0);
     defer transport.transportDeinit(&rogue);
 
     const rogue_slot = try transport.transportCreateConnection(&rogue, server_ep, 0);
@@ -668,6 +723,7 @@ test "NetState input: server rejects an input packet from an unconnected source"
 }
 
 test "NetState input: malformed payload bumps decode-errors counter" {
+    resetNetwork();
     // Same setup as the happy-path test but the rogue side sends
     // a wrong-sized payload (16 bytes instead of 32). Since the
     // packet comes from a slot we *did* configure as a connection
@@ -733,6 +789,7 @@ test "NetState input: malformed payload bumps decode-errors counter" {
 // -----------------------------------------------------------------------------
 
 test "netLookupInputForSim: routes a recorded input through the PeerInputLookupFn signature" {
+    resetNetwork();
     // End-to-end: client sends an input for tick T, server
     // records it, sim queries via the adapter with tick == T and
     // gets the exact command back. Proves the
@@ -788,6 +845,7 @@ test "netLookupInputForSim: routes a recorded input through the PeerInputLookupF
 }
 
 test "netLookupInputForSim: returns null in client mode (defensive)" {
+    resetNetwork();
     // Client mode never has inputs to lookup; the adapter must
     // return null without touching the input_rings array (which
     // is allocated but never written on the client). CLAUDE
@@ -812,6 +870,7 @@ test "netLookupInputForSim: returns null in client mode (defensive)" {
 }
 
 test "netLookupInputForSim: returns null on tick==0 sentinel" {
+    resetNetwork();
     // The tick==0 sentinel guards the ring's "empty slot"
     // convention end-to-end. Even on a server with a recorded
     // input at some non-zero tick, a lookup of tick==0 must
@@ -840,6 +899,7 @@ test "netLookupInputForSim: returns null on tick==0 sentinel" {
 // -----------------------------------------------------------------------------
 
 test "NetState input: view_tick rides the wire from client send to server lookup" {
+    resetNetwork();
     // End-to-end: client encodes a `FrameCommand` with a non-zero
     // `view_tick`, sends it, server decodes it into its per-peer
     // input ring, sim's lookup adapter retrieves it. The
@@ -916,6 +976,7 @@ test "NetState input: view_tick rides the wire from client send to server lookup
 }
 
 test "NetState input: client send stamps zero view_tick before any snapshot is decoded" {
+    resetNetwork();
     // The engine's `runOneFrame` stamps `view_tick` =
     // `ns.counters.latest_decoded_tick` before calling
     // `clientSendInput`. Pre-snapshot-decode, that field is 0 —
@@ -1026,6 +1087,7 @@ fn makeBvhForReconcile(allocator: std.mem.Allocator) !*accel.Bvh {
 }
 
 test "netReconcileLocal: server mode is a no-op (returns slot_absent)" {
+    resetNetwork();
     const gpa = testing.allocator;
     const server = try gpa.create(NetState);
     defer gpa.destroy(server);
@@ -1056,6 +1118,7 @@ test "netReconcileLocal: server mode is a no-op (returns slot_absent)" {
 }
 
 test "netReconcileLocal: pre-handshake client returns slot_absent (sentinel)" {
+    resetNetwork();
     const gpa = testing.allocator;
     const client = try makeClientForReconcile(gpa);
     defer gpa.destroy(client);
@@ -1083,6 +1146,7 @@ test "netReconcileLocal: pre-handshake client returns slot_absent (sentinel)" {
 }
 
 test "netReconcileLocal: post-handshake without snapshot returns no_history" {
+    resetNetwork();
     const gpa = testing.allocator;
     const client = try makeClientForReconcile(gpa);
     defer gpa.destroy(client);
@@ -1111,6 +1175,7 @@ test "netReconcileLocal: post-handshake without snapshot returns no_history" {
 }
 
 test "netReconcileLocal: same snapshot reconciled twice — second call is in_sync (dedup)" {
+    resetNetwork();
     const gpa = testing.allocator;
     const client = try makeClientForReconcile(gpa);
     defer gpa.destroy(client);
@@ -1164,6 +1229,7 @@ test "netReconcileLocal: same snapshot reconciled twice — second call is in_sy
 }
 
 test "netReconcileLocal: fresh snapshot triggers snap+replay end-to-end" {
+    resetNetwork();
     const gpa = testing.allocator;
     const client = try makeClientForReconcile(gpa);
     defer gpa.destroy(client);
@@ -1228,6 +1294,7 @@ test "netReconcileLocal: fresh snapshot triggers snap+replay end-to-end" {
 //     `player_ids[]`. Surfaced as `slot_absent` without snapping.
 
 test "netReconcileLocal: peer at non-1 slot is located by id" {
+    resetNetwork();
     // Three peers connected; client owns `client_id = 11` and
     // lives at slot 3 (because two lower-numbered peers occupy
     // slots 1 and 2). Pre-8.7.4 the hardcoded `my_slot = 1`
@@ -1285,6 +1352,7 @@ test "netReconcileLocal: peer at non-1 slot is located by id" {
 }
 
 test "netReconcileLocal: peer composition shift follows identity, not slot" {
+    resetNetwork();
     // Snapshot A puts us at slot 2; snapshot B (a lower-numbered
     // peer disconnected in the interim) puts us at slot 1. The
     // reconciler must read our state from the new slot, not the
@@ -1353,6 +1421,7 @@ test "netReconcileLocal: peer composition shift follows identity, not slot" {
 }
 
 test "netReconcileLocal: client id missing from snapshot returns slot_absent" {
+    resetNetwork();
     // Post-handshake, snapshot arrived, but the snapshot's
     // `player_ids[]` doesn't yet include us — typically the
     // one-tick gap between handshake completion and the server's
@@ -1395,6 +1464,7 @@ test "netReconcileLocal: client id missing from snapshot returns slot_absent" {
 // =============================================================================
 
 test "NetState loss: --loss 0.0 default leaves transport at NO_LOSS" {
+    resetNetwork();
     // Regression pin for the wiring: the default config carries
     // loss_fraction = 0.0, which must leave the transport's loss
     // path entirely untouched (predicted-not-taken branch). CLAUDE
@@ -1416,6 +1486,7 @@ test "NetState loss: --loss 0.0 default leaves transport at NO_LOSS" {
 }
 
 test "NetState loss: --loss 0.10 installs loss config on the transport" {
+    resetNetwork();
     // Verify the CLI → transport wiring. `initInPlace` should
     // call `transportSetLoss` with a non-zero threshold whenever
     // `loss_fraction > 0`.
@@ -1440,6 +1511,7 @@ test "NetState loss: --loss 0.10 installs loss config on the transport" {
 }
 
 test "NetState loss: server and client seeded with different RNGs" {
+    resetNetwork();
     // Bilateral-loss correctness pin: server and client must not
     // produce identical drop patterns when configured with the
     // same loss fraction on the same machine. The mode-bit XOR
@@ -1477,6 +1549,7 @@ test "NetState loss: server and client seeded with different RNGs" {
 }
 
 test "NetState loss: 5% loss — handshake completes despite drops" {
+    resetNetwork();
     // Phase 8 done-when (PLAN §7): "no hitches under packet loss
     // simulation (5% drop)". This test pins the handshake's
     // resilience: under 5% bilateral send-side loss, the four-
@@ -1514,6 +1587,7 @@ test "NetState loss: 5% loss — handshake completes despite drops" {
 }
 
 test "NetState loss: 5% loss — snapshot pipeline delivers most deltas" {
+    resetNetwork();
     // End-to-end Phase 8 done-when validator. After handshake,
     // push 200 snapshots through with bilateral 5% loss; verify
     // (1) the client decoded between 80% and 100% of what the
@@ -1611,6 +1685,7 @@ test "NetState loss: 5% loss — snapshot pipeline delivers most deltas" {
 }
 
 test "NetState loss: 50% loss — pipeline survives heavy drop" {
+    resetNetwork();
     // Stress test at 50% loss. The handshake retransmit window
     // is the load-bearing piece here; once connected, the
     // baseline ring + delta encoder degrade gracefully — most
