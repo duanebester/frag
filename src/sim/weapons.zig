@@ -1,7 +1,7 @@
 //! Hitscan weapon — Phase 7 Pass 7.3.
 //!
-//! v1 ships exactly **one** weapon: a CS-class hitscan rifle with a
-//! fixed fire rate, infinite ammo, and zero spread. Sim ticks at
+//! v1 ships exactly **one** weapon: a three-round hitscan burst rifle
+//! with infinite ammo and zero spread. Sim ticks at
 //! 128 Hz; the cooldown is expressed in ticks so determinism (PLAN
 //! decision 11) is preserved bit-for-bit across replays — wall-clock
 //! comparisons would drift. Spread, recoil pattern, and ammo land in
@@ -58,12 +58,11 @@ const tracer = @import("tracer_ring.zig");
 // Tunables
 // =============================================================================
 
-/// Ticks between consecutive shots. At `SIM_HZ = 128` and a 100 ms
-/// fire interval this is `0.100 * 128 = 12.8` → 13 ticks (~ 9.85
-/// rounds/second). CS-class rifles fire 600 RPM = 10 RPS, which we
-/// approximate within ~2%. CLAUDE rule 4 — exact value pinned here
-/// rather than scattered as a magic number across `update`.
-pub const FIRE_COOLDOWN_TICKS: u32 = 13;
+pub const BURST_ROUNDS: u32 = 3;
+/// A burst groups three distinct hits in about 94 ms, followed by enough
+/// recovery to put the first round of the fourth burst at 1.31 s.
+pub const BURST_ROUND_INTERVAL_TICKS: u32 = 6;
+pub const BURST_RECOVERY_TICKS: u32 = 44;
 
 /// Maximum range of a hitscan ray, in metres. The arena diagonal is
 /// `sqrt(64² + 64² + 8²) ≈ 90.9 m`; we round up to 128 m so a shot
@@ -216,8 +215,7 @@ pub const HIT_CONFIRM_VOICE_PRIORITY: u8 = 220;
 /// the `comptime` assertion below.
 pub const Weapon = extern struct {
     /// Ticks remaining until the weapon can fire again. Decremented
-    /// by 1 each tick (saturating at 0); set to `FIRE_COOLDOWN_TICKS`
-    /// on a successful shot.
+    /// by 1 each tick (saturating at 0); set on each round.
     fire_cooldown_ticks: u32,
 
     /// Total shots fired since spawn. Used by tests + the eventual
@@ -237,10 +235,8 @@ pub const Weapon = extern struct {
     /// for the immediate post-update read.
     event_flags: u32,
 
-    /// Trailing pad. Explicit per CLAUDE rule 21 (buffer bleeds);
-    /// pinned so a future field add lands here without growing
-    /// `Weapon` past 16 B.
-    _pad0: u32 = 0,
+    /// Rounds still owed by the current burst, even after trigger release.
+    burst_remaining: u32 = 0,
 };
 
 comptime {
@@ -265,7 +261,9 @@ pub fn initInPlace(self: *Weapon) void {
     self.fire_cooldown_ticks = 0;
     self.shots_fired = 0;
     self.event_flags = 0;
-    self._pad0 = 0;
+    self.burst_remaining = 0;
+    assert(self.fire_cooldown_ticks == 0);
+    assert(self.shots_fired == 0);
 }
 
 // =============================================================================
@@ -296,7 +294,7 @@ pub const ShotHitKind = enum(u8) {
 /// player is packed as two hit volumes (a wide body capsule and a
 /// narrow head capsule — see `game/player.zig`'s two-cylinder model);
 /// the trace echoes back which one the ray struck so the damage path
-/// can apply the body TTK (4 shots) or the headshot one-tap.
+/// can apply regular damage or a shield-gated headshot.
 ///
 /// Backed by `u8` so it tucks into `CapsuleTarget`'s existing
 /// trailing pad without growing the struct. Only meaningful when the
@@ -403,7 +401,7 @@ pub const CapsuleTarget = struct {
     /// Which body region this volume represents — a wide `.body`
     /// capsule or the narrow `.head` capsule on top. Echoed back
     /// through `ShotHit.region` so the damage path picks the body
-    /// TTK or the headshot one-tap. Defaults to `.body` so a target
+    /// TTK or the shield-gated headshot. Defaults to `.body` so a target
     /// built without a head volume (the common single-capsule test
     /// fixture) still reads as a body hit; production callers in
     /// `sim/tick.zig` set it explicitly for both volumes.
@@ -804,7 +802,7 @@ pub const UpdateOutputs = struct {
     /// Which body region this tick's capsule hit landed on. Valid iff
     /// `last_shot_kind == .capsule`; `.body` otherwise. Sim's
     /// `applyDamageFromCapsuleHit` reads it to choose the body TTK
-    /// (`DAMAGE_PER_HIT`) or the headshot one-tap (`HEADSHOT_DAMAGE`).
+    /// (`DAMAGE_PER_HIT`) or the shield-gated headshot (`headshotDamage`).
     last_shot_region: HitRegion,
     /// Distance along the shot ray to this tick's contact. Valid iff
     /// `last_shot_kind != .miss`; 0 otherwise. Sim's hit log carries
@@ -819,7 +817,7 @@ pub const UpdateOutputs = struct {
 /// Order of operations (load-bearing):
 ///   1. Decrement cooldown (saturating at 0).
 ///   2. Clear last tick's `event_flags`.
-///   3. If `cmd.fire` is held AND cooldown is zero, run `traceShot`.
+///   3. If ready, fire a pending burst round or start a held-trigger burst.
 ///   4. On a hit, push a decal onto `decal_ring`.
 ///   5. Emit a fire audio event always (so the player hears their
 ///      own shots even on a miss); emit an impact audio event only
@@ -836,6 +834,7 @@ pub fn update(
     rings: UpdateRings,
     out: *UpdateOutputs,
 ) void {
+    const fires = willFire(weapon, inputs.cmd.fire);
     // 1. Cooldown decrement (saturating). The branch keeps `0 - 1`
     // from wrapping to `maxInt(u32)` and turning the gate inside-out.
     if (weapon.fire_cooldown_ticks > 0) weapon.fire_cooldown_ticks -= 1;
@@ -855,15 +854,18 @@ pub fn update(
     out.last_shot_region = .body;
     out.last_shot_distance_m = 0;
 
-    // 3. Fire gate. `cmd.fire` is the held bit (1.0 == held); we
-    // treat any positive value as "trigger pulled" so a future
-    // analog-trigger gamepad still works. CLAUDE rule 11 — positive
-    // invariant: `pulled AND ready` rather than `!ready OR !pulled`.
-    const pulled = inputs.cmd.fire > 0.5;
-    const ready = weapon.fire_cooldown_ticks == 0;
-    if (!(pulled and ready)) return;
+    if (!fires) return;
+    if (weapon.burst_remaining == 0) weapon.burst_remaining = BURST_ROUNDS;
+    weapon.burst_remaining -= 1;
 
     tryFireShot(weapon, inputs, rings, out);
+}
+
+/// Share the pre-decrement fire gate with the sim's hitbox builders.
+pub fn willFire(weapon: *const Weapon, trigger: f32) bool {
+    assert(weapon.burst_remaining < BURST_ROUNDS);
+    assert(weapon.fire_cooldown_ticks <= BURST_RECOVERY_TICKS);
+    return weapon.fire_cooldown_ticks <= 1 and (weapon.burst_remaining > 0 or trigger > 0.5);
 }
 
 // =============================================================================
@@ -883,10 +885,10 @@ fn tryFireShot(
     assert(weapon.fire_cooldown_ticks == 0);
     assert(out.audio_event_count == 0);
 
-    // Reset the cooldown immediately. A future "burst fire" mode
-    // would set this to 0 every other shot inside a 3-shot burst;
-    // we keep one-shot behaviour explicit.
-    weapon.fire_cooldown_ticks = FIRE_COOLDOWN_TICKS;
+    weapon.fire_cooldown_ticks = if (weapon.burst_remaining == 0)
+        BURST_RECOVERY_TICKS
+    else
+        BURST_ROUND_INTERVAL_TICKS;
     weapon.shots_fired += 1;
     weapon.event_flags |= EVENT_FIRED_THIS_TICK;
 
@@ -1269,7 +1271,7 @@ test "update with cmd.fire=1 on a fresh weapon fires + emits audio + tracer (no 
     try testing.expectEqual(SOUND_ID_FIRE, out.audio_events_out[0].sound_id);
     try testing.expectEqual(@as(u32, 42), out.audio_events_out[0].tick_emitted);
     // Cooldown armed.
-    try testing.expectEqual(FIRE_COOLDOWN_TICKS, w.fire_cooldown_ticks);
+    try testing.expectEqual(BURST_ROUND_INTERVAL_TICKS, w.fire_cooldown_ticks);
     // No decal on miss.
     try testing.expectEqual(@as(u32, 0), decal.liveCount(&d_ring));
     // But a tracer is always emitted, hit or miss.
@@ -1278,7 +1280,7 @@ test "update with cmd.fire=1 on a fresh weapon fires + emits audio + tracer (no 
     try testing.expectEqual(TRACER_COLOR_RGBA, t_ring.tracers[0].color);
 }
 
-test "update with held fire respects the cooldown" {
+test "tapping fire completes three rounds and recovery blocks a second burst" {
     const bvh = try emptyBvh();
     defer testing.allocator.destroy(bvh);
 
@@ -1300,20 +1302,19 @@ test "update with held fire respects the cooldown" {
     update(&w, .{ .player = &p, .cmd = &cmd, .bvh = bvh, .tick_index = 0 }, rings, &out);
     try testing.expectEqual(@as(u32, 1), w.shots_fired);
 
-    // Next FIRE_COOLDOWN_TICKS - 1 ticks: held but blocked.
-    var t: u32 = 1;
-    while (t < FIRE_COOLDOWN_TICKS) : (t += 1) {
+    // Release after the first round, then hold during recovery. The
+    // remaining rounds still fire at ticks 6 and 12, then wait until 56.
+    const shot_ticks = [_]u32{ 6, 12, 56 };
+    var shots: u32 = 1;
+    for (1..57) |index| {
+        const t: u32 = @intCast(index);
+        cmd.fire = if (t > 12) 1 else 0;
         update(&w, .{ .player = &p, .cmd = &cmd, .bvh = bvh, .tick_index = t }, rings, &out);
-        try testing.expectEqual(@as(u32, 1), w.shots_fired);
-        try testing.expect(w.event_flags & EVENT_FIRED_THIS_TICK == 0);
+        const fired = t == shot_ticks[shots - 1];
+        if (fired) shots += 1;
+        try testing.expectEqual(shots, w.shots_fired);
+        try testing.expectEqual(fired, w.event_flags & EVENT_FIRED_THIS_TICK != 0);
     }
-
-    // FIRE_COOLDOWN_TICKS-th tick: cooldown reaches 0 (decremented at
-    // top of update from 1 → 0 at t = FIRE_COOLDOWN_TICKS), gate
-    // opens, second shot fires.
-    update(&w, .{ .player = &p, .cmd = &cmd, .bvh = bvh, .tick_index = FIRE_COOLDOWN_TICKS }, rings, &out);
-    try testing.expectEqual(@as(u32, 2), w.shots_fired);
-    try testing.expect(w.event_flags & EVENT_FIRED_THIS_TICK != 0);
 }
 
 test "update with cmd.fire=1 on box-map BVH hits + pushes a decal + tracer + emits both audio events" {
@@ -1357,16 +1358,6 @@ test "update with cmd.fire=1 on box-map BVH hits + pushes a decal + tracer + emi
     try testing.expectApproxEqAbs(MUZZLE_FORWARD_M, t_ring.tracers[0].origin.x(), 1e-3);
     try testing.expectApproxEqAbs(-MUZZLE_RIGHT_M, t_ring.tracers[0].origin.y(), 1e-3);
     try testing.expect(t_ring.tracers[0].end.x() > 30.0);
-}
-
-test "FIRE_COOLDOWN_TICKS approximates 600 RPM" {
-    // 128 Hz / 13 ticks ≈ 9.85 shots/sec ≈ 591 RPM. CS-class rifles
-    // fire 600 RPM; we accept within ±5%.
-    const sim_hz: f32 = @floatFromInt(limits.SIM_HZ);
-    const cooldown: f32 = @floatFromInt(FIRE_COOLDOWN_TICKS);
-    const rpm = (sim_hz / cooldown) * 60.0;
-    try testing.expect(rpm > 570.0);
-    try testing.expect(rpm < 630.0);
 }
 
 // =============================================================================

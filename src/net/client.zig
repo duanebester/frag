@@ -481,6 +481,16 @@ pub fn netReconcileLocal(
     return outcome;
 }
 
+/// Read the local player's vitals from the newest decoded server snapshot.
+pub fn clientHealth(self: *const NetState) ?u16 {
+    assert(self.mode == .client);
+    if (!self.client_handshake.response_received) return null;
+    const decoded = self.latest_decoded orelse return null;
+    assert(decoded.player_count <= limits.MAX_PLAYERS);
+    const slot = findMySlotByClientId(decoded, self.client_handshake.response.client_id) orelse return null;
+    return decoded.players[slot].health;
+}
+
 /// Scan `decoded.player_ids[0..decoded.player_count]` for the
 /// entry whose value equals `client_id` (the handshake-assigned
 /// connection-slot index). Returns the matching snapshot slot
@@ -494,13 +504,8 @@ pub fn netReconcileLocal(
 /// but only ever holds values < `MAX_NET_PLAYERS = 32`. The cast
 /// to u8 is asserted safe.
 ///
-/// File-private: the only caller is `netReconcileLocal` above. Its
-/// behaviour is covered transitively by the `netReconcileLocal`
-/// integration tests in `net_test.zig` (CLAUDE rule 10 / §5:
-/// no public surface for a single in-file caller).
-///
-/// CLAUDE rule 20 (hot-loop extraction): primitives only, no
-/// `self`. CLAUDE rule 5: 22 lines.
+/// Reconciliation and the HUD both resolve against the current snapshot
+/// because joining or leaving can shift the player's slot.
 fn findMySlotByClientId(
     decoded: *const snapshot.WorldSnapshot,
     client_id: u32,

@@ -128,11 +128,12 @@ pub fn logStartupBanner(self: *const Engine) void {
     // crosshair gap (left-mouse fires).
     const guns = @import("../sim/weapons.zig");
     const sim_hz_f: f32 = @floatFromInt(limits.SIM_HZ);
-    const cooldown_f: f32 = @floatFromInt(guns.FIRE_COOLDOWN_TICKS);
-    const rpm: f32 = (sim_hz_f / cooldown_f) * 60.0;
+    const cycle_ticks = (guns.BURST_ROUNDS - 1) * guns.BURST_ROUND_INTERVAL_TICKS + guns.BURST_RECOVERY_TICKS;
+    const rpm = sim_hz_f * guns.BURST_ROUNDS * 60.0 / cycle_ticks;
     std.debug.print(
-        "frag phase 7.3: weapon rpm={d:.0} range={d:.0}m decal_cap={d} crosshair_gap={d:.0}px (LMB fires)\n",
+        "frag phase 7.3: weapon burst={d} rpm={d:.0} range={d:.0}m decal_cap={d} crosshair_gap={d:.0}px (LMB fires)\n",
         .{
+            guns.BURST_ROUNDS,
             rpm,
             guns.HITSCAN_MAX_RANGE_M,
             limits.MAX_DECALS,

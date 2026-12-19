@@ -135,7 +135,7 @@ pub const HUD_CROSSHAIR_INSTANCES: u32 = 4;
 /// marks are only *emitted* when the decay intensity is positive.
 pub const HUD_HITMARKER_INSTANCES: u32 = 4;
 
-/// Death-overlay instance budget (death-freeze follow-up). Three
+/// Shared budget for the two shield-meter rects or the death overlay. Three
 /// rects, emitted only while the local player is dead: the
 /// fullscreen dim, the respawn-bar track, and the draining fill.
 /// Reserved as a fixed slot count (like `HUD_FLASH_INSTANCES`) so
@@ -562,6 +562,9 @@ pub const UpdateInputs = struct {
     /// the instant the player dies, draining to 0.0 at respawn-ready.
     /// Ignored when `dead` is false.
     respawn_remaining: f32,
+    /// Shield fraction from the authoritative player state; null before
+    /// it arrives or while dead. Zero still draws the empty track.
+    shield_remaining: ?f32 = null,
     /// Gates the seven-segment scoreboard: when true, the
     /// kills/deaths/leader readout + phase pip are appended. The engine passes `true`
     /// every frame in v1 (the match state machine is always running,
@@ -683,7 +686,27 @@ pub fn update(self: *HudFrame, inputs: UpdateInputs) void {
     // the overlay").
     if (inputs.dead) {
         appendDeathOverlay(self, inputs.drawable_width_px, inputs.drawable_height_px, inputs.respawn_remaining);
+    } else if (inputs.shield_remaining) |remaining| {
+        appendShieldMeter(self, inputs.drawable_width_px, inputs.drawable_height_px, remaining);
     }
+}
+
+fn appendShieldMeter(self: *HudFrame, width_px: f32, height_px: f32, remaining: f32) void {
+    assert(remaining >= 0.0);
+    assert(remaining <= 1.0);
+    assert(self.instance_count + 2 <= HUD_INSTANCE_CAPACITY);
+    const width = width_px * 0.22;
+    const height = height_px * 0.009;
+    const left = (width_px - width) * 0.5;
+    const top = height_px * 0.06;
+    appendInstance(self, .{
+        .rect = math.Vec4.init(left, top, width, height),
+        .color = math.Vec4.init(0.02, 0.03, 0.04, 0.8),
+    });
+    if (remaining > 0) appendInstance(self, .{
+        .rect = math.Vec4.init(left, top, width * remaining, height),
+        .color = math.Vec4.init(0.23, 0.77, 0.95, 1.0),
+    });
 }
 
 // =============================================================================
@@ -1561,6 +1584,39 @@ test "update never overflows HUD_INSTANCE_CAPACITY at the dead + flash + full-ba
     update(&hud, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = 1280.0, .drawable_height_px = 720.0, .firing = false, .flash_intensity = 1.0, .hitmarker_intensity = 1.0, .hitmarker_headshot = true, .dead = true, .respawn_remaining = 1.0, .show_scoreboard = true, .match_phase = .over, .your_frags = 88, .your_deaths = 88, .leader_frags = 88 });
 
     try testing.expectEqual(HUD_INSTANCE_CAPACITY, hud.instance_count);
+}
+
+test "shield meter fills to the reported fraction and leaves an empty track at zero" {
+    // At partial charge the fill must stop before the track does.
+    @import("../platform/clock.zig").init();
+    var stats: frame_stats.FrameStats = undefined;
+    frame_stats.initInPlace(&stats);
+    var hud: HudFrame = undefined;
+    initInPlace(&hud);
+    var inputs: UpdateInputs = .{
+        .stats = &stats,
+        .display_refresh_hz = 60.0,
+        .drawable_width_px = 1920.0,
+        .drawable_height_px = 1080.0,
+        .firing = false,
+        .flash_intensity = 0,
+        .hitmarker_intensity = 0,
+        .hitmarker_headshot = false,
+        .dead = false,
+        .respawn_remaining = 0,
+        .shield_remaining = 0.25,
+    };
+    update(&hud, inputs);
+    const track = hud.instances[hud.instance_count - 2];
+    const fill = hud.instances[hud.instance_count - 1];
+    try testing.expectApproxEqAbs(@as(f32, 105.6), fill.rect.z(), 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 960), track.rect.x() + track.rect.z() * 0.5, 0.01);
+
+    const count_with_fill = hud.instance_count;
+    inputs.shield_remaining = 0;
+    update(&hud, inputs);
+    try testing.expectEqual(count_with_fill - 1, hud.instance_count);
+    try testing.expectEqual(track.rect, hud.instances[hud.instance_count - 1].rect);
 }
 
 test "computeFlashIntensity: returns 0 when never fired" {

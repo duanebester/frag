@@ -205,7 +205,7 @@ test "tickOnce: empty world publishes a snapshot with tick=0 and players[0]" {
     try testing.expectEqual(@as(u64, 0), view.latest.tick);
     // Pass 7.1: the local player is always published as players[0].
     try testing.expectEqual(@as(u32, 1), view.latest.player_count);
-    try testing.expectEqual(@as(u16, 100), view.latest.players[0].health);
+    try testing.expectEqual(vitals.MAX_HP, view.latest.players[0].health);
     try testing.expect((view.latest.players[0].flags & snapshot.PLAYER_FLAG_ON_GROUND) != 0);
 }
 
@@ -866,10 +866,7 @@ test "player_ids: deactivate shifts ids down and clears the freed slot" {
 // path the engine uses in server mode.
 
 test "peer fire: held trigger increments shots_fired and sets FIRING flag" {
-    // The peer pulls the trigger on every tick. With the weapon's
-    // 13-tick cooldown (FIRE_COOLDOWN_TICKS), 16 ticks at
-    // 128 Hz yields exactly 2 fires — first tick (fresh weapon,
-    // cooldown=0) + tick 13 (cooldown returns to 0).
+    // Sixteen ticks fit one complete burst, with shots at 0, 6 and 12.
     var rig = try TestRig.init(testing.allocator);
     defer rig.deinit(testing.allocator);
 
@@ -883,8 +880,8 @@ test "peer fire: held trigger increments shots_fired and sets FIRING flag" {
     peers.peerActivate(pp, 3, math.Vec3.init(10, 0, 1), std.math.pi);
     // Nudge the host off the peer's y=0 firing line so the level
     // shot hits the wall (the test's intent) instead of the host's
-    // head — a headshot would one-tap the host at tick 0 and the
-    // respawn check would assert on the tick-0 death_tick.
+    // head — a headshot would damage the host at tick 0, which this
+    // shot-count test does not want.
     rig.sim.player.position = math.Vec3.init(0, 5, pawn.PLAYER_HEIGHT * 0.5);
 
     var fire_cmd = input_state.zero_command;
@@ -901,10 +898,7 @@ test "peer fire: held trigger increments shots_fired and sets FIRING flag" {
     var i: u32 = 0;
     while (i < 16) : (i += 1) tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
 
-    // 16 ticks / 13-tick cooldown → first tick fires (cooldown=0)
-    // then tick 13 fires (cooldown returns to 0). Ticks 14-15
-    // wait for cooldown. So `shots_fired == 2`.
-    try testing.expectEqual(@as(u32, 2), pp.weapons[3].shots_fired);
+    try testing.expectEqual(@as(u32, 3), pp.weapons[3].shots_fired);
 
     // The most recent snapshot reflects the peer's counter at
     // `players[1]`. The local player owns slot 0 and has zero
@@ -913,12 +907,12 @@ test "peer fire: held trigger increments shots_fired and sets FIRING flag" {
     const view = snapshot.renderClaim(rig.snapshots);
     try testing.expectEqual(@as(u32, 2), view.latest.player_count);
     try testing.expectEqual(@as(u32, 0), view.latest.players[0].shots_fired);
-    try testing.expectEqual(@as(u32, 2), view.latest.players[1].shots_fired);
+    try testing.expectEqual(@as(u32, 3), view.latest.players[1].shots_fired);
 }
 
 test "peer fire: FIRING flag pulses on the fire tick, clears on the cooldown tick" {
     // Tick 0: cooldown=0, fire pulled → FIRES, flag set in
-    // snapshot. Tick 1: cooldown=12, fire still held but gated —
+    // snapshot. Tick 1: the next round is still on cooldown —
     // the flag must be cleared. The flag is one-tick (Pass 7.3
     // semantics) and the snapshot writer reads it post-update.
     var rig = try TestRig.init(testing.allocator);
@@ -929,7 +923,7 @@ test "peer fire: FIRING flag pulses on the fire tick, clears on the cooldown tic
 
     peers.peerActivate(pp, 0, math.Vec3.init(-10, 0, 1), 0);
     // Keep the host off the peer's y=0 ray so the level shot doesn't
-    // headshot (one-tap) the host at tick 0. This test only cares
+    // headshot the host at tick 0. This test only cares
     // about the FIRING flag pulse, not damage.
     rig.sim.player.position = math.Vec3.init(0, 5, pawn.PLAYER_HEIGHT * 0.5);
 
@@ -1840,10 +1834,8 @@ test "lagcomp: view_tick below window → out_of_window_drops_total bumps" {
     defer testing.allocator.destroy(h);
     simAttachPlayerHistory(&rig.sim, h);
 
-    // Phase 1: drive 130 no-fire ticks to fill the ring. The
-    // FIRE_COOLDOWN_TICKS = 13 means a held fire still fits at
-    // most 10 fires across this span; we use no-fire to keep
-    // the test focused on the out-of-window drop counter.
+    // Phase 1: fill the ring without firing so only the out-of-window
+    // shot contributes to the measurement.
     var stub: FireWithViewTickStub = .{
         .target_slot = 1,
         .view_tick = 0,
@@ -1948,7 +1940,7 @@ test "lagcomp: local player fire never bumps lag-comp counters" {
     var i: u32 = 0;
     while (i < 16) : (i += 1) tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
 
-    // Local player fires 2 times in 16 ticks (13-tick cooldown).
+    // Sixteen ticks fit one full burst.
     try testing.expect(rig.sim.weapon.shots_fired >= 1);
     // No lag-comp counter touched — local player is never lag-
     // comped.
@@ -2032,13 +2024,8 @@ test "damage: peer 1 hits peer 2 once → hp[2] = MAX_HP - DAMAGE_PER_HIT" {
     try testing.expectEqual(@as(u64, 0), rig.sim.health.deaths_total);
 }
 
-test "damage: a single headshot one-taps peer 2 (HEADSHOT_DAMAGE)" {
-    // The two-cylinder model's headshot path. Peer 1 fires a
-    // *level* shot at peer 2 (both standing, equal height): the
-    // eye line (1.6 m) falls in peer 2's head band, so the ray
-    // resolves to the narrow head volume and applies
-    // `HEADSHOT_DAMAGE == MAX_HP` — a one-tap kill from full HP,
-    // versus the 4-hit body TTK exercised by the test above.
+test "damage: a peer headshot kills on the fourth burst, after shields break" {
+    // Eye-level fire exercises the actual head ray and damage resolver.
     var rig = try TestRig.init(testing.allocator);
     defer rig.deinit(testing.allocator);
 
@@ -2067,22 +2054,31 @@ test "damage: a single headshot one-taps peer 2 (HEADSHOT_DAMAGE)" {
     var i: u32 = 0;
     while (i < 4) : (i += 1) tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
 
-    // One shot, in-window rewind — a headshot kill from full HP.
+    // First shot hits a shielded head. Release the trigger for the
+    // rest of this burst to exercise lag compensation on pending rounds.
     stub.view_tick = 3;
     stub.fire_value = 1;
     tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
 
     try testing.expectEqual(@as(u32, 1), pp.weapons[1].shots_fired);
-    // One hit drove peer 2 from MAX_HP straight to 0.
+    try testing.expectEqual(@as(u16, 107), rig.sim.health.hp[2]);
+    for (1..169) |offset| {
+        stub.view_tick = h.latest_tick;
+        stub.fire_value = if (offset >= 56) 1 else 0;
+        tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
+        if (offset == 12) try testing.expectEqual(@as(u16, 91), rig.sim.health.hp[2]);
+        if (offset == 124) try testing.expectEqual(@as(u16, 43), rig.sim.health.hp[2]);
+    }
+    try testing.expectEqual(@as(u32, 10), pp.weapons[1].shots_fired);
     try testing.expectEqual(@as(u16, 0), rig.sim.health.hp[2]);
-    try testing.expectEqual(@as(u64, 1), rig.sim.health.damage_applied_total);
+    try testing.expectEqual(@as(u64, 10), rig.sim.health.damage_applied_total);
     try testing.expectEqual(@as(u64, 1), rig.sim.health.deaths_total);
     // Shooter + host untouched.
     try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[1]);
     try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[vitals.HOST_INDEX]);
 }
 
-test "damage: held fire kills peer 2 after 4 hits; death_tick stamped" {
+test "damage: held fire kills peer 2 after fifteen body hits" {
     var rig = try TestRig.init(testing.allocator);
     defer rig.deinit(testing.allocator);
 
@@ -2091,8 +2087,7 @@ test "damage: held fire kills peer 2 after 4 hits; death_tick stamped" {
 
     peers.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
     peers.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
-    // Body shots only — aim at the torso so this exercises the
-    // 4-hit body TTK rather than a one-tap headshot.
+    // Aim at the torso so hits do not receive the headshot bonus.
     aimLookAt(&pp.players[1], bodyCentreWorld(10, 5));
 
     const h = try allocPlayerHistory(testing.allocator);
@@ -2111,13 +2106,11 @@ test "damage: held fire kills peer 2 after 4 hits; death_tick stamped" {
     var i: u32 = 0;
     while (i < 4) : (i += 1) tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
 
-    // Hold fire continuously, using a stale-but-in-window
-    // view_tick. At 13-tick cooldown, 60 held-fire ticks land
-    // ~4 shots — enough to kill at 25 dmg/shot.
+    // Hold fire through five bursts, refreshing the view tick for rewind.
     stub.view_tick = 3;
     stub.fire_value = 1;
     i = 0;
-    while (i < 60) : (i += 1) {
+    while (i < 256) : (i += 1) {
         // Refresh view_tick to a recent in-window tick so the
         // capsule path keeps firing; the lag-comp window is
         // [latest - 127, latest] and `latest` advances each
@@ -2134,10 +2127,7 @@ test "damage: held fire kills peer 2 after 4 hits; death_tick stamped" {
     try testing.expectEqual(@as(u64, 1), rig.sim.health.deaths_total);
     // death_tick was stamped to a non-sentinel value.
     try testing.expect(rig.sim.health.death_tick[2] >= 1);
-    // Total damage applied is exactly 4 hits to reach 0 from
-    // 100 at 25/hit; further shots on the corpse are
-    // `already_dead` no-ops and don't bump the counter.
-    try testing.expectEqual(@as(u64, 4), rig.sim.health.damage_applied_total);
+    try testing.expectEqual(@as(u64, 15), rig.sim.health.damage_applied_total);
 }
 
 test "respawn: peer respawns at MAX_HP after RESPAWN_DELAY_TICKS" {
@@ -2149,7 +2139,7 @@ test "respawn: peer respawns at MAX_HP after RESPAWN_DELAY_TICKS" {
 
     peers.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
     peers.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
-    // Aim at the torso so the kill takes the body's 4-hit TTK.
+    // Aim at the torso so hits do not receive the headshot bonus.
     aimLookAt(&pp.players[1], bodyCentreWorld(10, 5));
 
     const h = try allocPlayerHistory(testing.allocator);
@@ -2170,7 +2160,7 @@ test "respawn: peer respawns at MAX_HP after RESPAWN_DELAY_TICKS" {
     stub.view_tick = 3;
     stub.fire_value = 1;
     i = 0;
-    while (i < 60) : (i += 1) {
+    while (i < 256) : (i += 1) {
         if (h.latest_tick >= 2) stub.view_tick = h.latest_tick - 1;
         tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
         if (rig.sim.health.hp[2] == 0) break;
@@ -2212,7 +2202,7 @@ test "damage: corpse absorbs further shots without bumping damage_applied_total"
 
     peers.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
     peers.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
-    // Aim at the torso so the kill takes exactly 4 body hits.
+    // Aim at the torso so the kill takes exactly 15 body hits.
     aimLookAt(&pp.players[1], bodyCentreWorld(10, 5));
 
     const h = try allocPlayerHistory(testing.allocator);
@@ -2233,20 +2223,19 @@ test "damage: corpse absorbs further shots without bumping damage_applied_total"
     stub.view_tick = 3;
     stub.fire_value = 1;
     i = 0;
-    while (i < 60) : (i += 1) {
+    while (i < 256) : (i += 1) {
         if (h.latest_tick >= 2) stub.view_tick = h.latest_tick - 1;
         tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
         if (rig.sim.health.hp[2] == 0) break;
     }
     const dmg_at_death = rig.sim.health.damage_applied_total;
-    try testing.expectEqual(@as(u64, 4), dmg_at_death);
+    try testing.expectEqual(@as(u64, 15), dmg_at_death);
     const death_tick_2 = rig.sim.health.death_tick[2];
 
     // Keep firing for a few more cooldown cycles, but stop
     // *before* the respawn delay elapses so peer 2 stays dead.
-    // 30 ticks * 13-cooldown = ~2 more cooldown-gated fires.
     i = 0;
-    while (i < 30 and rig.sim.tick_index < death_tick_2 + vitals.RESPAWN_DELAY_TICKS - 1) : (i += 1) {
+    while (i < 60 and rig.sim.tick_index < death_tick_2 + vitals.RESPAWN_DELAY_TICKS - 1) : (i += 1) {
         if (h.latest_tick >= 2) stub.view_tick = h.latest_tick - 1;
         tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
     }
@@ -2576,8 +2565,8 @@ test "determinism: offline sim keeps every slot at MAX_HP for the run" {
 }
 
 test "respawn: host respawns after being killed by a peer" {
-    // Symmetric to the peer-respawn test. Peer 1 kills the host
-    // (4 hits at 25 dmg each); after RESPAWN_DELAY_TICKS the
+    // Symmetric to the peer-respawn test. Peer 1 kills the host;
+    // after RESPAWN_DELAY_TICKS the
     // host’s pose is reset and HP is back at MAX_HP.
     var rig = try TestRig.init(testing.allocator);
     defer rig.deinit(testing.allocator);
@@ -2586,7 +2575,7 @@ test "respawn: host respawns after being killed by a peer" {
     defer testing.allocator.destroy(pp);
 
     peers.peerActivate(pp, 1, math.Vec3.init(-5, 0, 1), 0);
-    // Aim at the host's torso so the kill takes the body's 4-hit TTK.
+    // Aim at the host's torso so hits do not receive the headshot bonus.
     aimLookAt(&pp.players[1], bodyCentreWorld(0, 0));
 
     const h = try allocPlayerHistory(testing.allocator);
@@ -2607,7 +2596,7 @@ test "respawn: host respawns after being killed by a peer" {
     stub.view_tick = 3;
     stub.fire_value = 1;
     i = 0;
-    while (i < 60) : (i += 1) {
+    while (i < 256) : (i += 1) {
         if (h.latest_tick >= 2) stub.view_tick = h.latest_tick - 1;
         tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
         if (rig.sim.health.hp[vitals.HOST_INDEX] == 0) break;

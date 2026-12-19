@@ -29,8 +29,8 @@ module below is **CLEANED** (audited, with actions done or deliberately triaged)
 
 ## `sim/weapons.zig` (2064 lines, rank 3)
 
-- **Does:** The v1 hitscan rifle — owns per-player `Weapon` cooldown state, ray-traces a shot against the static BVH (`traceShot`) or against rewound capsule targets (`traceShotWithCapsules`), and per-tick (`update`) consumes `cmd.fire`, gates on the tick-expressed cooldown, and emits decal + tracer + hit-spark + audio events. Cooldown is in ticks so replays stay bit-identical (PLAN decision 11).
-- **Interface:** `Weapon` (`extern struct`, 16 B, size/align pinned by comptime asserts L247-248), `CapsuleTarget` (32 B/align 16, pinned L425-426), enums `ShotHitKind`/`HitRegion`/`TargetShape`, structs `ShotHit`/`UpdateInputs`/`UpdateRings`/`UpdateOutputs`, sentinel `HIT_ID_NONE`, plus tunable `pub const`s (`FIRE_COOLDOWN_TICKS`, ranges, decal/tracer/spark colours, sound ids, voice priorities). pub fns `initInPlace`, `traceShot`, `traceShotWithCapsules`, `update`, `retargetHostHitConfirm`; returns are clean (`void`/value structs). 36 asserts / 20 fns.
+- **Does:** Fires three-round hitscan bursts against the arena and live or rewound players, with a tracer, audio event, and applicable impact feedback per round. A trigger release leaves the current burst running; death cancels it. Tick-based cadence keeps replays deterministic.
+- **Interface:** `Weapon` (16 B), `CapsuleTarget` (32 B), `UpdateInputs`/`UpdateRings`/`UpdateOutputs`, `willFire`, `update`, `traceShot`, `traceShotWithCapsules`, and FX/audio helpers.
 - **Used by:** Imported as `weapons` by `sim/tick.zig`, `sim/systems/{peer_input,damage,lagcomp}.zig`, `engine/diagnostics.zig`; as `guns` by `sim/peer_players.zig` and `geom/figure.zig`/`geom/bot_proxy.zig`; named in `main.zig`'s test aggregator. `core/snapshot.zig` and `audio/sounds.zig` reference its consts. Hot symbols: `CapsuleTarget`, `UpdateOutputs`, `traceShotWithCapsules`, `Weapon`.
 - **Cleanup:**
   - [ ] (rule 24, L) **Genuine oversized-file split candidate** — ~1130 _production_ lines (the test block starts at L1131), over the ~1000 threshold. Extract the capsule-intersection math (`intersectTarget`, `capsuleHitNormal`, `cylinderHitNormal`, `TargetHit`) or the `traceShot*` family into a sibling `weapons_trace.zig`; the public `Weapon`/`update` surface stays put. — deferred: whole-FILE split (rule 24) is deliberately out of scope for this pass.
@@ -63,8 +63,8 @@ module below is **CLEANED** (audited, with actions done or deliberately triaged)
 
 ## `sim/health.zig` (680 lines, rank 3)
 
-- **Does:** Per-player HP table (`MAX_NET_PLAYERS + 1` slots, the `+1` being the host) plus death-tick recording and per-class respawn-delay timing for CS-class deathmatch. Does not mutate `Player`/`Weapon` or touch the wire — sim's snapshot writer reads `health: u16` as opaque.
-- **Interface:** consts `MAX_HP`/`DAMAGE_PER_HIT`/`HEADSHOT_DAMAGE`/`RESPAWN_DELAY_TICKS`/`BOT_RESPAWN_DELAY_TICKS`/`HEALTH_TABLE_SIZE`/`HOST_INDEX`, `DamageOutcome` enum, `HealthState` struct (size-bounded 354..512, L252-253). pub fns `healthInitInPlace`, `applyDamage` (→`DamageOutcome`), `isRespawnReady` (→`bool`), `isRespawnReadyWithDelay`, `isAlive` (`pub inline` →`bool`), `completeRespawn`, `healthResetSlot`; private `healthIndexForId`. 33 asserts / 6 fns — densest in the dir.
+- **Does:** Tracks shields and body health in one pool per player. A headshot is lethal after shields break; damage delays regeneration. Also records death ticks and respawn timing. The snapshot still carries one `health: u16` per player.
+- **Interface:** consts `SHIELD_HP`/`BODY_HP`/`MAX_HP`/`DAMAGE_PER_HIT`/`REGEN_DELAY_TICKS`/`REGEN_INTERVAL_TICKS`/`RESPAWN_DELAY_TICKS`/`BOT_RESPAWN_DELAY_TICKS`/`HEALTH_TABLE_SIZE`/`HOST_INDEX`, `DamageOutcome` enum, `HealthState` struct (size-bounded 486..512, L252-253). pub fns `healthInitInPlace`, `applyDamage` (→`DamageOutcome`), `headshotDamage`, `regenerate`, `isRespawnReady` (→`bool`), `isRespawnReadyWithDelay`, `isAlive` (`pub inline` →`bool`), `completeRespawn`, `healthResetSlot`; private `healthIndexForId`. 33 asserts / 6 fns — densest in the dir.
 - **Used by:** Imported as `vitals` by `sim/tick.zig`, `sim/systems/{damage,respawn,peer_input}.zig`, `engine.zig`, `engine/{frame_loop,diagnostics}.zig`, `bench/soak_peer.zig`. Hot symbols: `isAlive`, `applyDamage`, `HOST_INDEX`, `HealthState`.
 - **Cleanup:**
   - [x] (rule 16, S) Header cites "Phase 8 Pass 8.7.10" — verify the phase label is still live against `PLAN.md §7`; refresh if the phase has closed. — Done: verified against `PLAN.md §7` — Phase 8 (Networking + lag compensation) is the live phase; the label is current, no change needed.
@@ -214,7 +214,7 @@ module below is **CLEANED** (audited, with actions done or deliberately triaged)
 
 ## `sim/systems/damage.zig` (68 lines, rank 3)
 
-- **Does:** The single function extracted from `tick.zig` that turns a resolved `.capsule` shot into an HP deduction — `.head` → `HEADSHOT_DAMAGE`, `.body` → `DAMAGE_PER_HIT` — on the target's health-table slot. Called from both the host (`tickOnce`) and peer (`peer_input`) fire paths.
+- **Does:** The single function extracted from `tick.zig` that turns a resolved `.capsule` shot into an HP deduction — `.head` → `headshotDamage` (lethal once shields are down), `.body` → `DAMAGE_PER_HIT` — on the target's health-table slot. Called from both the host (`tickOnce`) and peer (`peer_input`) fire paths.
 - **Interface:** pub fn `applyDamageFromCapsuleHit` (→`void`). 3 asserts / 1 fn.
 - **Used by:** `sim/tick.zig` (host fire) and `sim/systems/peer_input.zig` (peer fire).
 - **Cleanup:**

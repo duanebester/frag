@@ -54,9 +54,9 @@ pub const HitLog = struct {
 /// (`packCapsulesFromSlot` for peer fires, `packLivePeerCapsules`
 /// for host fire).
 ///
-/// The damage amount is keyed off the hit region: a `.head` hit is
-/// the headshot one-tap (`HEADSHOT_DAMAGE`); a `.body` hit is the
-/// standard `DAMAGE_PER_HIT` (4 shots to kill). Both volumes carry
+/// The damage amount is keyed off the hit region: a `.body` hit is
+/// the standard `DAMAGE_PER_HIT`; a `.head` hit is the same until the
+/// shield is down, then lethal (`headshotDamage`). Both volumes carry
 /// the same target id, so attribution is identical — only the
 /// magnitude differs.
 ///
@@ -81,7 +81,7 @@ pub fn applyDamageFromCapsuleHit(
     // `HitRegion` (CLAUDE rule 11: every case handled), so adding a
     // future region (e.g. `.limb`) lights up here.
     const damage: u16 = switch (weapon_out.last_shot_region) {
-        .head => vitals.HEADSHOT_DAMAGE,
+        .head => vitals.headshotDamage(&self.health, target_id),
         .body => vitals.DAMAGE_PER_HIT,
     };
 

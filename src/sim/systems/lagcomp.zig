@@ -150,7 +150,7 @@ fn appendPlayerHitboxes(
     };
     count.* += 1;
 
-    // Head — narrow top cylinder, one-tap.
+    // Head — narrow top cylinder, lethal once the shield is down.
     out[count.*] = .{
         .centre = math.Vec3.init(
             centre.x(),

@@ -1,6 +1,6 @@
 //! Per-player HP table + respawn timing — Phase 8 Pass 8.7.10.
 //!
-//! The plumbing for CS-class deathmatch:
+//! The plumbing for shield-based deathmatch:
 //!
 //!   1. Apply N damage to a target on every capsule-hit shot
 //!      (`weapon_out.last_shot_kind == .capsule`).
@@ -41,11 +41,11 @@
 //! Why inline in `SimState` (not heap-allocated like
 //! `PlayerHistory`)
 //! -----------------------------------------------------------
-//! Total size is ~360 B — under the CLAUDE rule 14 inline
+//! Total size is under 512 B — under the CLAUDE rule 14 inline
 //! threshold, in the same size class as `Weapon` (16 B) which is
 //! also inlined. The heap-allocated rings (decal, tracer, audio
 //! event, player history) are heap because they're > 50 KiB. A
-//! 360 B struct that lives on every sim instance has no good
+//! small struct that lives on every sim instance has no good
 //! reason to be optional or boxed — it's just state.
 //!
 //! Allocator: zero. Out-pointer init only (CLAUDE rule 13).
@@ -61,9 +61,7 @@
 //! player runs through `weapons.update` with `capsules = &.{}`, so
 //! `last_shot_kind` is never `.capsule`, so `applyDamage` is never
 //! invoked. The HP table sits at `MAX_HP` across all 33 slots for
-//! the entire replay. Snapshot HP writes are therefore byte-
-//! identical to the pre-8.7.10 hardcoded `health = 100` path —
-//! the determinism gate stays green by construction.
+//! the entire replay, so health cannot cause drift between runs.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -75,28 +73,30 @@ const snapshot = @import("../core/snapshot.zig");
 // Constants
 // =============================================================================
 
+/// Halo 2 vitals as one pool: the top `SHIELD_HP` points are the
+/// shield, the bottom `BODY_HP` points are the body. One `u16` per
+/// player keeps the snapshot field, the wire format, and every
+/// `hp == 0` liveness check unchanged; "shields down" is just
+/// `hp <= BODY_HP`.
+pub const SHIELD_HP: u16 = 70;
+pub const BODY_HP: u16 = 45;
+
 /// Starting HP for every player on init / respawn / new connection.
-/// 100 matches the hardcoded snapshot value used pre-8.7.10 so the
-/// determinism replay's snapshot bytes don't change in single-
-/// player mode (no peer fires → no damage → HP stays at the
-/// init value forever).
-pub const MAX_HP: u16 = 100;
+pub const MAX_HP: u16 = SHIELD_HP + BODY_HP;
 
-/// HP removed per capsule-hit shot. 25 → exactly 4 hits to kill,
-/// which is the CS-class "rifle body shot" feel. Constant rather
-/// than per-weapon for v1 because v1 ships one weapon; Phase 7's
-/// future "burst rifle" pass would lift this into the `Weapon`
-/// struct.
-pub const DAMAGE_PER_HIT: u16 = 25;
+/// Nine rounds (three clean bursts) strip shields. The next headshot
+/// finishes; a body-only kill needs 15 rounds.
+pub const DAMAGE_PER_HIT: u16 = 8;
 
-/// HP removed by a headshot — a one-tap kill. Pinned to `MAX_HP` so a
-/// single hit on the narrow head volume (`game/player.zig`'s top
-/// cylinder) always drives a full-HP target to 0, regardless of any
-/// future `MAX_HP` retune. This is the CS-class "headshot" reward that
-/// pairs with the 4-shot body TTK above. `applyDamage` asserts
-/// `damage <= MAX_HP`, so the `== MAX_HP` ceiling below is load-bearing,
-/// not cosmetic.
-pub const HEADSHOT_DAMAGE: u16 = MAX_HP;
+/// Ticks after the last damage before vitals start regenerating.
+/// 4 s: long enough that breaking line of sight is a commitment, short
+/// enough that a won fight leaves you full for the next one.
+pub const REGEN_DELAY_TICKS: u32 = limits.SIM_HZ * 4;
+
+/// Ticks per regenerated HP point once regeneration starts. 2 refills
+/// an empty pool in 230 ticks (1.8 s). Halo 2 regenerates body health
+/// as well as shields, so the whole pool refills.
+pub const REGEN_INTERVAL_TICKS: u32 = 2;
 
 /// Ticks between a *human* player's death and respawn-ready.
 /// `SIM_HZ * 4 = 512` → 4 seconds at 128 Hz. v1 has no kill-cam,
@@ -160,17 +160,15 @@ comptime {
     // of the separate constant. CLAUDE rule 11: positive form.
     assert(BOT_RESPAWN_DELAY_TICKS <= RESPAWN_DELAY_TICKS);
     // Damage must be positive — `applyDamage(0)` would be a no-op
-    // that still bumps the counter. v1 has one weapon at 25 HP
-    // per shot.
+    // that still bumps the counter.
     assert(DAMAGE_PER_HIT > 0);
-    // 4 hits exactly kills a full-HP target. CS-class invariant.
-    assert(4 * @as(u32, DAMAGE_PER_HIT) >= MAX_HP);
-    // A headshot one-taps: it must remove at least a full bar.
-    assert(HEADSHOT_DAMAGE >= MAX_HP);
-    // ...and never exceed it, or `applyDamage`'s `damage <= MAX_HP`
-    // precondition would trip on the headshot path. CLAUDE rule 3:
-    // split from the lower bound so the failing side is unambiguous.
-    assert(HEADSHOT_DAMAGE <= MAX_HP);
+    assert(9 * @as(u32, DAMAGE_PER_HIT) >= SHIELD_HP);
+    assert(8 * @as(u32, DAMAGE_PER_HIT) < SHIELD_HP);
+    assert(14 * @as(u32, DAMAGE_PER_HIT) < MAX_HP);
+    assert(15 * @as(u32, DAMAGE_PER_HIT) >= MAX_HP);
+    // Regeneration must wait at least one tick and must advance.
+    assert(REGEN_DELAY_TICKS >= 1);
+    assert(REGEN_INTERVAL_TICKS >= 1);
 }
 
 // =============================================================================
@@ -199,9 +197,9 @@ pub const DamageOutcome = enum(u8) {
 
 /// Per-player HP + death-tick + respawn-counter table, plus
 /// monotonic damage / death / respawn counters. Inlined into
-/// `SimState`; total size ~360 B.
+/// `SimState`; total size under 512 B.
 ///
-/// Field ordering (CLAUDE rule 9): the three parallel arrays
+/// Field ordering (CLAUDE rule 9): the four parallel arrays
 /// first (touched together in the damage path), then the three
 /// counters (touched together in the diagnostic line).
 pub const HealthState = struct {
@@ -219,6 +217,9 @@ pub const HealthState = struct {
     /// guarantees `tick_index >= 1` (the first published tick is
     /// 1; tick 0 is the empty-snapshot sentinel).
     death_tick: [HEALTH_TABLE_SIZE]u32,
+    /// The sim tick of the last damage that left `hp[slot]` alive.
+    /// `regenerate` waits `REGEN_DELAY_TICKS` past it before refilling.
+    last_damage_tick: [HEALTH_TABLE_SIZE]u32,
 
     /// Per-slot count of completed respawns since init. Sim's
     /// respawn helper reads this as the spawn-picker offset so
@@ -245,11 +246,11 @@ pub const HealthState = struct {
 };
 
 comptime {
-    // Algebraic minimum: 33 * 2 + 33 * 4 + 33 * 4 + 24 = 354.
+    // Algebraic minimum: 33 * 2 + 33 * 4 * 3 + 24 = 486.
     // Zig field reordering can inflate by a few bytes; bound the
     // size between the minimum and 512 B so a future field add
     // lights up here, not somewhere downstream.
-    assert(@sizeOf(HealthState) >= 354);
+    assert(@sizeOf(HealthState) >= 486);
     assert(@sizeOf(HealthState) < 512);
 }
 
@@ -268,6 +269,7 @@ pub fn healthInitInPlace(self: *HealthState) void {
     while (i < HEALTH_TABLE_SIZE) : (i += 1) {
         self.hp[i] = MAX_HP;
         self.death_tick[i] = 0;
+        self.last_damage_tick[i] = 0;
         self.respawn_count[i] = 0;
     }
     self.damage_applied_total = 0;
@@ -353,8 +355,40 @@ pub fn applyDamage(
         return DamageOutcome.killed;
     }
     self.hp[idx] -= damage;
+    self.last_damage_tick[idx] = tick;
     assert(self.hp[idx] > 0);
     return DamageOutcome.alive;
+}
+
+/// Damage for a headshot on `target_id`: Halo's rule. While the shield
+/// holds, a headshot is just a hit; once it is down (`hp <= BODY_HP`),
+/// a headshot kills. That makes the fourth burst a precision check.
+pub fn headshotDamage(self: *const HealthState, target_id: u8) u16 {
+    const idx = healthIndexForId(target_id);
+    assert(self.hp[idx] <= MAX_HP);
+    const damage: u16 = if (self.hp[idx] <= BODY_HP) MAX_HP else DAMAGE_PER_HIT;
+    assert(damage > 0);
+    return damage;
+}
+
+/// Refill every living slot by one HP every `REGEN_INTERVAL_TICKS`
+/// once `REGEN_DELAY_TICKS` have passed since its last damage. Called
+/// once per sim tick; 33 slots of integer math, so it costs nothing
+/// and stays deterministic. Wrapping subtraction keeps the elapsed
+/// count right across a u32 tick wrap.
+pub fn regenerate(self: *HealthState, tick: u32) void {
+    assert(self.hp.len == HEALTH_TABLE_SIZE);
+    var idx: u32 = 0;
+    while (idx < HEALTH_TABLE_SIZE) : (idx += 1) {
+        const hp = self.hp[idx];
+        assert(hp <= MAX_HP);
+        if (hp == 0) continue; // Dead: respawn owns the refill.
+        if (hp == MAX_HP) continue;
+        const elapsed = tick -% self.last_damage_tick[idx];
+        if (elapsed < REGEN_DELAY_TICKS) continue;
+        if (elapsed % REGEN_INTERVAL_TICKS == 0) self.hp[idx] = hp + 1;
+    }
+    assert(idx == HEALTH_TABLE_SIZE);
 }
 
 // =============================================================================
@@ -442,6 +476,7 @@ pub fn completeRespawn(self: *HealthState, slot_index: u32) void {
 
     self.hp[slot_index] = MAX_HP;
     self.death_tick[slot_index] = 0;
+    self.last_damage_tick[slot_index] = 0;
     self.respawn_count[slot_index] += 1;
     self.respawns_total += 1;
 
@@ -466,6 +501,7 @@ pub fn healthResetSlot(self: *HealthState, slot_index: u32) void {
     assert(slot_index < HEALTH_TABLE_SIZE);
     self.hp[slot_index] = MAX_HP;
     self.death_tick[slot_index] = 0;
+    self.last_damage_tick[slot_index] = 0;
     // respawn_count[slot] is intentionally NOT reset — keeping
     // the per-slot counter monotonic across connect/disconnect
     // cycles ensures the spawn-picker keeps rotating even after
@@ -494,6 +530,49 @@ test "init: every slot starts at MAX_HP with zero counters" {
     try testing.expectEqual(@as(u64, 0), h.respawns_total);
 }
 
+test "headshotDamage: a hit while shielded, a kill once the shield is down" {
+    // Eight rounds leave 6 shield points; the ninth breaks the shield
+    // but does not get the headshot bonus. The tenth can kill.
+    var h: HealthState = undefined;
+    healthInitInPlace(&h);
+    for (1..9) |tick| _ = applyDamage(&h, 0, DAMAGE_PER_HIT, @intCast(tick));
+    try testing.expectEqual(DamageOutcome.alive, applyDamage(&h, 0, headshotDamage(&h, 0), 9));
+    try testing.expectEqual(@as(u16, 43), h.hp[0]);
+    const outcome = applyDamage(&h, 0, headshotDamage(&h, 0), 10);
+    try testing.expectEqual(DamageOutcome.killed, outcome);
+}
+
+test "regenerate: waits the delay, refills one HP per interval, stops at full" {
+    // Goal: pin the regen timing. Methodology: damage at tick 10, then
+    // check one tick before the delay ends (no change), the first
+    // regen tick (+1), and a tick far past the refill (exactly
+    // MAX_HP, never over). Dead slots must not regenerate.
+    var h: HealthState = undefined;
+    healthInitInPlace(&h);
+    _ = applyDamage(&h, 0, DAMAGE_PER_HIT, 10);
+    _ = applyDamage(&h, 1, MAX_HP, 10);
+    const damaged = MAX_HP - DAMAGE_PER_HIT;
+    var tick: u32 = 11;
+    while (tick < 10 + REGEN_DELAY_TICKS) : (tick += 1) regenerate(&h, tick);
+    try testing.expectEqual(damaged, h.hp[0]);
+    // Another hit just before recovery pushes the start back a full delay.
+    _ = applyDamage(&h, 0, DAMAGE_PER_HIT, tick - 1);
+    regenerate(&h, tick);
+    const twice_damaged = damaged - DAMAGE_PER_HIT;
+    try testing.expectEqual(twice_damaged, h.hp[0]);
+    const restart_tick = tick - 1 + REGEN_DELAY_TICKS;
+    while (tick < restart_tick) : (tick += 1) regenerate(&h, tick);
+    regenerate(&h, tick);
+    try testing.expectEqual(twice_damaged + 1, h.hp[0]);
+    regenerate(&h, tick + 1);
+    try testing.expectEqual(twice_damaged + 1, h.hp[0]);
+    tick += 2;
+    const refill_end = restart_tick + 2 * DAMAGE_PER_HIT * REGEN_INTERVAL_TICKS + 64;
+    while (tick < refill_end) : (tick += 1) regenerate(&h, tick);
+    try testing.expectEqual(MAX_HP, h.hp[0]);
+    try testing.expectEqual(@as(u16, 0), h.hp[1]);
+}
+
 test "healthIndexForId: peer slot maps to itself; HOST maps to HOST_INDEX" {
     try testing.expectEqual(@as(u32, 0), healthIndexForId(0));
     try testing.expectEqual(@as(u32, 1), healthIndexForId(1));
@@ -517,17 +596,15 @@ test "applyDamage: lethal hit zeroes HP, stamps death_tick, returns .killed" {
     var h: HealthState = undefined;
     healthInitInPlace(&h);
 
-    // Three sub-lethal hits then one lethal hit.
-    _ = applyDamage(&h, 0, DAMAGE_PER_HIT, 1);
-    _ = applyDamage(&h, 0, DAMAGE_PER_HIT, 2);
-    _ = applyDamage(&h, 0, DAMAGE_PER_HIT, 3);
-    try testing.expectEqual(@as(u16, MAX_HP - 3 * DAMAGE_PER_HIT), h.hp[0]);
+    // Fourteen body hits leave 3 HP; the fifteenth is lethal.
+    for (1..15) |tick| _ = applyDamage(&h, 0, DAMAGE_PER_HIT, @intCast(tick));
+    try testing.expectEqual(@as(u16, 3), h.hp[0]);
 
-    const outcome = applyDamage(&h, 0, DAMAGE_PER_HIT, 4);
+    const outcome = applyDamage(&h, 0, DAMAGE_PER_HIT, 15);
     try testing.expectEqual(DamageOutcome.killed, outcome);
     try testing.expectEqual(@as(u16, 0), h.hp[0]);
-    try testing.expectEqual(@as(u32, 4), h.death_tick[0]);
-    try testing.expectEqual(@as(u64, 4), h.damage_applied_total);
+    try testing.expectEqual(@as(u32, 15), h.death_tick[0]);
+    try testing.expectEqual(@as(u64, 15), h.damage_applied_total);
     try testing.expectEqual(@as(u64, 1), h.deaths_total);
 }
 

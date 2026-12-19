@@ -124,7 +124,10 @@ fn applyOnePeerInput(
     // than inside `weapons.update`. CLAUDE rule 11: positive form.
     const peer_alive = vitals.isAlive(&self.health, slot);
     var cmd = pp.last_input_cmd[slot];
-    if (!peer_alive) cmd.fire = 0;
+    if (!peer_alive) {
+        cmd.fire = 0;
+        pp.weapons[slot].burst_remaining = 0;
+    }
     pawn.update(&pp.players[slot], &cmd, dt_seconds, self.bvh);
 
     // Fire pipeline, split into leaves so this parent stays a flat
@@ -150,14 +153,8 @@ fn applyOnePeerInput(
 /// left untouched and `weapons.update` falls through to the Pass 7.3
 /// world-only hitscan.
 ///
-/// The `<= 1` bound (not `== 0`) matches `weapons.update`'s post-
-/// decrement `cooldown == 0` resolution: the decrement runs before
-/// the fire gate, so entry cooldown 0 (fresh weapon) and 1 (cooldown
-/// elapses this tick) both fire. Pre-8.7.10 the gate read `== 0` and
-/// the entry-1 case routed through the world-only path — a silent
-/// damage-loss bug under held fire (CLAUDE rule 18). CLAUDE rule 8:
-/// the gate is the control plane, the capsule build the data plane,
-/// so peers not firing pay zero rewind cost.
+/// Use the same gate as `weapons.update` so later rounds in a burst
+/// still rewind targets after the trigger is released.
 fn buildPeerFireCapsules(
     self: *SimState,
     pp: *peers.PeerPlayers,
@@ -168,8 +165,7 @@ fn buildPeerFireCapsules(
     assert(slot < limits.MAX_NET_PLAYERS);
     assert(pp.state[slot] == .active);
 
-    const may_fire = cmd.fire > 0.5 and pp.weapons[slot].fire_cooldown_ticks <= 1;
-    if (!may_fire) return 0;
+    if (!weapons.willFire(&pp.weapons[slot], cmd.fire)) return 0;
 
     const count = lagcomp.buildLagcompCapsules(self, pp, slot, out);
     assert(count <= limits.MAX_HIT_CAPSULES);

@@ -618,6 +618,14 @@ fn runRenderPhase(
     // there awaits the networked-death seam — documented, not wired.
     const host_dead = self.sim.health.hp[vitals.HOST_INDEX] == 0;
     const respawn_remaining = hostRespawnRemaining(self, host_dead);
+    const local_hp: u16 = if (self.net) |ns| switch (ns.mode) {
+        .client => network.clientHealth(ns) orelse 0,
+        else => self.sim.health.hp[vitals.HOST_INDEX],
+    } else self.sim.health.hp[vitals.HOST_INDEX];
+    const shield_remaining: ?f32 = if (local_hp > 0)
+        @as(f32, @floatFromInt(@min(local_hp -| vitals.BODY_HP, vitals.SHIELD_HP))) / vitals.SHIELD_HP
+    else
+        null;
 
     // Milestone 1 §7 (HUD scoreboard) — the always-on seven-segment
     // you+leader frag readout + phase pip. Read straight off sim's
@@ -642,6 +650,7 @@ fn runRenderPhase(
         .hitmarker_headshot = self.last_hit_was_headshot,
         .dead = host_dead,
         .respawn_remaining = respawn_remaining,
+        .shield_remaining = shield_remaining,
         .show_scoreboard = true,
         .match_phase = self.sim.match.phase,
         .your_frags = readout.your_frags,

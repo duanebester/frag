@@ -163,11 +163,9 @@ pub const SimState = struct {
     /// per-player weapons into the ECS keyed by network entity id.
     weapon: weapons.Weapon,
 
-    /// Pass 8.7.10 — per-player HP table + respawn timing.
-    /// Inlined (~360 B) for the same reason `weapon` is inlined:
-    /// small, single-owner, mutated on every tick that has a
-    /// peer-vs-peer hit. Indexed by `health.HOST_INDEX` for the
-    /// local player and by peer connection-slot index for peers.
+    /// Per-player health, shield recharge and respawns. Inlined because
+    /// the sim owns the small table. Indexed by `vitals.HOST_INDEX` for
+    /// the host and by connection-slot index for peers.
     /// In offline / client / test modes nothing ever fires a
     /// `.capsule` hit, so the table stays at `MAX_HP` across
     /// every slot — bit-for-bit identical snapshot output to
@@ -629,29 +627,14 @@ pub fn hostCommandForLiveness(
 /// cooldown), leaving the array untouched so `weapons.update` falls
 /// through to the Pass 7.3 world-only hitscan.
 ///
-/// The `<= 1` cooldown bound matches `weapons.update`'s post-
-/// decrement `cooldown == 0` resolution: the decrement runs before
-/// the fire gate, so entry values of 0 and 1 both fire this tick.
-/// `host_cmd.fire` is already zeroed when the host is dead, so the
-/// `host_alive` term is redundant but kept as an explicit gate
-/// (CLAUDE rule 19). CLAUDE rule 8: control-plane gate up front, the
-/// data-plane capsule build runs only when the host actually fires
-/// — peers walking around without host fire pay zero. Extracted from
-/// `tickOnce` to keep the orchestrator scannable (CLAUDE rule 5).
+/// Use the weapon's own gate so follow-up rounds still hit live targets
+/// after the player releases the trigger.
 fn packHostFireCapsules(
     self: *SimState,
-    host_alive: bool,
     host_cmd: *const input_state.FrameCommand,
     out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
 ) u32 {
-    const host_may_fire = host_alive and
-        host_cmd.fire > 0.5 and
-        self.weapon.fire_cooldown_ticks <= 1;
-    // A corpse never builds fire targets: the death-freeze zeroed
-    // `host_cmd.fire`, so `host_may_fire` implies `host_alive`.
-    // CLAUDE rule 3: assert the implication (rule 11: positive form).
-    if (host_may_fire) assert(host_alive);
-    if (!host_may_fire) return 0;
+    if (!weapons.willFire(&self.weapon, host_cmd.fire)) return 0;
 
     const count = lagcomp.packLivePeerCapsules(self, out);
     assert(count <= limits.MAX_HIT_CAPSULES);
@@ -684,6 +667,10 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // / client / test modes where the health table stays at full
     // HP across every slot.
     respawn.applyRespawns(self);
+    // Shields and body refill once a slot has gone undamaged for
+    // `REGEN_DELAY_TICKS`. Before this tick's fire, so a hit landing
+    // this tick resets the clock from the regenerated value.
+    vitals.regenerate(&self.health, @intCast(self.tick_index & 0xFFFF_FFFF));
 
     // Pass 7.7 follow-up (death freeze) — resolve the host's
     // liveness once, up front, and gate this tick's local input on
@@ -719,7 +706,7 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
         .over => false,
     };
     const host_drives_input = host_alive and round_in_play;
-    const host_cmd = hostCommandForLiveness(cmd, host_drives_input);
+    var host_cmd = hostCommandForLiveness(cmd, host_drives_input);
 
     // Player update first — the camera pose lives in the snapshot,
     // so the player must be advanced before `writeSnapshot` runs.
@@ -747,37 +734,15 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // `writeSnapshot` only, then get copied into the snapshot's
     // ring under the snapshot writer's eyes.
     //
-    // Pass 8.7.10 — the host's fire now resolves against the
-    // *live* peer capsules (no rewind: the host's view IS the
-    // authoritative state). Build the capsule array only when
-    // the host may actually fire this tick — gated on the same
-    // `(fire bit) and (cooldown == 0)` invariant `weapons.update`
-    // would apply internally, so peers walking around without
-    // host fire pay zero. CLAUDE rule 8: control plane gate +
-    // tight data plane.
-    //
-    // Pass 7.7 follow-up — the death freeze above already zeroed
-    // `host_cmd.fire` when the host is dead, so `weapons.update`
-    // sees a clean "no trigger" command from a corpse. The gate
-    // lives at the gameplay boundary (the FrameCommand) rather
-    // than inside `weapons.update` so the weapon module stays a
-    // pure function of `(weapon, cmd, player)` — tests don't need
-    // to know about HP. Three load-bearing effects of the
-    // fire-freeze:
-    //   * `shots_fired` stops climbing during the dead window
-    //     (otherwise it would drift up at ~9.85 Hz under held
-    //     LMB and confuse render's `last_observed_shots_fired`
-    //     watcher across the respawn boundary).
-    //   * No tracer / decal / audio events are emitted from a
-    //     corpse — the snapshot writer sees a clean "no shot"
-    //     state and the FX pass renders nothing for this slot.
-    //   * `event_flags` still gets cleared inside `weapons.update`'s
-    //     entry path (it always clears on entry, fire or not),
-    //     so a stale `FIRED_THIS_TICK` bit can't survive the
-    //     death moment.
-    // CLAUDE rule 11: positive form ("alive can fire").
+    // A peer can kill the host after movement but before the weapon runs.
+    // Cancel pending rounds as well as the trigger, then let update clear
+    // the previous tick's firing flag without emitting a shot.
+    if (!round_in_play or !vitals.isAlive(&self.health, vitals.HOST_INDEX)) {
+        host_cmd.fire = 0;
+        self.weapon.burst_remaining = 0;
+    }
     var host_capsules: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
-    const host_capsule_count = packHostFireCapsules(self, host_alive, &host_cmd, &host_capsules);
+    const host_capsule_count = packHostFireCapsules(self, &host_cmd, &host_capsules);
 
     var weapon_out: weapons.UpdateOutputs = undefined;
     weapons.update(
