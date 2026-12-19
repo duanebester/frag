@@ -74,10 +74,12 @@ pub const desc: map_bake.MapDesc = .{
 
         // Mid: pillar plus four waist-high boxes.
         pillar(0, 0, 1.5, HEIGHT),
-        box(v(-8, 2, 0), v(-6, 6, LOW_COVER)),
-        box(v(6, 2, 0), v(8, 6, LOW_COVER)),
-        box(v(-8, -6, 0), v(-6, -2, LOW_COVER)),
-        box(v(6, -6, 0), v(8, -2, LOW_COVER)),
+        // Mid cover takes the color of its half, so "orange box" and
+        // "blue box" are callouts and a glance says which side you are on.
+        .{ .box = .{ .min = v(-8, 2, 0), .max = v(-6, 6, LOW_COVER), .material = .west } },
+        .{ .box = .{ .min = v(6, 2, 0), .max = v(8, 6, LOW_COVER), .material = .east } },
+        .{ .box = .{ .min = v(-8, -6, 0), .max = v(-6, -2, LOW_COVER), .material = .west } },
+        .{ .box = .{ .min = v(6, -6, 0), .max = v(8, -2, LOW_COVER), .material = .east } },
 
         // Catwalk block and its two ramps, rising north onto its south edge.
         // Red marks the way up, Mirror's Edge runner vision.
