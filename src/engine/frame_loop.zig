@@ -765,11 +765,13 @@ fn buildFrameUniforms(self: *const Engine, now_ns: u64) gfx_shaders.FrameUniform
         .sun_dir = math.Vec4.fromVec3(maps.active.sun_dir, 0.0),
         .albedo = gfx_shaders.default_albedo,
         .params = math.Vec4.init(
-            gfx_shaders.default_ambient,
+            gfx_shaders.level_ambient,
             gfx_shaders.default_ao_strength,
-            0.0,
-            0.0,
+            gfx_shaders.default_floor_scale,
+            gfx_shaders.default_ceiling_glow,
         ),
+        .sky = gfx_shaders.default_sky,
+        .ground = gfx_shaders.default_ground,
     };
 }
 

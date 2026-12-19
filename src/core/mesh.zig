@@ -41,7 +41,8 @@ pub const Vertex = extern struct {
 comptime {
     // Pinned size — Phase 6 will hand the vertex blob straight to a
     // Metal vertex buffer and reinterpret as `float3 + float3` (the
-    // `w` lanes get a zero pad in MSL via `simd::float4`). A silent
+    // `w` lanes ride along; `normal.w` carries the brush's material id,
+    // see `geom/bake.zig` `Material`). A silent
     // resize would break the pipeline state object's stride.
     assert(@sizeOf(Vertex) == 32);
     assert(@alignOf(Vertex) == 16);

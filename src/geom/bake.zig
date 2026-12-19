@@ -31,13 +31,35 @@ const primitives = @import("primitives.zig");
 
 const Vertex = geom.Vertex;
 
+/// A brush's surface color class. There are no textures: the bake writes
+/// the id into each vertex's `normal.w` (otherwise zero padding), and the
+/// opaque shader picks the color from a fixed palette, so a material
+/// costs no bytes, no draw calls, and no texture reads. Mirror's Edge
+/// style: almost everything is plain white, and color marks meaning.
+pub const Material = enum(u8) {
+    /// Off-white walls, grey floors, glowing ceiling.
+    plain = 0,
+    /// Red: the path up (ramps, catwalk), like Mirror's Edge runner vision.
+    runner = 1,
+    /// Warm orange: the west team's side.
+    west = 2,
+    /// Cool blue: the east team's side.
+    east = 3,
+};
+
+comptime {
+    // `gfx/shaders.zig` `MATERIAL_ALBEDO` has exactly this many entries.
+    assert(@typeInfo(Material).@"enum".field_names.len == 4);
+    assert(@backingInt(Material.plain) == 0);
+}
+
 /// One brush as data. Every field is a plain value so a description can
 /// come from code, a file, or a network message alike.
 pub const BrushDesc = union(enum) {
-    box: struct { min: math.Vec3, max: math.Vec3 },
+    box: struct { min: math.Vec3, max: math.Vec3, material: Material = .plain },
     /// `center` is the base centre, matching `geom.cylinder`.
-    cylinder: struct { center: math.Vec3, radius: f32, height: f32, segments: u32 },
-    wedge: struct { min: math.Vec3, max: math.Vec3, rising_axis: geom.RisingAxis },
+    cylinder: struct { center: math.Vec3, radius: f32, height: f32, segments: u32, material: Material = .plain },
+    wedge: struct { min: math.Vec3, max: math.Vec3, rising_axis: geom.RisingAxis, material: Material = .plain },
 };
 
 /// A whole map as data. Mirrors `geom.BakeConfig` with descriptions in
@@ -265,6 +287,23 @@ fn emitBrush(
         },
     }
     assert(vertex_offset.* == base + counts.vertices);
+
+    const material: Material = switch (brush) {
+        inline else => |payload| payload.material,
+    };
+    stampMaterial(vertices[base..vertex_offset.*], material);
+}
+
+/// Write the material id into `normal.w` of a brush's vertices. Every
+/// generator leaves that lane 0 (`Vec3.init`), so `.plain` is a no-op
+/// in value and the stamp only colors non-plain brushes.
+fn stampMaterial(brush_vertices: []Vertex, material: Material) void {
+    assert(brush_vertices.len > 0);
+    const id: f32 = @floatFromInt(@backingInt(material));
+    for (brush_vertices) |*vertex| {
+        assert(vertex.normal.v[3] == 0);
+        vertex.normal.v[3] = id;
+    }
 }
 
 /// Copy a brush-local mesh (indices relative to its own first vertex)
@@ -456,6 +495,34 @@ test "bake: zone names are copied, so the description may be transient" {
     const map = try bake(pool, &desc);
     name_buffer = "xxx".*;
     try testing.expectEqualStrings("mid", map.zones[0].name);
+}
+
+test "bake: each brush's material lands in its own vertices' normal.w" {
+    // The shader colors a surface by `normal.w`, so a material that
+    // misses its range, or bleeds into the next brush, paints the wrong
+    // geometry. Three brushes with distinct materials, each of a
+    // different kind (the cylinder takes a separate emit path), must
+    // each read back exactly their own id over exactly their vertices.
+    var desc = test_desc;
+    desc.brushes = &.{
+        .{ .box = .{ .min = math.Vec3.init(-8, -6, -0.5), .max = math.Vec3.init(8, 6, 0) } },
+        .{ .wedge = .{ .min = math.Vec3.init(-4, -2, 0), .max = math.Vec3.init(-1, 2, 1), .rising_axis = .x, .material = .runner } },
+        .{ .cylinder = .{ .center = math.Vec3.init(5, 3, 0), .radius = 0.75, .height = 3, .segments = 12, .material = .east } },
+    };
+    const pool = try testing.allocator.create(MapPool);
+    defer testing.allocator.destroy(pool);
+    const map = try bake(pool, &desc);
+
+    const expected = [_]Material{ .plain, .runner, .east };
+    var start: u32 = 0;
+    for (desc.brushes, expected) |brush, material| {
+        const count = brushCounts(brush).vertices;
+        for (map.vertices[start..][0..count]) |vertex| {
+            try testing.expectEqual(@as(f32, @floatFromInt(@backingInt(material))), vertex.normal.v[3]);
+        }
+        start += count;
+    }
+    try testing.expectEqual(map.vertices.len, start);
 }
 
 test "bake: invalid descriptions are rejected with a specific error" {

@@ -945,7 +945,14 @@ fn buildUniforms() shaders.FrameUniforms {
         .view_proj = math.Mat4.mul(proj, view),
         .sun_dir = math.Vec4.init(-0.4, -0.8, -0.4, 0.0),
         .albedo = shaders.default_albedo,
-        .params = math.Vec4.init(shaders.default_ambient, shaders.default_ao_strength, 0.0, 0.0),
+        .params = math.Vec4.init(
+            shaders.level_ambient,
+            shaders.default_ao_strength,
+            shaders.default_floor_scale,
+            shaders.default_ceiling_glow,
+        ),
+        .sky = shaders.default_sky,
+        .ground = shaders.default_ground,
     };
 }
 

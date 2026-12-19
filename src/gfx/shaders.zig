@@ -53,7 +53,11 @@
 //! Lighting model
 //! --------------
 //! `final = albedo * mix(1, ao, ao_strength) * (ambient + (1 - ambient) * lambert)`
-//! where `lambert = max(dot(n, -sun_dir), 0)`. The geom generators
+//! where `lambert = max(dot(n, -sun_dir), 0)`, then graded by facing for
+//! the Mirror's Edge look: up-facing surfaces (floors, walkable tops)
+//! are scaled darker, and down-facing ones (the ceiling) glow like light
+//! panels instead of sitting in shadow. Facing blends over a band of
+//! `n.z`, so ramps land between floor and wall. The geom generators
 //! emit outward-facing normals; `maps.active.sun_dir` points *from*
 //! the sun *toward* the world (Phase 5 convention). Output is in
 //! linear space; sRGB encoding happens implicitly via the layer's
@@ -82,39 +86,80 @@ const math = @import("../core/math.zig");
 ///   * `params.x`: ambient floor in `[0, 1]`. 0 = pitch-black shadow.
 ///   * `params.y`: AO strength in `[0, 1]`. 0 = no AO modulation,
 ///     1 = full per-vertex AO.
-///   * `params.z`/`.w`: reserved -- set to 0. Phase 6.2 will use them
-///     for fog distance / inverse far plane.
+///   * `params.z`: floor albedo scale in `(0, 1]`, applied to up-facing
+///     surfaces. Darker floors ground the bright walls.
+///   * `params.w`: ceiling glow in `[0, 1]`: the lit level of
+///     down-facing surfaces, which the sun never reaches.
+///   * `sky.xyz`: ambient tint from above, and the fog color. `.w`:
+///     fog density per metre (exponential fog).
+///   * `ground.xyz`: ambient tint from below (warm floor bounce). `.w`
+///     unused, must be 0.
 pub const FrameUniforms = extern struct {
     view_proj: math.Mat4,
     sun_dir: math.Vec4,
     albedo: math.Vec4,
     params: math.Vec4,
+    sky: math.Vec4,
+    ground: math.Vec4,
 };
 
 comptime {
     // Pinned size + offsets so a future field addition has to update
     // both Zig and MSL at the same time, not silently drift. CLAUDE
     // rule 3 -- split assertions for precise failure info.
-    assert(@sizeOf(FrameUniforms) == 64 + 16 + 16 + 16);
-    assert(@sizeOf(FrameUniforms) == 112);
+    assert(@sizeOf(FrameUniforms) == 64 + 16 * 5);
+    assert(@sizeOf(FrameUniforms) == 144);
     assert(@alignOf(FrameUniforms) == 16);
     assert(@offsetOf(FrameUniforms, "view_proj") == 0);
     assert(@offsetOf(FrameUniforms, "sun_dir") == 64);
     assert(@offsetOf(FrameUniforms, "albedo") == 80);
     assert(@offsetOf(FrameUniforms, "params") == 96);
+    assert(@offsetOf(FrameUniforms, "sky") == 112);
+    assert(@offsetOf(FrameUniforms, "ground") == 128);
 }
 
 // =============================================================================
 // Default uniform values
 // =============================================================================
 
-/// Default Phase 6.1 lighting: a soft white albedo, a 25% ambient
+/// Default lighting: a near-white albedo (high-key, Mirror's Edge), a 25% ambient
 /// floor (so unlit faces aren't pitch black on a 16:9 panel where the
 /// black point is visibly grey), and full AO modulation. Tunable from
 /// the engine if a level dictates.
-pub const default_albedo: math.Vec4 = math.Vec4.init(0.86, 0.86, 0.84, 0.0);
+pub const default_albedo: math.Vec4 = math.Vec4.init(0.95, 0.95, 0.93, 0.0);
 pub const default_ambient: f32 = 0.25;
+/// The level's ambient floor, higher than players' `default_ambient`:
+/// the Mirror's Edge look is high-key, and vertical walls catch little
+/// of a high sun, so at 25% they settled at a muddy mid grey. Players
+/// keep 25%, which leaves bots darker than the white walls behind them
+/// and easy to pick out.
+pub const level_ambient: f32 = 0.75;
 pub const default_ao_strength: f32 = 1.0;
+/// Floors at 30% of the wall albedo: a mid grey after sRGB encoding,
+/// dark enough that the white geometry above reads as the bright part.
+pub const default_floor_scale: f32 = 0.30;
+/// The ceiling sits at 95% of the wall albedo regardless of the sun,
+/// like an overcast skylight, the brightest surface in view.
+pub const default_ceiling_glow: f32 = 0.95;
+
+/// Shadowed faces pick up a cool sky tint from above and a warm bounce
+/// from below, the cheap stand-in for baked global illumination that
+/// keeps an all-white level from reading flat. Each averages ~1 so the
+/// ambient floor's overall level is unchanged.
+pub const default_sky: math.Vec4 = math.Vec4.init(0.88, 0.94, 1.06, default_fog_density);
+pub const default_ground: math.Vec4 = math.Vec4.init(1.08, 1.0, 0.90, 0.0);
+/// Exponential fog: 1 - exp(-0.005 x 60) ≈ 26% at 60 m, the far end of
+/// the arena, toward the sky color. Light enough that no sightline is
+/// hidden; players are drawn by a separate pass with no fog, so an
+/// enemy never fades.
+pub const default_fog_density: f32 = 0.005;
+
+comptime {
+    assert(default_fog_density >= 0.0);
+    assert(default_floor_scale > 0.0);
+    assert(default_floor_scale <= 1.0);
+    assert(default_ceiling_glow <= 1.0);
+}
 
 // =============================================================================
 // MSL source -- opaque pass
@@ -141,18 +186,32 @@ pub const opaque_msl: [:0]const u8 =
     \\    float4 normal;
     \\};
     \\
-    \\// Mirrors Zig `gfx/shaders.zig` `FrameUniforms` (112 B).
+    \\// Mirrors Zig `gfx/shaders.zig` `FrameUniforms` (144 B).
     \\struct FrameUniforms {
     \\    float4x4 view_proj;
     \\    float4   sun_dir;
     \\    float4   albedo;
-    \\    float4   params; // x=ambient, y=ao_strength, z/w reserved
+    \\    float4   params; // x=ambient, y=ao_strength, z=floor_scale, w=ceiling_glow
+    \\    float4   sky;    // xyz=ambient from above + fog color, w=fog density
+    \\    float4   ground; // xyz=ambient from below
+    \\};
+    \\
+    \\// Linear albedo per `geom/bake.zig` `Material`, indexed by the id the
+    \\// bake writes into `normal.w`. Entry 0 (plain) is replaced by
+    \\// `U.albedo` so the level's base color stays tunable per frame.
+    \\constant float3 MATERIAL_ALBEDO[4] = {
+    \\    float3(0.95, 0.95, 0.93), // plain: near-white (U.albedo wins)
+    \\    float3(0.70, 0.03, 0.02), // runner: Mirror's Edge red
+    \\    float3(0.90, 0.30, 0.04), // west: warm orange
+    \\    float3(0.04, 0.28, 0.80), // east: cool blue
     \\};
     \\
     \\struct VsOut {
     \\    float4 position [[position]];
     \\    float3 normal;
     \\    float  ao;
+    \\    float  view_depth;
+    \\    uint   material [[flat]];
     \\};
     \\
     \\vertex VsOut opaque_vertex(
@@ -166,6 +225,9 @@ pub const opaque_msl: [:0]const u8 =
     \\    out.position = U.view_proj * float4(world_pos, 1.0);
     \\    out.normal   = vertices[vid].normal.xyz;
     \\    out.ao       = ao_pool[vid];
+    \\    // Clip w is the view-space distance along the camera axis.
+    \\    out.view_depth = out.position.w;
+    \\    out.material = min(uint(vertices[vid].normal.w), 3u);
     \\    return out;
     \\}
     \\
@@ -178,8 +240,23 @@ pub const opaque_msl: [:0]const u8 =
     \\    float  ambient  = U.params.x;
     \\    float  ao_str   = U.params.y;
     \\    float  ao       = mix(1.0, in.ao, ao_str);
-    \\    float3 lit      = U.albedo.xyz * ao * (ambient + (1.0 - ambient) * lambert);
-    \\    return float4(lit, 1.0);
+    \\    // Hemisphere ambient: sky tint on up-facing, ground bounce on
+    \\    // down-facing, blended by facing.
+    \\    float3 hemi     = mix(U.ground.xyz, U.sky.xyz, n.z * 0.5 + 0.5);
+    \\    float3 sun_lit  = ambient * hemi + (1.0 - ambient) * lambert;
+    \\    // Facing grade. Up-facing blends toward the floor scale; down-
+    \\    // facing replaces sun light with the ceiling glow. The 0.3-0.9
+    \\    // band keeps walls untouched and puts 17-degree ramps near floor.
+    \\    float  up       = smoothstep(0.3, 0.9, n.z);
+    \\    float  down     = smoothstep(0.3, 0.9, -n.z);
+    \\    // Only plain floors darken: a colored walkway stays saturated.
+    \\    bool   plain    = in.material == 0u;
+    \\    float  floor_k  = plain ? mix(1.0, U.params.z, up) : 1.0;
+    \\    float3 level    = mix(sun_lit, float3(U.params.w), down) * floor_k;
+    \\    float3 albedo   = plain ? U.albedo.xyz : MATERIAL_ALBEDO[in.material];
+    \\    float3 lit      = albedo * ao * level;
+    \\    float  fog      = 1.0 - exp(-U.sky.w * in.view_depth);
+    \\    return float4(mix(lit, U.sky.xyz, fog), 1.0);
     \\}
 ;
 
@@ -633,16 +710,18 @@ pub const peer_fragment_fn_name: [:0]const u8 = "peer_fragment";
 
 const testing = std.testing;
 
-test "FrameUniforms layout is 112 B with field offsets at 0/64/80/96" {
+test "FrameUniforms layout is 144 B with field offsets at 0/64/80/96/112/128" {
     // The MSL side asserts the same offsets via its own struct
     // declaration; this test catches Zig-side drift. If either side
     // changes we want a *test* failure, not a runtime crash.
-    try testing.expectEqual(@as(usize, 112), @sizeOf(FrameUniforms));
+    try testing.expectEqual(@as(usize, 144), @sizeOf(FrameUniforms));
     try testing.expectEqual(@as(usize, 16), @alignOf(FrameUniforms));
     try testing.expectEqual(@as(usize, 0), @offsetOf(FrameUniforms, "view_proj"));
     try testing.expectEqual(@as(usize, 64), @offsetOf(FrameUniforms, "sun_dir"));
     try testing.expectEqual(@as(usize, 80), @offsetOf(FrameUniforms, "albedo"));
     try testing.expectEqual(@as(usize, 96), @offsetOf(FrameUniforms, "params"));
+    try testing.expectEqual(@as(usize, 112), @offsetOf(FrameUniforms, "sky"));
+    try testing.expectEqual(@as(usize, 128), @offsetOf(FrameUniforms, "ground"));
 }
 
 test "opaque_msl is non-empty, null-terminated, and contains both entry points" {
