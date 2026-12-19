@@ -230,12 +230,13 @@ test "tickOnce: player input drives players[0] motion in the snapshot" {
 
     var cmd = input_state.zero_command;
     cmd.move_forward = 1; // W held — walk along +X (initial yaw = 0)
-    // 16 ticks at 1/128 s = 0.125 s; expected motion 0.125 * WALK_SPEED.
+    // 32 ticks at 1/128 s = 0.25 s: a 0.1 s ramp to 6 m/s (0.3 m)
+    // then 0.15 s at speed (0.9 m), about 1.2 m in all.
     var i: u32 = 0;
-    while (i < 16) : (i += 1) tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+    while (i < 32) : (i += 1) tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
 
     const view = snapshot.renderClaim(rig.snapshots);
-    try testing.expect(view.latest.players[0].transform.position.x() > 0.5);
+    try testing.expect(view.latest.players[0].transform.position.x() > 1.0);
     // y stays at the spawn (no A/D held).
     try testing.expectApproxEqAbs(@as(f32, 0), view.latest.players[0].transform.position.y(), 1e-3);
 }

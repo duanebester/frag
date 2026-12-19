@@ -4,7 +4,8 @@
 //! ------------
 //!   * yaw + pitch derived from accumulated mouse delta
 //!   * walk velocity from WASD relative to yaw (pitch ignored —
-//!     CS-style: walking is on the horizontal plane)
+//!     walking is on the horizontal plane), reached through Halo-style
+//!     momentum: quick ground acceleration, steerable air control
 //!   * gravity + jump impulse on `Space`
 //!   * capsule-vs-mesh motion resolved against the static BVH via
 //!     `capsule.moveAndSlide`, which sweeps the capsule and pushes it
@@ -78,19 +79,30 @@ pub const HEAD_CENTER_Z_OFFSET_M = figure.HEAD_CENTER_Z_OFFSET_M;
 /// canonical FPS eye height.
 pub const EYE_HEIGHT_FROM_CENTER: f32 = 0.7;
 
-/// Horizontal walk speed in m/s. Round-number CS-class default.
+/// Horizontal run speed in m/s, the speed the wish velocity asks for.
 const WALK_SPEED_M_S: f32 = 6.0;
 
-/// Vertical takeoff speed when jumping, m/s. Combined with
-/// `GRAVITY_M_S2 = 18`, peak jump height is `v² / 2g = 25 / 36 ≈
-/// 0.69 m` — enough to clear shin-height debris but well under the
-/// arena's 8 m ceiling.
-const JUMP_SPEED_M_S: f32 = 5.0;
+/// Ground acceleration toward the wish velocity, m/s². 60 reaches full
+/// speed, and stops from it, in 0.1 s (13 ticks). That is Halo's
+/// responsive ground feel, but a strafe now ramps instead of snapping,
+/// so a shooter can read and lead it.
+const GROUND_ACCEL_M_S2: f32 = 60.0;
 
-/// Gravitational acceleration, m/s². Apple-arcade-y rather than
-/// realistic 9.81 — matches CS-source's `sv_gravity 800` (in
-/// units/s² where 1 unit ≈ 1 inch). Tunable.
-const GRAVITY_M_S2: f32 = 18.0;
+/// Air acceleration toward the wish velocity, m/s². 24 reverses a
+/// full-speed run in 0.5 s of the ~1 s jump: a jump keeps its takeoff
+/// momentum but stays steerable, Halo's floaty air control rather than
+/// CS's near-zero one.
+const AIR_ACCEL_M_S2: f32 = 24.0;
+
+/// Vertical takeoff speed when jumping, m/s. With `GRAVITY_M_S2 = 12`
+/// the apex is `v² / 2g = 33.64 / 24 ≈ 1.40 m` and the air time is
+/// `2v / g ≈ 0.97 s`: a Halo jump that clears the 1.2 m cover boxes,
+/// so jumping onto cover is a move, not a wall.
+const JUMP_SPEED_M_S: f32 = 5.8;
+
+/// Gravitational acceleration, m/s². Lower than CS's 18 so jumps hang
+/// long enough to aim mid-air, the Halo arc. Tunable.
+const GRAVITY_M_S2: f32 = 12.0;
 
 /// Maximum pitch in radians. Just under 90° so the camera's `up`
 /// vector never collapses against the look direction (which would
@@ -120,9 +132,9 @@ pub const Player = extern struct {
     /// this through the capsule-vs-BVH sweep each tick.
     position: math.Vec3,
 
-    /// Linear velocity (m/s). Horizontal lanes get overwritten each
-    /// tick (no air-drag in v1); the vertical lane is integrated with
-    /// gravity and carries between ticks.
+    /// Linear velocity (m/s). Carries between ticks: the horizontal
+    /// lanes steer toward the WASD wish velocity (`steerHorizontal`),
+    /// and the vertical lane is integrated with gravity.
     velocity: math.Vec3,
 
     /// Yaw around +Z in radians, normalised to (-π, π]. 0 ≡ facing
@@ -235,9 +247,10 @@ pub fn update(
     // right when facing forward" — ideal for D-strafe.
     const right = math.Vec3.init(sin_y, -cos_y, 0);
 
-    // 3. Target horizontal velocity. Diagonals get normalised so
-    // the corner case of W+D doesn't move 41% faster than W alone.
-    const horizontal = horizontalVelocity(forward, right, cmd.move_forward, cmd.move_right);
+    // 3. Steer the carried horizontal velocity toward the wish
+    // velocity (diagonals normalised, so W+D is not 41% faster).
+    const wish = horizontalVelocity(forward, right, cmd.move_forward, cmd.move_right);
+    const horizontal = steerHorizontal(self.velocity, wish, self.on_ground, dt_seconds);
 
     // 4. Vertical: jump impulse on rising edge of (on_ground & jump).
     var vz = self.velocity.z();
@@ -247,11 +260,9 @@ pub fn update(
     }
     // 5. Gravity. Always applied — even on the ground, so the capsule
     // re-touches the floor each tick and the sweep can re-derive
-    // `on_ground` via push-out. The post-sweep zeroing below cancels
-    // the tiny accumulation when grounded. Without this, a grounded
-    // capsule with vz=0 would never penetrate the floor, the sweep
-    // would return `on_ground=false`, and the next tick gravity would
-    // suddenly kick in — producing a visible flicker.
+    // `on_ground` via push-out; the post-sweep zeroing cancels it.
+    // Without this a grounded capsule with vz=0 never penetrates the
+    // floor, the sweep reports airborne, and gravity flickers on.
     vz -= GRAVITY_M_S2 * dt_seconds;
 
     self.velocity = math.Vec3.init(horizontal.x(), horizontal.y(), vz);
@@ -413,6 +424,28 @@ fn horizontalVelocity(forward: math.Vec3, right: math.Vec3, axis_forward: f32, a
     return result;
 }
 
+/// Move the horizontal velocity toward `wish` by at most
+/// `accel * dt`: quick on the ground, slower in the air, so a jump
+/// carries its takeoff speed yet can still be steered. A constant-rate
+/// approach (not a lerp) reaches the wish exactly, so a held key
+/// settles on `WALK_SPEED_M_S` instead of creeping toward it forever.
+/// The vertical lane is dropped here; gravity owns it.
+fn steerHorizontal(velocity: math.Vec3, wish: math.Vec3, on_ground: bool, dt_seconds: f32) math.Vec3 {
+    assert(velocity.isFinite());
+    assert(wish.isFinite());
+    assert(wish.z() == 0);
+    assert(dt_seconds > 0);
+    const accel_m_s2: f32 = if (on_ground) GROUND_ACCEL_M_S2 else AIR_ACCEL_M_S2;
+    const step_max = accel_m_s2 * dt_seconds;
+    const current = math.Vec3.init(velocity.x(), velocity.y(), 0);
+    const delta = wish.sub(current);
+    const delta_length = delta.length();
+    if (delta_length <= step_max) return wish;
+    const result = current.add(delta.scale(step_max / delta_length));
+    assert(result.isFinite());
+    return result;
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -522,6 +555,38 @@ test "update with W+D normalises diagonal speed (no √2 boost)" {
     try testing.expectApproxEqAbs(@as(f32, WALK_SPEED_M_S), horizontal_speed, 0.05);
 }
 
+test "update ramps to walk speed on the ground and coasts in the air" {
+    // Goal: pin the momentum contract. Methodology: from rest, one
+    // tick of W must give exactly GROUND_ACCEL * dt of speed (an
+    // instant-velocity controller gives the full 6 m/s); 13 ticks
+    // (0.1016 s) must land exactly on WALK_SPEED, not past it. Then,
+    // airborne at full speed with W released, one tick must shed only
+    // AIR_ACCEL * dt, the slower rate that makes jumps carry.
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+    const dt: f32 = 1.0 / 128.0;
+
+    var p: Player = undefined;
+    initInPlace(&p, math.Vec3.zero, 0); // Facing +X
+    var cmd = input_state.zero_command;
+    cmd.move_forward = 1;
+    update(&p, &cmd, dt, bvh);
+    try testing.expectApproxEqAbs(GROUND_ACCEL_M_S2 * dt, p.velocity.x(), 1e-4);
+    var tick: u32 = 1;
+    // The empty BVH has no floor, so pin `on_ground` each tick to keep
+    // the ground rate.
+    while (tick < 13) : (tick += 1) {
+        p.on_ground = true;
+        update(&p, &cmd, dt, bvh);
+    }
+    try testing.expectApproxEqAbs(WALK_SPEED_M_S, p.velocity.x(), 1e-4);
+
+    p.position = math.Vec3.init(0, 0, PLAYER_HEIGHT * 0.5 + 4);
+    p.on_ground = false;
+    update(&p, &input_state.zero_command, dt, bvh);
+    try testing.expectApproxEqAbs(WALK_SPEED_M_S - AIR_ACCEL_M_S2 * dt, p.velocity.x(), 1e-4);
+}
+
 test "update with mouse_delta_x rotates yaw" {
     const bvh = try emptyBvh();
     defer testing.allocator.destroy(bvh);
@@ -577,8 +642,8 @@ test "update with no jump while airborne accumulates gravity" {
     p.on_ground = false;
 
     update(&p, &input_state.zero_command, 0.1, bvh);
-    // After 0.1 s of free-fall, vz ≈ -1.8 m/s (gravity*0.1).
-    try testing.expectApproxEqAbs(@as(f32, -1.8), p.velocity.z(), 0.01);
+    // After 0.1 s of free-fall, vz = -gravity * 0.1.
+    try testing.expectApproxEqAbs(-GRAVITY_M_S2 * 0.1, p.velocity.z(), 0.01);
     try testing.expect(p.position.z() < PLAYER_HEIGHT * 0.5 + 4);
 }
 
