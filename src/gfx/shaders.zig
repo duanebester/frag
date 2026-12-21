@@ -174,7 +174,7 @@ comptime {
 /// no runtime fix-up. An MSL syntax error here surfaces as a
 /// `newLibraryWithSource:` failure during `OpaquePso.initInPlace`,
 /// which we propagate to the caller as `error.MslCompileFailed`.
-pub const opaque_msl: [:0]const u8 =
+pub const opaque_common =
     \\#include <metal_stdlib>
     \\using namespace metal;
     \\
@@ -214,6 +214,9 @@ pub const opaque_msl: [:0]const u8 =
     \\    uint   material [[flat]];
     \\};
     \\
+;
+
+pub const opaque_msl: [:0]const u8 = opaque_common ++ opaque_light ++
     \\vertex VsOut opaque_vertex(
     \\    uint vid                              [[vertex_id]],
     \\    device   const Vertex*       vertices [[buffer(0)]],
@@ -234,6 +237,14 @@ pub const opaque_msl: [:0]const u8 =
     \\fragment float4 opaque_fragment(
     \\    VsOut in                              [[stage_in]],
     \\    constant const FrameUniforms& U       [[buffer(2)]])
+    \\{
+    \\    return light_surface(in, U);
+    \\}
+;
+
+/// Both field and raster measurements use the same lighting and fog.
+pub const opaque_light =
+    \\inline float4 light_surface(VsOut in, constant const FrameUniforms& U)
     \\{
     \\    float3 n        = normalize(in.normal);
     \\    float  lambert  = saturate(dot(n, -U.sun_dir.xyz));

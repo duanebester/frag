@@ -144,6 +144,11 @@ pub const MAX_INSTANCES_PER_DRAW: u32 = 4096;
 pub const MAX_VERTICES_TOTAL: u32 = 1 << 18; // 256k vertices resident
 pub const MAX_INDICES_TOTAL: u32 = 1 << 19; // 512k indices
 
+// The field lab samples one quadrant at a time, then mirrors the contour.
+pub const FIELD_CELLS: u32 = 36;
+pub const FIELD_MAX_QUADS: u32 = 2048;
+pub const FIELD_RAY_STEPS: u32 = 128;
+
 /// Map-bake caps (docs/MILESTONE_MAPS.md §6.5). A map over any of these
 /// is rejected at init, never mid-frame. 1024 brushes of the largest
 /// kind (a 64-segment cylinder, 262 verts) is ~268k verts, so the vertex

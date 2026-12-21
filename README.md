@@ -153,6 +153,13 @@ zig build perf-gate  -Doptimize=ReleaseFast   # runs the above and FAILS on regr
 verdict and exits non-zero if any gated row regresses past its target, so a
 regression turns CI red rather than silently rotting.
 
+Run `zig build field-lab -Doptimize=ReleaseFast` separately to compare a
+parametric mesh, an extracted field mesh and direct Metal ray marching at
+1440p and 5K. Pass `-- <existing-directory>` to save six raw BGRA8 images
+with dimensions in their filenames. The lab checks color against the parametric
+mesh and samples depth against collision rays outside the timed draws.
+See the [field lab results](docs/FIELD_LAB.md) for when to use each approach.
+
 ### Budget (targets for v1 on M-series Pro/Max)
 
 | Metric                                       | Target        |

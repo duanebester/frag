@@ -207,6 +207,21 @@ pub noinline fn initInPlace(
 ) PsoError!void {
     assert(device != null);
     assert(sample_count >= 1);
+    return initOpaqueSource(self, device, color_format, depth_format, sample_count, shaders.opaque_msl);
+}
+
+/// The field benchmark changes the surface evaluator, keeping all raster
+/// and depth state identical to the game's opaque pass.
+pub fn initOpaqueSource(
+    self: *OpaquePso,
+    device: objc.Id,
+    color_format: metal_api.MTLPixelFormat,
+    depth_format: metal_api.MTLPixelFormat,
+    sample_count: u32,
+    source: [:0]const u8,
+) PsoError!void {
+    assert(device != null);
+    assert(sample_count >= 1);
 
     // Wrap PSO build in our own autorelease pool: NSStrings created
     // via `stringWithUTF8String:` are autoreleased and would otherwise
@@ -215,7 +230,7 @@ pub noinline fn initInPlace(
     const pool = cocoa.pushAutoreleasePool();
     defer cocoa.popAutoreleasePool(pool);
 
-    self.library = try compileLibrary(device, shaders.opaque_msl);
+    self.library = try compileLibrary(device, source);
     errdefer release(self.library);
 
     const vertex_fn = try newFunction(self.library, shaders.opaque_vertex_fn_name);

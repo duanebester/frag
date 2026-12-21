@@ -220,6 +220,11 @@ pub fn build(b: *std.Build) void {
     const stress_step = b.step("stress", "Run the perf tier 3 render stress-scene sweep");
     stress_step.dependOn(&run_stress.step);
 
+    const field_lab = b.addRunArtifact(stress_exe);
+    field_lab.addArg("--field-lab");
+    field_lab.addPassthruArgs();
+    b.step("field-lab", "Compare rasterized and direct field rendering offscreen").dependOn(&field_lab.step);
+
     // Fold the stress harness's pure-helper tests (grid geometry counts,
     // `buildGrid`, `isCliff`) into `zig build test`. Reusing
     // `stress_exe.root_module` inherits its framework/SDK link config, so

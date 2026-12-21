@@ -65,6 +65,8 @@ const assert = std.debug.assert;
 const builtin = @import("builtin");
 
 const bench_util = @import("bench/util.zig");
+const field = @import("bench/field_scene.zig");
+const accel = @import("core/bvh.zig");
 const buffers = @import("gfx/buffers.zig");
 const clock = @import("platform/clock.zig");
 const cocoa = @import("platform/cocoa.zig");
@@ -434,6 +436,8 @@ fn encodeOverdraw(encoder: objc.Id, ctx: ?*const anyopaque) void {
 const Gpu = struct {
     device: objc.Id,
     queue: objc.Id,
+    width: u32,
+    height: u32,
     color_texture: objc.Id,
     depth_texture: objc.Id,
     sel_command_buffer: objc.Sel,
@@ -446,7 +450,10 @@ const Gpu = struct {
 /// Build the device, queue, offscreen color+depth textures, and resolve
 /// the per-frame selectors once. `noinline` per CLAUDE rule 14 — it
 /// touches a fistful of selector caches and intermediate ObjC handles.
-noinline fn gpuInitInPlace(self: *Gpu) void {
+noinline fn gpuInitInPlace(self: *Gpu, options: struct { scale: u32, readback: bool }) void {
+    assert(options.scale == 1 or options.scale == 2);
+    self.width = WIDTH_PX * options.scale;
+    self.height = HEIGHT_PX * options.scale;
     const device = metal_api.MTLCreateSystemDefaultDevice();
     assert(device != null);
     self.device = device;
@@ -456,19 +463,20 @@ noinline fn gpuInitInPlace(self: *Gpu) void {
 
     // Color target matches the opaque PSO's format (bgra8unorm_srgb);
     // depth is depth32float, like the live renderer. Both are
-    // render-target / private — the CPU never reads them back, we only
-    // read the command buffer's GPU timestamps.
+    // private except for the lab's color comparison after timing.
     self.color_texture = makeRenderTargetTexture(
         self.device,
         metal_api.MTLPixelFormat.bgra8unorm_srgb,
-        WIDTH_PX,
-        HEIGHT_PX,
+        self.width,
+        self.height,
+        if (options.readback) .shared else .private,
     );
     self.depth_texture = makeRenderTargetTexture(
         self.device,
         metal_api.MTLPixelFormat.depth32float,
-        WIDTH_PX,
-        HEIGHT_PX,
+        self.width,
+        self.height,
+        .private,
     );
     assert(self.color_texture != null);
     assert(self.depth_texture != null);
@@ -481,7 +489,7 @@ noinline fn gpuInitInPlace(self: *Gpu) void {
     self.sel_gpu_end = objc.sel("GPUEndTime");
 }
 
-/// Build a 2D `render_target`, `private`-storage texture sized to
+/// Build a 2D `render_target` texture sized to
 /// `width × height`. Same shape as `platform/metal.zig`'s private
 /// `createDepthTexture`, reproduced here because that one is file-
 /// private and we need a color variant too. Every descriptor field is
@@ -491,6 +499,7 @@ fn makeRenderTargetTexture(
     format: metal_api.MTLPixelFormat,
     width: u32,
     height: u32,
+    storage: metal_api.MTLStorageMode,
 ) objc.Id {
     assert(device != null);
     assert(width > 0);
@@ -517,7 +526,7 @@ fn makeRenderTargetTexture(
         @as(c_ulong, @backingInt(metal_api.MTLTextureUsage.render_target)),
     });
     objc.msg(void, desc, objc.sel("setStorageMode:"), .{
-        @as(c_ulong, @backingInt(metal_api.MTLStorageMode.private)),
+        @as(c_ulong, @backingInt(storage)),
     });
     objc.msg(void, desc, objc.sel("setSampleCount:"), .{@as(c_ulong, 1)});
     objc.msg(void, desc, objc.sel("setTextureType:"), .{
@@ -561,6 +570,7 @@ const FramePlan = struct {
     /// Bind the offscreen depth target. `true` for the opaque grid
     /// passes, `false` for the depth-less HUD/overdraw pass.
     use_depth: bool,
+    save_depth: bool = false,
 };
 
 /// Time one configured `FramePlan`: `WARMUP` discarded frames then
@@ -590,6 +600,7 @@ noinline fn runStep(gpu: *const Gpu, graph: *rg.Graph, plan: FramePlan) StepResu
 
         objc.msg0(void, command_buffer, gpu.sel_commit);
         objc.msg0(void, command_buffer, gpu.sel_wait);
+        if (objc.msg0(objc.Id, command_buffer, objc.sel("error")) != null) @panic("Metal benchmark command failed");
 
         if (iter < WARMUP) continue; // Discard warmups after the wait.
         const slot = iter - WARMUP;
@@ -638,8 +649,8 @@ fn encodeOneFrame(
     const viewport = metal_api.MTLViewport{
         .x = 0,
         .y = 0,
-        .width = @floatFromInt(WIDTH_PX),
-        .height = @floatFromInt(HEIGHT_PX),
+        .width = @floatFromInt(gpu.width),
+        .height = @floatFromInt(gpu.height),
         .znear = 0.0,
         .zfar = 1.0,
     };
@@ -662,7 +673,7 @@ fn encodeOneFrame(
         .depth = if (plan.use_depth) rg.DepthAction{
             .texture = gpu.depth_texture,
             .load = metal_api.MTLLoadAction.clear,
-            .store = metal_api.MTLStoreAction.dont_care,
+            .store = if (plan.save_depth) .store else .dont_care,
             .clear_value = 1.0,
         } else null,
         .viewport = viewport,
@@ -994,12 +1005,18 @@ fn fillOverdrawInstances(pool: []shaders.HudInstance) void {
 // main
 // =============================================================================
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     clock.init();
 
     var gpa_state: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa_state.deinit();
     const gpa = gpa_state.allocator();
+
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "--field-lab")) {
+        if (args.len > 3) return error.ExpectedOptionalCaptureDirectory;
+        return runFields(gpa, init.io, if (args.len == 3) args[2] else null);
+    }
 
     std.debug.print("\n", .{});
     std.debug.print("frag render stress sweep — perf tier 3\n", .{});
@@ -1017,7 +1034,7 @@ pub fn main() !void {
     }
 
     var gpu: Gpu = undefined;
-    gpuInitInPlace(&gpu);
+    gpuInitInPlace(&gpu, .{ .scale = 1, .readback = false });
 
     // Opaque PSO — the production pipeline, built against our offscreen
     // attachment formats. Wrapped in its own pool inside the call.
@@ -1155,6 +1172,185 @@ fn uploadOneGrid(
 
     buildGrid(vertices, indices, ao, cells_x, cells_y);
     buffers.initInPlace(out, device, vertices, indices, ao);
+}
+
+// Field lab: the same view, light, depth state and timer on every path.
+const field_source = shaders.opaque_common ++ shaders.opaque_light ++ std.fmt.comptimePrint(
+    "\n#define RAY_STEPS {d}\n#define EYE float3({d}, {d}, {d})\n",
+    .{ limits.FIELD_RAY_STEPS, field.eye.x(), field.eye.y(), field.eye.z() },
+) ++ @embedFile("bench/field.metal");
+
+fn runFields(gpa: std.mem.Allocator, io: std.Io, output: ?[]const u8) !void {
+    const directory = if (output) |path| try std.Io.Dir.cwd().openDir(io, path, .{}) else null;
+    defer if (directory) |dir| dir.close(io);
+
+    const scene = try gpa.create(field.Scene);
+    defer gpa.destroy(scene);
+
+    const tree = try gpa.create(accel.Bvh);
+    defer gpa.destroy(tree);
+
+    var uniforms = buildUniforms();
+    const projection = math.Mat4.perspectiveRH_ZO(std.math.degreesToRadians(60.0), 16.0 / 9.0, 0.1, 100);
+    const view = math.Mat4.lookAtRH(field.eye, field.eye.add(math.Vec3.y_axis), math.Vec3.z_axis);
+    uniforms.view_proj = math.Mat4.mul(projection, view);
+    uniforms.sun_dir = math.Vec4.init(-0.36, 0.48, -0.8, 0);
+    for ([_]u32{ 1, 2 }) |scale| {
+        var gpu: Gpu = undefined;
+        gpuInitInPlace(&gpu, .{ .scale = scale, .readback = true });
+        defer for ([_]objc.Id{ gpu.depth_texture, gpu.color_texture, gpu.queue, gpu.device }) |handle| {
+            objc.msg0(void, handle, objc.sel("release"));
+        };
+        assert(gpu.width * 9 == gpu.height * 16);
+        assert(gpu.device != null);
+        std.debug.print("\nField lab {s} {d}x{d}, triangles, {d} warmup + {d} samples\n", .{ @tagName(builtin.mode), gpu.width, gpu.height, WARMUP, ITERATIONS });
+
+        const reference = try gpa.alloc([4]u8, gpu.width * gpu.height);
+        defer gpa.free(reference);
+
+        const candidate = try gpa.alloc([4]u8, reference.len);
+        defer gpa.free(candidate);
+
+        for ([_]field.Mode{ .manual, .extracted, .direct }) |mode| {
+            try measureField(&gpu, scene, &uniforms, mode, tree);
+            const pixels = if (mode == .manual) reference else candidate;
+            readField(&gpu, pixels);
+            if (directory) |dir| {
+                var name: [64]u8 = undefined;
+                const path = try std.fmt.bufPrint(&name, "{s}-{d}x{d}.bgra", .{ @tagName(mode), gpu.width, gpu.height });
+                try dir.writeFile(io, .{ .sub_path = path, .data = std.mem.sliceAsBytes(pixels) });
+            }
+            if (mode != .manual) try compareField(reference, candidate);
+        }
+    }
+}
+
+fn measureField(gpu: *const Gpu, scene: *field.Scene, uniforms: *const shaders.FrameUniforms, mode: field.Mode, tree: *accel.Bvh) !void {
+    assert(gpu.device != null);
+    assert(gpu.color_texture != null);
+    var graph: rg.Graph = undefined;
+    rg.graphInitInPlace(&graph);
+    var pso: pipelines.OpaquePso = undefined;
+    const source = if (mode == .direct) field_source else shaders.opaque_msl;
+    try pipelines.initOpaqueSource(&pso, gpu.device, .bgra8unorm_srgb, .depth32float, 1, source);
+    defer for ([_]objc.Id{ pso.pipeline_state, pso.depth_stencil, pso.library }) |handle| {
+        objc.msg0(void, handle, objc.sel("release"));
+    };
+
+    var context = StressContext{
+        .pso = &pso,
+        .uniforms = uniforms,
+        .draw_count = 1,
+        .instance_count = 1,
+        .index_count = 3,
+        .vertex_buffer = null,
+        .ao_buffer = null,
+        .index_buffer = null,
+    };
+    // The direct shader still needs an authoritative surface for hitscan.
+    // Build it independently so no run inherits another run's geometry.
+    const collision_mode: field.Mode = if (mode == .direct) .extracted else mode;
+    var samples: [ITERATIONS]Sample = undefined;
+    for (&samples) |*elapsed| {
+        const start = clock.nowNanoseconds();
+        scene.build(collision_mode);
+        elapsed.* = clock.nowNanoseconds() - start;
+    }
+    accel.buildFromMesh(tree, scene.vertices[0..scene.vertex_count], scene.indices[0..scene.index_count]);
+    if (mode != .direct) {
+        const ambient: [4 * limits.FIELD_MAX_QUADS]f32 = @splat(1);
+        var uploaded: buffers.StaticMesh = undefined;
+        buffers.initInPlace(&uploaded, gpu.device, scene.vertices[0..scene.vertex_count], scene.indices[0..scene.index_count], ambient[0..scene.vertex_count]);
+        bindMesh(&context, &uploaded);
+        std.debug.print("  {s} median geometry {d} ns, {d} bytes uploaded\n", .{ @tagName(mode), bench_util.medianAndP99(&samples).median, buffers.bytesUploaded(&uploaded) });
+    }
+    defer if (mode != .direct) {
+        for ([_]objc.Id{ context.vertex_buffer, context.ao_buffer, context.index_buffer }) |handle| objc.msg0(void, handle, objc.sel("release"));
+    };
+    const plan = FramePlan{ .encode = if (mode == .direct) encodeField else encodeStress, .ctx = &context, .use_depth = true };
+    const result = runStep(gpu, &graph, plan);
+    printStepRow(@tagName(mode), @divExact(context.index_count, 3), result, false);
+    if (result.gpu_valid != ITERATIONS) return error.MissingGpuTime;
+    try checkDepth(gpu, &graph, &plan, tree, &uniforms.view_proj);
+}
+
+// One extra untimed draw keeps the depth store and readback out of the benchmark.
+fn checkDepth(gpu: *const Gpu, graph: *rg.Graph, plan: *const FramePlan, tree: *const accel.Bvh, matrix: *const math.Mat4) !void {
+    assert(plan.use_depth);
+    assert(tree.tri_count > 0);
+    const pool = cocoa.pushAutoreleasePool();
+    defer cocoa.popAutoreleasePool(pool);
+
+    const stride: c_ulong = gpu.width * @sizeOf(f32);
+    const size = stride * gpu.height;
+    const buffer = objc.msg(objc.Id, gpu.device, objc.sel("newBufferWithLength:options:"), .{
+        size, @as(c_ulong, @backingInt(metal_api.MTLResourceOptions.storage_mode_shared)),
+    }) orelse return error.NoDepthBuffer;
+    defer objc.msg0(void, buffer, objc.sel("release"));
+
+    var capture = plan.*;
+    capture.save_depth = true;
+    const command = encodeOneFrame(gpu, graph, capture).command_buffer;
+    const blit = objc.msg0(objc.Id, command, objc.sel("blitCommandEncoder")) orelse return error.NoBlitEncoder;
+    const Triple = extern struct { x: c_ulong, y: c_ulong, z: c_ulong };
+    const zero: c_ulong = 0;
+    objc.msg(void, blit, objc.sel("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"), .{
+        gpu.depth_texture, zero, zero, Triple{ .x = 0, .y = 0, .z = 0 }, Triple{ .x = gpu.width, .y = gpu.height, .z = 1 }, buffer, zero, stride, size,
+    });
+    objc.msg0(void, blit, objc.sel("endEncoding"));
+    objc.msg0(void, command, gpu.sel_commit);
+    objc.msg0(void, command, gpu.sel_wait);
+    if (objc.msg0(objc.Id, command, objc.sel("error")) != null) return error.DepthCopyFailed;
+    const depth = objc.msg0([*]const f32, buffer, objc.sel("contents"));
+    try field.compareDepth(tree, matrix, depth[0 .. gpu.width * gpu.height], gpu.width);
+}
+
+fn encodeField(encoder: objc.Id, ctx: ?*const anyopaque) void {
+    assert(encoder != null);
+    assert(ctx != null);
+    const context: *const StressContext = @ptrCast(@alignCast(ctx.?));
+    objc.msg(void, encoder, objc.sel("setRenderPipelineState:"), .{context.pso.pipeline_state});
+    objc.msg(void, encoder, objc.sel("setDepthStencilState:"), .{context.pso.depth_stencil});
+    const binding = .{ context.uniforms, @as(c_ulong, @sizeOf(shaders.FrameUniforms)), @as(c_ulong, 2) };
+    objc.msg(void, encoder, objc.sel("setVertexBytes:length:atIndex:"), binding);
+    objc.msg(void, encoder, objc.sel("setFragmentBytes:length:atIndex:"), binding);
+    objc.msg(void, encoder, objc.sel("drawPrimitives:vertexStart:vertexCount:"), .{
+        @as(c_ulong, @backingInt(metal_api.MTLPrimitiveType.triangle)), @as(c_ulong, 0), @as(c_ulong, 3),
+    });
+}
+
+fn readField(gpu: *const Gpu, pixels: [][4]u8) void {
+    assert(pixels.len == gpu.width * gpu.height);
+    assert(gpu.color_texture != null);
+    const Region = extern struct { origin: [3]c_ulong, size: [3]c_ulong };
+    const region = Region{ .origin = .{ 0, 0, 0 }, .size = .{ gpu.width, gpu.height, 1 } };
+    objc.msg(void, gpu.color_texture, objc.sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), .{
+        pixels.ptr, @as(c_ulong, 4 * gpu.width), region, @as(c_ulong, 0),
+    });
+}
+
+// Ignore small lighting differences from facet normals. Catch empty
+// draws and gross camera or geometry drift independently of GPU timing.
+fn compareField(reference: []const [4]u8, candidate: []const [4]u8) !void {
+    assert(reference.len > 0);
+    assert(reference.len == candidate.len);
+    var changed: u32 = 0;
+    var bright: u32 = 0;
+    for (reference, candidate) |a, b| {
+        if (a[1] > 100) bright += 1;
+        for (0..3) |channel| {
+            if (@abs(@as(i16, a[channel]) - b[channel]) > 16) {
+                changed += 1;
+                break;
+            }
+        }
+    }
+    std.debug.print("  {d}/{d} pixels differ from manual by >16 in any RGB channel\n", .{ changed, reference.len });
+    if (bright < reference.len / 10 or changed > reference.len / 100) return error.FieldImageMismatch;
+}
+
+test {
+    _ = field;
 }
 
 // =============================================================================
