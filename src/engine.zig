@@ -961,6 +961,7 @@ pub noinline fn initInPlace(
         &self.hud_pso,
         self.renderer.device,
         self.renderer.color_format,
+        self.renderer.depth_format,
         1, // sample_count -- HUD never uses MSAA
     );
     self.hud_pso_build_ns = clock.nowNanoseconds() - t_hud_pso_start;

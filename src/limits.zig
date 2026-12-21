@@ -160,6 +160,9 @@ pub const MAX_LIGHT_PATCHES: u32 = 8192;
 /// Sun shadow map edge in texels: under 2 cm each across the 72 m roof
 /// diagonal, for 32 MiB at 16 bits.
 pub const SUN_MAP_SIZE: u32 = 4096;
+/// Sky image edge in texels. Clouds are soft, so 1024 covers the whole
+/// sphere without visible texels, for 8 MiB at 16 bits per channel.
+pub const SKY_IMAGE_SIZE: u32 = 1024;
 
 /// Map-bake caps (docs/MILESTONE_MAPS.md §6.5). A map over any of these
 /// is rejected at init, never mid-frame. 1024 brushes of the largest

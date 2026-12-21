@@ -1055,6 +1055,7 @@ pub fn main(init: std.process.Init) !void {
         &hud_pso,
         gpu.device,
         metal_api.MTLPixelFormat.bgra8unorm_srgb,
+        metal_api.MTLPixelFormat.invalid,
         1, // sample_count — no MSAA.
     );
 

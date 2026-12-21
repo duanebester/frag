@@ -331,8 +331,8 @@ pub fn beginFrame() void {
 
 /// Decorate a render-pass descriptor so the GPU writes this pass's
 /// start-of-vertex and end-of-fragment timestamps into the shared
-/// sample buffer. Called from `rg.executeOne` for every pass that
-/// carries a `timing_id`. No-op when disabled.
+/// sample buffer. Called from `rg.executeRun` for every encoder whose
+/// first pass carries a `timing_id`. No-op when disabled.
 ///
 /// `pass_id` is the `pass_stats` id (`PASS_OPAQUE` …) echoed back with
 /// the resolved sample so the consumer folds it into the right window.

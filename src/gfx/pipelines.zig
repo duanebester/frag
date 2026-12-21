@@ -76,22 +76,19 @@ pub const OpaquePso = struct {
 // =============================================================================
 
 /// Compiled pipeline state for the HUD pass. Same shape as
-/// `OpaquePso` but with three configuration deltas:
+/// `OpaquePso` but with two configuration deltas:
 ///
-///   1. **No depth attachment.** HUD draws on top of the opaque
-///      pass output and writes only color. The PSO declares
-///      `depth_attachment_pixel_format = invalid` so binding a depth
-///      texture in the render-pass descriptor would fail validation.
+///   1. **Depth ignored.** HUD draws on top of the scene and writes
+///      only color. In the game it shares the scene's encoder, so the
+///      PSO must declare that depth format, and `depth_stencil` always
+///      passes and never writes.
 ///   2. **Alpha blending on.** Source-over (premultiplied) alpha:
 ///      `out = src * 1 + dst * (1 - src.a)`. The HUD producer can
 ///      emit transparent backgrounds and translucent overlays.
-///   3. **No `depth_stencil` field.** The encoder still needs a
-///      `MTLDepthStencilState` *if* the render pass has a depth
-///      attachment, but the HUD pass has none -- so we never bind
-///      one. Field omitted to make that obvious at every call site.
 pub const HudPso = struct {
     library: objc.Id,
     pipeline_state: objc.Id,
+    depth_stencil: objc.Id,
     /// PSO build time in nanoseconds, for the startup banner.
     build_ns: u64,
 };
@@ -261,12 +258,13 @@ pub fn initOpaqueSource(
 /// configuration deltas.
 ///
 /// `color_format` matches the opaque pass's color attachment (the
-/// HUD writes into the same drawable). The HUD has no depth
-/// attachment, so no `depth_format` parameter.
+/// HUD writes into the same drawable). `depth_format` matches whatever
+/// the encoder has attached, or `invalid` for a color-only target.
 pub noinline fn hudInitInPlace(
     self: *HudPso,
     device: objc.Id,
     color_format: metal_api.MTLPixelFormat,
+    depth_format: metal_api.MTLPixelFormat,
     sample_count: u32,
 ) PsoError!void {
     assert(device != null);
@@ -284,14 +282,19 @@ pub noinline fn hudInitInPlace(
     const fragment_fn = try newFunction(self.library, shaders.hud_fragment_fn_name);
     defer release(fragment_fn);
 
-    self.pipeline_state = try buildHudPipelineState(
+    // The same blended build as FX; only the depth state differs.
+    self.pipeline_state = try buildBlendedPipelineState(
         device,
         vertex_fn,
         fragment_fn,
         color_format,
+        depth_format,
         sample_count,
     );
     errdefer release(self.pipeline_state);
+
+    self.depth_stencil = try buildReadOnlyDepthState(device, .always);
+    errdefer release(self.depth_stencil);
 
     self.build_ns = 0;
 }
@@ -375,7 +378,7 @@ pub noinline fn fxInitInPlace(
     const fragment_fn = try newFunction(self.library, shaders.fx_fragment_fn_name);
     defer release(fragment_fn);
 
-    self.pipeline_state = try buildFxPipelineState(
+    self.pipeline_state = try buildBlendedPipelineState(
         device,
         vertex_fn,
         fragment_fn,
@@ -385,7 +388,7 @@ pub noinline fn fxInitInPlace(
     );
     errdefer release(self.pipeline_state);
 
-    self.depth_stencil = try buildFxDepthStencilState(device);
+    self.depth_stencil = try buildReadOnlyDepthState(device, .less);
     errdefer release(self.depth_stencil);
 
     self.build_ns = 0;
@@ -574,86 +577,14 @@ fn buildPipelineState(
 }
 
 // =============================================================================
-// Internals -- HUD pipeline state
+// Internals -- blended pipeline state (FX and HUD)
 // =============================================================================
 
-/// HUD-specific pipeline build. The deltas vs. `buildPipelineState`:
-///   * No depth attachment (`depth_attachment_pixel_format = invalid`).
-///   * Alpha blending enabled, source-over premultiplied.
-///   * No cull mode set on the PSO -- the encoder sets `cullMode:none`
-///     at draw time so HUD quads aren't backface-culled regardless of
-///     winding.
-fn buildHudPipelineState(
-    device: objc.Id,
-    vertex_fn: objc.Id,
-    fragment_fn: objc.Id,
-    color_format: metal_api.MTLPixelFormat,
-    sample_count: u32,
-) PsoError!objc.Id {
-    assert(device != null);
-    assert(vertex_fn != null);
-    assert(fragment_fn != null);
-
-    const desc_cls = objc.cls("MTLRenderPipelineDescriptor");
-    const allocated: objc.Id = objc.msg0(objc.Id, desc_cls, objc.sel("alloc"));
-    assert(allocated != null);
-    const desc: objc.Id = objc.msg0(objc.Id, allocated, objc.sel("init"));
-    assert(desc != null);
-    defer release(desc);
-
-    objc.msg(void, desc, objc.sel("setVertexFunction:"), .{vertex_fn});
-    objc.msg(void, desc, objc.sel("setFragmentFunction:"), .{fragment_fn});
-    objc.msg(void, desc, objc.sel("setSampleCount:"), .{@as(c_ulong, sample_count)});
-
-    // Color attachment 0 with source-over premultiplied alpha:
-    //   out.rgb = src.rgb * 1 + dst.rgb * (1 - src.a)
-    //   out.a   = src.a   * 1 + dst.a   * (1 - src.a)
-    // Producers should pre-multiply alpha; straight-alpha producers
-    // can either pre-multiply themselves or accept the slight color
-    // shift on translucent overlays. The shared leaf spells out every
-    // blend factor instead of relying on Apple's defaults (rule 19).
-    configureColorAttachment(desc, .{
-        .pixel_format = color_format,
-        .blending_enabled = true,
-        .source_rgb_factor = .one,
-        .destination_rgb_factor = .one_minus_source_alpha,
-        .source_alpha_factor = .one,
-        .destination_alpha_factor = .one_minus_source_alpha,
-        .write_mask = .all,
-    });
-
-    // No depth + no stencil. CLAUDE rule 19 -- spell out the absence.
-    objc.msg(void, desc, objc.sel("setDepthAttachmentPixelFormat:"), .{
-        @as(c_ulong, @backingInt(metal_api.MTLPixelFormat.invalid)),
-    });
-    objc.msg(void, desc, objc.sel("setStencilAttachmentPixelFormat:"), .{
-        @as(c_ulong, @backingInt(metal_api.MTLPixelFormat.invalid)),
-    });
-
-    var ns_error: objc.Id = null;
-    const pso: objc.Id = objc.msg(
-        objc.Id,
-        device,
-        objc.sel("newRenderPipelineStateWithDescriptor:error:"),
-        .{ desc, &ns_error },
-    );
-    if (pso == null) {
-        logNsError("hud pipeline state", ns_error);
-        return PsoError.PipelineCreationFailed;
-    }
-    return pso;
-}
-
-// =============================================================================
-// Internals -- FX pipeline state
-// =============================================================================
-
-/// FX-specific pipeline build. The deltas vs. `buildPipelineState`:
-///   * Depth attachment present (read), but the depth-stencil state
-///     bound at draw time disables writes.
-///   * Alpha blending enabled, source-over premultiplied (same as
-///     HUD).
-fn buildFxPipelineState(
+/// Pipeline build for overlays. The deltas vs. `buildPipelineState`:
+///   * The depth-stencil state bound at draw time disables writes.
+///   * Alpha blending enabled, source-over premultiplied. Producers
+///     pre-multiply alpha.
+fn buildBlendedPipelineState(
     device: objc.Id,
     vertex_fn: objc.Id,
     fragment_fn: objc.Id,
@@ -688,7 +619,7 @@ fn buildFxPipelineState(
         .write_mask = .all,
     });
 
-    // Depth attachment matches opaque; we *will* test against it.
+    // Must match the encoder's depth attachment, tested or not.
     objc.msg(void, desc, objc.sel("setDepthAttachmentPixelFormat:"), .{
         @as(c_ulong, @backingInt(depth_format)),
     });
@@ -704,18 +635,16 @@ fn buildFxPipelineState(
         .{ desc, &ns_error },
     );
     if (pso == null) {
-        logNsError("fx pipeline state", ns_error);
+        logNsError("blended pipeline state", ns_error);
         return PsoError.PipelineCreationFailed;
     }
     return pso;
 }
 
-/// FX-specific depth-stencil state: same `less` compare as opaque
-/// (so a tracer behind a wall is correctly occluded), but with
-/// `setDepthWriteEnabled:false` so the FX pass doesn't disturb the
-/// depth buffer for any future depth-reading pass. Effectively a
-/// "depth-test only" state.
-fn buildFxDepthStencilState(device: objc.Id) PsoError!objc.Id {
+/// Depth state for overlays, which never write depth. FX compares with
+/// `less`, like opaque, so a tracer behind a wall is hidden; the HUD
+/// compares with `always`.
+fn buildReadOnlyDepthState(device: objc.Id, compare: metal_api.MTLCompareFunction) PsoError!objc.Id {
     assert(device != null);
 
     const desc_cls = objc.cls("MTLDepthStencilDescriptor");
@@ -725,11 +654,8 @@ fn buildFxDepthStencilState(device: objc.Id) PsoError!objc.Id {
     assert(desc != null);
     defer release(desc);
 
-    // Compare: less. A decal at the wall surface (slightly nudged
-    // toward the camera by `FX_DECAL_DEPTH_BIAS_M`) passes; a
-    // tracer behind a wall fails.
     objc.msg(void, desc, objc.sel("setDepthCompareFunction:"), .{
-        @as(c_ulong, @backingInt(metal_api.MTLCompareFunction.less)),
+        @as(c_ulong, @backingInt(compare)),
     });
     // Write off — the entire reason this state is separate from the
     // opaque depth-stencil state.

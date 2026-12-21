@@ -63,13 +63,13 @@ pub const PASS_HUD: u32 = 3;
 /// id → label for the `[pass]` line. Length is the timing-slot cap so
 /// the array and the window arrays share one bound; entries past the
 /// v1 passes are null and skipped by the reporter (CLAUDE rule 11: the
-/// unused high slots are handled, not ignored). The labels match the
-/// `rg.PassDesc.name` strings so a dev correlating the `[pass]` line
-/// with an Xcode GPU capture sees the same words. Module-private: only
+/// unused high slots are handled, not ignored). Module-private: only
 /// `flushReport` reads it (CLAUDE rule 10).
 const PASS_NAMES: [limits.MAX_TIMED_PASSES]?[:0]const u8 = blk: {
     var names: [limits.MAX_TIMED_PASSES]?[:0]const u8 = @splat(null);
-    names[PASS_OPAQUE] = "opaque";
+    // The game draws every pass in the opaque pass's encoder, so its
+    // time covers the whole scene and the ids below stay silent.
+    names[PASS_OPAQUE] = "scene";
     names[PASS_PEERS] = "peers";
     names[PASS_FX] = "fx";
     names[PASS_HUD] = "hud";
@@ -392,7 +392,7 @@ test "initInPlace zeroes every pass window" {
 }
 
 test "names table maps the four v1 passes and leaves the rest null" {
-    try std.testing.expectEqualStrings("opaque", PASS_NAMES[PASS_OPAQUE].?);
+    try std.testing.expectEqualStrings("scene", PASS_NAMES[PASS_OPAQUE].?);
     try std.testing.expectEqualStrings("peers", PASS_NAMES[PASS_PEERS].?);
     try std.testing.expectEqualStrings("fx", PASS_NAMES[PASS_FX].?);
     try std.testing.expectEqualStrings("hud", PASS_NAMES[PASS_HUD].?);

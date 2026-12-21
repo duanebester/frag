@@ -6,10 +6,11 @@
 //! actual `setRenderPipelineState:` / draw work.
 //!
 //! `compile()` validates the graph (no null attachments, format
-//! consistency, count caps). `execute()` walks the array and -- for
-//! each pass -- builds a `MTLRenderPassDescriptor`, creates a render
-//! command encoder, sets viewport + cull + winding, calls the encode
-//! callback, and ends encoding.
+//! consistency, count caps). `execute()` walks the array and gives each
+//! run of passes that draw over the same attachments one render command
+//! encoder. Per pass it sets viewport + cull + winding and calls the
+//! encode callback. Sharing matters: every encoder boundary writes the
+//! whole image out of tile memory and reads it back.
 //!
 //! Why this is "tiny"
 //! ------------------
@@ -209,10 +210,9 @@ pub fn compile(self: *const Graph) bool {
     return true;
 }
 
-/// Execute every pass against `command_buffer`. Each pass becomes one
-/// `MTLRenderCommandEncoder` -- created, configured, encoded into,
-/// and ended in turn. The graph does not commit or present; that's
-/// the caller's job.
+/// Execute every pass against `command_buffer`, one encoder per run of
+/// passes that `continues` allows to share. The graph does not commit
+/// or present; that's the caller's job.
 ///
 /// `noinline` per CLAUDE rule 14: the function pulls in selectors
 /// and intermediate ObjC handles for every pass; inlining would
@@ -221,9 +221,14 @@ pub noinline fn execute(self: *const Graph, command_buffer: objc.Id) void {
     assert(command_buffer != null);
     assert(self.pass_count > 0);
 
-    var i: u32 = 0;
-    while (i < self.pass_count) : (i += 1) {
-        executeOne(&self.passes[i], command_buffer);
+    const passes = self.passes[0..self.pass_count];
+    var first: usize = 0;
+    // Bounded: every run holds at least one pass.
+    while (first < passes.len) {
+        var end = first + 1;
+        while (end < passes.len and continues(&passes[end - 1], &passes[end])) end += 1;
+        executeRun(passes[first..end], command_buffer);
+        first = end;
     }
 }
 
@@ -231,12 +236,32 @@ pub noinline fn execute(self: *const Graph, command_buffer: objc.Id) void {
 // Internals
 // =============================================================================
 
-fn executeOne(pass: *const PassDesc, command_buffer: objc.Id) void {
-    assert(pass.color.texture != null);
+/// Whether `next` only draws over what `previous` left in the same
+/// attachments, so both can stay in tile memory under one encoder.
+fn continues(previous: *const PassDesc, next: *const PassDesc) bool {
+    assert(previous.color.texture != null);
+    assert(next.color.texture != null);
+    if (next.color.texture != previous.color.texture) return false;
+    if (next.color.load != .load) return false;
+    const target = next.depth orelse return previous.depth == null;
+    const shared = previous.depth orelse return false;
+    return target.texture == shared.texture and target.load == .load;
+}
+
+/// The first pass decides what the attachments start with and the last
+/// decides what is kept. A timed run reports under its first pass's id.
+fn executeRun(passes: []const PassDesc, command_buffer: objc.Id) void {
+    assert(passes.len > 0);
+    assert(command_buffer != null);
+    const pass = &passes[0];
+    const last = &passes[passes.len - 1];
 
     // 1. Build the render-pass descriptor. Autoreleased -- drained by
     //    the per-frame pool in `engine.runOneFrame`.
-    const desc = makeRenderPassDescriptor(pass);
+    var merged = pass.*;
+    merged.color.store = last.color.store;
+    if (merged.depth) |*depth| depth.store = last.depth.?.store;
+    const desc = makeRenderPassDescriptor(&merged);
     assert(desc != null);
 
     // 1b. perf tier 1b: if this pass is timed, decorate the descriptor
@@ -254,6 +279,14 @@ fn executeOne(pass: *const PassDesc, command_buffer: objc.Id) void {
     );
     assert(encoder != null);
 
+    for (passes) |*each| encodePass(each, encoder);
+    objc.msg0(void, encoder, objc.sel("endEncoding"));
+}
+
+fn encodePass(pass: *const PassDesc, encoder: objc.Id) void {
+    assert(encoder != null);
+    assert(pass.viewport.width > 0);
+
     // 3. Push a debug group named after the pass. Visible in Xcode's
     //    GPU capture timeline; cheap on Apple Silicon.
     const ns_string_cls = objc.cls("NSString");
@@ -267,10 +300,8 @@ fn executeOne(pass: *const PassDesc, command_buffer: objc.Id) void {
         objc.msg(void, encoder, objc.sel("pushDebugGroup:"), .{ns_name});
     }
 
-    // 4. Viewport + cull + winding. Set every frame because Phase 6.3
-    //    will let passes share an encoder across draws with different
-    //    states; doing it explicitly per pass is the intent-preserving
-    //    default.
+    // 4. Viewport + cull + winding. Set for every pass because passes
+    //    that share an encoder need different states.
     objc.msg(void, encoder, objc.sel("setViewport:"), .{pass.viewport});
     objc.msg(void, encoder, objc.sel("setCullMode:"), .{
         @as(c_ulong, @backingInt(pass.cull_mode)),
@@ -282,11 +313,10 @@ fn executeOne(pass: *const PassDesc, command_buffer: objc.Id) void {
     // 5. Hand off to the user's encode callback.
     pass.encode(encoder, pass.ctx);
 
-    // 6. Pop debug group + end encoding.
+    // 6. Pop debug group.
     if (ns_name != null) {
         objc.msg0(void, encoder, objc.sel("popDebugGroup"));
     }
-    objc.msg0(void, encoder, objc.sel("endEncoding"));
 }
 
 fn makeRenderPassDescriptor(pass: *const PassDesc) objc.Id {
@@ -488,4 +518,36 @@ test "reset zeroes the count without touching the slots" {
 
     reset(&g);
     try testing.expectEqual(@as(u32, 0), g.pass_count);
+}
+
+test "passes share an encoder only when they draw over the same attachments" {
+    // Sharing across a clear or a different target would lose or misplace
+    // a pass; not sharing across the game's passes would lose the depth
+    // image, which never leaves tile memory.
+    var pixels: [3]u8 = undefined;
+    const scene = PassDesc{
+        .name = "scene",
+        .color = .{ .texture = @ptrCast(&pixels[0]), .load = .clear, .store = .store, .clear = .{ .red = 0, .green = 0, .blue = 0, .alpha = 1 } },
+        .depth = .{ .texture = @ptrCast(&pixels[1]), .load = .clear, .store = .store, .clear_value = 1 },
+        .viewport = .{ .x = 0, .y = 0, .width = 100, .height = 100, .znear = 0, .zfar = 1 },
+        .cull_mode = .back,
+        .front_facing = .counter_clockwise,
+        .timing_id = null,
+        .encode = fakeEncode,
+        .ctx = null,
+    };
+    var overlay = scene;
+    overlay.color.load = .load;
+    overlay.depth.?.load = .load;
+    try testing.expect(continues(&scene, &overlay));
+    try testing.expect(!continues(&overlay, &scene));
+
+    var other = overlay;
+    other.color.texture = @ptrCast(&pixels[2]);
+    try testing.expect(!continues(&scene, &other));
+    other = overlay;
+    other.depth.?.load = .clear;
+    try testing.expect(!continues(&scene, &other));
+    other.depth = null;
+    try testing.expect(!continues(&scene, &other));
 }

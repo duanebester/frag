@@ -77,8 +77,7 @@ pub const Renderer = struct {
     color_format: metal_api.MTLPixelFormat,
 
     /// Depth attachment for Phase 6.1's opaque pass.
-    /// `depth32float`, `RenderTarget` usage, `Private` storage --
-    /// see file header. Sized to `drawable_pixels`.
+    /// `depth32float`, `RenderTarget` usage, `Memoryless` storage. Sized to `drawable_pixels`.
     depth_texture: objc.Id,
     depth_format: metal_api.MTLPixelFormat,
 
@@ -373,10 +372,10 @@ pub fn syncDrawableSize(
 // Depth texture
 // =============================================================================
 
-/// Build a `depth32float` `RenderTarget`-only `Private`-storage 2D
-/// texture sized to `width x height`. The Metal driver picks the
-/// best memory layout for its access pattern (typically tiled lossless
-/// compression on Apple GPUs).
+/// Build a `RenderTarget`-only `Memoryless` 2D texture
+/// sized to `width x height`. The whole frame draws in one encoder
+/// (`gfx/rg.zig`), so it never leaves tile memory: no bandwidth and
+/// no 59 MB allocation at 5120x2880.
 ///
 /// Out-of-line so the call site is one line and the verbose
 /// descriptor wiring stays out of `Renderer.initInPlace`.
@@ -400,9 +399,7 @@ fn createDepthTexture(
     });
     assert(desc != null);
 
-    // Spelling out usage + storage even though `Private` is the
-    // default for depth textures created via this factory --
-    // CLAUDE rule 19 (explicit options at call sites).
+    // Explicit usage + storage (CLAUDE rule 19).
     const set_usage = objc.sel("setUsage:");
     objc.msg(void, desc, set_usage, .{
         @as(c_ulong, @backingInt(metal_api.MTLTextureUsage.render_target)),
@@ -410,7 +407,7 @@ fn createDepthTexture(
 
     const set_storage_mode = objc.sel("setStorageMode:");
     objc.msg(void, desc, set_storage_mode, .{
-        @as(c_ulong, @backingInt(metal_api.MTLStorageMode.private)),
+        @as(c_ulong, @backingInt(metal_api.MTLStorageMode.memoryless)),
     });
 
     const set_sample_count = objc.sel("setSampleCount:");

@@ -1,8 +1,10 @@
-//! Sun shadow map, drawn once at startup.
+//! Sun shadow map and sky image, both drawn once at startup.
 //!
 //! The sun and the map never move, so one depth image seen from the sun
 //! gives crisp shadows on every surface for the price of a few texture
-//! reads. It shares the opaque pass's mesh and shader library.
+//! reads. The sky and its clouds are fixed for the same reason, and
+//! reading them back is far cheaper than redoing the noise per pixel.
+//! Both share the opaque pass's shader library.
 const std = @import("std");
 const assert = std.debug.assert;
 const buffers = @import("buffers.zig");
@@ -18,6 +20,8 @@ pub const SunMap = struct {
     matrix: math.Mat4,
     /// Fragment texture 0.
     texture: objc.Id,
+    /// Texture 1 on both stages: sky colour, with cloud cover in alpha.
+    sky: objc.Id,
 };
 
 pub const Options = struct {
@@ -37,8 +41,9 @@ pub noinline fn initInPlace(self: *SunMap, options: *const Options) error{SunMap
     defer cocoa.popAutoreleasePool(pool);
 
     self.matrix = fit(options.bounds_min, options.bounds_max, options.sun_dir);
-    self.texture = try makeTexture(options.device);
-    const pipeline = try makePipeline(options.device, options.pso.library);
+    self.texture = try makeTexture(options.device, .depth16unorm, limits.SUN_MAP_SIZE);
+    self.sky = try makeTexture(options.device, .rgba16float, limits.SKY_IMAGE_SIZE);
+    const pipeline = try makePipeline(options.device, options.pso.library, .{ .vertex = "sun_vertex", .fragment = null });
     defer objc.msg0(void, pipeline, objc.sel("release"));
 
     const pass = objc.msg0(objc.Id, objc.cls("MTLRenderPassDescriptor"), objc.sel("renderPassDescriptor"));
@@ -64,9 +69,33 @@ pub noinline fn initInPlace(self: *SunMap, options: *const Options) error{SunMap
         @as(c_ulong, 0),
     });
     objc.msg0(void, encoder, objc.sel("endEncoding"));
+    try drawSky(self, command, options);
     objc.msg0(void, command, objc.sel("commit"));
     objc.msg0(void, command, objc.sel("waitUntilCompleted"));
     if (objc.msg0(objc.Id, command, objc.sel("error")) != null) return error.SunMapFailed;
+}
+
+fn drawSky(self: *const SunMap, command: objc.Id, options: *const Options) error{SunMapFailed}!void {
+    assert(command != null);
+    assert(self.sky != null);
+    const pipeline = try makePipeline(options.device, options.pso.library, .{ .vertex = "sky_vertex", .fragment = "sky_fragment" });
+    defer objc.msg0(void, pipeline, objc.sel("release"));
+
+    const pass = objc.msg0(objc.Id, objc.cls("MTLRenderPassDescriptor"), objc.sel("renderPassDescriptor"));
+    const attachments = objc.msg0(objc.Id, pass, objc.sel("colorAttachments"));
+    const color = objc.msg(objc.Id, attachments, objc.sel("objectAtIndexedSubscript:"), .{@as(c_ulong, 0)});
+    objc.msg(void, color, objc.sel("setTexture:"), .{self.sky});
+    // One triangle covers every pixel, so there is nothing to load.
+    objc.msg(void, color, objc.sel("setLoadAction:"), .{@as(c_ulong, @backingInt(metal_api.MTLLoadAction.dont_care))});
+    objc.msg(void, color, objc.sel("setStoreAction:"), .{@as(c_ulong, @backingInt(metal_api.MTLStoreAction.store))});
+
+    const encoder = objc.msg(objc.Id, command, objc.sel("renderCommandEncoderWithDescriptor:"), .{pass}) orelse return error.SunMapFailed;
+    defer objc.msg0(void, encoder, objc.sel("endEncoding"));
+
+    const toward_sun = math.Vec4.fromVec3(options.sun_dir.neg(), 0);
+    objc.msg(void, encoder, objc.sel("setRenderPipelineState:"), .{pipeline});
+    objc.msg(void, encoder, objc.sel("setFragmentBytes:length:atIndex:"), .{ @as(?*const anyopaque, @ptrCast(&toward_sun)), @as(c_ulong, @sizeOf(math.Vec4)), @as(c_ulong, 0) });
+    objc.msg(void, encoder, objc.sel("drawPrimitives:vertexStart:vertexCount:"), .{ @as(c_ulong, @backingInt(metal_api.MTLPrimitiveType.triangle)), @as(c_ulong, 0), @as(c_ulong, 3) });
 }
 
 /// Bind for the opaque pass, next to its other vertex-stage inputs.
@@ -75,13 +104,16 @@ pub fn bind(self: *const SunMap, encoder: objc.Id) void {
     assert(self.texture != null);
     objc.msg(void, encoder, objc.sel("setVertexBytes:length:atIndex:"), .{ @as(?*const anyopaque, @ptrCast(&self.matrix)), @as(c_ulong, @sizeOf(math.Mat4)), @as(c_ulong, 3) });
     objc.msg(void, encoder, objc.sel("setFragmentTexture:atIndex:"), .{ self.texture, @as(c_ulong, 0) });
+    objc.msg(void, encoder, objc.sel("setFragmentTexture:atIndex:"), .{ self.sky, @as(c_ulong, 1) });
+    objc.msg(void, encoder, objc.sel("setVertexTexture:atIndex:"), .{ self.sky, @as(c_ulong, 1) });
 }
 
-fn makeTexture(device: objc.Id) error{SunMapFailed}!objc.Id {
+fn makeTexture(device: objc.Id, format: metal_api.MTLPixelFormat, pixels: u32) error{SunMapFailed}!objc.Id {
     assert(device != null);
-    const size: c_ulong = limits.SUN_MAP_SIZE;
+    assert(pixels > 0);
+    const size: c_ulong = pixels;
     const desc = objc.msg(objc.Id, objc.cls("MTLTextureDescriptor"), objc.sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), .{
-        @as(c_ulong, @backingInt(metal_api.MTLPixelFormat.depth16unorm)), size, size, @as(bool, false),
+        @as(c_ulong, @backingInt(format)), size, size, @as(bool, false),
     });
     assert(desc != null);
     const usage = @backingInt(metal_api.MTLTextureUsage.render_target) | @backingInt(metal_api.MTLTextureUsage.shader_read);
@@ -90,22 +122,39 @@ fn makeTexture(device: objc.Id) error{SunMapFailed}!objc.Id {
     return objc.msg(objc.Id, device, objc.sel("newTextureWithDescriptor:"), .{desc}) orelse error.SunMapFailed;
 }
 
-/// Depth only, so there is no fragment function.
-fn makePipeline(device: objc.Id, library: objc.Id) error{SunMapFailed}!objc.Id {
+/// A null fragment function means depth only: the sun map. Otherwise the
+/// pipeline writes the sky image.
+fn makePipeline(device: objc.Id, library: objc.Id, names: struct { vertex: [:0]const u8, fragment: ?[:0]const u8 }) error{SunMapFailed}!objc.Id {
     assert(device != null);
     assert(library != null);
     const desc = objc.msg0(objc.Id, objc.cls("MTLRenderPipelineDescriptor"), objc.sel("new"));
     assert(desc != null);
     defer objc.msg0(void, desc, objc.sel("release"));
 
-    const name = objc.msg(objc.Id, objc.cls("NSString"), objc.sel("stringWithUTF8String:"), .{@as([*:0]const u8, "sun_vertex")});
-    const vertex = objc.msg(objc.Id, library, objc.sel("newFunctionWithName:"), .{name}) orelse return error.SunMapFailed;
+    const vertex = try findFunction(library, names.vertex);
     defer objc.msg0(void, vertex, objc.sel("release"));
 
     objc.msg(void, desc, objc.sel("setVertexFunction:"), .{vertex});
-    objc.msg(void, desc, objc.sel("setDepthAttachmentPixelFormat:"), .{@as(c_ulong, @backingInt(metal_api.MTLPixelFormat.depth16unorm))});
+    if (names.fragment) |name| {
+        const fragment = try findFunction(library, name);
+        defer objc.msg0(void, fragment, objc.sel("release"));
+
+        objc.msg(void, desc, objc.sel("setFragmentFunction:"), .{fragment});
+        const attachments = objc.msg0(objc.Id, desc, objc.sel("colorAttachments"));
+        const color = objc.msg(objc.Id, attachments, objc.sel("objectAtIndexedSubscript:"), .{@as(c_ulong, 0)});
+        objc.msg(void, color, objc.sel("setPixelFormat:"), .{@as(c_ulong, @backingInt(metal_api.MTLPixelFormat.rgba16float))});
+    } else {
+        objc.msg(void, desc, objc.sel("setDepthAttachmentPixelFormat:"), .{@as(c_ulong, @backingInt(metal_api.MTLPixelFormat.depth16unorm))});
+    }
     var failure: objc.Id = null;
     return objc.msg(objc.Id, device, objc.sel("newRenderPipelineStateWithDescriptor:error:"), .{ desc, &failure }) orelse error.SunMapFailed;
+}
+
+fn findFunction(library: objc.Id, name: [:0]const u8) error{SunMapFailed}!objc.Id {
+    assert(library != null);
+    assert(name.len > 0);
+    const text = objc.msg(objc.Id, objc.cls("NSString"), objc.sel("stringWithUTF8String:"), .{@as([*:0]const u8, name.ptr)});
+    return objc.msg(objc.Id, library, objc.sel("newFunctionWithName:"), .{text}) orelse error.SunMapFailed;
 }
 
 /// Orthographic view along `sun_dir` that just contains the bounds.

@@ -6,7 +6,9 @@
 //! render passes, executes the graph against a single command buffer,
 //! then presents and commits. The frame loop calls them with input +
 //! sim work in between, so the just-in-time late-latch can sample the
-//! freshest input after the wait. `encodeAndPresent` runs four passes:
+//! freshest input after the wait. `encodeAndPresent` runs four passes,
+//! which `rg.zig` draws in one encoder so the image never leaves tile
+//! memory between them:
 //!
 //!   1. **opaque** -- clears color + depth, draws the box-map mesh
 //!      with the `OpaquePso`. CCW back-face culling, depth on +
@@ -24,7 +26,7 @@
 //!      Skipped entirely when `FxFrame.instance_count == 0`.
 //!   4. **hud**    -- loads the FX output (no clear), draws the
 //!      frame-time histogram + crosshair with the `HudPso`. Source-
-//!      over premultiplied alpha, no depth, no cull.
+//!      over premultiplied alpha, depth ignored, no cull.
 //!
 //! Why two `ctx` structs and not one
 //! ----------------------------------
@@ -398,7 +400,7 @@ fn addFxPass(graph: *rg.Graph, ctx: *const FxContext, targets: *const FrameTarge
         .depth = .{
             .texture = targets.depth_texture,
             .load = metal_api.MTLLoadAction.load,
-            // dont_care: HUD pass that follows uses no depth.
+            // dont_care: the HUD pass that follows ignores depth.
             .store = metal_api.MTLStoreAction.dont_care,
             .clear_value = 1.0,
         },
@@ -412,10 +414,10 @@ fn addFxPass(graph: *rg.Graph, ctx: *const FxContext, targets: *const FrameTarge
 }
 
 /// Append the HUD pass: load the prior pass's colour (don't clear — a
-/// `.clear` here would obliterate the scene), draw the HUD quads. No
-/// depth attachment; the HUD's screen-aligned quads need no depth test
-/// and no cull (the pixel-space winding flips to CW after the y-flip
-/// into NDC, so disabling cull means we don't have to reason about it).
+/// `.clear` here would obliterate the scene), draw the HUD quads. The
+/// HUD's screen-aligned quads need no depth test and no cull (the
+/// pixel-space winding flips to CW after the y-flip into NDC, so
+/// disabling cull means we don't have to reason about it).
 fn addHudPass(graph: *rg.Graph, ctx: *const HudContext, targets: *const FrameTargets) void {
     assert(targets.color_texture != null);
     assert(ctx.pso.pipeline_state != null);
@@ -428,7 +430,15 @@ fn addHudPass(graph: *rg.Graph, ctx: *const HudContext, targets: *const FrameTar
             // Unused when load=.load, spelled out per CLAUDE rule 19.
             .clear = targets.clear_color,
         },
-        .depth = null,
+        // Never tested or written. Declaring it lets the HUD stay in the
+        // encoder the scene used, and dropping it at the end is what
+        // allows the depth texture to be memoryless.
+        .depth = .{
+            .texture = targets.depth_texture,
+            .load = metal_api.MTLLoadAction.load,
+            .store = metal_api.MTLStoreAction.dont_care,
+            .clear_value = 1.0,
+        },
         .viewport = targets.viewport,
         .cull_mode = metal_api.MTLCullMode.none,
         .front_facing = metal_api.MTLWinding.counter_clockwise,
@@ -751,9 +761,11 @@ fn encodeHud(encoder: objc.Id, ctx: ?*const anyopaque) void {
 
     assert(hd.pso.pipeline_state != null);
 
-    // PSO. No depth-stencil for the HUD pass (the descriptor declares
-    // depth_attachment_pixel_format=invalid).
+    // The depth state must be replaced: the encoder still holds the one
+    // the scene tested with.
+    assert(hd.pso.depth_stencil != null);
     objc.msg(void, encoder, objc.sel("setRenderPipelineState:"), .{hd.pso.pipeline_state});
+    objc.msg(void, encoder, objc.sel("setDepthStencilState:"), .{hd.pso.depth_stencil});
 
     // Vertex stage:
     //   slot 0: instance buffer (HudInstance[]) -- inlined via setVertexBytes
