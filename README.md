@@ -2,7 +2,7 @@
 
 A first-person shooter engine in **pure Zig**, hand-rolled top to bottom,
 targeting **Apple Silicon only**. The brief is "stripped-down
-Counter-Strike": flat-shaded geometric primitives, comptime-baked maps,
+Counter-Strike": flat-shaded geometric primitives, startup-baked maps,
 deterministic simulation, snapshot/delta networking with client prediction
 and lag compensation — and ridiculous performance.
 
@@ -10,7 +10,9 @@ No engine. No third-party libraries. No `build.zig.zon` dependencies. Just
 Zig, Metal, Cocoa, CoreAudio, and ~63k lines of code that all fits in
 `.rodata` plus a handful of pre-allocated pools.
 
-> **Status:** playable. `zig build run` drops you into a lit box map with
+See the [competitive roadmap](docs/ROADMAP.md) for the next playable target.
+
+> **Status:** playable. `zig build run` drops you into a symmetric arena with
 > a first-person capsule, mouse-look, hitscan shooting with decals/tracers/
 > muzzle-flash + synthesized audio, and AI bots to frag. The full
 > snapshot/delta netcode (UDP transport, handshake, client prediction,
@@ -25,7 +27,7 @@ Zig, Metal, Cocoa, CoreAudio, and ~63k lines of code that all fits in
   `aarch64-macos`; cross-compilation is explicitly out of scope.
 - **macOS** with a current **Xcode** (or Command Line Tools) SDK — the
   build resolves Apple frameworks via `xcrun --show-sdk-path`.
-- **Zig 0.16.0** (see `.minimum_zig_version` in `build.zig.zon`).
+- **Zig 0.17.1** (see `.minimum_zig_version` in `build.zig.zon`).
 
 There is nothing else to install. `build.zig.zon` has no `.dependencies`
 block, by design.
@@ -98,7 +100,7 @@ A walk through the source tree (`src/`, ~105 files, ~63k lines of Zig):
 | **Jobs**      | `src/jobs/`      | work-stealing deques, fibers, atomic-counter sync, worker pool                   |
 | **ECS**       | `src/ecs/`       | archetype ECS with SoA chunks                                                    |
 | **Geometry**  | `src/geom/`      | comptime geometry generators, per-vertex AO bake, bot/figure proxies             |
-| **Maps**      | `src/maps/`      | comptime-triangulated box map (vertex/index blobs in `.rodata`)                  |
+| **Maps**      | `src/maps/`      | arena brushes, zones, spawn poses and fixed test fixtures                         |
 | **Sim**       | `src/sim/`       | 128 Hz tick driver, physics (AABB sweep, capsule-vs-mesh), weapons, health, decal/tracer/spark rings, broadphase, history rings, replay |
 | **Graphics**  | `src/gfx/`       | tiny render graph, pipelines, camera, HUD (5×7 bitmap font), FX, peer proxies, GPU timers |
 | **Audio**     | `src/audio/`     | comptime synth, mixer, SPSC event ring, sound table                              |
@@ -125,7 +127,7 @@ graph TD
     sim --> ecs[ecs]:::accent3
     sim --> audio[audio]:::accent3
     geom --> maps[maps]:::accent3
-    sim --> jobs[jobs]:::accent4
+    bench --> jobs[jobs]:::accent4
     jobs --> platform[platform]:::accent5
     gfx --> platform
     net --> platform
@@ -193,15 +195,15 @@ live in [`CLAUDE.md`](CLAUDE.md).
 - **Zero third-party libraries.** Zig + system frameworks, full stop.
 - **Geometry only** — solid color per surface, no textures, materials, or
   asset importers. It all fits in tile memory.
-- **Comptime-triangulated maps**; BVH + per-vertex AO baked once at init
+- **Startup-triangulated maps**; BVH + per-vertex AO baked once at init
   into fixed pools.
 - **Comptime-generated audio** — square waves + noise envelopes embedded as
   `const [N]i16`.
 - **Static allocation only after init**, asserted at runtime.
 - **Bit-deterministic simulation** at a fixed 128 Hz tick — the precondition
   for client prediction and lag compensation.
-- **Cocoa run-loop on thread 0**; sim/render workers pinned to other
-  P-cores.
+- **Cocoa display link on the main thread** drives simulation and render
+  submission. Only the parallel benchmark and tests start job workers.
 
 ### What `frag` deliberately does **not** build
 

@@ -1,11 +1,9 @@
 # Milestone — Maps: a brush pipeline for "any map"
 
-> **Status:** 🟡 in progress. §7 steps 1–3 shipped 2026-08-06 (decoupling +
-> AABB bounds + frozen test fixture + shared cylinder/wedge brush
-> vocabulary); steps 4–6 (runtime-callable `bake()`, the seeded
-> generator, wire identity) not started. See
-> [`PROGRESS.md`](./PROGRESS.md) §"Milestone 2" for the build log,
-> file-by-file status, and verdict numbers. This doc captures the design
+> **Status:** 🟡 in progress. §7 steps 1–4 shipped, including the startup
+> bake and named zones. The seeded generator and wire identity remain open.
+> See the [competitive roadmap](ROADMAP.md) for implementation order.
+> This doc captures the design
 > direction for moving past the single hard-coded box arena toward **infinite
 > map variations** — seeded procedural arenas, maps authored as data, and
 > (eventually) maps proposed by an external LLM — without breaking the

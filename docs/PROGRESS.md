@@ -4,7 +4,7 @@ The engine is complete through networking (PLAN Phases 1–8). Milestone 1
 (frag-limit deathmatch) is functionally done. Milestone 2 (maps) is in
 progress: maps are data, baked and validated at startup, with named zones.
 The default map is now a hand-built competitive arena (`maps/arena.zig`).
-Next: bots that take zone orders.
+The [competitive roadmap](ROADMAP.md) tracks the next milestones and measurements.
 
 This page is the current state, not a log. Git history holds the old
 13,700-line pass-by-pass log (`git show HEAD:docs/PROGRESS.md`). Design lives
@@ -15,9 +15,8 @@ and [`MILESTONE_MAPS.md`](./MILESTONE_MAPS.md).
 
 ## 1. Toolchain and checks
 
-Zig **0.17.1** (Homebrew, `/opt/homebrew/bin/zig`). The tree was ported from
-0.16 in December 2026; `build.zig.zon` still lists 0.16 as the minimum and
-should be bumped once 0.17 is the only supported compiler.
+Zig **0.17.1** (Homebrew, `/opt/homebrew/bin/zig`). The 0.16 build API lacks
+`addPassthruArgs`, so the manifest now requires the tested toolchain.
 
 Every change must keep these green:
 
@@ -166,18 +165,9 @@ startup and stays frozen for the match; anything dynamic is an entity.
 | 6 | Map seed + blob hash in the handshake | ⬜ deferred |
 | 7 | Brush lists as external data (file or LLM-emitted) | ⬜ later |
 
-**Order after step 4 (December 2026).** The goal is a competitive shooter
-with an LLM game master directing bots, and neither needs random maps. They
-need one good map and bots worth directing, so the generator waits:
-
-1. Step 4 with **named zones** (labeled boxes such as `mid`, `b_ramp`): the
-   vocabulary game-master orders refer to.
-2. ✅ One hand-built competitive arena (`maps/arena.zig`): mirror-symmetric,
-   spawn walls, mid pillar and cover, a catwalk on two ramps, five zones.
-3. Goal-driven bots: "go to zone X and hold", "push"; cover use; real fire
-   rate. Orders hard-coded first.
-4. Game master v1: summary out, validated orders in, applied on a tick.
-5. Then the seeded generator or LLM-proposed maps, as a casual mode.
+The hand-built arena (`maps/arena.zig`) has mirrored spawn walls, mid cover,
+a catwalk on two ramps and five named zones. Use it to validate navigation
+before generating more layouts. See [roadmap stages 3–6](ROADMAP.md).
 
 Step 4 shipped: maps are `MapDesc` data (`geom/bake.zig`). The engine
 validates and bakes `maps.default_desc` at init into a heap pool, then
@@ -185,7 +175,7 @@ validates and bakes `maps.default_desc` at init into a heap pool, then
 into `.rodata` for tests, through the same emitters. The box arena has three
 zones (`west`, `mid`, `east`). The box-map bake takes under 0.01 ms.
 
-### Next: LLM game master (not yet designed)
+### Optional external game master
 
 An external LLM reads a compact match summary every few seconds and returns
 orders from a fixed vocabulary (flank, hold, fall back). The server validates
