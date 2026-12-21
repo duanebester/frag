@@ -60,6 +60,67 @@ pub const BrushDesc = union(enum) {
     /// `center` is the base centre, matching `geom.cylinder`.
     cylinder: struct { center: math.Vec3, radius: f32, height: f32, segments: u32, material: Material = .plain },
     wedge: struct { min: math.Vec3, max: math.Vec3, rising_axis: geom.RisingAxis, material: Material = .plain },
+    /// Half an elliptical ring standing on `center.z`, spanning x and
+    /// `width` deep in y. The radii measure the opening.
+    arch: Arch,
+};
+
+pub const Arch = struct {
+    center: math.Vec3,
+    radius_x: f32,
+    radius_z: f32,
+    thickness: f32,
+    width: f32,
+    segments: u32,
+    material: Material = .plain,
+
+    /// Point on the inner (0) or outer (1) curve at the near or far face.
+    fn point(self: *const Arch, segment: u32, outer: f32, far: f32) math.Vec3 {
+        assert(segment <= self.segments);
+        const angle = std.math.pi * @as(f32, @floatFromInt(segment)) / @as(f32, @floatFromInt(self.segments));
+        const grow = outer * self.thickness;
+        return self.center.add(math.Vec3.init(
+            (self.radius_x + grow) * @cos(angle),
+            (far - 0.5) * self.width,
+            (self.radius_z + grow) * @sin(angle),
+        ));
+    }
+
+    /// Unit normal of the ellipse, pointing away from the opening.
+    fn outward(self: *const Arch, segment: u32) math.Vec3 {
+        assert(segment <= self.segments);
+        const angle = std.math.pi * @as(f32, @floatFromInt(segment)) / @as(f32, @floatFromInt(self.segments));
+        return math.Vec3.init(@cos(angle) / self.radius_x, 0, @sin(angle) / self.radius_z).normalize();
+    }
+
+    /// The four sides of one segment, each wound counter-clockwise from
+    /// outside: outer curve, inner curve, near face, far face.
+    pub fn quads(self: *const Arch, segment: u32) [4][4]Vertex {
+        assert(segment < self.segments);
+        const next = segment + 1;
+        const a = self.outward(segment);
+        const b = self.outward(next);
+        const near = math.Vec3.init(0, -1, 0);
+        const far = math.Vec3.init(0, 1, 0);
+        return .{
+            .{
+                .{ .position = self.point(segment, 1, 0), .normal = a }, .{ .position = self.point(segment, 1, 1), .normal = a },
+                .{ .position = self.point(next, 1, 1), .normal = b },    .{ .position = self.point(next, 1, 0), .normal = b },
+            },
+            .{
+                .{ .position = self.point(segment, 0, 0), .normal = a.neg() }, .{ .position = self.point(next, 0, 0), .normal = b.neg() },
+                .{ .position = self.point(next, 0, 1), .normal = b.neg() },    .{ .position = self.point(segment, 0, 1), .normal = a.neg() },
+            },
+            .{
+                .{ .position = self.point(segment, 0, 0), .normal = near }, .{ .position = self.point(segment, 1, 0), .normal = near },
+                .{ .position = self.point(next, 1, 0), .normal = near },    .{ .position = self.point(next, 0, 0), .normal = near },
+            },
+            .{
+                .{ .position = self.point(segment, 0, 1), .normal = far }, .{ .position = self.point(next, 0, 1), .normal = far },
+                .{ .position = self.point(next, 1, 1), .normal = far },    .{ .position = self.point(segment, 1, 1), .normal = far },
+            },
+        };
+    }
 };
 
 /// A whole map as data. Mirrors `geom.BakeConfig` with descriptions in
@@ -124,6 +185,8 @@ fn brushCounts(brush: BrushDesc) Counts {
     const counts: Counts = switch (brush) {
         .box => .{ .vertices = 24, .indices = 36 },
         .wedge => .{ .vertices = 18, .indices = 24 },
+        // Both feet stand on another brush, so they stay open.
+        .arch => |a| .{ .vertices = a.segments * 16, .indices = a.segments * 24 },
         .cylinder => |c| .{
             .vertices = primitives.cylinderVertexCount(c.segments),
             .indices = primitives.cylinderIndexCount(c.segments),
@@ -163,6 +226,18 @@ fn validateBrush(brush: BrushDesc) BakeError!void {
     switch (brush) {
         .box => |b| try validateCorners(b.min, b.max),
         .wedge => |w| try validateCorners(w.min, w.max),
+        .arch => |a| {
+            if (a.segments < MIN_CYLINDER_SEGMENTS) return error.BadSegments;
+            if (a.segments > MAX_CYLINDER_SEGMENTS) return error.BadSegments;
+            for ([_]f32{ a.radius_x, a.radius_z, a.thickness, a.width }) |size| {
+                if (!std.math.isFinite(size)) return error.NonFiniteCoordinate;
+                if (size > 0) {} else return error.DegenerateBrush;
+            }
+            const reach = math.Vec3.init(a.radius_x + a.thickness, a.width * 0.5, a.radius_z + a.thickness);
+            try validatePoint(a.center);
+            try validatePoint(a.center.add(reach));
+            try validatePoint(a.center.sub(reach));
+        },
         .cylinder => |c| {
             if (c.segments < MIN_CYLINDER_SEGMENTS) return error.BadSegments;
             if (c.segments > MAX_CYLINDER_SEGMENTS) return error.BadSegments;
@@ -264,6 +339,11 @@ fn emitBrush(
         .wedge => |w| {
             const brush_mesh = geom.wedgeMesh(w.min, w.max, w.rising_axis);
             copyMesh(vertices, indices, vertex_offset, index_offset, &brush_mesh.vertices, &brush_mesh.indices);
+        },
+        .arch => |a| for (0..a.segments) |segment| {
+            for (a.quads(@intCast(segment))) |quad| {
+                copyMesh(vertices, indices, vertex_offset, index_offset, &quad, &.{ 0, 1, 2, 0, 2, 3 });
+            }
         },
         .cylinder => |c| {
             var cos_lon: [MAX_CYLINDER_SEGMENTS + 1]f32 = undefined;
@@ -421,6 +501,7 @@ pub fn comptimeBake(comptime desc: MapDesc) geom.BakedMap {
         brushes[i] = switch (brush) {
             .box => |b| geom.box(b.min, b.max),
             .wedge => |w| geom.wedge(w.min, w.max, w.rising_axis),
+            .arch => @compileError("arches bake at startup only"),
             .cylinder => |c| geom.cylinder(c.center, c.radius, c.height, c.segments),
         };
     }
@@ -574,4 +655,37 @@ test "bake: invalid descriptions are rejected with a specific error" {
     var short_yaws = test_desc;
     short_yaws.spawn_yaws = &.{0.5};
     try testing.expectError(error.BadSpawnYaws, bake(pool, &short_yaws));
+}
+
+test "bake: an arch stops shots at its ring and lets them through its opening" {
+    // Trace the baked triangles, so a wrong radius or an inside-out side
+    // shows up as a shot that hits the wrong thing. The radii differ so
+    // swapped axes fail too.
+    const accel = @import("../core/bvh.zig");
+    const v = math.Vec3.init;
+    const pool = try testing.allocator.create(MapPool);
+    defer testing.allocator.destroy(pool);
+
+    const tree = try testing.allocator.create(accel.Bvh);
+    defer testing.allocator.destroy(tree);
+
+    const map = try bake(pool, &.{
+        .brushes = &.{.{ .arch = .{ .center = v(0, 0, 0), .radius_x = 6, .radius_z = 3, .thickness = 0.5, .width = 1, .segments = 48 } }},
+        .spawns = &.{v(0, 0, 1)},
+        .sun_dir = v(0, 0, -1),
+    });
+    accel.initInPlace(tree);
+    accel.buildFromMesh(tree, map.vertices, map.indices);
+    for (0..map.indices.len / 3) |triangle| {
+        const a = map.vertices[map.indices[triangle * 3]];
+        const b = map.vertices[map.indices[triangle * 3 + 1]];
+        const c = map.vertices[map.indices[triangle * 3 + 2]];
+        const area = b.position.sub(a.position).cross(c.position.sub(a.position));
+        try testing.expect(area.dot(a.normal) > 0);
+    }
+    const down = accel.traceRay(tree, math.Ray.init(v(0.1, 0, 9), v(0, 0, -1)), 20);
+    try testing.expectApproxEqAbs(@as(f32, 5.5), down.t, 0.02);
+    try testing.expect(accel.traceRay(tree, math.Ray.init(v(0.1, -5, 3.2), v(0, 1, 0)), 20).hit);
+    try testing.expect(!accel.traceRay(tree, math.Ray.init(v(0.1, -5, 2.9), v(0, 1, 0)), 20).hit);
+    try testing.expect(!accel.traceRay(tree, math.Ray.init(v(5.5, -5, 0.9), v(0, 1, 0)), 20).hit);
 }

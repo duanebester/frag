@@ -180,6 +180,8 @@ fn mirrors(a: map_bake.BrushDesc, b: map_bake.BrushDesc) bool {
                 p.center.y() == q.center.y() and p.radius == q.radius,
             else => return false,
         },
+        // The arena has none: arches bake at startup only.
+        .arch => return false,
     }
 }
 

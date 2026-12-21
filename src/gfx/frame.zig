@@ -61,6 +61,7 @@ const present_timer = @import("present_timer.zig");
 const pipelines = @import("pipelines.zig");
 const rg = @import("rg.zig");
 const shaders = @import("shaders.zig");
+const sun_map = @import("sun_map.zig");
 
 // =============================================================================
 // Pass contexts
@@ -72,6 +73,8 @@ pub const OpaqueContext = struct {
     mesh: *const buffers.StaticMesh,
     pso: *const pipelines.OpaquePso,
     uniforms: *const shaders.FrameUniforms,
+    /// Baked sun shadows, for maps whose shader reads them.
+    sun: ?*const sun_map.SunMap,
 };
 
 /// Inputs to the HUD pass's encode callback. `frame` carries the
@@ -590,6 +593,7 @@ fn encodeOpaque(encoder: objc.Id, ctx: ?*const anyopaque) void {
         .uniforms = @ptrCast(op.uniforms),
         .uniforms_len = @sizeOf(shaders.FrameUniforms),
     });
+    if (op.sun) |sun| sun_map.bind(sun, encoder);
 
     // The actual draw (non-instanced indexed).
     const draw_indexed = objc.sel(

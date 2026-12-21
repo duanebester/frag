@@ -51,6 +51,7 @@ const archetype = @import("ecs/archetype.zig");
 const maps = @import("maps/maps.zig");
 const skyline = @import("maps/skyline.zig");
 const gfx_shaders = @import("gfx/shaders.zig");
+const gfx_sun_map = @import("gfx/sun_map.zig");
 const map_bake = @import("geom/bake.zig");
 const accel = @import("core/bvh.zig");
 const clock = @import("platform/clock.zig");
@@ -284,6 +285,8 @@ pub const Engine = struct {
     // from the snapshot ring).
     mesh: gfx_buffers.StaticMesh,
     opaque_pso: gfx_pipelines.OpaquePso,
+    /// Only Skyline has one; the arena is lit without shadows.
+    sun: ?gfx_sun_map.SunMap,
     camera: gfx_camera.Camera,
 
     /// Render-rate view angle (perf lever 4). Yaw/pitch
@@ -722,11 +725,13 @@ pub noinline fn initInPlace(
     occlusion.initInPlace(self.ao);
 
     const t_ao_start = clock.nowNanoseconds();
-    occlusion.bakeFromMesh(self.ao, self.bvh, maps.active.vertices);
-    const surface = if (net_config.skyline) skyline.finish(self.map_pool, self.bvh, self.ao) else skyline.Surface{
-        .vertices = maps.active.vertices,
-        .indices = maps.active.indices,
-        .light = self.ao.slice(),
+    const surface = if (net_config.skyline) try skyline.finish(gpa, self.map_pool, self.bvh, self.ao) else arena: {
+        occlusion.bakeFromMesh(self.ao, self.bvh, maps.active.vertices);
+        break :arena skyline.Surface{
+            .vertices = maps.active.vertices,
+            .indices = maps.active.indices,
+            .light = self.ao.slice(),
+        };
     };
     self.ao_bake_ns = clock.nowNanoseconds() - t_ao_start;
 
@@ -925,6 +930,21 @@ pub noinline fn initInPlace(
     );
     self.pso_build_ns = clock.nowNanoseconds() - t_pso_start;
     self.opaque_pso.build_ns = self.pso_build_ns;
+
+    self.sun = null;
+    if (net_config.skyline) {
+        // Typed, so the optional itself is set and only its payload is undefined.
+        self.sun = @as(gfx_sun_map.SunMap, undefined);
+        try gfx_sun_map.initInPlace(&self.sun.?, &.{
+            .device = self.renderer.device,
+            .queue = self.renderer.command_queue,
+            .pso = &self.opaque_pso,
+            .mesh = &self.mesh,
+            .bounds_min = maps.active.bounds_min,
+            .bounds_max = maps.active.bounds_max,
+            .sun_dir = maps.active.sun_dir,
+        });
+    }
 
     self.camera = gfx_camera.Camera.fromSpawnPair(
         maps.active.spawns[0],

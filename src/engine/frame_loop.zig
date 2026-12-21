@@ -673,6 +673,7 @@ fn runRenderPhase(
         .mesh = &self.mesh,
         .pso = &self.opaque_pso,
         .uniforms = &uniforms,
+        .sun = if (self.sun) |*sun| sun else null,
     };
 
     // 6a. Pass 7.4 — produce the per-frame FX instance list from

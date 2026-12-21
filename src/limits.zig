@@ -149,10 +149,17 @@ pub const FIELD_CELLS: u32 = 36;
 pub const FIELD_MAX_QUADS: u32 = 2048;
 pub const FIELD_RAY_STEPS: u32 = 128;
 
-// 20 cm roof lighting grid, plus two rings of distant towers. All fit in
-// the same static upload as the collision brushes, with no extra draws.
-pub const SKYLINE_SAMPLES_PER_M: u32 = 5;
+/// Two rings of distant towers, in the same draw as the rooftop.
 pub const SKYLINE_TOWERS: u32 = 80;
+
+/// Startup light bake (`geom/canvas.zig`). A power of two keeps the ray
+/// directions evenly spread.
+pub const LIGHT_RAYS: u32 = 64;
+pub const LIGHT_WORKERS: u32 = 8;
+pub const MAX_LIGHT_PATCHES: u32 = 8192;
+/// Sun shadow map edge in texels: under 2 cm each across the 72 m roof
+/// diagonal, for 32 MiB at 16 bits.
+pub const SUN_MAP_SIZE: u32 = 4096;
 
 /// Map-bake caps (docs/MILESTONE_MAPS.md §6.5). A map over any of these
 /// is rejected at init, never mid-frame. 1024 brushes of the largest

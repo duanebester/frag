@@ -231,7 +231,7 @@ const Frame = struct {
     b: math.Vec3,
     n: math.Vec3,
 
-    fn localToWorld(self: Frame, local: math.Vec3) math.Vec3 {
+    pub fn localToWorld(self: Frame, local: math.Vec3) math.Vec3 {
         const a: [4]f32 = local.v;
         return self.t.scale(a[0]).add(self.b.scale(a[1])).add(self.n.scale(a[2]));
     }
@@ -244,7 +244,7 @@ const Frame = struct {
 /// fallback. Cheaper than the canonical "Gram-Schmidt with a
 /// chosen up vector" approach — no dot product, no branch on
 /// "is n parallel to up?".
-fn tangentFrame(n: math.Vec3) Frame {
+pub fn tangentFrame(n: math.Vec3) Frame {
     // Frisvad's construction is only orthonormal when the seed vector
     // is a unit normal; assert the precondition the callers promise.
     assert(@abs(n.lengthSquared() - 1.0) < 1.0e-3);
@@ -263,11 +263,14 @@ fn tangentFrame(n: math.Vec3) Frame {
             .n = n,
         };
     } else blk: {
-        const a = 1.0 / (1.0 + nz);
+        // Mirror the formula for downward normals (Duff et al. 2017).
+        // `1 + nz` alone loses its precision long before the pole.
+        const sign: f32 = if (nz < 0) -1.0 else 1.0;
+        const a = 1.0 / (sign + nz);
         const b = -nx * ny * a;
         break :blk .{
-            .t = math.Vec3.init(1.0 - nx * nx * a, b, -nx),
-            .b = math.Vec3.init(b, 1.0 - ny * ny * a, -ny),
+            .t = math.Vec3.init(1.0 - sign * nx * nx * a, sign * b, -sign * nx),
+            .b = math.Vec3.init(b, sign - ny * ny * a, -ny),
             .n = n,
         };
     };
@@ -290,7 +293,7 @@ fn tangentFrame(n: math.Vec3) Frame {
 /// Malley's method: sample the disk uniformly via `(r * cos(phi),
 /// r * sin(phi))`, then lift to the hemisphere with `z = sqrt(1 - r²)`.
 /// PDF is `cos(theta) / π`.
-fn cosineHemisphereSample(xi1: f32, xi2: f32) math.Vec3 {
+pub fn cosineHemisphereSample(xi1: f32, xi2: f32) math.Vec3 {
     assert(xi1 >= 0 and xi1 < 1);
     assert(xi2 >= 0 and xi2 < 1);
 
@@ -408,6 +411,8 @@ test "tangentFrame: produces an orthonormal basis with the requested normal" {
         math.Vec3.init(1, 0, 0),
         math.Vec3.init(0, 1, 0),
         math.Vec3.init(0, 0, -1),
+        // Just off the south pole, where `1 + n.z` has almost no precision.
+        math.Vec3.init(1e-3, 0, -1).normalize(),
         math.Vec3.init(0.5, 0.5, std.math.sqrt(0.5)).normalize(),
     };
     for (cases) |n| {

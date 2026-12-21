@@ -8,14 +8,12 @@ const accel = @import("../core/bvh.zig");
 const bake = @import("../geom/bake.zig");
 const geom = @import("../geom/comptime.zig");
 const occlusion = @import("../geom/ao.zig");
+const surfaces = @import("../geom/canvas.zig");
+const rng = @import("../core/rng.zig");
 const Vec3 = math.Vec3;
 const v = Vec3.init;
 const Brush = bake.BrushDesc;
-const width = 60;
-const depth = 40;
 const deck = 3.6;
-const columns = width * limits.SKYLINE_SAMPLES_PER_M;
-const rows = depth * limits.SKYLINE_SAMPLES_PER_M;
 
 pub const desc = bake.MapDesc{
     .brushes = &brushes,
@@ -32,19 +30,80 @@ pub const desc = bake.MapDesc{
 };
 
 const brushes = [_]Brush{
-    // The first box supplies collision for the denser, sunlit roof grid.
+    // `finish` paves the top of this first box.
     box(v(-30, -20, -0.5), v(30, 20, 0), .plain),
     box(v(-30, -20, 0), v(30, -19.5, 1.8), .plain),
     // The north parapet must clear a jump from the 1.2 m cover.
     box(v(-30, 19.5, 0), v(30, 20, 3), .plain),
     box(v(-15, 5, 3.05), v(15, 10, deck), .plain),
-    box(v(-15, 9.6, deck), v(15, 10, 4.4), .plain),
+    // The rail stops short of the ends: from there it would launch a jump
+    // onto the gate pergola, and from the gate roof off the map.
+    box(v(-12, 9.6, deck), v(12, 10, 4.4), .plain),
     box(v(-5, 5, deck), v(5, 5.32, 4.25), .runner),
     box(v(-4, -15, 0), v(4, -12, 2.6), .plain),
     box(v(-4.4, -15.4, 2.6), v(4.4, -11.6, 2.85), .plain),
     .{ .cylinder = .{ .center = v(0, -2, 0), .radius = 2.25, .height = 3.2, .segments = 40, .material = .plain } },
     .{ .cylinder = .{ .center = v(0, -2, 3.2), .radius = 2.45, .height = 0.24, .segments = 40, .material = .runner } },
-} ++ half(-1) ++ half(1);
+    // A tied arch carries the bridge from two pylons, clear of the deck.
+    .{ .arch = .{ .center = v(0, 10.25, deck), .radius_x = 14.4, .radius_z = arch_rise, .thickness = 0.55, .width = 0.5, .segments = 56 } },
+    box(v(-15, 10, 3.05), v(15, 10.5, deck), .plain),
+    // Coping overhangs both long parapets.
+    box(v(-30, -20, 1.8), v(30, -19.38, 1.98), .plain),
+    box(v(-30, 19.38, 3), v(30, 20, 3.18), .plain),
+} ++ half(-1) ++ half(1) ++ structure(-1) ++ structure(1);
+const arch_rise = 8.2;
+
+/// Structure that gives the walls depth: arch hangers, bridge ribs,
+/// louvres, a sun-breaking pergola and pilasters. These are real brushes,
+/// so what a player sees is what stops a shot. Everything a player could
+/// bump into is either above head height or flush against a wall.
+fn structure(comptime side: f32) [57]Brush {
+    @setEvalBranchQuota(20_000);
+    assert(@abs(side) == 1);
+    const gate = 21 * side;
+    const edge = 29.75 * side;
+    var out: [57]Brush = undefined;
+    var count: usize = 0;
+    const list = struct {
+        fn add(all: *[57]Brush, used: *usize, brush: Brush) void {
+            all[used.*] = brush;
+            used.* += 1;
+        }
+    };
+    list.add(&out, &count, box(v(14.8 * side - 0.6, 10, 0), v(14.8 * side + 0.6, 10.7, deck + 0.02), .plain));
+    list.add(&out, &count, box(v(edge - 0.37, -19.38, 1.8), v(edge + 0.25, 19.38, 1.98), .plain));
+    for (0..5) |index| {
+        const x = (2.4 + 2.4 * @as(f32, index)) * side;
+        const top = deck + 0.1 + arch_rise * @sqrt(1 - (x / 14.4) * (x / 14.4));
+        list.add(&out, &count, box(v(x - 0.04, 10.21, deck), v(x + 0.04, 10.29, top), .plain));
+        // Ribs under the deck, above a standing player.
+        const rib = (1 + 1.6 * @as(f32, index)) * side;
+        list.add(&out, &count, box(v(rib - 0.12, 5.02, 2.78), v(rib + 0.12, 9.98, 3.05), .plain));
+        const pier = (5 + 5 * @as(f32, index)) * side;
+        list.add(&out, &count, box(v(pier - 0.3, -19.5, 0), v(pier + 0.3, -19.36, 1.8), .plain));
+        list.add(&out, &count, box(v(pier - 0.3, 19.36, 0), v(pier + 0.3, 19.5, 3), .plain));
+    }
+    for (0..7) |index| {
+        const y = 0.35 + 0.55 * @as(f32, index);
+        list.add(&out, &count, box(v(gate - 2.05, y - 0.06, 2.6), v(gate - 1.8, y + 0.06, 5.6), .plain));
+        list.add(&out, &count, box(v(gate + 1.8, y - 0.06, 2.6), v(gate + 2.05, y + 0.06, 5.6), .plain));
+        const pier = -15 + 5 * @as(f32, index);
+        list.add(&out, &count, box(v(edge - 0.39 * side - 0.01, pier - 0.3, 0), v(edge - 0.39 * side + 0.15, pier + 0.3, 1.8), .plain));
+    }
+    list.add(&out, &count, box(v(gate - 2.4, 4.6, 5.64), v(gate - 2.15, 9.4, 5.96), .plain));
+    list.add(&out, &count, box(v(gate + 2.15, 4.6, 5.64), v(gate + 2.4, 9.4, 5.96), .plain));
+    for (0..8) |index| {
+        const y = 5.1 + 0.57 * @as(f32, index);
+        list.add(&out, &count, box(v(gate - 2.15, y - 0.07, 5.7), v(gate + 2.15, y + 0.07, 5.9), .plain));
+    }
+    // Vents and a stack on the service block, out of reach.
+    list.add(&out, &count, .{ .cylinder = .{ .center = v(2.6 * side, -13.5, 2.85), .radius = 0.42, .height = 1.3, .segments = 20, .material = .plain } });
+    list.add(&out, &count, .{ .cylinder = .{ .center = v(2.6 * side, -13.5, 4.15), .radius = 0.55, .height = 0.16, .segments = 20, .material = .runner } });
+    list.add(&out, &count, box(v(1.3 * side - 0.5, -14.3, 2.85), v(1.3 * side + 0.5, -12.7, 3.6), .plain));
+    list.add(&out, &count, box(v(12.5 * side - 0.8, -12.4, 2.65), v(12.5 * side + 0.8, -10.8, 3.3), .plain));
+    assert(count == out.len);
+    return out;
+}
 
 fn box(minimum: Vec3, maximum: Vec3, material: bake.Material) Brush {
     assert(minimum.x() < maximum.x());
@@ -64,7 +123,8 @@ fn half(comptime side: f32) [19]Brush {
     return .{
         box(v(edge - 0.25, -19.5, 0), v(edge + 0.25, 19.5, 1.8), .plain),
         box(v(gate - 0.6, -14, 0), v(gate + 0.6, -8, 2.7), team),
-        box(v(gate - 0.6, 9, 0), v(gate + 0.6, 14, 2.7), team),
+        // Ends a jump's length short of the north parapet.
+        box(v(gate - 0.6, 9, 0), v(gate + 0.6, 12.5, 2.7), team),
         box(v(gate - 1.8, 0, 0), v(gate + 1.8, 4, 5.6), .plain),
         box(v(gate - 2.4, -0.6, 5.6), v(gate + 2.4, 4.6, 6), .plain),
         box(v(gate - 1.25, 0.6, 6), v(gate + 1.25, 3.4, 7.5), team),
@@ -86,117 +146,162 @@ fn half(comptime side: f32) [19]Brush {
     };
 }
 
-// The collision slices never grow. Append visual detail in unused storage
-// after the BVH bake, then upload just one indexed batch. The 301×201
-// floor costs 60,501 sun rays at startup instead of a shadow pass per frame.
+// The visual mesh lives after the collision mesh in the same pool, so
+// neither bullets nor movement ever see the bevels or the city.
 pub const Surface = struct {
     vertices: []const geom.Vertex,
     indices: []const u32,
     light: []const f32,
 };
 
-pub fn finish(pool: *bake.MapPool, tree: *const accel.Bvh, ambient: *occlusion.AoPool) Surface {
-    assert(pool.map.vertices.len == ambient.count);
+pub fn finish(gpa: std.mem.Allocator, pool: *bake.MapPool, tree: *const accel.Bvh, ambient: *occlusion.AoPool) !Surface {
     assert(tree.tri_count * 3 == pool.map.indices.len);
-    var batch = Batch{ .pool = pool, .ambient = ambient, .count = @intCast(pool.map.indices.len) };
-    batch.roof(tree);
-    batch.city();
+    assert(desc.sun_dir.z() < 0);
+    const canvas = try gpa.create(surfaces.Canvas);
+    defer gpa.destroy(canvas);
+
+    const vertices = pool.vertices[pool.map.vertices.len..];
+    const indices = pool.indices[pool.map.indices.len..];
+    canvas.initInPlace(vertices, indices, &ambient.ao_values);
+    for (&brushes, 0..) |*brush, index| draw(canvas, brush, if (index == 0) .roof else null);
+    try canvas.bakeLight(tree, desc.sun_dir.neg());
+    canvas.finishLight();
+    lamps(canvas);
+    city(canvas);
+    ambient.count = canvas.vertex_count;
     return .{
-        .vertices = pool.vertices[0..ambient.count],
-        .indices = pool.indices[36..batch.count],
+        .vertices = vertices[0..canvas.vertex_count],
+        .indices = indices[0..canvas.index_count],
         .light = ambient.slice(),
     };
 }
 
-const Batch = struct {
-    pool: *bake.MapPool,
-    ambient: *occlusion.AoPool,
-    count: u32,
+/// Render-only materials, after the four in `bake.Material`. Everything
+/// from `facade` up is `surfaces.SCENERY_MATERIAL`.
+const Finish = enum(u8) { roof = 4, facade = 5, trim = 6, sky = 7, glow = 8 };
 
-    fn roof(self: *Batch, tree: *const accel.Bvh) void {
-        const base = self.ambient.count;
-        if (base + (columns + 1) * (rows + 1) > limits.MAX_VERTICES_TOTAL) @panic("Skyline floor vertices");
-        if (self.count + columns * rows * 6 > limits.MAX_INDICES_TOTAL) @panic("Skyline floor indices");
-        const sunlight = desc.sun_dir.neg();
-        assert(sunlight.z() > 0);
-        assert(brushes[0].box.max.z() == 0);
-        for (0..rows + 1) |row| {
-            for (0..columns + 1) |column| {
-                const x = @as(f32, @floatFromInt(column)) / limits.SKYLINE_SAMPLES_PER_M - width / 2;
-                const y = @as(f32, @floatFromInt(row)) / limits.SKYLINE_SAMPLES_PER_M - depth / 2;
-                const index = self.ambient.count;
-                self.pool.vertices[index] = .{ .position = v(x, y, 0), .normal = .{ .v = .{ 0, 0, 1, 4 } } };
-                const ray = math.Ray.init(v(x, y, 0.003), sunlight);
-                self.ambient.ao_values[index] = if (accel.traceRay(tree, ray, 24).hit) 0 else 1;
-                self.ambient.count += 1;
-                if (row == rows or column == columns) continue;
-                const next = index + columns + 1;
-                self.pool.indices[self.count..][0..6].* = .{ index, index + 1, next + 1, index, next + 1, next };
-                self.count += 6;
+fn draw(canvas: *surfaces.Canvas, brush: *const Brush, top: ?Finish) void {
+    const material: u8 = switch (brush.*) {
+        inline else => |shape| @backingInt(shape.material),
+    };
+    assert(material < surfaces.SCENERY_MATERIAL);
+    switch (brush.*) {
+        .box => |b| canvas.box(b.min, b.max, material, if (top) |finish_id| @backingInt(finish_id) else material),
+        .cylinder => |c| canvas.cylinder(c.center, c.radius, c.height, c.segments, material),
+        .arch => |a| for (0..a.segments) |segment| {
+            for (a.quads(@intCast(segment))) |quad| canvas.patch(
+                .{ quad[0].position, quad[1].position, quad[2].position, quad[3].position },
+                .{ quad[0].normal, quad[1].normal, quad[2].normal, quad[3].normal },
+                material,
+            );
+        },
+        .wedge => |w| {
+            const solid = geom.wedgeMesh(w.min, w.max, w.rising_axis);
+            // Skip the first quad, which rests on the ground.
+            for ([_][4]u32{ .{ 4, 5, 6, 7 }, .{ 8, 9, 10, 11 }, .{ 12, 13, 14, 12 }, .{ 15, 16, 17, 15 } }) |face| {
+                var corners: [4]Vec3 = undefined;
+                for (&corners, face) |*corner, index| corner.* = solid.vertices[index].position;
+                canvas.flat(corners, solid.vertices[face[0]].normal, material);
             }
-        }
-        // Filter the binary shadow once to hide stair steps on oblique edges.
-        const light = self.ambient.ao_values[base..self.ambient.count];
-        for (0..rows + 1) |row| soften(light[row * (columns + 1) ..], 1, columns + 1);
-        for (0..columns + 1) |column| soften(light[column..], columns + 1, rows + 1);
+        },
     }
+}
 
-    fn soften(light: []f32, stride: u32, count: u32) void {
-        assert(count > 2);
-        assert((count - 1) * stride < light.len);
-        var previous = light[0];
-        for (1..count - 1) |step| {
-            const index = step * stride;
-            const center = light[index];
-            light[index] = (previous + 2 * center + light[index + stride]) * 0.25;
-            previous = center;
-        }
+/// Light strips recessed between the bridge ribs, too thin to touch.
+fn lamps(canvas: *surfaces.Canvas) void {
+    assert(canvas.vertex_count > 0);
+    assert(deck > 3.05);
+    block(canvas, v(-7.2, 6.55, 3.03), v(7.2, 6.65, 3.06), .glow, 0);
+    block(canvas, v(-7.2, 8.35, 3.03), v(7.2, 8.45, 3.06), .glow, 0);
+}
+
+fn city(canvas: *surfaces.Canvas) void {
+    assert(limits.SKYLINE_TOWERS % 2 == 0);
+    assert(canvas.index_count > 0);
+    for (0..limits.SKYLINE_TOWERS) |index| tower(canvas, @intCast(index));
+    // Inward faces keep the sky visible from inside the cube.
+    const first = canvas.index_count;
+    block(canvas, v(-1, -1, -1), v(1, 1, 1), .sky, 0);
+    var triangle = first;
+    while (triangle < canvas.index_count) : (triangle += 3) {
+        std.mem.swap(u32, &canvas.indices[triangle], &canvas.indices[triangle + 1]);
     }
+}
 
-    fn city(self: *Batch) void {
-        assert(limits.SKYLINE_TOWERS % 2 == 0);
-        assert(self.count > 0);
-        for (0..limits.SKYLINE_TOWERS) |index| {
-            const number: u32 = @intCast(index);
-            const angle = @as(f32, @floatFromInt(number)) * (2 * std.math.pi / @as(f32, @floatFromInt(limits.SKYLINE_TOWERS)));
-            const distance: f32 = if (number % 2 == 0) 63 else 97;
-            const x = distance * @cos(angle);
-            const y = distance * @sin(angle);
-            const height: f32 = @floatFromInt(6 + (number * 23 + number * number * 3) % 37);
-            const half_width: f32 = @floatFromInt(3 + number % 4);
-            self.block(v(x - half_width, y - 4, -22), v(x + half_width, y + 4, height), 5);
-            self.block(v(x - half_width - 0.2, y - 4.2, height), v(x + half_width + 0.2, y + 4.2, height + 0.6), 6);
-            self.block(v(x - 2, y - 2, height + 0.6), v(x + 2, y + 2, height + 2.8), 6);
-            if (number % 5 == 0) self.block(v(x - 0.12, y - 0.12, height + 2.8), v(x + 0.12, y + 0.12, height + 10), 6);
-        }
-        // Inward winding keeps the sky visible from inside the cube.
-        self.block(v(-1, -1, -1), v(1, 1, 1), 7);
+/// Each number picks a footprint, a height and one of four silhouettes.
+fn tower(canvas: *surfaces.Canvas, number: u32) void {
+    assert(number < limits.SKYLINE_TOWERS);
+    var random = rng.init(0x5C1_11E + @as(u64, number));
+    const inner = number % 2 == 0;
+    const angle = (@as(f32, @floatFromInt(number)) + rng.next_range_f32(&random, -0.3, 0.3)) *
+        (2 * std.math.pi / @as(f32, @floatFromInt(limits.SKYLINE_TOWERS)));
+    const distance = if (inner) rng.next_range_f32(&random, 58, 76) else rng.next_range_f32(&random, 96, 140);
+    const x = distance * @cos(angle);
+    const y = distance * @sin(angle);
+    const wide = rng.next_range_f32(&random, 3.5, 7.5);
+    const deep = rng.next_range_f32(&random, 3.5, 7.5);
+    // Mostly low near the roof, so tall towers stand out against the sky.
+    const reach = rng.next_f32(&random);
+    const height = if (inner) -6 + 34 * reach * reach else 8 + 52 * reach * reach;
+    const base = v(x, y, -40);
+    assert(height > base.z());
+    switch (number % 4) {
+        0 => {
+            slab(canvas, base, wide, deep, height, number);
+            slab(canvas, v(x + wide * 0.2, y, height), wide * 0.62, deep * 0.7, height + 9, number);
+            slab(canvas, v(x + wide * 0.3, y, height + 9), wide * 0.3, deep * 0.4, height + 14, number);
+        },
+        1 => {
+            // A round tower, faceted so window columns stay straight.
+            const start = canvas.vertex_count;
+            canvas.cylinder(base, wide, height + 40, 20, @backingInt(Finish.facade));
+            canvas.cylinder(v(x, y, height), wide * 1.05, 0.7, 20, @backingInt(Finish.trim));
+            canvas.cylinder(v(x, y, height + 0.7), wide * 0.55, 3, 20, @backingInt(Finish.trim));
+            label(canvas, start, number);
+        },
+        2 => {
+            // Twin blades around a recessed core.
+            slab(canvas, v(x - wide * 0.55, y, -40), wide * 0.45, deep, height + 5, number);
+            slab(canvas, v(x + wide * 0.55, y, -40), wide * 0.45, deep, height, number);
+            slab(canvas, base, wide * 0.3, deep * 0.7, height - 3, number);
+        },
+        else => {
+            slab(canvas, base, wide, deep, height, number);
+            block(canvas, v(x - 1.8, y - 1.5, height), v(x + 1.8, y + 1.5, height + 2.6), .trim, number);
+            block(canvas, v(x - 0.12, y - 0.12, height + 2.6), v(x + 0.12, y + 0.12, height + 11), .trim, number);
+        },
     }
+}
 
-    fn block(self: *Batch, minimum: Vec3, maximum: Vec3, material: u8) void {
-        const solid = geom.boxMesh(minimum, maximum);
-        const base = self.ambient.count;
-        assert(material >= 5);
-        assert(material <= 7);
-        if (base + 24 > limits.MAX_VERTICES_TOTAL or self.count + 36 > limits.MAX_INDICES_TOTAL) @panic("Skyline city capacity");
-        for (solid.vertices) |vertex| {
-            const index = self.ambient.count;
-            self.pool.vertices[index] = vertex;
-            self.pool.vertices[index].normal.v[3] = @floatFromInt(material);
-            self.ambient.ao_values[index] = 1;
-            self.ambient.count += 1;
-        }
-        for (solid.indices, 0..) |offset, index| {
-            const local = if (material == 7) solid.indices[35 - index] else offset;
-            self.pool.indices[self.count] = base + local;
-            self.count += 1;
-        }
+fn slab(canvas: *surfaces.Canvas, base: Vec3, wide: f32, deep: f32, height: f32, number: u32) void {
+    assert(wide > 0);
+    assert(height > base.z());
+    block(canvas, v(base.x() - wide, base.y() - deep, base.z()), v(base.x() + wide, base.y() + deep, height), .facade, number);
+    block(canvas, v(base.x() - wide - 0.2, base.y() - deep - 0.2, height), v(base.x() + wide + 0.2, base.y() + deep + 0.2, height + 0.7), .trim, number);
+}
+
+fn block(canvas: *surfaces.Canvas, low: Vec3, high: Vec3, material: Finish, number: u32) void {
+    assert(@backingInt(material) >= surfaces.SCENERY_MATERIAL);
+    const solid = geom.boxMesh(low, high);
+    const start = canvas.vertex_count;
+    for (0..6) |face| {
+        const corner = solid.vertices[face * 4 ..][0..4];
+        canvas.flat(.{ corner[0].position, corner[1].position, corner[2].position, corner[3].position }, corner[0].normal, @backingInt(material));
     }
-};
+    label(canvas, start, number);
+}
 
-test "Skyline: the visual batch shades the roof without extending collision" {
-    // Check the actual GPU indices, then compare a point shaded by the bridge
-    // to an open patch and fire above the parapet toward a distant tower.
+/// Scenery has no baked bounce, so that lane carries the tower's number.
+fn label(canvas: *surfaces.Canvas, start: u32, number: u32) void {
+    assert(start < canvas.vertex_count);
+    assert(number < limits.SKYLINE_TOWERS);
+    for (canvas.vertices[start..canvas.vertex_count]) |*vertex| vertex.position.v[3] = @floatFromInt(number);
+}
+
+test "Skyline: the visual mesh hides nothing solid and leaves the routes open" {
+    // Compare the GPU mesh with collision: every rooftop vertex must sit on
+    // or just inside a solid, and no shot may reach the scenery. Then walk
+    // the routes a player depends on.
     const testing = std.testing;
     const pool = try testing.allocator.create(bake.MapPool);
     defer testing.allocator.destroy(pool);
@@ -211,14 +316,43 @@ test "Skyline: the visual batch shades the roof without extending collision" {
     accel.initInPlace(tree);
     accel.buildFromMesh(tree, map.vertices, map.indices);
     occlusion.initInPlace(ambient);
-    occlusion.bakeFromMesh(ambient, tree, map.vertices);
-    const surface = finish(pool, tree, ambient);
+    const surface = try finish(testing.allocator, pool, tree, ambient);
     try testing.expectEqual(map.indices.len, tree.tri_count * 3);
     try testing.expectEqual(surface.vertices.len, surface.light.len);
     for (surface.indices) |index| try testing.expect(index < surface.vertices.len);
-    const center = map.vertices.len + rows / 2 * (columns + 1) + columns / 2;
-    try testing.expectEqual(0, surface.light[center + 4 * limits.SKYLINE_SAMPLES_PER_M * (columns + 1)]);
-    try testing.expectEqual(1, surface.light[center + 13 * limits.SKYLINE_SAMPLES_PER_M * (columns + 1)]);
+
+    // Aim at triangle centres, slightly off the normal: a ray through a
+    // shared edge or box corner can miss every side that meets there.
+    var missing: u32 = 0;
+    for (0..surface.indices.len / 3) |triangle| {
+        const corner = surface.indices[triangle * 3 ..][0..3];
+        const n = surface.vertices[corner[0]].normal;
+        if (n.v[3] >= surfaces.SCENERY_MATERIAL) continue;
+        const a = surface.vertices[corner[0]].position;
+        const area = surface.vertices[corner[1]].position.sub(a).cross(surface.vertices[corner[2]].position.sub(a));
+        // Triangular faces end in slivers with no area to cover.
+        if (v(area.x(), area.y(), area.z()).length() < 1e-6) continue;
+        const sum = a.add(surface.vertices[corner[1]].position).add(surface.vertices[corner[2]].position);
+        const normal = v(n.x(), n.y(), n.z());
+        const outside = v(sum.x(), sum.y(), sum.z()).scale(1.0 / 3.0).add(normal.scale(0.2));
+        if (!accel.traceRay(tree, math.Ray.init(outside, normal.neg().add(v(0.011, 0.017, 0.007)).normalize()), 0.3).hit) {
+            if (missing < 12) std.debug.print("uncovered {d:.3} {d:.3} {d:.3} normal {d:.3} {d:.3} {d:.3}\n", .{ sum.x() / 3, sum.y() / 3, sum.z() / 3, n.x(), n.y(), n.z() });
+            missing += 1;
+        }
+    }
+    try testing.expectEqual(0, missing);
+
+    // Open roof sees most of the sky; the floor under the bridge does not.
+    var open: f32 = 0;
+    var under: f32 = 1;
+    for (surface.vertices, surface.light) |vertex, sky| {
+        const p = vertex.position;
+        if (vertex.normal.v[3] != 4) continue;
+        if (@abs(p.x()) < 1 and @abs(p.y() + 8.5) < 0.5) open = @max(open, sky);
+        if (@abs(p.x()) < 1 and @abs(p.y() - 7.5) < 0.5) under = @min(under, sky);
+    }
+    try testing.expect(open > 0.7);
+    try testing.expect(under < 0.35);
     try testing.expect(!accel.traceRay(tree, math.Ray.init(v(28, 0, 4), v(1, 0, 0)), 100).hit);
 
     // Check the spawn sightlines and both levels of the crossing.

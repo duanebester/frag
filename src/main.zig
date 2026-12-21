@@ -219,6 +219,7 @@ comptime {
     _ = @import("maps/test_arena.zig");
     _ = @import("maps/arena.zig");
     _ = @import("maps/skyline.zig");
+    _ = @import("gfx/sun_map.zig");
 
     // Phase 6.1 — lit static-mesh rendering. `shaders.zig` and
     // `camera.zig` carry pure tests (FrameUniforms ABI; view/proj
