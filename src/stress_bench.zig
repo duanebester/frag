@@ -675,6 +675,7 @@ fn encodeOneFrame(
             .load = metal_api.MTLLoadAction.clear,
             .store = if (plan.save_depth) .store else .dont_care,
             .clear_value = 1.0,
+            .surface = null,
         } else null,
         .viewport = viewport,
         // Cull disabled: the synthetic geometry (camera-facing grid or
@@ -1044,6 +1045,7 @@ pub fn main(init: std.process.Init) !void {
         gpu.device,
         metal_api.MTLPixelFormat.bgra8unorm_srgb,
         metal_api.MTLPixelFormat.depth32float,
+        metal_api.MTLPixelFormat.invalid,
         1, // sample_count — no MSAA.
     );
 
@@ -1055,6 +1057,7 @@ pub fn main(init: std.process.Init) !void {
         &hud_pso,
         gpu.device,
         metal_api.MTLPixelFormat.bgra8unorm_srgb,
+        metal_api.MTLPixelFormat.invalid,
         metal_api.MTLPixelFormat.invalid,
         1, // sample_count — no MSAA.
     );
@@ -1233,7 +1236,7 @@ fn measureField(gpu: *const Gpu, scene: *field.Scene, uniforms: *const shaders.F
     rg.graphInitInPlace(&graph);
     var pso: pipelines.OpaquePso = undefined;
     const source = if (mode == .direct) field_source else shaders.opaque_msl;
-    try pipelines.initOpaqueSource(&pso, gpu.device, .bgra8unorm_srgb, .depth32float, 1, source);
+    try pipelines.initOpaqueSource(&pso, gpu.device, .bgra8unorm_srgb, .depth32float, .invalid, 1, source);
     defer for ([_]objc.Id{ pso.pipeline_state, pso.depth_stencil, pso.library }) |handle| {
         objc.msg0(void, handle, objc.sel("release"));
     };

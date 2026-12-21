@@ -266,6 +266,7 @@ pub noinline fn encodeAndPresent(
     const targets = FrameTargets{
         .color_texture = color_texture,
         .depth_texture = renderer.depth_texture,
+        .surface_texture = renderer.surface_texture,
         .clear_color = renderer.clear_color,
         .viewport = viewport,
     };
@@ -308,6 +309,7 @@ pub noinline fn encodeAndPresent(
 const FrameTargets = struct {
     color_texture: objc.Id,
     depth_texture: objc.Id,
+    surface_texture: objc.Id,
     clear_color: metal_api.MTLClearColor,
     viewport: metal_api.MTLViewport,
 };
@@ -334,6 +336,7 @@ fn addOpaquePass(graph: *rg.Graph, ctx: *const OpaqueContext, targets: *const Fr
             .store = metal_api.MTLStoreAction.store,
             // Far plane in [0, 1] Z-clip.
             .clear_value = 1.0,
+            .surface = targets.surface_texture,
         },
         .viewport = targets.viewport,
         .cull_mode = metal_api.MTLCullMode.back,
@@ -367,6 +370,7 @@ fn addPeerPass(graph: *rg.Graph, ctx: *const PeerContext, targets: *const FrameT
             // store: the FX pass that follows reads depth.
             .store = metal_api.MTLStoreAction.store,
             .clear_value = 1.0,
+            .surface = targets.surface_texture,
         },
         .viewport = targets.viewport,
         .cull_mode = metal_api.MTLCullMode.back,
@@ -378,10 +382,8 @@ fn addPeerPass(graph: *rg.Graph, ctx: *const PeerContext, targets: *const FrameT
 }
 
 /// Append the FX pass: load colour + depth (don't clear either), draw
-/// decals, tracers, and hit sparks. No cull — a wall decal must be
-/// visible from either side (the centre is biased toward the camera by
-/// `FX_DECAL_DEPTH_BIAS_M`, but a tracer billboard whose CCW winding
-/// lands away from the camera should still render). Depth
+/// decals, tracers, and hit sparks. No cull: a tracer billboard whose
+/// winding lands away from the camera should still render. Depth
 /// `store=.dont_care` since the HUD pass that follows uses no depth.
 /// Called only when there's something to draw.
 fn addFxPass(graph: *rg.Graph, ctx: *const FxContext, targets: *const FrameTargets) void {
@@ -403,6 +405,7 @@ fn addFxPass(graph: *rg.Graph, ctx: *const FxContext, targets: *const FrameTarge
             // dont_care: the HUD pass that follows ignores depth.
             .store = metal_api.MTLStoreAction.dont_care,
             .clear_value = 1.0,
+            .surface = targets.surface_texture,
         },
         .viewport = targets.viewport,
         .cull_mode = metal_api.MTLCullMode.none,
@@ -438,6 +441,7 @@ fn addHudPass(graph: *rg.Graph, ctx: *const HudContext, targets: *const FrameTar
             .load = metal_api.MTLLoadAction.load,
             .store = metal_api.MTLStoreAction.dont_care,
             .clear_value = 1.0,
+            .surface = targets.surface_texture,
         },
         .viewport = targets.viewport,
         .cull_mode = metal_api.MTLCullMode.none,
@@ -682,7 +686,7 @@ fn encodePeers(encoder: objc.Id, ctx: ?*const anyopaque) void {
 /// `EncodeFn` for the FX pass. Casts `ctx` back to `*const FxContext`,
 /// binds the FX PSO + depth-stencil state, the per-frame instance
 /// buffer (one of the triple-buffered slots from `FxBuffers`), and
-/// the view-projection uniforms via `setVertexBytes:` (only 64 B,
+/// the view-projection uniforms via `setVertexBytes:` (only 80 B,
 /// well under the 4 KiB ceiling). Issues one
 /// `drawPrimitives:vertexStart:vertexCount:instanceCount:` call to
 /// emit `instance_count` quads with 6 vertices per instance.
@@ -706,7 +710,7 @@ fn encodeFx(encoder: objc.Id, ctx: ?*const anyopaque) void {
     //   slot 0: instance buffer (FxInstance[]) -- MTLBuffer (large,
     //           past the 4 KiB setVertexBytes ceiling).
     //   slot 1: uniforms (FxUniforms)         -- inlined via
-    //           setVertexBytes (64 B, well under 4 KiB).
+    //           setVertexBytes (80 B, well under 4 KiB).
     const set_vertex_buffer = objc.sel("setVertexBuffer:offset:atIndex:");
     objc.msg(void, encoder, set_vertex_buffer, .{
         fx.instance_buffer,

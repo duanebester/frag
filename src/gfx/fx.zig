@@ -104,13 +104,6 @@ pub const FX_DECAL_FADE_TICKS: u32 = 30 * limits.SIM_HZ;
 /// handles cleanup) but render no longer draws it.
 pub const FX_TRACER_LIFETIME_TICKS: u32 = 20;
 
-/// Decal depth bias: how far along the surface normal we push the
-/// decal away from the wall toward the camera, in metres. Avoids
-/// Z-fighting with the wall behind it. 5 mm reads as "right on the
-/// surface" at typical FPS distances; smaller values (< 1 mm)
-/// flicker, larger values (> 1 cm) look like floating stickers.
-pub const FX_DECAL_DEPTH_BIAS_M: f32 = 0.005;
-
 /// Hit-spark lifetime in ticks. 12 ticks at 128 Hz ≈ 94 ms — long
 /// enough to register as a distinct "connected!" pop at 120 Hz
 /// render (≈11 frames), short enough that a strafing opponent
@@ -137,11 +130,14 @@ pub const FX_HIT_SPARK_LIFETIME_TICKS: u32 = 12;
 pub const FxFrame = struct {
     instances: [MAX_FX_INSTANCES]shaders.FxInstance,
     instance_count: u32,
+    /// Where the instances are seen from, for the shader's uniforms.
+    eye: math.Vec3,
 };
 
 /// Initialise an empty FX frame. Out-pointer per CLAUDE rule 13.
 pub fn fxFrameInitInPlace(self: *FxFrame) void {
     self.instance_count = 0;
+    self.eye = math.Vec3.zero;
     // `instances` left undefined \u2014 `produce` overwrites every slot
     // it uses before bumping the count.
 }
@@ -258,8 +254,9 @@ pub const ProduceInputs = struct {
 /// registers across the loop.
 pub fn produce(frame: *FxFrame, inputs: ProduceInputs) void {
     frame.instance_count = 0;
+    frame.eye = inputs.eye;
 
-    appendDecals(frame, inputs.snap);
+    appendDecals(frame, inputs.snap, inputs.eye);
     appendTracers(frame, inputs.snap, inputs.eye);
     // Hit sparks last so they draw on top of any overlapping decal
     // or tracer — the "I connected" flash should never be punched
@@ -274,9 +271,9 @@ pub fn produce(frame: *FxFrame, inputs: ProduceInputs) void {
 // =============================================================================
 
 /// Walk the snapshot's `decals[0..decal_count]` and emit one
-/// oriented quad per decal. Each quad sits on the surface (plus a
-/// tiny depth bias) and faces along the surface normal.
-fn appendDecals(frame: *FxFrame, snap: *const snapshot.WorldSnapshot) void {
+/// camera-facing quad per decal. The shader paints the hole on whatever
+/// surfaces lie behind the quad, so it needs no surface normal here.
+fn appendDecals(frame: *FxFrame, snap: *const snapshot.WorldSnapshot, eye: math.Vec3) void {
     assert(snap.decal_count <= limits.MAX_DECALS);
 
     const tick_now: u32 = @intCast(snap.tick & 0xFFFF_FFFF);
@@ -295,22 +292,15 @@ fn appendDecals(frame: *FxFrame, snap: *const snapshot.WorldSnapshot) void {
         const fade: f32 = 1.0 - @as(f32, @floatFromInt(age)) /
             @as(f32, @floatFromInt(FX_DECAL_FADE_TICKS));
 
-        // Build the surface basis. `normal` is the outward face
-        // normal; pick any non-parallel axis to derive a tangent.
-        const tangent = orthogonalAxis(d.normal);
-        const bitangent = math.Vec3.cross(d.normal, tangent);
-
-        // Centre is on the surface, biased toward the camera along
-        // the normal so the quad doesn't Z-fight the wall.
-        const centre = d.position.add(d.normal.scale(FX_DECAL_DEPTH_BIAS_M));
+        const axes = facingAxes(eye, d.position);
         const side_length = d.radius_metres * 2.0;
 
         const color = unpackRgbaWithFade(d.color, fade);
 
         appendInstance(frame, .{
-            .center = math.Vec4.fromVec3(centre, 0.0),
-            .axis_u = math.Vec4.fromVec3(tangent, side_length),
-            .axis_v = math.Vec4.fromVec3(bitangent, side_length),
+            .center = math.Vec4.fromVec3(d.position, @backingInt(shaders.FxShape.hole)),
+            .axis_u = math.Vec4.fromVec3(axes[0], side_length),
+            .axis_v = math.Vec4.fromVec3(axes[1], side_length),
             .color = color,
         });
     }
@@ -373,7 +363,7 @@ fn appendTracers(
         const color = unpackRgbaWithFade(t.color, fade);
 
         appendInstance(frame, .{
-            .center = math.Vec4.fromVec3(midpoint, 0.0),
+            .center = math.Vec4.fromVec3(midpoint, @backingInt(shaders.FxShape.streak)),
             .axis_u = math.Vec4.fromVec3(streak_dir, streak_len),
             .axis_v = math.Vec4.fromVec3(billboard_v, thickness),
             .color = color,
@@ -411,34 +401,14 @@ fn appendHitSparks(
         const fade: f32 = 1.0 - @as(f32, @floatFromInt(age)) /
             @as(f32, @floatFromInt(FX_HIT_SPARK_LIFETIME_TICKS));
 
-        // Camera-facing basis: two unit axes perpendicular to the
-        // view direction. `orthogonalAxis` gives the first;
-        // `cross(view, u)` gives the second (perpendicular to both,
-        // hence also in the view-facing plane). Fall back to world
-        // axes for the degenerate eye-on-spark case (length ≈ 0).
-        const view_raw = s.position.sub(eye);
-        const view_len_sq = math.Vec3.lengthSquared(view_raw);
-        const axis_u_dir = if (view_len_sq > 1.0e-8)
-            orthogonalAxis(view_raw)
-        else
-            math.Vec3.x_axis;
-        const axis_v_raw = if (view_len_sq > 1.0e-8)
-            math.Vec3.cross(view_raw, axis_u_dir)
-        else
-            math.Vec3.y_axis;
-        const v_len_sq = math.Vec3.lengthSquared(axis_v_raw);
-        const axis_v_dir = if (v_len_sq > 1.0e-8)
-            axis_v_raw.scale(1.0 / std.math.sqrt(v_len_sq))
-        else
-            orthogonalAxis(axis_u_dir);
-
+        const axes = facingAxes(eye, s.position);
         const side = s.radius_metres * 2.0;
         const color = unpackRgbaWithFade(s.color, fade);
 
         appendInstance(frame, .{
-            .center = math.Vec4.fromVec3(s.position, 0.0),
-            .axis_u = math.Vec4.fromVec3(axis_u_dir, side),
-            .axis_v = math.Vec4.fromVec3(axis_v_dir, side),
+            .center = math.Vec4.fromVec3(s.position, @backingInt(shaders.FxShape.spark)),
+            .axis_u = math.Vec4.fromVec3(axes[0], side),
+            .axis_v = math.Vec4.fromVec3(axes[1], side),
             .color = color,
         });
     }
@@ -454,9 +424,20 @@ inline fn appendInstance(frame: *FxFrame, inst: shaders.FxInstance) void {
     frame.instance_count += 1;
 }
 
-/// Pick any unit vector orthogonal to `n`. Used to derive a tangent
-/// basis for decals (where the bitangent comes from
-/// `cross(n, tangent)`) and as a fallback for end-on tracers.
+/// Two unit axes perpendicular to the line from `eye` to `position` and
+/// to each other, or world axes when the eye is on top of it.
+fn facingAxes(eye: math.Vec3, position: math.Vec3) [2]math.Vec3 {
+    const view = position.sub(eye);
+    const distance = view.length();
+    assert(std.math.isFinite(distance));
+    if (distance < 1.0e-4) return .{ math.Vec3.x_axis, math.Vec3.y_axis };
+    const across = orthogonalAxis(view);
+    assert(@abs(across.dot(view)) < 1.0e-3 * distance);
+    return .{ across, view.scale(1.0 / distance).cross(across) };
+}
+
+/// Pick any unit vector orthogonal to `n`. Used for camera-facing quads
+/// and as a fallback for end-on tracers.
 ///
 /// The trick: pick the world axis least aligned with `n`, then
 /// `cross(n, axis)` produces a non-zero perpendicular. CLAUDE rule
@@ -542,9 +523,8 @@ test "produce: one decal becomes one instance with non-zero alpha" {
     try testing.expectEqual(@as(u32, 1), frame.instance_count);
 
     const inst = frame.instances[0];
-    // Centre is the decal position pushed by the depth bias along
-    // the surface normal (-X), so x < decal.position.x().
-    try testing.expect(inst.center.x() < 5.0);
+    // The shader measures from the exact impact point.
+    try testing.expectEqual(@as(f32, 5.0), inst.center.x());
     // Alpha unfaded for a fresh decal (age = 0).
     try testing.expectApproxEqAbs(@as(f32, 1.0), inst.color.w(), 1e-5);
     // Side length = 2 * radius.

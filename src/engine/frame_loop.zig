@@ -684,7 +684,10 @@ fn runRenderPhase(
     // FX basis interp matches the rendered camera (CLAUDE rule 16).
     produceFxFrame(self, now_ns);
     const fx_buffer = gfx_fx.fxBuffersUpload(&self.fx_buffers, self.frame_index, &self.fx_frame);
-    const fx_uniforms: gfx_shaders.FxUniforms = .{ .view_proj = uniforms.view_proj };
+    const fx_uniforms: gfx_shaders.FxUniforms = .{
+        .view_proj = uniforms.view_proj,
+        .eye = math.Vec4.fromVec3(self.fx_frame.eye, 0),
+    };
     const fx_ctx = gfx_frame.FxContext{
         .pso = &self.fx_pso,
         // When `instance_count == 0` the buffer is null and the
@@ -877,8 +880,8 @@ fn updateViewAngle(self: *Engine, frame_cmd: *const commands.FrameCommand, ticks
 
 /// Build the FX instance list for the current frame from the
 /// published snapshot. Only the lerped eye position is needed
-/// after Pass 7.4's muzzle-flash relocation — tracers use it for
-/// their billboard up-axis, decals don't use it at all.
+/// after Pass 7.4's muzzle-flash relocation — every
+/// effect faces it, and bullet holes measure from it.
 ///
 /// Why we don't reuse `composeViewProj`'s intermediate `Camera`
 /// ------------------------------------------------------------

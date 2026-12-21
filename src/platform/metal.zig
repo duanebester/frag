@@ -81,6 +81,12 @@ pub const Renderer = struct {
     depth_texture: objc.Id,
     depth_format: metal_api.MTLPixelFormat,
 
+    /// How far each pixel's surface is along the view axis, in metres.
+    /// Metal cannot hand a shader the depth attachment while it is in
+    /// use, so the scene writes this copy for bullet holes to read.
+    surface_texture: objc.Id,
+    surface_format: metal_api.MTLPixelFormat,
+
     /// Nominal refresh rate of the main display in Hz, queried once
     /// at init via CVDisplayLink. ProMotion = 120, vanilla = 60.
     /// Logged at startup so the dev knows whether the engine is
@@ -194,13 +200,8 @@ pub noinline fn initInPlace(
     self.color_format = metal_api.MTLPixelFormat.bgra8unorm_srgb;
     self.depth_format = metal_api.MTLPixelFormat.depth32float;
 
-    self.depth_texture = createDepthTexture(
-        self.device,
-        self.depth_format,
-        @intFromFloat(self.drawable_pixels.width),
-        @intFromFloat(self.drawable_pixels.height),
-    );
-    assert(self.depth_texture != null);
+    self.surface_format = metal_api.MTLPixelFormat.r32float;
+    createTileTextures(self);
 
     // Probed once so the startup banner can distinguish ProMotion
     // (120 Hz) from vanilla (60 Hz). Phase 6 graduates this to a live
@@ -311,22 +312,18 @@ pub fn ensureDepthTexture(self: *Renderer) bool {
     // CLAUDE rule 22 -- but here the release happens *before* the
     // alloc because the new texture replaces the old slot.
     const old_depth = self.depth_texture;
+    const old_surface = self.surface_texture;
     defer {
         // Release after the new texture is in place; that way a
         // crash in the alloc path leaves the renderer with a
         // working (if mismatched) texture rather than a dangling
         // null pointer.
         objc.msg0(void, old_depth, objc.sel("release"));
+        objc.msg0(void, old_surface, objc.sel("release"));
     }
 
     self.drawable_pixels = drawable_size;
-    self.depth_texture = createDepthTexture(
-        self.device,
-        self.depth_format,
-        @intFromFloat(drawable_size.width),
-        @intFromFloat(drawable_size.height),
-    );
-    assert(self.depth_texture != null);
+    createTileTextures(self);
     return true;
 }
 
@@ -372,6 +369,17 @@ pub fn syncDrawableSize(
 // Depth texture
 // =============================================================================
 
+/// Depth and its readable copy always match the drawable, so they are
+/// only ever made as a pair.
+fn createTileTextures(self: *Renderer) void {
+    assert(self.drawable_pixels.width > 0);
+    assert(self.drawable_pixels.height > 0);
+    const width: c_ulong = @intFromFloat(self.drawable_pixels.width);
+    const height: c_ulong = @intFromFloat(self.drawable_pixels.height);
+    self.depth_texture = createTileTexture(self.device, self.depth_format, width, height);
+    self.surface_texture = createTileTexture(self.device, self.surface_format, width, height);
+}
+
 /// Build a `RenderTarget`-only `Memoryless` 2D texture
 /// sized to `width x height`. The whole frame draws in one encoder
 /// (`gfx/rg.zig`), so it never leaves tile memory: no bandwidth and
@@ -379,7 +387,7 @@ pub fn syncDrawableSize(
 ///
 /// Out-of-line so the call site is one line and the verbose
 /// descriptor wiring stays out of `Renderer.initInPlace`.
-fn createDepthTexture(
+fn createTileTexture(
     device: objc.Id,
     format: metal_api.MTLPixelFormat,
     width: c_ulong,

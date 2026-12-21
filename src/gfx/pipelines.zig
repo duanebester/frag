@@ -200,11 +200,12 @@ pub noinline fn initInPlace(
     device: objc.Id,
     color_format: metal_api.MTLPixelFormat,
     depth_format: metal_api.MTLPixelFormat,
+    surface_format: metal_api.MTLPixelFormat,
     sample_count: u32,
 ) PsoError!void {
     assert(device != null);
     assert(sample_count >= 1);
-    return initOpaqueSource(self, device, color_format, depth_format, sample_count, shaders.opaque_msl);
+    return initOpaqueSource(self, device, color_format, depth_format, surface_format, sample_count, shaders.opaque_msl);
 }
 
 /// The field benchmark changes the surface evaluator, keeping all raster
@@ -214,6 +215,7 @@ pub fn initOpaqueSource(
     device: objc.Id,
     color_format: metal_api.MTLPixelFormat,
     depth_format: metal_api.MTLPixelFormat,
+    surface_format: metal_api.MTLPixelFormat,
     sample_count: u32,
     source: [:0]const u8,
 ) PsoError!void {
@@ -242,6 +244,7 @@ pub fn initOpaqueSource(
         fragment_fn,
         color_format,
         depth_format,
+        surface_format,
         sample_count,
     );
     errdefer release(self.pipeline_state);
@@ -265,6 +268,7 @@ pub noinline fn hudInitInPlace(
     device: objc.Id,
     color_format: metal_api.MTLPixelFormat,
     depth_format: metal_api.MTLPixelFormat,
+    surface_format: metal_api.MTLPixelFormat,
     sample_count: u32,
 ) PsoError!void {
     assert(device != null);
@@ -289,6 +293,7 @@ pub noinline fn hudInitInPlace(
         fragment_fn,
         color_format,
         depth_format,
+        surface_format,
         sample_count,
     );
     errdefer release(self.pipeline_state);
@@ -313,6 +318,7 @@ pub noinline fn peerInitInPlace(
     device: objc.Id,
     color_format: metal_api.MTLPixelFormat,
     depth_format: metal_api.MTLPixelFormat,
+    surface_format: metal_api.MTLPixelFormat,
     sample_count: u32,
 ) PsoError!void {
     assert(device != null);
@@ -341,6 +347,7 @@ pub noinline fn peerInitInPlace(
         fragment_fn,
         color_format,
         depth_format,
+        surface_format,
         sample_count,
     );
     errdefer release(self.pipeline_state);
@@ -361,6 +368,7 @@ pub noinline fn fxInitInPlace(
     device: objc.Id,
     color_format: metal_api.MTLPixelFormat,
     depth_format: metal_api.MTLPixelFormat,
+    surface_format: metal_api.MTLPixelFormat,
     sample_count: u32,
 ) PsoError!void {
     assert(device != null);
@@ -384,6 +392,7 @@ pub noinline fn fxInitInPlace(
         fragment_fn,
         color_format,
         depth_format,
+        surface_format,
         sample_count,
     );
     errdefer release(self.pipeline_state);
@@ -514,12 +523,27 @@ fn configureColorAttachment(desc: objc.Id, config: ColorAttachmentConfig) void {
     });
 }
 
+/// Attachment 1, the readable depth copy (`rg.DepthAction.surface`). Solid
+/// geometry writes it and overlays leave it alone. Every pipeline in an
+/// encoder must name it, so `invalid` is only for targets without one.
+fn configureSurfaceAttachment(desc: objc.Id, format: metal_api.MTLPixelFormat, write_mask: metal_api.MTLColorWriteMask) void {
+    assert(desc != null);
+    assert(format == .invalid or format == .r32float);
+    if (format == .invalid) return;
+    const attachments = objc.msg0(objc.Id, desc, objc.sel("colorAttachments"));
+    const surface = objc.msg(objc.Id, attachments, objc.sel("objectAtIndexedSubscript:"), .{@as(c_ulong, 1)});
+    objc.msg(void, surface, objc.sel("setPixelFormat:"), .{@as(c_ulong, @backingInt(format))});
+    objc.msg(void, surface, objc.sel("setBlendingEnabled:"), .{false});
+    objc.msg(void, surface, objc.sel("setWriteMask:"), .{@as(c_ulong, @backingInt(write_mask))});
+}
+
 fn buildPipelineState(
     device: objc.Id,
     vertex_fn: objc.Id,
     fragment_fn: objc.Id,
     color_format: metal_api.MTLPixelFormat,
     depth_format: metal_api.MTLPixelFormat,
+    surface_format: metal_api.MTLPixelFormat,
     sample_count: u32,
 ) PsoError!objc.Id {
     assert(device != null);
@@ -552,6 +576,8 @@ fn buildPipelineState(
         .destination_alpha_factor = .zero,
         .write_mask = .all,
     });
+
+    configureSurfaceAttachment(desc, surface_format, .all);
 
     // Depth attachment format -- the PSO declares which depth format it
     // can be used with; the texture is bound at draw time. Stencil set
@@ -590,6 +616,7 @@ fn buildBlendedPipelineState(
     fragment_fn: objc.Id,
     color_format: metal_api.MTLPixelFormat,
     depth_format: metal_api.MTLPixelFormat,
+    surface_format: metal_api.MTLPixelFormat,
     sample_count: u32,
 ) PsoError!objc.Id {
     assert(device != null);
@@ -618,6 +645,8 @@ fn buildBlendedPipelineState(
         .destination_alpha_factor = .one_minus_source_alpha,
         .write_mask = .all,
     });
+
+    configureSurfaceAttachment(desc, surface_format, .none);
 
     // Must match the encoder's depth attachment, tested or not.
     objc.msg(void, desc, objc.sel("setDepthAttachmentPixelFormat:"), .{

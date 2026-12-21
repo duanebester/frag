@@ -206,6 +206,13 @@ pub const opaque_common =
     \\    float3(0.04, 0.28, 0.80), // east: cool blue
     \\};
     \\
+    \\// What solid geometry leaves behind: its colour, and how far away it
+    \\// is along the view axis, for `fx_msl` to project bullet holes onto.
+    \\struct Surface {
+    \\    float4 color [[color(0)]];
+    \\    float depth [[color(1)]];
+    \\};
+    \\
     \\struct VsOut {
     \\    float4 position [[position]];
     \\    float3 normal;
@@ -234,11 +241,11 @@ pub const opaque_msl: [:0]const u8 = opaque_common ++ opaque_light ++
     \\    return out;
     \\}
     \\
-    \\fragment float4 opaque_fragment(
+    \\fragment Surface opaque_fragment(
     \\    VsOut in                              [[stage_in]],
     \\    constant const FrameUniforms& U       [[buffer(2)]])
     \\{
-    \\    return light_surface(in, U);
+    \\    return { light_surface(in, U), in.view_depth };
     \\}
 ;
 
@@ -410,8 +417,8 @@ pub const hud_fragment_fn_name: [:0]const u8 = "hud_fragment";
 // FX -- Phase 7 Pass 7.4
 // =============================================================================
 
-/// One instanced quad in world space. Used for decals (oriented
-/// quads aligned to the surface normal), tracers (thin streaks
+/// One instanced quad in world space. Used for decals (camera-facing
+/// quads that find the surface behind them), tracers (thin streaks
 /// from eye to contact, billboarded around the streak axis), and
 /// muzzle flashes (camera-facing billboards at the eye).
 ///
@@ -434,26 +441,18 @@ pub const hud_fragment_fn_name: [:0]const u8 = "hud_fragment";
 /// comptime so a future field add lights up the assertion at
 /// compile time.
 pub const FxInstance = extern struct {
-    /// World-space center; `.w` reserved (must be 0). All current
-    /// FX kinds (decals, tracers) render as hard quads, so the
-    /// shader has no use for a per-instance scalar here. The slot
-    /// is kept aligned/sized rather than splitting the basis fields
-    /// onto a different layout so a future FX kind that needs a
-    /// per-instance scalar can land without an ABI change. The
-    /// muzzle flash, which would otherwise have been a natural
-    /// consumer, instead ships as a fullscreen HUD overlay (see
-    /// `gfx/hud.zig` — `flash_intensity` parameter on `update`).
+    /// World-space center; `.w` is the `FxShape` the fragment shader
+    /// cuts out of the quad.
     center: math.Vec4,
     /// World-space U-axis direction `xyz` + length-along-U in `.w`.
-    /// For decals: tangent perpendicular to the surface normal,
-    ///             length = 2 * decal radius.
+    /// For decals: any axis facing the camera, length = 2 * decal
+    ///             radius. The shader projects onto the surface.
     /// For tracers: along-ray direction (origin -> end),
     ///             length = |end - origin|.
     /// For muzzle: camera-right, length = 2 * muzzle radius.
     axis_u: math.Vec4,
     /// World-space V-axis direction `xyz` + length-along-V in `.w`.
-    /// For decals: bitangent (cross of normal and tangent),
-    ///             length = 2 * decal radius.
+    /// For decals: the other camera-facing axis, same length.
     /// For tracers: billboard up-axis (perpendicular to streak
     ///              and view direction), length = 2 * tracer
     ///              radius.
@@ -463,6 +462,10 @@ pub const FxInstance = extern struct {
     /// in by the producer; the shader premultiplies in-fragment.
     color: math.Vec4,
 };
+
+/// What the fragment shader draws inside an FX quad. The values are
+/// repeated as `HOLE`, `STREAK` and `SPARK` in `fx_msl`.
+pub const FxShape = enum(u8) { hole = 0, streak = 1, spark = 2 };
 
 comptime {
     assert(@sizeOf(FxInstance) == 64);
@@ -479,10 +482,12 @@ comptime {
 /// the opaque pass's ABI.
 pub const FxUniforms = extern struct {
     view_proj: math.Mat4,
+    /// Camera position; `.w` unused.
+    eye: math.Vec4,
 };
 
 comptime {
-    assert(@sizeOf(FxUniforms) == 64);
+    assert(@sizeOf(FxUniforms) == 80);
     assert(@alignOf(FxUniforms) == 16);
 }
 
@@ -496,7 +501,7 @@ pub const fx_msl: [:0]const u8 =
     \\using namespace metal;
     \\
     \\struct FxInstance {
-    \\    float4 center;  // xyz = world position
+    \\    float4 center;  // xyz = world position, w = shape
     \\    float4 axis_u;  // xyz = unit U-axis, w = length along U
     \\    float4 axis_v;  // xyz = unit V-axis, w = length along V
     \\    float4 color;   // straight-alpha linear RGBA
@@ -504,18 +509,26 @@ pub const fx_msl: [:0]const u8 =
     \\
     \\struct FxUniforms {
     \\    float4x4 view_proj;
+    \\    float4 eye;
     \\};
+    \\
+    \\constant uint HOLE = 0, STREAK = 1;
     \\
     \\struct VsFxOut {
     \\    float4 position [[position]];
-    \\    float4 color;
+    \\    float4 color [[flat]];
+    \\    float3 place; // xy = place in the quad, -1 to 1; y is scaled by z
+    \\    uint shape [[flat]];
+    \\    // Holes only: the line of sight, its length along the view axis,
+    \\    // and the hole as an offset from the eye with its radius in w.
+    \\    float3 ray;
+    \\    float depth;
+    \\    float4 hole [[flat]];
     \\};
     \\
     \\// Six corners of a centred unit quad in (u, v) ∈ [-0.5, 0.5].
     \\// Two CCW tris when looking down -axis_u × axis_v; the FX PSO
-    \\// disables face culling so the quad is visible from both
-    \\// sides (decals on a wall don't depend on which side the
-    \\// player is on).
+    \\// disables face culling, so either winding shows.
     \\constant float2 fx_unit_quad[6] = {
     \\    float2(-0.5, -0.5), float2(+0.5, -0.5), float2(+0.5, +0.5),
     \\    float2(-0.5, -0.5), float2(+0.5, +0.5), float2(-0.5, +0.5),
@@ -533,17 +546,66 @@ pub const fx_msl: [:0]const u8 =
     \\    float3 world_pos = inst.center.xyz
     \\                     + inst.axis_u.xyz * (inst.axis_u.w * uv.x)
     \\                     + inst.axis_v.xyz * (inst.axis_v.w * uv.y);
+    \\    out.shape    = uint(inst.center.w);
+    \\    out.place    = float3(uv * 2.0, 1.0);
+    \\    out.hole     = float4(inst.center.xyz - U.eye.xyz, 0.5 * inst.axis_u.w);
+    \\    // Pull the quad to the near side of the hole's sphere, so the wall
+    \\    // cannot hide it but anything in front still does.
+    \\    if (out.shape == HOLE) world_pos -= normalize(out.hole.xyz) * out.hole.w;
+    \\    if (out.shape == STREAK) {
+    \\        // Draw every streak as wide as it would look from 4 m. At true
+    \\        // size it is a fat wedge by the muzzle and vanishes far away.
+    \\        // Width follows depth, so `place` carries depth to undo it.
+    \\        float3 along = inst.center.xyz + inst.axis_u.xyz * (inst.axis_u.w * uv.x);
+    \\        float depth = (U.view_proj * float4(along, 1.0)).w;
+    \\        world_pos = along + inst.axis_v.xyz * (inst.axis_v.w * uv.y * depth / 4.0);
+    \\        out.place.yz = float2(uv.y * 2.0 * depth, depth);
+    \\    }
     \\    out.position = U.view_proj * float4(world_pos, 1.0);
     \\    out.color    = inst.color;
+    \\    out.ray      = world_pos - U.eye.xyz;
+    \\    out.depth    = out.position.w;
     \\    return out;
     \\}
     \\
-    \\fragment float4 fx_fragment(VsFxOut in [[stage_in]]) {
+    \\fragment float4 fx_fragment(VsFxOut in [[stage_in]], float surface [[color(1)]]) {
+    \\    float3 color = in.color.rgb;
+    \\    float alpha = in.color.a;
+    \\    float2 p = float2(in.place.x, in.place.y / in.place.z);
+    \\    float r = length(p);
+    \\    if (in.shape == HOLE) {
+    \\        // A sphere of paint around the impact: whatever visible surface
+    \\        // passes through it gets marked, so holes bend around corners
+    \\        // and never hang in the air. `surface` is the distance the scene
+    \\        // left in this pixel.
+    \\        r = length(in.ray * (surface / in.depth) - in.hole.xyz) / in.hole.w;
+    \\        // Capped, because distance jumps where one wall hides another.
+    \\        float edge = clamp(fwidth(r), 1e-4, 0.25);
+    \\        float hole = saturate((0.5 - r) / edge + 0.5);
+    \\        float dust = 0.5 * saturate((1.0 - r) * 2.0);
+    \\        alpha *= max(hole, dust * dust * 2.0);
+    \\    } else if (in.shape == STREAK) {
+    \\        // Alpha runs from 1 to 0 over the streak's life. Use it to pull
+    \\        // the tail toward the impact, so the shot reads as moving.
+    \\        float tail = 1.0 - alpha;
+    \\        float reach = saturate((p.x * 0.5 + 0.5 - tail) / max(alpha, 1e-3));
+    \\        float across = abs(p.y) / max(reach, 1e-3);
+    \\        float core = 1.0 - smoothstep(0.15, 0.45, across);
+    \\        float glow = saturate(1.0 - across);
+    \\        // The glow is a deeper tint, so it shows on white walls too.
+    \\        color = mix(color * color * color * color, float3(1.0), core);
+    \\        alpha = max(core, 0.6 * glow * glow) * reach * min(1.0, 2.0 * alpha);
+    \\    } else {
+    \\        // A white-hot point inside a round flash.
+    \\        float flash = saturate(1.0 - r);
+    \\        color = mix(color, float3(1.0), smoothstep(0.55, 0.85, flash));
+    \\        alpha *= smoothstep(0.0, 0.6, flash);
+    \\    }
     \\    // Premultiply the straight-alpha producer's color so the
     \\    // PSO's source-over blend (src=ONE, dst=ONE_MINUS_SRC_ALPHA)
     \\    // produces the right output: out.rgb = in.rgb * in.a +
     \\    // dst.rgb * (1 - in.a), out.a = in.a + dst.a * (1 - in.a).
-    \\    return float4(in.color.rgb * in.color.a, in.color.a);
+    \\    return float4(color * alpha, alpha);
     \\}
 ;
 
@@ -658,6 +720,11 @@ pub const peer_msl: [:0]const u8 =
     \\    float4   sun_dir; // xyz = unit dir from sun, w = ambient floor
     \\};
     \\
+    \\struct Surface {
+    \\    float4 color [[color(0)]];
+    \\    float depth [[color(1)]];
+    \\};
+    \\
     \\struct VsPeerOut {
     \\    float4 position [[position]];
     \\    float3 normal_world;
@@ -700,7 +767,7 @@ pub const peer_msl: [:0]const u8 =
     \\    return out;
     \\}
     \\
-    \\fragment float4 peer_fragment(
+    \\fragment Surface peer_fragment(
     \\    VsPeerOut in                            [[stage_in]],
     \\    constant const PeerUniforms& U          [[buffer(2)]])
     \\{
@@ -708,7 +775,8 @@ pub const peer_msl: [:0]const u8 =
     \\    float  lambert  = saturate(dot(n, -U.sun_dir.xyz));
     \\    float  ambient  = U.sun_dir.w;
     \\    float3 lit      = in.tint * (ambient + (1.0 - ambient) * lambert);
-    \\    return float4(lit, 1.0);
+    \\    // Depth 0 keeps holes in the wall from painting a passing player.
+    \\    return { float4(lit, 1.0), 0.0 };
     \\}
 ;
 
@@ -743,7 +811,7 @@ test "opaque_msl is non-empty, null-terminated, and contains both entry points" 
     try testing.expect(opaque_msl.len > 0);
     try testing.expect(opaque_msl[opaque_msl.len] == 0);
     try testing.expect(std.mem.indexOf(u8, opaque_msl, "vertex VsOut opaque_vertex") != null);
-    try testing.expect(std.mem.indexOf(u8, opaque_msl, "fragment float4 opaque_fragment") != null);
+    try testing.expect(std.mem.indexOf(u8, opaque_msl, "fragment Surface opaque_fragment") != null);
     try testing.expect(std.mem.indexOf(u8, opaque_msl, "[[buffer(0)]]") != null);
     try testing.expect(std.mem.indexOf(u8, opaque_msl, "[[buffer(1)]]") != null);
     try testing.expect(std.mem.indexOf(u8, opaque_msl, "[[buffer(2)]]") != null);
@@ -781,8 +849,8 @@ test "FxInstance layout: 64 B, fields at 0/16/32/48" {
     try testing.expectEqual(@as(usize, 48), @offsetOf(FxInstance, "color"));
 }
 
-test "FxUniforms layout: 64 B (one mat4)" {
-    try testing.expectEqual(@as(usize, 64), @sizeOf(FxUniforms));
+test "FxUniforms layout: 80 B (one mat4 and the eye)" {
+    try testing.expectEqual(@as(usize, 80), @sizeOf(FxUniforms));
     try testing.expectEqual(@as(usize, 16), @alignOf(FxUniforms));
 }
 

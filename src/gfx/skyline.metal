@@ -22,6 +22,7 @@ struct SkylineOut {
     half direct;   // sunlight before shadows
     float3 sun_uvz;
     half4 veil;
+    float depth;
     float seed [[flat]];
     uint material [[flat]];
 };
@@ -164,6 +165,7 @@ vertex SkylineOut opaque_vertex(uint id [[vertex_id]],
     bool sky = out.material == SKYBOX;
     out.position = U.view_proj * float4(out.world, sky ? 0.0 : 1.0);
     if (sky) out.position.z = out.position.w * 0.99999;
+    out.depth = sky ? 0.0 : out.position.w;
     return out;
 }
 
@@ -223,8 +225,7 @@ static half panels(float3 world, float3 normal) {
     return half(1.0 - 0.38 * joint);
 }
 
-fragment half4 opaque_fragment(SkylineOut in [[stage_in]], constant FrameUniforms& U [[buffer(2)]],
-    depth2d<float> sun_map [[texture(0)]], texture2d<half> sky [[texture(1)]]) {
+static half4 shade(SkylineOut in, constant FrameUniforms& U, depth2d<float> sun_map, texture2d<half> sky) {
     float3 sun = -U.sun_dir.xyz;
     if (in.material == SKYBOX) {
         float3 ray = normalize(in.world);
@@ -246,4 +247,9 @@ fragment half4 opaque_fragment(SkylineOut in [[stage_in]], constant FrameUniform
     if (direct > 0) direct *= sunlight(sun_map, in.sun_uvz);
     half3 color = expose(tint * (SUN * direct + in.ambient));
     return half4(color * in.veil.a + in.veil.rgb, 1);
+}
+
+fragment Surface opaque_fragment(SkylineOut in [[stage_in]], constant FrameUniforms& U [[buffer(2)]],
+    depth2d<float> sun_map [[texture(0)]], texture2d<half> sky [[texture(1)]]) {
+    return { float4(shade(in, U, sun_map, sky)), in.depth };
 }

@@ -85,6 +85,9 @@ pub const DepthAction = struct {
     /// Metal Z-clip is `[0, 1]` (RH, ZO); 1.0 means "everything is at
     /// the far plane", the canonical clear-to-far value.
     clear_value: f32,
+    /// Colour attachment 1: a copy of depth that later passes in the same
+    /// encoder can read. Starts at 0 and is never kept. Null for none.
+    surface: objc.Id,
 };
 
 /// User-supplied per-pass encoding callback. Called with a freshly-
@@ -245,7 +248,7 @@ fn continues(previous: *const PassDesc, next: *const PassDesc) bool {
     if (next.color.load != .load) return false;
     const target = next.depth orelse return previous.depth == null;
     const shared = previous.depth orelse return false;
-    return target.texture == shared.texture and target.load == .load;
+    return target.texture == shared.texture and target.surface == shared.surface and target.load == .load;
 }
 
 /// The first pass decides what the attachments start with and the last
@@ -370,9 +373,20 @@ fn makeRenderPassDescriptor(pass: *const PassDesc) objc.Id {
         objc.msg(void, depth_attachment, objc.sel("setClearDepth:"), .{
             @as(f64, d.clear_value),
         });
+        if (d.surface != null) attachSurface(color_attachments, d.surface);
     }
 
     return desc;
+}
+
+fn attachSurface(color_attachments: objc.Id, texture: objc.Id) void {
+    assert(color_attachments != null);
+    assert(texture != null);
+    const surface = objc.msg(objc.Id, color_attachments, objc.sel("objectAtIndexedSubscript:"), .{@as(c_ulong, 1)});
+    objc.msg(void, surface, objc.sel("setTexture:"), .{texture});
+    objc.msg(void, surface, objc.sel("setLoadAction:"), .{@as(c_ulong, @backingInt(metal_api.MTLLoadAction.clear))});
+    objc.msg(void, surface, objc.sel("setStoreAction:"), .{@as(c_ulong, @backingInt(metal_api.MTLStoreAction.dont_care))});
+    objc.msg(void, surface, objc.sel("setClearColor:"), .{metal_api.MTLClearColor.init(0, 0, 0, 0)});
 }
 
 // =============================================================================
@@ -481,6 +495,7 @@ test "compile rejects a depth attachment that aliases the color attachment" {
             .load = .clear,
             .store = .dont_care,
             .clear_value = 1.0,
+            .surface = null,
         },
         .viewport = .{ .x = 0, .y = 0, .width = 100, .height = 100, .znear = 0.0, .zfar = 1.0 },
         .cull_mode = .back,
@@ -528,7 +543,7 @@ test "passes share an encoder only when they draw over the same attachments" {
     const scene = PassDesc{
         .name = "scene",
         .color = .{ .texture = @ptrCast(&pixels[0]), .load = .clear, .store = .store, .clear = .{ .red = 0, .green = 0, .blue = 0, .alpha = 1 } },
-        .depth = .{ .texture = @ptrCast(&pixels[1]), .load = .clear, .store = .store, .clear_value = 1 },
+        .depth = .{ .texture = @ptrCast(&pixels[1]), .load = .clear, .store = .store, .clear_value = 1, .surface = null },
         .viewport = .{ .x = 0, .y = 0, .width = 100, .height = 100, .znear = 0, .zfar = 1 },
         .cull_mode = .back,
         .front_facing = .counter_clockwise,

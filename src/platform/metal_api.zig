@@ -147,6 +147,7 @@ pub const MTLStoreAction = enum(c_ulong) {
 /// listed here to keep the option open without the runtime cost.
 pub const MTLPixelFormat = enum(c_ulong) {
     invalid = 0,
+    r32float = 55,
     bgra8unorm = 80,
     bgra8unorm_srgb = 81,
     rgba16float = 115,

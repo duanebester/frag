@@ -925,6 +925,7 @@ pub noinline fn initInPlace(
         self.renderer.device,
         self.renderer.color_format,
         self.renderer.depth_format,
+        self.renderer.surface_format,
         1, // sample_count -- no MSAA in 6.1
         if (net_config.skyline) gfx_shaders.opaque_common ++ @embedFile("gfx/skyline.metal") else gfx_shaders.opaque_msl,
     );
@@ -962,6 +963,7 @@ pub noinline fn initInPlace(
         self.renderer.device,
         self.renderer.color_format,
         self.renderer.depth_format,
+        self.renderer.surface_format,
         1, // sample_count -- HUD never uses MSAA
     );
     self.hud_pso_build_ns = clock.nowNanoseconds() - t_hud_pso_start;
@@ -984,6 +986,7 @@ pub noinline fn initInPlace(
         self.renderer.device,
         self.renderer.color_format,
         self.renderer.depth_format,
+        self.renderer.surface_format,
         1, // sample_count -- no MSAA
     );
     self.fx_pso_build_ns = clock.nowNanoseconds() - t_fx_pso_start;
@@ -1004,6 +1007,7 @@ pub noinline fn initInPlace(
         self.renderer.device,
         self.renderer.color_format,
         self.renderer.depth_format,
+        self.renderer.surface_format,
         1, // sample_count -- no MSAA
     );
     self.peer_pso_build_ns = clock.nowNanoseconds() - t_peer_pso_start;
