@@ -56,6 +56,13 @@
 //! pending input) can only mean that invariant broke — it is counted
 //! (`pairing_faults`) and should stay 0.
 //!
+//! Some drawables never reach the screen: the first ones after launch, and
+//! about half a second of them during a fullscreen switch. Metal still
+//! calls their handler, with `presentedTime == 0`. That 0 goes through the
+//! ring like any photon so it consumes its own input (`total_unpresented`).
+//! Dropping it would leave the input queued and add a whole frame to every
+//! later sample.
+//!
 //! Median / p99 / worst (not min/avg/max alone)
 //! --------------------------------------------
 //! perf tier 2 reports median, p99, and **worst-case** over 30 s.
@@ -264,6 +271,8 @@ pub const LatencyStats = struct {
     total_samples: u64,
     /// Presented frames that carried no fresh input (sentinel paired).
     total_no_input: u64,
+    /// Submitted frames that never reached the screen.
+    total_unpresented: u64,
     /// Photon samples with no pending input to pair — a broken 1:1
     /// invariant. Should stay 0.
     pairing_faults: u64,
@@ -334,6 +343,7 @@ pub noinline fn initInPlace(self: *LatencyStats) void {
 
     self.total_samples = 0;
     self.total_no_input = 0;
+    self.total_unpresented = 0;
     self.pairing_faults = 0;
     self.worst_ns = 0;
 
@@ -359,7 +369,8 @@ inline fn resetWindow(self: *LatencyStats) void {
 // Producer side (Metal present-handler thread)
 // =============================================================================
 
-/// Push one photon timestamp (ns, mach scale). Single producer only —
+/// Push one photon timestamp (ns, mach scale), or 0 for a drawable that
+/// never reached the screen. Single producer only —
 /// the `gfx/present_timer.zig` present handler is the sole caller;
 /// calling from two threads is undefined behaviour.
 ///
@@ -426,44 +437,21 @@ inline fn popPendingInputNs(self: *LatencyStats) ?u64 {
     return null;
 }
 
-/// Drop every queued-but-unpaired photon and pending-input entry, then
-/// re-arm the warm-up window. Call from the main thread after a present
-/// discontinuity that drops drawables in bulk — specifically the native-
-/// fullscreen Space-switch animation (perf lever 3). During that
-/// ~0.5 s the engine keeps submitting frames (one
-/// `pushPendingInputNs` each, via `present_timer.attach`), but the
-/// drawables never scan out, so their photons report `presentedTime ==
-/// 0` and `onPresented` drops them. The pending-input entries for those
-/// frames are left behind, permanently skewing the 1:1 FIFO so every
-/// later photon pairs with an input from ~`skew` frames ago — the
-/// constant ~460 ms (≈ 55 frames × T) the first fullscreen runs showed,
-/// with `pairing_faults == 0` because pending always leads. Realigning
-/// the two streams here removes the skew; the photons themselves were
-/// never late (pacing stayed a locked 120 fps).
+/// Restart the warm-up window. Call from the main thread after a present
+/// discontinuity, specifically the native-fullscreen Space switch (perf
+/// lever 3), so the settling frames never reach the gate.
 ///
-/// SPSC-safe: `read_seq` is the consumer's to advance, so moving it up
-/// to the current `write_seq` discards photons without racing the
-/// producer; the pending FIFO is main-thread-only. The few in-flight
-/// drawables (≤ `MAX_DRAWABLES`) submitted before the reset will pair
-/// against post-reset pending entries for one frame each — the re-armed
-/// warm-up window swallows them, so the gate only ever sees clean
-/// post-transition steady state.
-pub fn resyncPairing(self: *LatencyStats) void {
-    // 1. Discard published-but-undrained photons without folding. New
-    // photons pushed after this load drain normally next frame.
-    const w = self.write_seq.load(.acquire);
-    self.read_seq.store(w, .release);
-
-    // 2. Discard every queued pending input (main-thread-only state).
-    self.pending_read = self.pending_write;
-    assert(self.pending_read == self.pending_write);
-
-    // 3. Re-arm the warm-up window so the settling frames right after
-    // the discontinuity never reach the gate, and roll the live report
-    // window forward so it can't flush a half-skewed sample.
+/// This leaves both queues alone. Drawables still in flight will report
+/// back, and each needs the pending input it was submitted with: emptying
+/// the FIFO here would pair them with newer inputs and make every later
+/// sample read too low.
+pub fn restartWarmup(self: *LatencyStats) void {
+    assert(self.pending_write >= self.pending_read);
     self.warmup_anchor_ns = 0;
+    // Roll the live window forward so it can't mix samples from both sides.
     self.last_report_ns = clock.nowNanoseconds();
     resetWindow(self);
+    assert(self.window_samples == 0);
 }
 
 // =============================================================================
@@ -517,15 +505,17 @@ pub fn drainAndReport(self: *LatencyStats) void {
 /// (CLAUDE rule 11): missing pending (fault), sentinel (no input), and
 /// a non-positive interval (clock anomaly) each take an explicit branch.
 inline fn foldPair(self: *LatencyStats, pending_input_ns: ?u64, presented_ns: u64) void {
-    // A drained photon always carries a real present timestamp; the
-    // present handler drops `presentedTime == 0` before it reaches the
-    // ring (see `resyncPairing`), so a 0 here would mean a torn read.
-    assert(presented_ns > 0);
     const input_ns = pending_input_ns orelse {
         // Photon sample with no pending input — the 1:1 invariant broke.
         self.pairing_faults += 1;
         return;
     };
+
+    if (presented_ns == 0) {
+        // Never reached the screen: its input is consumed, nothing to time.
+        self.total_unpresented += 1;
+        return;
+    }
 
     if (input_ns == 0) {
         // Sentinel: this presented frame carried no fresh input.
@@ -630,12 +620,12 @@ fn flushReport(self: *const LatencyStats) void {
 /// place avoids a 32 KiB stack copy (CLAUDE rule 14).
 pub fn flushSummary(self: *LatencyStats, gate_ns: u64) bool {
     assert(gate_ns > 0);
-    // The four photon outcomes (folded / sentinel / fault / warm-up)
+    // The photon outcomes (folded / sentinel / unpresented / fault / warm-up)
     // each count a disjoint slice of the drained stream, so no single
     // class can exceed their sum. Stated positively (CLAUDE rule 11) as
     // a consistency gate before the summary trusts the counters.
     const categorized_total: u64 = self.total_samples + self.total_no_input +
-        self.pairing_faults + self.warmup_samples;
+        self.total_unpresented + self.pairing_faults + self.warmup_samples;
     assert(self.pairing_faults <= categorized_total);
     assert(self.warmup_samples <= categorized_total);
 
@@ -670,8 +660,8 @@ pub fn flushSummary(self: *LatencyStats, gate_ns: u64) bool {
     const budget_ms: f64 = @as(f64, @floatFromInt(gate_ns)) / 1e6;
 
     reportPrint(
-        "[latency] summary: {d} samples, median {d:>6.2} ms, p99 {d:>6.2} ms, worst {d:>6.2} ms (budget {d:.1} ms)  faults={d}  warmup={d}  [{s}]\n",
-        .{ self.total_samples, median_ms, p99_ms, worst_ms, budget_ms, self.pairing_faults, self.warmup_samples, verdict },
+        "[latency] summary: {d} samples, median {d:>6.2} ms, p99 {d:>6.2} ms, worst {d:>6.2} ms (budget {d:.1} ms)  faults={d}  unpresented={d}  warmup={d}  [{s}]\n",
+        .{ self.total_samples, median_ms, p99_ms, worst_ms, budget_ms, self.pairing_faults, self.total_unpresented, self.warmup_samples, verdict },
     );
     return passed;
 }
@@ -759,39 +749,34 @@ test "FIFO pairing stays aligned across mixed input / no-input frames" {
     try std.testing.expectEqual(@as(u64, 0), s.pairing_faults);
 }
 
-test "resyncPairing clears the skew a dropped-present burst would bake in" {
-    // Goal: reproduce the perf lever 3 fullscreen artifact in
-    // miniature and prove `resyncPairing` removes it. Methodology: the
-    // Space-switch animation enqueues pending inputs for frames whose
-    // photons never arrive (presentedTime == 0, dropped by
-    // `present_timer`), so the FIFO accumulates orphans. Without a
-    // resync the next real photon pairs with a stale input ~the skew
-    // ago; after a resync the streams realign 1:1.
+test "unpresented drawables consume their own input across a warm-up restart" {
+    // Goal: a frame that never reaches the screen must not shift the
+    // pairing of later frames in either direction. Methodology: present
+    // zeros for two frames, restart the warm-up while a third is still in
+    // flight, then present it and a fourth. Leftover inputs would read
+    // high (stale input); discarding the in-flight one would read low.
     clock.init();
     var s: LatencyStats = undefined;
     initInPlace(&s);
     s.report_interval_ns = std.math.maxInt(u64);
     s.warmup_ns = 0; // synthetic timestamps need no clock anchor
 
-    // Three "transition" frames enqueue pending input but drop their
-    // photons (never pushed). The FIFO now leads the photon ring by 3.
     pushPendingInputNs(&s, 1_000_000);
     pushPendingInputNs(&s, 2_000_000);
-    pushPendingInputNs(&s, 3_000_000);
-
-    // Flush the discontinuity, as `engine.onEnteredFullScreen` does.
-    resyncPairing(&s);
-    try std.testing.expectEqual(s.pending_write, s.pending_read); // FIFO empty
-
-    // A clean post-transition frame: input@100ms → present@110ms. With
-    // the skew gone it must fold as a 10 ms sample, not a stale ~100 ms
-    // one, and raise no pairing fault.
     pushPendingInputNs(&s, 100_000_000);
-    _ = pushPresentedNs(&s, 110_000_000);
+    _ = pushPresentedNs(&s, 0);
+    _ = pushPresentedNs(&s, 0);
+    restartWarmup(&s);
+
+    pushPendingInputNs(&s, 116_000_000);
+    _ = pushPresentedNs(&s, 130_000_000);
+    _ = pushPresentedNs(&s, 147_000_000);
     drainAndReport(&s);
 
-    try std.testing.expectEqual(@as(u64, 1), s.total_samples);
-    try std.testing.expectEqual(@as(u64, 10_000_000), s.worst_ns);
+    try std.testing.expectEqual(@as(u64, 2), s.total_unpresented);
+    try std.testing.expectEqual(@as(u64, 2), s.total_samples);
+    try std.testing.expectEqual(@as(u64, 31_000_000), s.worst_ns);
+    try std.testing.expectEqual(@as(u64, 61_000_000), s.window_sum_ns);
     try std.testing.expectEqual(@as(u64, 0), s.pairing_faults);
 }
 

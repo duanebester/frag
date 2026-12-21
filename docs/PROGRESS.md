@@ -261,8 +261,9 @@ Non-obvious rules learned the hard way. Read before touching these areas.
 - Native fullscreen must be requested from the first display-link tick, not
   during init, and the tracking area, first responder, drawable size, and
   display link must all be rebuilt on `windowDidEnterFullScreen:`.
-- The Space-switch animation drops drawables; `latency_stats.resyncPairing`
-  flushes the input/photon FIFO on fullscreen entry.
+- Drawables can go unpresented (at launch and during the Space switch). Their
+  handler still fires with `presentedTime == 0`, and `latency_stats` must see
+  that 0 or every later sample pairs with an input one frame too old.
 
 **Memory and jobs**
 

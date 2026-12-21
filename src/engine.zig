@@ -1417,14 +1417,9 @@ fn onEnteredFullScreen(self: *Engine) void {
 
     rebuildDisplayLink(self);
 
-    // Realign the click-to-photon pairing. The Space-switch animation
-    // dropped ~0.5 s of drawables (their photons reported
-    // `presentedTime == 0`) while we kept enqueuing one pending input
-    // per submitted frame, which would otherwise pin every later sample
-    // ~55 frames stale (~460 ms). Resyncing discards that skew; the
-    // re-armed warm-up window then excludes the settling frames so the
-    // gate measures clean fullscreen steady state.
-    latency_stats.resyncPairing(&self.latency);
+    // The settling frames after the Space switch are not steady state, so
+    // keep them out of the latency gate.
+    latency_stats.restartWarmup(&self.latency);
 }
 
 /// Invalidate the current `CADisplayLink` and create a fresh one bound

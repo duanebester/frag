@@ -178,14 +178,12 @@ fn onPresented(block: ?*anyopaque, drawable: objc.Id) callconv(.c) void {
     // CFTimeInterval seconds, mach timebase. Multiplying by 1e9 yields
     // the same ns scale `platform/clock.zig` and the NSEvent input
     // timestamps use (the timebase ratio is already folded into the
-    // seconds value). A drawable that was never actually presented
-    // reports 0 — drop it rather than push a bogus sample (CLAUDE rule
-    // 11: handle the negative space).
+    // seconds value). A drawable that never reached the screen reports 0.
+    // Forward it: `attach` queued an input for this frame, and only this
+    // push takes it off the queue. Skipping it shifts every later pair.
     const presented_seconds: f64 = objc.msg0(f64, drawable, sel_presented_time);
-    if (presented_seconds > 0.0) {
-        const ns: u64 = @intFromFloat(presented_seconds * 1_000_000_000.0);
-        _ = latency_stats.pushPresentedNs(stats, ns);
-    }
+    const ns: u64 = if (presented_seconds > 0.0) @intFromFloat(presented_seconds * 1_000_000_000.0) else 0;
+    _ = latency_stats.pushPresentedNs(stats, ns);
 }
 
 // =============================================================================
