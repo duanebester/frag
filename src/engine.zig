@@ -1,7 +1,7 @@
 //! Top-level engine for frag.
 //!
 //! Owns the platform handles (NSApp, NSWindow, Metal renderer), the
-//! job system, the ECS world, the triple-buffered snapshot ring, and
+//! ECS world, the triple-buffered snapshot ring, and
 //! the sim tick driver. Per CLAUDE rule 14, the struct is large
 //! enough to require out-pointer init (`initInPlace`) so we don't put
 //! it on the stack at the call site.
@@ -10,7 +10,7 @@
 //! -------------------------------
 //! `run` hands control to AppKit via `[NSApp run]` (`cocoa.runMainLoop`).
 //! A `CADisplayLink` on the main run loop fires `step:` once per vsync,
-//! which runs one whole frame on thread 0 (= JobSystem worker[0]):
+//! which runs one whole frame on the main thread:
 //!   1. push autorelease pool (frame-scope)
 //!   2. drain the input ring → `input_state` (AppKit's native event
 //!      dispatch already filled the ring; there is no hand-rolled pump)
@@ -81,7 +81,6 @@ const gfx_pipelines = @import("gfx/pipelines.zig");
 const gfx_rg = @import("gfx/rg.zig");
 const input = @import("platform/input.zig");
 const commands = @import("game/input_state.zig");
-const jobs = @import("jobs/jobs.zig");
 const math = @import("core/math.zig");
 const metal = @import("platform/metal.zig");
 const metal_api = @import("platform/metal_api.zig");
@@ -159,12 +158,6 @@ pub const Engine = struct {
 
     // Renderer
     renderer: metal.Renderer,
-
-    // Phase 3 — job system. Heap-allocated; the calling thread is
-    // attached as worker[0] in `initInPlace`, helpers are spawned
-    // when `MAX_WORKERS > 1` so Pass 3's bench can fan-out across
-    // P-cores without further setup.
-    job_system: *jobs.JobSystem,
 
     // Phase 4 Pass 1 — ECS world + components + snapshot ring.
     // Heap-allocated because each is several KB to several MB
@@ -691,19 +684,7 @@ pub noinline fn initInPlace(
     errdefer gpa.destroy(self.snapshots);
     snapshot.snapshotsInitInPlace(self.snapshots);
 
-    // 7. Job system. Calling thread becomes worker[0]; helpers are
-    // spawned when `MAX_WORKERS > 1` so Pass 3's parallel benches
-    // can fan-out without further setup. Pass 2's `tickOnce` runs
-    // physics serially today — helpers sit in the steal loop and
-    // wake up when sim eventually kicks (Pass 3+).
-    self.job_system = try gpa.create(jobs.JobSystem);
-    errdefer gpa.destroy(self.job_system);
-    try self.job_system.initInPlace(gpa, .{ .workers = limits.MAX_WORKERS });
-    errdefer self.job_system.deinit();
-    self.job_system.attachCallingThread();
-    if (limits.MAX_WORKERS > 1) self.job_system.spawnHelpers();
-
-    // 7b. Map bake (MILESTONE_MAPS.md step 4). The description is
+    // 7. Map bake (MILESTONE_MAPS.md step 4). The description is
     // validated as untrusted input and expanded into a pool allocated
     // here, before `main` arms the sentinel. A rejected map stops init
     // with a named error before Metal buffers or the BVH see it.
@@ -1223,9 +1204,6 @@ pub fn deinit(self: *Engine) void {
     // failed during init) still cleans up safely.
     mouse.release(&self.mouse_capture);
 
-    self.job_system.shutdown();
-    self.job_system.deinit();
-    self.gpa.destroy(self.job_system);
     self.gpa.destroy(self.mixer);
     if (self.player_history) |h| self.gpa.destroy(h);
     if (self.input_history) |h| self.gpa.destroy(h);
