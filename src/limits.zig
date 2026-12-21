@@ -149,6 +149,11 @@ pub const FIELD_CELLS: u32 = 36;
 pub const FIELD_MAX_QUADS: u32 = 2048;
 pub const FIELD_RAY_STEPS: u32 = 128;
 
+// 20 cm roof lighting grid, plus two rings of distant towers. All fit in
+// the same static upload as the collision brushes, with no extra draws.
+pub const SKYLINE_SAMPLES_PER_M: u32 = 5;
+pub const SKYLINE_TOWERS: u32 = 80;
+
 /// Map-bake caps (docs/MILESTONE_MAPS.md §6.5). A map over any of these
 /// is rejected at init, never mid-frame. 1024 brushes of the largest
 /// kind (a 64-segment cylinder, 262 verts) is ~268k verts, so the vertex

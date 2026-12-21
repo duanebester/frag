@@ -115,6 +115,9 @@ pub const Config = struct {
     /// Stored as a value (not optional) so the default `0`
     /// flows through the offline path with no extra branches.
     bot_count: u32 = 0,
+    /// An empty rooftop is useful for inspecting routes and baked shadows.
+    bots_explicit: bool = false,
+    skyline: bool = false,
     /// `--windowed`. Never enter native fullscreen.
     windowed: bool = false,
 };
@@ -311,6 +314,10 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
             cfg.windowed = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--skyline")) {
+            cfg.skyline = true;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--bots")) {
             // `--bots N`. Mode validation is
             // deferred to a post-loop check so the user can
@@ -318,6 +325,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
             // in either order without the parser caring.
             if (i + 1 >= args.len) return ParseError.MissingArgument;
             cfg.bot_count = try parseBotCount(args[i + 1]);
+            cfg.bots_explicit = true;
             i += 1;
             continue;
         }
@@ -328,7 +336,8 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
     // at the same place we'd reject `--server --client` so the
     // failure mode is a single class of CLI error rather than
     // a runtime surprise after init begins.
-    if (cfg.bot_count > 0 and cfg.mode != .offline) {
+    // Until the handshake includes map identity, peers must use the arena.
+    if ((cfg.bot_count > 0 or cfg.skyline) and cfg.mode != .offline) {
         return ParseError.ConflictingModes;
     }
     return cfg;
@@ -588,6 +597,16 @@ test "parseArgs: --offline --bots 4 explicit" {
     const cfg = try parseArgs(&.{ "frag", "--offline", "--bots", "4" });
     try testing.expectEqual(Mode.offline, cfg.mode);
     try testing.expectEqual(@as(u32, 4), cfg.bot_count);
+}
+
+test "Skyline is offline only and permits an empty inspection run" {
+    // Reject mismatched collision maps in either argument order.
+    const config = try parseArgs(&.{ "frag", "--skyline", "--bots", "0" });
+    try testing.expect(config.skyline);
+    try testing.expect(config.bots_explicit);
+    try testing.expect(!DEFAULT_CONFIG.skyline);
+    try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--skyline", "--server" }));
+    try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--client", "127.0.0.1:1234", "--skyline" }));
 }
 
 test "parseArgs: --bots 0 is the explicit default" {

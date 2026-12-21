@@ -49,12 +49,12 @@ pub fn main(init: std.process.Init) !void {
     // Populate the offline arena with bots by default. Without this,
     // a flagless launch is single-player (CLI default `bot_count = 0`)
     // and you'd have to type `--bots N` every time. We only fill in a
-    // default when the user passed no `--bots` flag (`bot_count == 0`)
+    // default when the user passed no `--bots` flag
     // *and* we're offline, so networked modes and explicit `--bots 0`
     // single-player runs are left exactly as parsed.
     //
     // Comment out this block to keep flagless launches single-player.
-    if (net_config.mode == .offline and net_config.bot_count == 0) {
+    if (net_config.mode == .offline and !net_config.bots_explicit) {
         net_config.bot_count = ARENA_BOTS_DEFAULT;
     }
     // `net_cli.parseArgs` caps `--bots` at `MAX_NET_PLAYERS` and rejects
@@ -104,7 +104,8 @@ pub fn main(init: std.process.Init) !void {
 fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
     const program = if (args.len > 0) args[0] else "frag";
     std.debug.print(
-        "error: {s}\nusage: {s} [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N]\n" ++
+        "error: {s}\nusage: {s} [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--skyline]\n" ++
+            "  --skyline                 play the Skyline rooftop offline\n" ++
             "  --offline                 single-player (default)\n" ++
             "  --server [{d}]            listen on UDP/IPv4 (default port {d})\n" ++
             "  --client HOST:PORT        connect to a server (IPv4 dotted-decimal)\n" ++
@@ -217,6 +218,7 @@ comptime {
     _ = @import("maps/maps.zig");
     _ = @import("maps/test_arena.zig");
     _ = @import("maps/arena.zig");
+    _ = @import("maps/skyline.zig");
 
     // Phase 6.1 — lit static-mesh rendering. `shaders.zig` and
     // `camera.zig` carry pure tests (FrameUniforms ABI; view/proj

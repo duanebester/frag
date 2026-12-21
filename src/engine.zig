@@ -49,6 +49,8 @@ const audio_event = @import("audio/event_ring.zig");
 const audio_mixer = @import("audio/mixer.zig");
 const archetype = @import("ecs/archetype.zig");
 const maps = @import("maps/maps.zig");
+const skyline = @import("maps/skyline.zig");
+const gfx_shaders = @import("gfx/shaders.zig");
 const map_bake = @import("geom/bake.zig");
 const accel = @import("core/bvh.zig");
 const clock = @import("platform/clock.zig");
@@ -692,7 +694,8 @@ pub noinline fn initInPlace(
     errdefer gpa.destroy(self.map_pool);
 
     const t_map_start = clock.nowNanoseconds();
-    const baked_map = map_bake.bake(self.map_pool, maps.default_desc) catch |err| {
+    const description = if (net_config.skyline) &skyline.desc else maps.default_desc;
+    const baked_map = map_bake.bake(self.map_pool, description) catch |err| {
         std.debug.print("frag: map rejected at init: {s}\n", .{@errorName(err)});
         return err;
     };
@@ -720,6 +723,11 @@ pub noinline fn initInPlace(
 
     const t_ao_start = clock.nowNanoseconds();
     occlusion.bakeFromMesh(self.ao, self.bvh, maps.active.vertices);
+    const surface = if (net_config.skyline) skyline.finish(self.map_pool, self.bvh, self.ao) else skyline.Surface{
+        .vertices = maps.active.vertices,
+        .indices = maps.active.indices,
+        .light = self.ao.slice(),
+    };
     self.ao_bake_ns = clock.nowNanoseconds() - t_ao_start;
 
     // 8.4. Decal ring (Pass 7.3). ~24 KiB heap allocation; lives
@@ -894,27 +902,26 @@ pub noinline fn initInPlace(
     mouse.initInPlace(&self.mouse_capture);
 
     // 8b. Phase 6.1 — GPU buffers, opaque PSO, camera. Order:
-    //   * Mesh upload first — cheap (~5 KiB) and validates the
-    //     `maps.active` -> `engine.ao` parallel-array invariant
-    //     before the much-more-expensive PSO build.
+    //   * Upload the visual mesh, which can extend beyond collision.
     //   * PSO build second — dominated by MSL compile (a few ms
     //     in `ReleaseFast`).
     //   * Camera last — pure data, no allocations.
     gfx_buffers.initInPlace(
         &self.mesh,
         self.renderer.device,
-        maps.active.vertices,
-        maps.active.indices,
-        self.ao.slice(),
+        surface.vertices,
+        surface.indices,
+        surface.light,
     );
 
     const t_pso_start = clock.nowNanoseconds();
-    try gfx_pipelines.initInPlace(
+    try gfx_pipelines.initOpaqueSource(
         &self.opaque_pso,
         self.renderer.device,
         self.renderer.color_format,
         self.renderer.depth_format,
         1, // sample_count -- no MSAA in 6.1
+        if (net_config.skyline) gfx_shaders.opaque_common ++ @embedFile("gfx/skyline.metal") else gfx_shaders.opaque_msl,
     );
     self.pso_build_ns = clock.nowNanoseconds() - t_pso_start;
     self.opaque_pso.build_ns = self.pso_build_ns;

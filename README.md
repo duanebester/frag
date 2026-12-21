@@ -43,6 +43,9 @@ zig build run
 # Optimized build (recommended for anything perf-related)
 zig build run -Doptimize=ReleaseFast
 
+# Explore Project Skyline offline. Omit --bots 0 to play against four bots.
+zig build run -Doptimize=ReleaseFast -- --skyline --windowed --bots 0
+
 # Run the test suite (also enforces the source-tree layer DAG)
 zig build test
 ```
@@ -53,8 +56,9 @@ The binary accepts a small set of flags (everything after `--` is forwarded
 by `zig build run`):
 
 ```
-frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N]
+frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--skyline]
 
+  --skyline            play the Skyline rooftop (offline only)
   --offline            single-player (default)
   --server [PORT]      listen on UDP/IPv4 (default port)
   --client HOST:PORT   connect to a server (IPv4 dotted-decimal)
