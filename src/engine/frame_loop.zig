@@ -294,6 +294,7 @@ fn syncMouseCapture(self: *Engine) void {
     if (want == self.mouse_capture.armed) return;
     if (want) {
         mouse.capture(&self.mouse_capture, mouse.windowContentCentreScreen(&self.window));
+        commands.beginLook(&self.input_state, clock.nowNanoseconds());
     } else {
         mouse.release(&self.mouse_capture);
     }

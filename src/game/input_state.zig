@@ -118,6 +118,12 @@ pub const InputState = struct {
     /// first capture is armed. While false, mouse motion and clicks
     /// never reach the sim.
     look_captured: bool,
+
+    /// When the cursor was last warped to the window centre (ns, mach
+    /// scale), until the first mouse move after it arrives; then 0.
+    /// macOS adds the warp distance to that move's delta, which would
+    /// swing the view toward the floor or sky, so the move is dropped.
+    look_warp_ns: u64,
 };
 
 /// Initialise `InputState` in place. Out-pointer and field-by-field
@@ -134,6 +140,7 @@ pub fn initInPlace(self: *InputState) void {
     self.mouse_delta_y = 0;
     self.quit_requested = false;
     self.look_captured = false;
+    self.look_warp_ns = 0;
 
     // Post-init invariant: the snapshot starts fully neutral so the
     // first `takeFrame` reports no held keys and a zero mouse delta.
@@ -142,6 +149,15 @@ pub fn initInPlace(self: *InputState) void {
     assert(self.mouse_delta_x == 0);
     assert(self.mouse_delta_y == 0);
     assert(self.quit_requested == false);
+}
+
+/// Start steering the view after the engine captured the mouse and warped
+/// the cursor at `warp_ns`. See `InputState.look_warp_ns`.
+pub fn beginLook(self: *InputState, warp_ns: u64) void {
+    assert(warp_ns > 0);
+    self.look_captured = true;
+    self.look_warp_ns = warp_ns;
+    assert(self.look_captured);
 }
 
 /// Apply one input event to the held state. Mouse motion accumulates
@@ -163,6 +179,12 @@ pub fn applyEvent(self: *InputState, ev: input.Event) void {
         .key_down => applyKeyDown(self, ev.data.key),
         .key_up => applyKeyUp(self, ev.data.key),
         .mouse_move => {
+            if (self.look_warp_ns != 0) {
+                // Moves queued before the warp don't carry its distance,
+                // so keep waiting for the first one stamped after it.
+                if (ev.timestamp_ns >= self.look_warp_ns) self.look_warp_ns = 0;
+                return;
+            }
             // A free cursor moving toward another window is not aim.
             if (self.look_captured) {
                 self.mouse_delta_x += @floatCast(ev.data.mouse_move.delta_x);
@@ -481,6 +503,24 @@ test "a freed mouse neither aims nor fires, and a click recaptures without firin
     try testing.expect(s.held_mouse_left);
     applyEvent(&s, mouseMove(3.0, 0.0));
     try testing.expectEqual(@as(f32, 3.0), s.mouse_delta_x);
+}
+
+test "the cursor warp at capture does not turn the view" {
+    // Goal: only motion after the warp's own delta may reach the sim.
+    // Methodology: deliver a move queued before the warp, the move that
+    // carries the warp distance, then a real one.
+    var s: InputState = undefined;
+    initInPlace(&s);
+    beginLook(&s, 1_000);
+    var queued = mouseMove(3, 2);
+    queued.timestamp_ns = 900;
+    var warped = mouseMove(1705, -451);
+    warped.timestamp_ns = 1_100;
+    var real = mouseMove(4, -1);
+    real.timestamp_ns = 1_200;
+    for ([_]input.Event{ queued, warped, real }) |event| applyEvent(&s, event);
+    try testing.expectEqual(@as(f32, 4), s.mouse_delta_x);
+    try testing.expectEqual(@as(f32, -1), s.mouse_delta_y);
 }
 
 test "mouse_move events accumulate mouse_delta" {

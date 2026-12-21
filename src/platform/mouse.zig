@@ -193,11 +193,8 @@ pub fn release(self: *MouseCapture) void {
 /// the window's frame and the content view's bounds via ObjC sends.
 ///
 /// The conversion from AppKit's bottom-left origin to Quartz's
-/// top-left origin uses the main screen's height. AppKit's
-/// `[NSScreen mainScreen]` is the screen the menu bar lives on; for
-/// a single-display setup that's the same screen the window is on.
-/// Multi-monitor support would query `[window screen]` instead;
-/// PLAN.md decision 1 (single window, single display) excuses this.
+/// top-left origin uses the primary screen's height, whichever screen
+/// the window is on (see `appkitToQuartzPoint`).
 pub fn windowContentCentreScreen(window: *const cocoa.Window) metal_api.CGPoint {
     assert(window.ns_window != null);
 
@@ -242,11 +239,12 @@ pub fn windowContentCentreScreen(window: *const cocoa.Window) metal_api.CGPoint 
 /// Convert an AppKit screen-space point (bottom-left origin) to a
 /// Quartz screen-space point (top-left origin). AppKit and Quartz
 /// disagree on Y — Quartz wants Y measured from the top of the
-/// menu-bar display.
+/// primary display, which is always `[NSScreen screens][0]`.
+/// `mainScreen` is the screen with keyboard focus: with a second monitor
+/// focused, its height put the warp hundreds of points off target.
 fn appkitToQuartzPoint(p_appkit: metal_api.CGPoint) metal_api.CGPoint {
-    const main_screen_cls = objc.cls("NSScreen");
-    const main_screen_sel = objc.sel("mainScreen");
-    const screen: objc.Id = objc.msg0(objc.Id, main_screen_cls, main_screen_sel);
+    const screens: objc.Id = objc.msg0(objc.Id, objc.cls("NSScreen"), objc.sel("screens"));
+    const screen: objc.Id = objc.msg0(objc.Id, screens, objc.sel("firstObject"));
     if (screen == null) return p_appkit; // headless? leave coords alone
 
     const frame_sel = objc.sel("frame");
@@ -287,14 +285,14 @@ test "release on an unarmed handle is a no-op" {
 }
 
 test "appkitToQuartzPoint flips y around screen height" {
-    // Mocking `[NSScreen mainScreen]` is a separate refactor; this
+    // Mocking `[NSScreen screens]` is a separate refactor; this
     // test exercises the no-op fall-through (`screen == null`) so
     // we at least cover the function's pre-flip path under unit
     // tests. The full flip is exercised by the live binary.
     const in: metal_api.CGPoint = .{ .x = 100, .y = 50 };
     const out = appkitToQuartzPoint(in);
     // In a unit-test process the AppKit class is registered (we
-    // link AppKit), but `mainScreen` may return a non-null mock or
+    // link AppKit), but `screens` may hold a mock or
     // a real screen depending on the test runner. Either branch
     // returns a point with the same x — that's the only stable
     // assertion across hosts.

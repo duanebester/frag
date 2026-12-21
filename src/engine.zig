@@ -1145,7 +1145,7 @@ pub noinline fn initInPlace(
     mouse.capture(&self.mouse_capture, warp_target);
     // Input follows the capture from here; Escape frees it (see
     // `InputState.look_captured`) and `frame_loop` re-arms on click.
-    self.input_state.look_captured = true;
+    commands.beginLook(&self.input_state, clock.nowNanoseconds());
 
     diagnostics.logStartupBanner(self);
 }
