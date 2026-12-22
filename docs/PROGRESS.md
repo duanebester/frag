@@ -41,6 +41,7 @@ zig build bot-soak       # 8-bot LAN deathmatch, 0% and 5% loss
 zig build stress         # render stress sweep
 zig build latency        # click-to-photon model
 zig build vopr           # seeded simulated matches (fresh seeds each run)
+zig build vopr -- --skyline  # the same on Skyline; its bots stay on the ground floor
 zig build perf-gate      # all of the above, VOPR on 32 pinned seeds; non-zero exit on any [FAIL]
 ```
 

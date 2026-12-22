@@ -47,15 +47,18 @@
 //!   zig build vopr -- --seed 0x1234      replay one seed
 //!   zig build vopr -- --ticks 4096       longer matches (default 2048)
 //!   zig build vopr -- --base-seed 0x7    a fixed batch (perf-gate uses one)
+//!   zig build vopr -- --skyline          play Skyline, not the default arena
 
 const std = @import("std");
 const assert = std.debug.assert;
 
 const ai_bot = @import("ai/bot.zig");
 const accel = @import("core/bvh.zig");
+const map_bake = @import("geom/bake.zig");
 const rng = @import("core/rng.zig");
 const limits = @import("limits.zig");
 const maps = @import("maps/maps.zig");
+const skyline = @import("maps/skyline.zig");
 const network = @import("net/net.zig");
 const sim_network = @import("net/sim_network.zig");
 const transport = @import("net/transport.zig");
@@ -149,6 +152,8 @@ const Options = struct {
     base_seed: ?u64,
     seed_count: u32,
     ticks: u32,
+    /// Play on Skyline instead of the default arena.
+    skyline: bool,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -156,38 +161,52 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const options = parseOptions(args) catch |err| {
         std.debug.print(
-            "vopr: {s}\nusage: vopr [--seed N] [--base-seed N] [--seeds COUNT] [--ticks N]\n",
+            "vopr: {s}\nusage: vopr [--seed N] [--base-seed N] [--seeds COUNT] [--ticks N] [--skyline]\n",
             .{@errorName(err)},
         );
         std.process.exit(2);
     };
     clock.init();
 
+    // `maps.active` points into the pool, so it outlives every match.
+    const map_pool = try gpa.create(map_bake.MapPool);
+    defer gpa.destroy(map_pool);
+    if (options.skyline) maps.activate(try map_bake.bake(map_pool, &skyline.desc));
+
     const bvh = try buildBvh(gpa);
     defer gpa.destroy(bvh);
 
     if (options.seed) |seed| {
-        if (!try runAndCheck(gpa, bvh, seed, options.ticks)) std.process.exit(1);
+        if (!try runAndCheck(gpa, bvh, seed, options)) std.process.exit(1);
         return;
     }
 
     // Random seeds, derived from one printed base so a whole batch can be
     // regenerated; each failing seed also prints its own replay line.
     var state: u64 = options.base_seed orelse clock.nowNanoseconds();
-    std.debug.print("vopr: {d} seeds from base 0x{X}, {d} ticks each\n", .{ options.seed_count, state, options.ticks });
+    std.debug.print("vopr: {d} seeds from base 0x{X}, {d} ticks each, on {s}\n", .{
+        options.seed_count,
+        state,
+        options.ticks,
+        if (options.skyline) "Skyline" else "the arena",
+    });
     var index: u32 = 0;
     while (index < options.seed_count) : (index += 1) {
         const seed = rng.splitMix64(&state);
-        if (!try runAndCheck(gpa, bvh, seed, options.ticks)) std.process.exit(1);
+        if (!try runAndCheck(gpa, bvh, seed, options)) std.process.exit(1);
     }
     std.debug.print("vopr: all {d} seeds passed\n", .{options.seed_count});
 }
 
 fn parseOptions(args: []const []const u8) !Options {
-    var options: Options = .{ .seed = null, .base_seed = null, .seed_count = DEFAULT_SEED_COUNT, .ticks = DEFAULT_TICKS };
+    var options: Options = .{ .seed = null, .base_seed = null, .seed_count = DEFAULT_SEED_COUNT, .ticks = DEFAULT_TICKS, .skyline = false };
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
         const flag = args[index];
+        if (std.mem.eql(u8, flag, "--skyline")) {
+            options.skyline = true;
+            continue;
+        }
         if (index + 1 >= args.len) return error.MissingArgument;
         index += 1;
         const value = args[index];
@@ -220,7 +239,8 @@ fn buildBvh(gpa: std.mem.Allocator) !*accel.Bvh {
 /// Run `seed` twice, compare fingerprints, check invariants, and print
 /// one line. Returns false on any failure, after printing the replay
 /// command.
-fn runAndCheck(gpa: std.mem.Allocator, bvh: *const accel.Bvh, seed: u64, ticks: u32) !bool {
+fn runAndCheck(gpa: std.mem.Allocator, bvh: *const accel.Bvh, seed: u64, options: Options) !bool {
+    const ticks = options.ticks;
     assert(ticks > 0);
     const scenario = scenarioFromSeed(seed);
     // Printed before running, so an assert that kills the process still
@@ -245,7 +265,13 @@ fn runAndCheck(gpa: std.mem.Allocator, bvh: *const accel.Bvh, seed: u64, ticks: 
         violation(&first, scenario.client_count);
 
     if (failure) |reason| {
-        std.debug.print("FAIL\n  {s}\n  replay: zig build vopr -- --seed 0x{X} --ticks {d}\n", .{ reason, seed, ticks });
+        std.debug.print("FAIL\n  {s}\n  replay: zig build vopr -- --seed 0x{X} --ticks {d}{s}\n", .{
+            reason,
+            seed,
+            ticks,
+            // A seed only replays on the map it failed on.
+            if (options.skyline) " --skyline" else "",
+        });
         return false;
     }
     std.debug.print(
@@ -683,11 +709,13 @@ test "vopr: a faulty seed replays to the same fingerprint and holds every invari
 }
 
 test "vopr: parseOptions reads every flag and rejects bad input" {
-    const options = try parseOptions(&.{ "vopr", "--seed", "0x10", "--ticks", "64" });
+    const options = try parseOptions(&.{ "vopr", "--skyline", "--seed", "0x10", "--ticks", "64" });
+    try std.testing.expect(options.skyline);
     try std.testing.expectEqual(@as(?u64, 16), options.seed);
     try std.testing.expectEqual(@as(u32, 64), options.ticks);
     const batch = try parseOptions(&.{ "vopr", "--base-seed", "7", "--seeds", "3" });
     try std.testing.expectEqual(@as(?u64, 7), batch.base_seed);
+    try std.testing.expect(!batch.skyline);
     try std.testing.expectEqual(@as(u32, 3), batch.seed_count);
     try std.testing.expectError(error.UnknownFlag, parseOptions(&.{ "vopr", "--sed", "1" }));
     try std.testing.expectError(error.MissingArgument, parseOptions(&.{ "vopr", "--seed" }));
