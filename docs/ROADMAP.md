@@ -27,7 +27,7 @@ Two gaps matter most. Skyline cannot be played online yet. The game can carve tu
 
 1. **VOPR as an API**, with the map explorer and bots that follow real routes (stage 3). Built; disconnects and full rounds remain.
 2. **The carved wall**, the first proof of the flexible geometry (stage 4). Built; blended shapes remain.
-3. **The scoring test**: matches between bots with different styles must score deliberately broken maps lowest (stages 5 and 7).
+3. **The scoring test**: matches between bots with different styles must score deliberately broken maps lowest (stages 5 and 7). Built, and not passed yet: see stage 7.
 4. **The map generator**, then the search across many generated maps (stages 4 and 7).
 
 The first playable target is still a rooftop duel on Skyline: two protected starts, a fast exposed bridge and a longer covered flank. A bot should be able to take either route on command. A player should be able to read the routes, peek over cover and trust every shot at the edge of a wall.
@@ -121,7 +121,8 @@ Reject openings that change who can see or shoot whom. Compare GPU splats with i
 
 - [ ] First script “hold catwalk” and “flank south.” Test from both sides with blocked paths. Choose visible opponents beyond the host, retreat to recharge and re-engage through ordinary player commands.
 - [ ] Start with staggered 8 Hz tactics and 8–16 Hz path updates. Keep aim, movement and shooting at 128 Hz. Cap work per tick and test the busiest tick, not just the average.
-- [ ] Give bots distinct styles, such as rusher, flanker and long-range holder. The map search needs them to tell whether one way of playing always wins.
+- [x] Give simulated bots distinct styles: rusher, flanker and holder (`bench/duel.zig`). They see only what is in front of them, react late and miss more at range.
+- [ ] Give the same styles to the bots people play against.
 
 ## 6. Direct encounters outside ranked play
 
@@ -132,12 +133,23 @@ Reject openings that change who can see or shoot whom. Compare GPU splats with i
 
 - [ ] Accept structured specifications from people or an external model through the same compiler.
 - [ ] Add a duel mode with sides, so a match can show whether one side of a map wins more.
-- [ ] Test the scoring before searching. Score the arena, Skyline and a few deliberately broken maps, such as one with an overpowered sniper perch and one with a useless flank. The broken maps must rank last, or the search would optimize for the wrong thing.
+- [x] Build the scoring and a test for it. `zig build map-score -Doptimize=ReleaseFast` plays duels between every pairing of styles on the arena, Skyline and eight deliberately broken copies. The broken maps must rank last, or the search would optimize for the wrong thing.
+- [ ] Pass that test. The limits were set on the arena's four broken copies, and all four rank last. Skyline's four were kept unseen until the end:
+
+| Broken Skyline | Overall | Result |
+| --- | ---: | --- |
+| Skyline itself, for comparison | 0.53 | |
+| Useless flank | 0.02 | Caught |
+| Camped spawn | 0.12 | Caught |
+| Sniper perch | 0.33 | Ranked last, but the bots did not find the perch strong |
+| No cover | 0.52 | Missed: scored about the same as Skyline |
+
+Until it passes, use the score to reject maps with an obvious fault, not to choose between good ones. The bots do not use cover on purpose, which is the likely reason that removing it changes so little. Do not tune the limits on these four: that would leave no unseen test. New limits need new broken maps.
 
 ### Search many maps for good ones
 
 - [ ] Generate a map from a seed, then reject bad layouts with the explorer before playing a match.
-- [ ] Play the survivors through `vopr.run` with every pairing of bot styles.
+- [ ] Score the survivors, then play them through VOPR.
 - [ ] Keep the best of each kind, such as tight, open and vertical, then vary those and repeat. One overall score would return many copies of the same map.
 - [ ] Have people playtest the finalists before any layout becomes ranked. Bots cannot judge whether a map is fun or readable.
 
@@ -150,7 +162,7 @@ Reject openings that change who can see or shoot whom. Compare GPU splats with i
 | Comebacks | Does the first kill decide the match? |
 | Cost | Does the busiest tick stay within budget? |
 
-Telling a 55/45 imbalance from an even split takes about 400 matches. At today's speed of roughly half a second per 22-second match, that is three to four minutes per map on one core. Smarter bots and full rounds will cost more. Separate maps can run in parallel processes.
+Duels run without the network, because hosting and lag would bias every balance number. A map takes about 15 seconds for 1,800 two-minute duels on eight cores. Fairness, route balance, style balance and pacing are scored; comebacks and cost are not yet. Fairness is judged at best play: a spot that wins every time decides few fights between bots that choose at random.
 
 ## 8. Make matches reviewable
 

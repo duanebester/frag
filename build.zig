@@ -180,6 +180,22 @@ pub fn build(b: *std.Build) void {
     const vopr_step = b.step("vopr", "Run the deterministic simulation tester over random seeds");
     vopr_step.dependOn(&run_vopr.step);
 
+    // `zig build map-score` — plays duels between bot styles and scores the
+    // map. Without a map it checks the scoring on deliberately broken ones.
+    const score_exe = b.addExecutable(.{
+        .name = "map-score",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/map_score.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    score_exe.root_module.link_libc = true;
+    const run_score = b.addRunArtifact(score_exe);
+    run_score.addPassthruArgs();
+    const score_step = b.step("map-score", "Score maps by playing duels on them, or test the scoring");
+    score_step.dependOn(&run_score.step);
+
     // One fixed seed of the VOPR runs under `zig build test`. Exploring a
     // map takes 2 s with optimization and 50 s without, so a Debug build
     // tests this in ReleaseSafe, which keeps every assert.
@@ -194,6 +210,18 @@ pub fn build(b: *std.Build) void {
     vopr_tests.root_module.link_libc = true;
     const run_vopr_tests = b.addRunArtifact(vopr_tests);
     test_step.dependOn(&run_vopr_tests.step);
+
+    // Playing duels explores a map too, so these tests are optimized as well.
+    const score_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/map_score.zig"),
+            .target = target,
+            .optimize = if (optimize == .debug) .safe else optimize,
+        }),
+        .filters = test_filters,
+    });
+    score_tests.root_module.link_libc = true;
+    test_step.dependOn(&b.addRunArtifact(score_tests).step);
 
     // `zig build stress` — the perf tier 3 render stress-scene sweep.
     // Unlike the two CPU benches above, this one *does* link the Metal /

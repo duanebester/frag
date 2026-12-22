@@ -144,6 +144,7 @@ fn rankForRootFile(name: []const u8) ?u8 {
         .{ .name = "main.zig", .rank = 5 },
         .{ .name = "bot_soak.zig", .rank = 5 },
         .{ .name = "vopr.zig", .rank = 5 },
+        .{ .name = "map_score.zig", .rank = 5 },
         .{ .name = "dedicated_server.zig", .rank = 5 },
         .{ .name = "parallel_for_bench.zig", .rank = 5 },
         .{ .name = "stress_bench.zig", .rank = 5 },

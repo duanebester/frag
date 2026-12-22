@@ -117,7 +117,7 @@ pub fn buildLagcompCapsules(
 ///
 /// CLAUDE rule 20: primitive args (a `Vec3` by value is 16 B, under
 /// the `*const` threshold) — no `*self`.
-fn appendPlayerHitboxes(
+pub fn appendPlayerHitboxes(
     out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
     count: *u32,
     centre: math.Vec3,

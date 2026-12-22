@@ -514,7 +514,7 @@ fn commandFor(course: *const Course, cast: *Cast, seat: u32, director: ?*const D
         command.mouse_delta_y = aim.dy;
         command.fire = aim.fire;
     }
-    steerCommand(&command, view.me, push);
+    pathing.steerCommand(&command, view.me, push);
     assert(command.fire == 0.0 or command.fire == 1.0);
     return command;
 }
@@ -533,21 +533,6 @@ fn pickGoal(course: *const Course, walker: *pathing.Walker, zone: ?u32, random: 
     // reported that, and the walker just holds still.
     const goal = pathing.pickPlace(course.routes, course.map, wanted, random) orelse return;
     walker.setGoal(goal, random);
-}
-
-/// Turn a world-space push into the movement keys, for the way the player
-/// will face once this tick's mouse movement has been applied.
-fn steerCommand(command: *input_state.FrameCommand, me: *const pawn.Player, push: pathing.Steer) void {
-    assert(std.math.isFinite(push.x));
-    assert(std.math.isFinite(push.y));
-    var yaw = me.yaw;
-    var pitch = me.pitch;
-    pawn.integrateLook(&yaw, &pitch, command.mouse_delta_x, command.mouse_delta_y);
-    const cos_yaw = std.math.cos(yaw);
-    const sin_yaw = std.math.sin(yaw);
-    command.move_forward = std.math.clamp(push.x * cos_yaw + push.y * sin_yaw, -1, 1);
-    command.move_right = std.math.clamp(push.x * sin_yaw - push.y * cos_yaw, -1, 1);
-    command.jump = if (push.jump) 1 else 0;
 }
 
 fn isAlive(world: *const snapshot.WorldSnapshot, my_id: u8) bool {

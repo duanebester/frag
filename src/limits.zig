@@ -164,6 +164,9 @@ pub const SUN_MAP_SIZE: u32 = 4096;
 /// sphere without visible texels, for 8 MiB at 16 bits per channel.
 pub const SKY_IMAGE_SIZE: u32 = 1024;
 
+/// Threads that play duels while scoring a map (`bench/score.zig`).
+pub const SCORE_WORKERS: u32 = 8;
+
 /// Map-bake caps (docs/MILESTONE_MAPS.md §6.5). A map over any of these
 /// is rejected at init, never mid-frame. 1024 brushes of the largest
 /// kind (a 64-segment cylinder, 262 verts) is ~268k verts, so the vertex

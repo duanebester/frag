@@ -358,6 +358,11 @@ const JUMP_COST_TICKS = [_]u32{ 0, 96 };
 const FAILED_COST_TICKS: u32 = 10_000;
 const FAILED_MOVES_MAX: u32 = 16;
 const ROUTE_STEPS_MAX: u32 = 1024;
+/// More than any single move can cost. A power of two keeps `%` cheap.
+const COST_SPAN: u32 = 1 << 14;
+comptime {
+    assert(MOVE_TICKS_MAX + JUMP_COST_TICKS[1] + FAILED_COST_TICKS < COST_SPAN);
+}
 const ARRIVE_RADIUS_M: f32 = 0.3;
 const ARRIVE_HEIGHT_M: f32 = 0.6;
 /// How late a step may run before the walker looks for another route.
@@ -369,8 +374,29 @@ pub const Planner = struct {
     cost: [limits.MAX_ROUTE_PLACES]u32,
     parent: [limits.MAX_ROUTE_PLACES]u32,
     parent_move: [limits.MAX_ROUTE_PLACES]u8,
-    queued: [limits.MAX_ROUTE_PLACES]bool,
-    queue: [limits.MAX_ROUTE_PLACES]u32,
+    /// Waiting places in lists by cost, so the cheapest is always at hand.
+    /// Waiting costs span less than `COST_SPAN`, which lets the lists wrap.
+    first: [COST_SPAN]u32,
+    after: [limits.MAX_ROUTE_PLACES]u32,
+    before: [limits.MAX_ROUTE_PLACES]u32,
+
+    fn insert(self: *Planner, index: u32) void {
+        assert(self.cost[index] != NONE);
+        const list = &self.first[self.cost[index] % COST_SPAN];
+        assert(list.* != index);
+        self.after[index] = list.*;
+        self.before[index] = NONE;
+        if (list.* != NONE) self.before[list.*] = index;
+        list.* = index;
+    }
+
+    fn remove(self: *Planner, index: u32) void {
+        const list = &self.first[self.cost[index] % COST_SPAN];
+        assert(list.* != NONE);
+        assert(self.before[index] != NONE or list.* == index);
+        if (self.before[index] == NONE) list.* = self.after[index] else self.after[self.before[index]] = self.after[index];
+        if (self.after[index] != NONE) self.before[self.after[index]] = self.before[index];
+    }
 };
 
 const Step = struct { place: u32, from: u32, move: u8 };
@@ -443,6 +469,21 @@ pub fn steer(walker: *Walker, planner: *Planner, self: *const Routes, player: *c
     return follow(walker, self, player);
 }
 
+/// Turn a world-space push into the movement keys, for the way the player
+/// will face once this tick's mouse movement has been applied.
+pub fn steerCommand(command: *input_state.FrameCommand, me: *const pawn.Player, push: Steer) void {
+    assert(std.math.isFinite(push.x));
+    assert(std.math.isFinite(push.y));
+    var yaw = me.yaw;
+    var pitch = me.pitch;
+    pawn.integrateLook(&yaw, &pitch, command.mouse_delta_x, command.mouse_delta_y);
+    const cos_yaw = std.math.cos(yaw);
+    const sin_yaw = std.math.sin(yaw);
+    command.move_forward = std.math.clamp(push.x * cos_yaw + push.y * sin_yaw, -1, 1);
+    command.move_right = std.math.clamp(push.x * sin_yaw - push.y * cos_yaw, -1, 1);
+    command.jump = if (push.jump) 1 else 0;
+}
+
 fn nextStep(walker: *Walker) void {
     assert(walker.step_index < walker.step_count);
     walker.step_index += 1;
@@ -484,7 +525,7 @@ fn plan(walker: *Walker, planner: *Planner, self: *const Routes, position: math.
     walker.step_index = 0;
     walker.step_ticks = 0;
     walker.jumped = false;
-    search(walker, planner, self, start);
+    search(walker, planner, self, start, goal);
     if (planner.cost[goal] == NONE or goal == start) return;
 
     var length: u32 = 0;
@@ -502,37 +543,40 @@ fn plan(walker: *Walker, planner: *Planner, self: *const Routes, position: math.
     assert(length == 0);
 }
 
-/// Label-correcting search over the whole graph. A place re-enters the
-/// queue only when its cost drops, and `queued` keeps it there once, so
-/// the ring never overflows.
-fn search(walker: *const Walker, planner: *Planner, self: *const Routes, start: u32) void {
+/// Dijkstra's search: settle places in order of cost until `goal` is next.
+/// Every move takes at least a tick, so a settled place never improves.
+fn search(walker: *const Walker, planner: *Planner, self: *const Routes, start: u32, goal: u32) void {
     assert(start < self.count);
+    assert(goal < self.count);
     @memset(planner.cost[0..self.count], NONE);
-    @memset(planner.queued[0..self.count], false);
+    @memset(&planner.first, NONE);
     planner.cost[start] = 0;
-    planner.queue[0] = start;
-    planner.queued[start] = true;
-    var head: u32 = 0;
+    planner.insert(start);
     var waiting: u32 = 1;
-    while (waiting > 0) : (waiting -= 1) {
-        const from = planner.queue[head];
-        head = (head + 1) % limits.MAX_ROUTE_PLACES;
-        planner.queued[from] = false;
+    var cost: u32 = 0;
+    while (waiting > 0) {
+        const from = planner.first[cost % COST_SPAN];
+        if (from == NONE) {
+            cost += 1;
+            continue;
+        }
+        assert(planner.cost[from] == cost);
+        if (from == goal) return;
+        planner.remove(from);
+        waiting -= 1;
         for (self.targets[from], self.ticks[from], 0..) |target, ticks, move| {
             if (target == NONE) continue;
-            const cost = planner.cost[from] + ticks + extraCost(walker, from, @intCast(move));
-            if (cost >= planner.cost[target]) continue;
-            planner.cost[target] = cost;
+            assert(ticks > 0);
+            const total = cost + ticks + extraCost(walker, from, @intCast(move));
+            if (total >= planner.cost[target]) continue;
+            if (planner.cost[target] == NONE) waiting += 1 else planner.remove(target);
+            planner.cost[target] = total;
             planner.parent[target] = from;
             planner.parent_move[target] = @intCast(move);
-            if (planner.queued[target]) continue;
-            // `from` still counts as waiting until the loop's step.
-            planner.queue[(head + waiting - 1) % limits.MAX_ROUTE_PLACES] = target;
-            planner.queued[target] = true;
-            waiting += 1;
+            planner.insert(target);
         }
     }
-    assert(planner.cost[start] == 0);
+    assert(planner.cost[goal] == NONE);
 }
 
 fn extraCost(walker: *const Walker, from: u32, move: u32) u32 {
