@@ -27,6 +27,7 @@ const assert = std.debug.assert;
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const geom = @import("comptime.zig");
+const carve = @import("carve.zig");
 const primitives = @import("primitives.zig");
 
 const Vertex = geom.Vertex;
@@ -63,6 +64,8 @@ pub const BrushDesc = union(enum) {
     /// Half an elliptical ring standing on `center.z`, spanning x and
     /// `width` deep in y. The radii measure the opening.
     arch: Arch,
+    /// A solid box with tunnels, doorways and windows cut out of it.
+    carved: carve.Wall,
 };
 
 pub const Arch = struct {
@@ -142,6 +145,8 @@ pub const BakeError = error{
     TooManyZones,
     TooManyVertices,
     TooManyIndices,
+    TooManyCuts,
+    TooManyPieces,
     NonFiniteCoordinate,
     OutOfExtent,
     DegenerateBrush,
@@ -154,7 +159,7 @@ pub const BakeError = error{
     ZoneOutsideMap,
 };
 
-/// Fixed-capacity output of `bake`. ~10 MiB (8 MiB of vertices), so it
+/// Fixed-capacity output of `bake`. ~15 MiB (8 MiB of vertices), so it
 /// is always heap-allocated with `gpa.create` before the sentinel arms
 /// (CLAUDE rules 2, 14). `map`'s slices point into the arrays above it,
 /// so the pool must outlive every reader of `map`.
@@ -165,6 +170,7 @@ pub const MapPool = struct {
     spawn_yaws: [limits.MAX_MAP_SPAWNS]f32,
     zones: [limits.MAX_MAP_ZONES]geom.Zone,
     zone_names: [limits.MAX_MAP_ZONES][limits.MAX_ZONE_NAME_BYTES]u8,
+    carver: carve.Carver,
     map: geom.BakedMap,
 };
 
@@ -178,11 +184,11 @@ comptime {
     assert(@typeInfo(@FieldType(geom.WedgeMesh, "vertices")).array.len == 18);
 }
 
-/// Vertex and index counts one brush emits.
-const Counts = struct { vertices: u32, indices: u32 };
-
-fn brushCounts(brush: BrushDesc) Counts {
-    const counts: Counts = switch (brush) {
+/// Vertex and index counts one brush emits. A carved wall's counts are
+/// only known once it is carved, so it has none here.
+fn brushCounts(brush: BrushDesc) ?carve.Counts {
+    const counts: carve.Counts = switch (brush) {
+        .carved => return null,
         .box => .{ .vertices = 24, .indices = 36 },
         .wedge => .{ .vertices = 18, .indices = 24 },
         // Both feet stand on another brush, so they stay open.
@@ -237,6 +243,15 @@ fn validateBrush(brush: BrushDesc) BakeError!void {
             try validatePoint(a.center);
             try validatePoint(a.center.add(reach));
             try validatePoint(a.center.sub(reach));
+        },
+        .carved => |wall| {
+            try validateCorners(wall.min, wall.max);
+            if (wall.cuts.len > limits.MAX_WALL_CUTS) return error.TooManyCuts;
+            for (wall.cuts) |cut| {
+                try validateCorners(cut.min, cut.max);
+                if (!std.math.isFinite(cut.rise)) return error.NonFiniteCoordinate;
+                if (cut.rise >= 0 and cut.rise <= cut.max.z() - cut.min.z()) {} else return error.DegenerateBrush;
+            }
         },
         .cylinder => |c| {
             if (c.segments < MIN_CYLINDER_SEGMENTS) return error.BadSegments;
@@ -294,7 +309,8 @@ pub fn validate(desc: *const MapDesc) BakeError!void {
     var index_total: u64 = 0;
     for (desc.brushes) |brush| {
         try validateBrush(brush);
-        const counts = brushCounts(brush);
+        // `bake` checks a carved wall's size as it carves.
+        const counts = brushCounts(brush) orelse continue;
         vertex_total += counts.vertices;
         index_total += counts.indices;
     }
@@ -308,7 +324,7 @@ pub fn validate(desc: *const MapDesc) BakeError!void {
     }
     try validateZones(desc.zones);
 
-    assert(vertex_total > 0);
+    assert(vertex_total <= limits.MAX_VERTICES_TOTAL);
     assert(index_total <= limits.MAX_INDICES_TOTAL);
 }
 
@@ -318,19 +334,21 @@ pub fn validate(desc: *const MapDesc) BakeError!void {
 
 /// Append one brush at the running offsets. Indices are shifted by the
 /// brush's first vertex so the merged blob indexes correctly. The caller
-/// validated the brush and sized the arrays, so this cannot fail.
+/// validated the brush; only a map with carved walls can still overflow.
 fn emitBrush(
+    carver: *carve.Carver,
     vertices: []Vertex,
     indices: []u32,
     vertex_offset: *u32,
     index_offset: *u32,
     brush: BrushDesc,
-) void {
-    const counts = brushCounts(brush);
-    assert(vertex_offset.* + counts.vertices <= vertices.len);
-    assert(index_offset.* + counts.indices <= indices.len);
-
+) BakeError!void {
     const base = vertex_offset.*;
+    assert(base <= vertices.len);
+    if (brushCounts(brush)) |counts| {
+        if (base + counts.vertices > vertices.len) return error.TooManyVertices;
+        if (index_offset.* + counts.indices > indices.len) return error.TooManyIndices;
+    }
     switch (brush) {
         .box => |b| {
             const brush_mesh = geom.boxMesh(b.min, b.max);
@@ -344,6 +362,12 @@ fn emitBrush(
             for (a.quads(@intCast(segment))) |quad| {
                 copyMesh(vertices, indices, vertex_offset, index_offset, &quad, &.{ 0, 1, 2, 0, 2, 3 });
             }
+        },
+        .carved => |*wall| {
+            const counts = try carver.carve(wall, vertices[base..], indices[index_offset.*..]);
+            for (indices[index_offset.*..][0..counts.indices]) |*index| index.* += base;
+            vertex_offset.* += counts.vertices;
+            index_offset.* += counts.indices;
         },
         .cylinder => |c| {
             var cos_lon: [MAX_CYLINDER_SEGMENTS + 1]f32 = undefined;
@@ -366,7 +390,7 @@ fn emitBrush(
             );
         },
     }
-    assert(vertex_offset.* == base + counts.vertices);
+    if (brushCounts(brush)) |counts| assert(vertex_offset.* == base + counts.vertices);
 
     const material: Material = switch (brush) {
         inline else => |payload| payload.material,
@@ -458,7 +482,7 @@ pub fn bake(pool: *MapPool, desc: *const MapDesc) BakeError!*const geom.BakedMap
     var vertex_offset: u32 = 0;
     var index_offset: u32 = 0;
     for (desc.brushes) |brush| {
-        emitBrush(&pool.vertices, &pool.indices, &vertex_offset, &index_offset, brush);
+        try emitBrush(&pool.carver, &pool.vertices, &pool.indices, &vertex_offset, &index_offset, brush);
     }
     const vertices = pool.vertices[0..vertex_offset];
     const indices = pool.indices[0..index_offset];
@@ -502,6 +526,7 @@ pub fn comptimeBake(comptime desc: MapDesc) geom.BakedMap {
             .box => |b| geom.box(b.min, b.max),
             .wedge => |w| geom.wedge(w.min, w.max, w.rising_axis),
             .arch => @compileError("arches bake at startup only"),
+            .carved => @compileError("carved walls bake at startup only"),
             .cylinder => |c| geom.cylinder(c.center, c.radius, c.height, c.segments),
         };
     }
@@ -597,7 +622,7 @@ test "bake: each brush's material lands in its own vertices' normal.w" {
     const expected = [_]Material{ .plain, .runner, .east };
     var start: u32 = 0;
     for (desc.brushes, expected) |brush, material| {
-        const count = brushCounts(brush).vertices;
+        const count = brushCounts(brush).?.vertices;
         for (map.vertices[start..][0..count]) |vertex| {
             try testing.expectEqual(@as(f32, @floatFromInt(@backingInt(material))), vertex.normal.v[3]);
         }
@@ -619,6 +644,8 @@ test "bake: invalid descriptions are rejected with a specific error" {
         .{ .brush = .{ .box = .{ .min = math.Vec3.init(0, 0, 0), .max = math.Vec3.init(1, 1, 5000) } }, .expected = error.OutOfExtent },
         .{ .brush = .{ .cylinder = .{ .center = math.Vec3.init(0, 0, 0), .radius = 1, .height = 1, .segments = 2 } }, .expected = error.BadSegments },
         .{ .brush = .{ .cylinder = .{ .center = math.Vec3.init(0, 0, 0), .radius = 0, .height = 1, .segments = 8 } }, .expected = error.DegenerateBrush },
+        .{ .brush = .{ .carved = .{ .min = math.Vec3.init(0, 0, 0), .max = math.Vec3.init(1, 1, 1), .cuts = &@as([limits.MAX_WALL_CUTS + 1]carve.Cut, @splat(.{ .min = math.Vec3.init(0, 0, 0), .max = math.Vec3.init(1, 1, 1) })) } }, .expected = error.TooManyCuts },
+        .{ .brush = .{ .carved = .{ .min = math.Vec3.init(0, 0, 0), .max = math.Vec3.init(1, 1, 1), .cuts = &.{.{ .min = math.Vec3.init(0, 0, 0), .max = math.Vec3.init(1, 1, 0.5), .rise = 0.6 }} } }, .expected = error.DegenerateBrush },
         .{ .spawn = math.Vec3.init(100, 0, 1), .expected = error.SpawnOutsideMap },
         .{ .zone = .{ .name = "west", .bounds_min = math.Vec3.init(0, 0, 0), .bounds_max = math.Vec3.init(1, 1, 1) }, .expected = error.DuplicateZoneName },
         .{ .zone = .{ .name = "Mid", .bounds_min = math.Vec3.init(0, 0, 0), .bounds_max = math.Vec3.init(1, 1, 1) }, .expected = error.BadZoneName },

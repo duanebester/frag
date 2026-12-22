@@ -171,6 +171,12 @@ pub const SKY_IMAGE_SIZE: u32 = 1024;
 /// (24 verts each) stay far under it.
 pub const MAX_MAP_BRUSHES: u32 = 1024;
 pub const MAX_MAP_SPAWNS: u32 = 32;
+/// Carved walls (`geom/carve.zig`). The splits cap is per 0.4 m tile, so
+/// only a tile that many cuts cross at once can reach it.
+pub const MAX_WALL_CUTS: u32 = 16;
+pub const MAX_CARVE_SPLITS: u32 = 256;
+pub const MAX_CARVE_PIECES: u32 = 1 << 14;
+pub const MAX_CARVE_POINTS: u32 = 1 << 16;
 /// Named zones (`mid`, `b_ramp`, …) are the vocabulary bot orders and
 /// the game master refer to; a handful per map, 64 is generous.
 pub const MAX_MAP_ZONES: u32 = 64;

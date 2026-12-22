@@ -12,6 +12,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const accel = @import("../core/bvh.zig");
+const carve = @import("carve.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const geom = @import("comptime.zig");
@@ -21,6 +22,9 @@ const Sample = @Vector(4, f32);
 
 /// Vertices this far apart, in metres, carry the baked light.
 const LIGHT_SPACING_M: f32 = 0.4;
+/// Vertices without a grid share light this far, enough to reach the next
+/// row of vertices when their own is buried.
+const LIGHT_SPREAD_M: f32 = 0.6;
 const LIGHT_REACH_M: f32 = 45;
 const LIGHT_OFFSET_M: f32 = 0.01;
 const BEVEL_M: f32 = 0.035;
@@ -42,9 +46,10 @@ const ALBEDO = [SCENERY_MATERIAL]Sample{
 /// Marks a vertex buried inside another brush.
 const BURIED: Sample = @splat(-1);
 
-const Patch = struct { first: u32, columns: u32, rows: u32 };
+/// A grid of vertices, or for a carved wall one loose row of them.
+const Patch = struct { first: u32, columns: u32, rows: u32, loose: bool = false };
 
-/// ~4 MiB of init-time scratch. Heap-allocate it, then free it after upload.
+/// ~5 MiB of init-time scratch. Heap-allocate it, then free it after upload.
 pub const Canvas = struct {
     vertices: []geom.Vertex,
     indices: []u32,
@@ -54,6 +59,7 @@ pub const Canvas = struct {
     patch_count: u32,
     patches: [limits.MAX_LIGHT_PATCHES]Patch,
     samples: [limits.MAX_VERTICES_TOTAL]Sample,
+    order: [limits.MAX_VERTICES_TOTAL]u32,
 
     pub noinline fn initInPlace(self: *Canvas, vertices: []geom.Vertex, indices: []u32, light: []f32) void {
         assert(vertices.len > 0);
@@ -159,6 +165,23 @@ pub const Canvas = struct {
         };
     }
 
+    /// A carved wall, drawn with the very triangles that stop shots.
+    pub fn carved(self: *Canvas, carver: *carve.Carver, wall: *const carve.Wall) carve.Error!void {
+        const first = self.vertex_count;
+        const counts = try carver.carve(wall, self.vertices[first..], self.indices[self.index_count..]);
+        assert(counts.vertices > 0);
+        assert(@backingInt(wall.material) < SCENERY_MATERIAL);
+        if (first + counts.vertices > self.light.len) @panic("canvas light");
+        if (self.patch_count == self.patches.len) @panic("canvas patches");
+        @memset(self.light[first..][0..counts.vertices], 1);
+        for (self.vertices[first..][0..counts.vertices]) |*vertex| vertex.normal.v[3] = @floatFromInt(@backingInt(wall.material));
+        for (self.indices[self.index_count..][0..counts.indices]) |*index| index.* += first;
+        self.patches[self.patch_count] = .{ .first = first, .columns = counts.vertices, .rows = 1, .loose = true };
+        self.patch_count += 1;
+        self.vertex_count += counts.vertices;
+        self.index_count += counts.indices;
+    }
+
     pub fn cylinder(self: *Canvas, center: Vec3, radius: f32, height: f32, segments: u32, material: u8) void {
         assert(radius > 0);
         assert(segments >= 3);
@@ -198,17 +221,84 @@ pub const Canvas = struct {
     pub fn finishLight(self: *Canvas) void {
         assert(self.patch_count > 0);
         for (self.patches[0..self.patch_count]) |region| {
+            if (region.loose) {
+                self.spreadLight(region);
+                continue;
+            }
             const samples = self.samples[region.first..][0 .. region.columns * region.rows];
             fillBuried(samples, region.columns);
             for (0..region.rows) |row| soften(samples[row * region.columns ..], 1, region.columns);
             for (0..region.columns) |column| soften(samples[column..], region.columns, region.rows);
-            for (samples, region.first..) |sample, index| {
-                self.light[index] = sample[3];
-                self.vertices[index].position.v[3] = packBounce(sample);
+            for (samples, region.first..) |sample, index| self.store(index, sample);
+        }
+    }
+
+    fn store(self: *Canvas, index: usize, sample: Sample) void {
+        assert(index < self.vertex_count);
+        assert(sample[3] >= 0);
+        self.light[index] = sample[3];
+        self.vertices[index].position.v[3] = packBounce(sample);
+    }
+
+    /// Smooth a carved wall, which has no grid: each vertex takes the
+    /// average of the lit vertices around it that face the same way.
+    /// Sorting along the wall's longest side keeps the search short.
+    fn spreadLight(self: *Canvas, region: Patch) void {
+        assert(region.loose);
+        assert(region.first + region.columns <= self.vertex_count);
+        const vertices = self.vertices[region.first..][0..region.columns];
+        const order = self.order[0..region.columns];
+        var bounds = math.AABB.fromPoint(clean(vertices[0].position));
+        for (vertices, order, 0..) |*vertex, *place, index| {
+            bounds = bounds.expand(clean(vertex.position));
+            place.* = @intCast(index);
+        }
+        const size = bounds.max.sub(bounds.min);
+        const sorting = Along{ .vertices = vertices, .axis = if (size.x() > size.y()) 0 else 1 };
+        std.mem.sortUnstable(u32, order, sorting, Along.before);
+
+        var start: usize = 0;
+        for (order) |index| {
+            const here = sorting.position(index);
+            while (sorting.position(order[start]) < here - LIGHT_SPREAD_M) start += 1;
+            var total: Sample = @splat(0);
+            var weight: f32 = 0;
+            for (order[start..]) |other| {
+                if (sorting.position(other) > here + LIGHT_SPREAD_M) break;
+                const sample = self.samples[region.first + other];
+                const share = if (sample[3] < 0) 0 else kinship(&vertices[index], &vertices[other]);
+                total += sample * @as(Sample, @splat(share));
+                weight += share;
             }
+            self.store(region.first + index, if (weight > 0) total / @as(Sample, @splat(weight)) else @splat(0));
         }
     }
 };
+
+const Along = struct {
+    vertices: []const geom.Vertex,
+    axis: u2,
+
+    fn position(self: Along, index: u32) f32 {
+        assert(index < self.vertices.len);
+        const point: [4]f32 = self.vertices[index].position.v;
+        return point[self.axis];
+    }
+
+    fn before(self: Along, a: u32, b: u32) bool {
+        return self.position(a) < self.position(b);
+    }
+};
+
+/// How much light two vertices share: all of it in one spot, none across
+/// a corner or `LIGHT_SPREAD_M` apart.
+fn kinship(a: *const geom.Vertex, b: *const geom.Vertex) f32 {
+    const apart = clean(a.position.sub(b.position)).lengthSquared();
+    assert(std.math.isFinite(apart));
+    assert(apart >= 0);
+    if (clean(a.normal).dot(clean(b.normal)) < 0.85) return 0;
+    return @max(0, 1 - apart / (LIGHT_SPREAD_M * LIGHT_SPREAD_M));
+}
 
 const Job = struct {
     canvas: *Canvas,

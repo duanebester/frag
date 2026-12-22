@@ -19,20 +19,20 @@ These rules hold the vision together:
 
 ## Where we are
 
-Players can fight bots offline on the default arena and on Skyline, a rooftop with an exposed bridge, an underpass and a covered service route. The rifle, the bots and their hit effects are all generated shapes. VOPR explores each map, then plays seeded online matches along every kind of route on it.
+Players can fight bots offline on the default arena and on Skyline, a rooftop with an exposed bridge, an underpass and a service block with a vaulted tunnel carved through it. The rifle, the bots and their hit effects are all generated shapes. VOPR explores each map, then plays seeded online matches along every kind of route on it.
 
-Two gaps matter most. Skyline cannot be played online yet. Nothing in the game can carve or blend 3D shapes; Skyline uses boxes, ramps, cylinders and arches.
+Two gaps matter most. Skyline cannot be played online yet. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
 
 ## Build order
 
 1. **VOPR as an API**, with the map explorer and bots that follow real routes (stage 3). Built; disconnects and full rounds remain.
-2. **The carved wall**, the first proof of the flexible geometry (stage 4).
+2. **The carved wall**, the first proof of the flexible geometry (stage 4). Built; blended shapes remain.
 3. **The scoring test**: matches between bots with different styles must score deliberately broken maps lowest (stages 5 and 7).
 4. **The map generator**, then the search across many generated maps (stages 4 and 7).
 
 The first playable target is still a rooftop duel on Skyline: two protected starts, a fast exposed bridge and a longer covered flank. A bot should be able to take either route on command. A player should be able to read the routes, peek over cover and trust every shot at the edge of a wall.
 
-Online match state (stage 2) can proceed alongside these. Avatars (stage 9) can follow the carved wall.
+Online match state (stage 2) can proceed alongside these. Avatars (stage 9) can start too.
 
 ## 1. Spend CPU time on the match
 
@@ -95,8 +95,13 @@ A scenario looks like this:
 A field is a formula that says how far any point is from a surface. Fields make it easy to subtract a tunnel from a wall or melt two shapes together, which is where the flexibility in the vision comes from.
 
 - [x] Compare baked and live fields in the [field lab](FIELD_LAB.md). Baking won: 0.21 ms against 7.78 ms at 5K.
-- [ ] Carve a tunnel and windows out of one solid wall in 3D, bake it and make it playable. Edges must stay sharp and thin walls must hold. Shots and sightlines must match what players see, including moving peeks. GPU time must stay within 1–2 ms per frame.
-- [ ] If the wall passes, add a field brush to `MapDesc` so generated maps can use it.
+- [x] Carve a tunnel and windows out of one solid wall in 3D, bake it and make it playable. Edges must stay sharp and thin walls must hold. Shots and sightlines must match what players see, including moving peeks. GPU time must stay within 1–2 ms per frame.
+- [x] Add the carved wall to `MapDesc` as a brush, so built-in, file and generated maps can use it.
+- [ ] Blend shapes into each other, once a map or an avatar needs it. The exact method below only handles cuts with flat or evenly curved sides; a blend needs a sampled grid.
+
+`geom/carve.zig` keeps the field as the definition of the wall and finds its surface exactly instead of sampling it. Every cut is convex, so the surface is made of flat pieces: split each face where a cut crosses it, then keep the pieces with solid behind them. A 2 cm partition survives and corners stay sharp. Bullets, players and the GPU use the same triangles.
+
+Skyline's service block is the first one: a 13 × 3.6 × 3.1 m wall with a tunnel, a crossing doorway, four windows on each side and a light shaft. Tests check that no edge is open, that shots 1 mm either side of the openings go the right way, and that 60,000 shots from a moving eye match the formula. At 5120×2880 with four bots, alternating runs against the solid block all fell between 0.9 and 2.1 ms with no measurable difference. The two carved brushes take 32 ms to bake at startup and raise Skyline from 3,156 to 13,652 collision triangles.
 
 [Mote](https://github.com/3merillon/mote/tree/bd31d2a4c35c494bd1c3c4315b0c4477aaa15176) samples a density field in blocks and emits surface splats. Borrow its separation of generation from drawing and its independent reference checks. A signed distance field measures clearance; an arbitrary density value only classifies solid and air by sign. Never use the latter as a safe movement step.
 

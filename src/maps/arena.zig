@@ -181,7 +181,7 @@ fn mirrors(a: map_bake.BrushDesc, b: map_bake.BrushDesc) bool {
             else => return false,
         },
         // The arena has none: arches bake at startup only.
-        .arch => return false,
+        .arch, .carved => return false,
     }
 }
 

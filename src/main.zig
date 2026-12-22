@@ -207,6 +207,7 @@ comptime {
     _ = @import("geom/primitives.zig");
     _ = @import("geom/comptime.zig");
     _ = @import("geom/bake.zig");
+    _ = @import("geom/carve.zig");
     _ = @import("core/bvh.zig");
     _ = @import("geom/ao.zig");
     _ = @import("maps/box_map.zig");

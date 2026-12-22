@@ -10,13 +10,13 @@ a signed distance field (SDF) during play.
 | Floors, walls, boxes and ramps | Existing brushes | Exact planes and edges. A box takes 12 triangles. |
 | Cylinders and simple arches | Parametric mesh | A radius and segment count already describe the curve. |
 | Repeated curved profiles | Parametric mesh or local SDF | Extract a contour once and reuse it for multiple extrusions. |
-| Intersecting cutouts and blended shapes | Candidate for local SDF extraction | Combining solids can be easier than constructing each intersection by hand. |
+| Tunnels, doorways and windows through a wall | Carved wall (`geom/carve.zig`) | Exact edges at any thickness, from a list of cuts. |
+| Blended shapes | Candidate for local SDF extraction | No flat pieces to find, so the surface has to be sampled. |
 
-For example, a generator could subtract a tunnel and window openings from
-one wall instead of positioning pieces around every opening. That is the
-authoring benefit to test next. The current lab samples a **2D profile**
-and extrudes it into an arch and curved cover. It does not implement general
-3D boolean operations or Mote's Gaussian splat renderer.
+The lab samples a **2D profile** and extrudes it into an arch and curved
+cover. It does not implement 3D cuts or Mote's Gaussian splat renderer. The
+[roadmap](ROADMAP.md) describes how the carved wall handles cuts in 3D
+without sampling.
 
 ## The mesh determines the cost after baking
 

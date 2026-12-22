@@ -20,6 +20,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const bake = @import("../geom/bake.zig");
+const carve = @import("../geom/carve.zig");
 const geom = @import("../geom/comptime.zig");
 const math = @import("../core/math.zig");
 
@@ -38,7 +39,10 @@ const Shape = union(enum) {
         segments: u32,
         material: bake.Material = .plain,
     },
+    carved: struct { min: Point, max: Point, cuts: []const Opening, material: bake.Material = .plain },
 };
+
+const Opening = struct { min: Point, max: Point, along: carve.Along = .y, rise: f32 = 0 };
 
 const Area = struct { name: []const u8, min: Point, max: Point };
 
@@ -65,7 +69,7 @@ pub fn parse(
         .diagnostics = diagnostics,
     });
     const brushes = try arena.alloc(bake.BrushDesc, text.brushes.len);
-    for (brushes, text.brushes) |*brush, shape| brush.* = brushFrom(shape);
+    for (brushes, text.brushes) |*brush, shape| brush.* = try brushFrom(arena, shape);
     const spawns = try arena.alloc(math.Vec3, text.spawns.len);
     for (spawns, text.spawns) |*spawn, point| spawn.* = vector(point);
     const zones = try arena.alloc(geom.Zone, text.zones.len);
@@ -87,7 +91,7 @@ fn vector(point: Point) math.Vec3 {
     return math.Vec3.init(point[0], point[1], point[2]);
 }
 
-fn brushFrom(shape: Shape) bake.BrushDesc {
+fn brushFrom(arena: std.mem.Allocator, shape: Shape) !bake.BrushDesc {
     return switch (shape) {
         .box => |b| .{ .box = .{ .min = vector(b.min), .max = vector(b.max), .material = b.material } },
         .wedge => |w| .{ .wedge = .{
@@ -112,6 +116,21 @@ fn brushFrom(shape: Shape) bake.BrushDesc {
             .segments = a.segments,
             .material = a.material,
         } },
+        .carved => |wall| carved: {
+            const cuts = try arena.alloc(carve.Cut, wall.cuts.len);
+            for (cuts, wall.cuts) |*cut, opening| cut.* = .{
+                .min = vector(opening.min),
+                .max = vector(opening.max),
+                .along = opening.along,
+                .rise = opening.rise,
+            };
+            break :carved .{ .carved = .{
+                .min = vector(wall.min),
+                .max = vector(wall.max),
+                .cuts = cuts,
+                .material = wall.material,
+            } };
+        },
     };
 }
 
@@ -127,6 +146,7 @@ test "map file: text becomes the same map as the description it mirrors" {
         \\        .{ .box = .{ .min = .{ -8, -6, -0.5 }, .max = .{ 9, 7, 0 }, .material = .runner } },
         \\        .{ .wedge = .{ .min = .{ 1, -2, 0 }, .max = .{ 3, 1, 2 }, .rising_axis = .y } },
         \\        .{ .cylinder = .{ .center = .{ 5, 3, 0 }, .radius = 0.75, .height = 3, .segments = 12 } },
+        \\        .{ .carved = .{ .min = .{ 0, 4, 0 }, .max = .{ 3, 5, 3 }, .cuts = .{.{ .min = .{ -1, 4.2, 0 }, .max = .{ 4, 4.8, 2 }, .along = .x, .rise = 0.25 }} } },
         \\    },
         \\    .spawns = .{.{ -6, 2, 1 }},
         \\    .sun_dir = .{ 0, 0.6, -0.8 },
@@ -138,6 +158,12 @@ test "map file: text becomes the same map as the description it mirrors" {
     try testing.expectEqual(bake.Material.runner, desc.brushes[0].box.material);
     try testing.expectEqual(geom.RisingAxis.y, desc.brushes[1].wedge.rising_axis);
     try testing.expectEqual(@as(f32, 3), desc.brushes[2].cylinder.height);
+    try testing.expectEqual(carve.Cut{
+        .min = math.Vec3.init(-1, 4.2, 0),
+        .max = math.Vec3.init(4, 4.8, 2),
+        .along = .x,
+        .rise = 0.25,
+    }, desc.brushes[3].carved.cuts[0]);
     try testing.expectEqual(math.Vec3.init(-6, 2, 1), desc.spawns[0]);
     try testing.expectEqualStrings("mid", desc.zones[0].name);
 

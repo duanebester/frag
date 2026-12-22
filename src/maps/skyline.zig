@@ -6,6 +6,7 @@ const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const accel = @import("../core/bvh.zig");
 const bake = @import("../geom/bake.zig");
+const carve = @import("../geom/carve.zig");
 const geom = @import("../geom/comptime.zig");
 const occlusion = @import("../geom/ao.zig");
 const surfaces = @import("../geom/canvas.zig");
@@ -25,6 +26,7 @@ pub const desc = bake.MapDesc{
         .{ .name = "east", .bounds_min = v(17, -20, 0), .bounds_max = v(30, 20, 6) },
         .{ .name = "bridge", .bounds_min = v(-15, 5, deck), .bounds_max = v(15, 10, 7) },
         .{ .name = "underpass", .bounds_min = v(-10, 5, 0), .bounds_max = v(10, 10, 3) },
+        .{ .name = "tunnel", .bounds_min = v(-6.5, -14.4, 0), .bounds_max = v(6.5, -12.6, 2.4) },
         .{ .name = "service", .bounds_min = v(-17, -20, 0), .bounds_max = v(17, -8, 4) },
     },
 };
@@ -40,8 +42,19 @@ const brushes = [_]Brush{
     // onto the gate pergola, and from the gate roof off the map.
     box(v(-12, 9.6, deck), v(12, 10, 4.4), .plain),
     box(v(-5, 5, deck), v(5, 5.32, 4.25), .runner),
-    box(v(-4, -15, 0), v(4, -12, 2.6), .plain),
-    box(v(-4.4, -15.4, 2.6), v(4.4, -11.6, 2.85), .plain),
+    // The service block: one solid wall with a vaulted tunnel along it, a
+    // doorway across it, and windows that look right through both sides.
+    // Tunnel and doorway share a crown, so their vaults meet in a cross.
+    .{ .carved = .{ .min = v(-6.5, -15.3, 0), .max = v(6.5, -11.7, block_top), .cuts = &.{
+        .{ .min = v(-8, -14.4, -1), .max = v(8, -12.6, 2.5), .along = .x, .rise = 0.9 },
+        .{ .min = v(-0.9, -17, -1), .max = v(0.9, -10, 2.5), .rise = 0.9 },
+        .{ .min = v(-5.2, -17, 1), .max = v(-4.2, -10, 1.95) },
+        .{ .min = v(-3.1, -17, 1), .max = v(-2.1, -10, 1.95) },
+        .{ .min = v(2.1, -17, 1), .max = v(3.1, -10, 1.95) },
+        .{ .min = v(4.2, -17, 1), .max = v(5.2, -10, 1.95) },
+        shaft,
+    } } },
+    .{ .carved = .{ .min = v(-6.9, -15.7, block_top), .max = v(6.9, -11.3, block_roof), .cuts = &.{shaft} } },
     .{ .cylinder = .{ .center = v(0, -2, 0), .radius = 2.25, .height = 3.2, .segments = 40, .material = .plain } },
     .{ .cylinder = .{ .center = v(0, -2, 3.2), .radius = 2.45, .height = 0.24, .segments = 40, .material = .runner } },
     // A tied arch carries the bridge from two pylons, clear of the deck.
@@ -52,6 +65,10 @@ const brushes = [_]Brush{
     box(v(-30, 19.38, 3), v(30, 20, 3.18), .plain),
 } ++ half(-1) ++ half(1) ++ structure(-1) ++ structure(1);
 const arch_rise = 8.2;
+const block_top = 3.1;
+const block_roof = 3.35;
+/// Lights the crossing from above, through the block and its roof.
+const shaft: carve.Cut = .{ .min = v(-0.5, -14, 2), .max = v(0.5, -13, 4) };
 
 /// Structure that gives the walls depth: arch hangers, bridge ribs,
 /// louvres, a sun-breaking pergola and pilasters. These are real brushes,
@@ -97,9 +114,9 @@ fn structure(comptime side: f32) [57]Brush {
         list.add(&out, &count, box(v(gate - 2.15, y - 0.07, 5.7), v(gate + 2.15, y + 0.07, 5.9), .plain));
     }
     // Vents and a stack on the service block, out of reach.
-    list.add(&out, &count, .{ .cylinder = .{ .center = v(2.6 * side, -13.5, 2.85), .radius = 0.42, .height = 1.3, .segments = 20, .material = .plain } });
-    list.add(&out, &count, .{ .cylinder = .{ .center = v(2.6 * side, -13.5, 4.15), .radius = 0.55, .height = 0.16, .segments = 20, .material = .runner } });
-    list.add(&out, &count, box(v(1.3 * side - 0.5, -14.3, 2.85), v(1.3 * side + 0.5, -12.7, 3.6), .plain));
+    list.add(&out, &count, .{ .cylinder = .{ .center = v(2.6 * side, -13.5, block_roof), .radius = 0.42, .height = 1.3, .segments = 20, .material = .plain } });
+    list.add(&out, &count, .{ .cylinder = .{ .center = v(2.6 * side, -13.5, block_roof + 1.3), .radius = 0.55, .height = 0.16, .segments = 20, .material = .runner } });
+    list.add(&out, &count, box(v(1.3 * side - 0.5, -14.3, block_roof), v(1.3 * side + 0.5, -12.7, block_roof + 0.75), .plain));
     list.add(&out, &count, box(v(12.5 * side - 0.8, -12.4, 2.65), v(12.5 * side + 0.8, -10.8, 3.3), .plain));
     assert(count == out.len);
     return out;
@@ -163,7 +180,7 @@ pub fn finish(gpa: std.mem.Allocator, pool: *bake.MapPool, tree: *const accel.Bv
     const vertices = pool.vertices[pool.map.vertices.len..];
     const indices = pool.indices[pool.map.indices.len..];
     canvas.initInPlace(vertices, indices, &ambient.ao_values);
-    for (&brushes, 0..) |*brush, index| draw(canvas, brush, if (index == 0) .roof else null);
+    for (&brushes, 0..) |*brush, index| try draw(canvas, &pool.carver, brush, if (index == 0) .roof else null);
     try canvas.bakeLight(tree, desc.sun_dir.neg());
     canvas.finishLight();
     lamps(canvas);
@@ -180,7 +197,7 @@ pub fn finish(gpa: std.mem.Allocator, pool: *bake.MapPool, tree: *const accel.Bv
 /// from `facade` up is `surfaces.SCENERY_MATERIAL`.
 const Finish = enum(u8) { roof = 4, facade = 5, trim = 6, sky = 7, glow = 8 };
 
-fn draw(canvas: *surfaces.Canvas, brush: *const Brush, top: ?Finish) void {
+fn draw(canvas: *surfaces.Canvas, carver: *carve.Carver, brush: *const Brush, top: ?Finish) !void {
     const material: u8 = switch (brush.*) {
         inline else => |shape| @backingInt(shape.material),
     };
@@ -195,6 +212,7 @@ fn draw(canvas: *surfaces.Canvas, brush: *const Brush, top: ?Finish) void {
                 material,
             );
         },
+        .carved => |*wall| try canvas.carved(carver, wall),
         .wedge => |w| {
             const solid = geom.wedgeMesh(w.min, w.max, w.rising_axis);
             // Skip the first quad, which rests on the ground.
@@ -335,7 +353,7 @@ test "Skyline: the visual mesh hides nothing solid and leaves the routes open" {
         const sum = a.add(surface.vertices[corner[1]].position).add(surface.vertices[corner[2]].position);
         const normal = v(n.x(), n.y(), n.z());
         const outside = v(sum.x(), sum.y(), sum.z()).scale(1.0 / 3.0).add(normal.scale(0.2));
-        if (!accel.traceRay(tree, math.Ray.init(outside, normal.neg().add(v(0.011, 0.017, 0.007)).normalize()), 0.3).hit) {
+        if (!accel.traceRay(tree, math.Ray.init(outside, normal.neg().add(v(0.0011, 0.0017, 0.0007)).normalize()), 0.3).hit) {
             if (missing < 12) std.debug.print("uncovered {d:.3} {d:.3} {d:.3} normal {d:.3} {d:.3} {d:.3}\n", .{ sum.x() / 3, sum.y() / 3, sum.z() / 3, n.x(), n.y(), n.z() });
             missing += 1;
         }
