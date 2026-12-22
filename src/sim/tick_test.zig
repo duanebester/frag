@@ -2704,3 +2704,47 @@ test "healthResetSlot via re-activate: peer's HP resets even mid-damage" {
     // happened, but the contract is "reset preserves").
     try testing.expectEqual(@as(u32, 0), rig.sim.health.respawn_count[2]);
 }
+
+test "teams: shots pass through a teammate into the enemy behind, and a kill sends each home" {
+    // The host looks along +X at a teammate with an enemy right behind,
+    // then the teammate shoots from behind the host. Both must hurt only
+    // the enemy. Then all three die and come back.
+    const teams = @import("teams.zig");
+    var rig = try TestRig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    const pp = try allocPeerPlayers(testing.allocator);
+    defer testing.allocator.destroy(pp);
+    const enemy: u32 = 0;
+    const friend: u32 = 1;
+    peers.peerActivate(pp, enemy, math.Vec3.init(6, 0, 1), std.math.pi);
+    peers.peerActivate(pp, friend, math.Vec3.init(3, 0, 1), 0);
+    simAttachPeerPlayers(&rig.sim, pp, null, null);
+
+    var table: teams.Teams = undefined;
+    table.initInPlace(1, 1);
+    table.addSpot(.west, .{ .position = math.Vec3.init(-9, 0, 1), .yaw = 0 });
+    table.addSpot(.east, .{ .position = math.Vec3.init(9, 0, 1), .yaw = 0 });
+    rig.sim.teams = &table;
+
+    var fire = input_state.zero_command;
+    fire.fire = 1;
+    for (0..4) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &fire);
+    try testing.expect(rig.sim.health.hp[enemy] < vitals.MAX_HP);
+    try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[friend]);
+
+    // The teammate shoots along +X as well, from behind the host.
+    pp.players[friend].position = math.Vec3.init(-3, 0, pp.players[friend].position.z());
+    pp.last_input_cmd[friend] = fire;
+    const before = rig.sim.health.hp[enemy];
+    for (0..4) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
+    try testing.expect(rig.sim.health.hp[enemy] < before);
+    try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[vitals.HOST_INDEX]);
+
+    pp.last_input_cmd[friend] = input_state.zero_command;
+    const now: u32 = @intCast(rig.sim.tick_index);
+    for ([_]u8{ enemy, friend, snapshot.PLAYER_ID_HOST }) |id| _ = vitals.applyDamage(&rig.sim.health, id, vitals.MAX_HP, now);
+    for (0..vitals.RESPAWN_DELAY_TICKS + 2) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
+    try testing.expectApproxEqAbs(9, pp.players[enemy].position.x(), 0.1);
+    try testing.expectApproxEqAbs(-9, pp.players[friend].position.x(), 0.1);
+    try testing.expectApproxEqAbs(-9, rig.sim.player.position.x(), 0.1);
+}

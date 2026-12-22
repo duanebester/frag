@@ -986,6 +986,7 @@ fn producePeerFrame(self: *Engine, now_ns: u64) void {
         .now_ns = now_ns,
         .eye = gfx_camera.fromPlayerSnapshots(&view.prev.players[0], &view.latest.players[0], alpha).eye,
         .body_hp = vitals.BODY_HP,
+        .teams = self.sim.teams,
     });
 }
 
@@ -1112,7 +1113,17 @@ fn hostRespawnRemaining(self: *const Engine, host_dead: bool) f32 {
 /// the tick that just ran (the same authoritative host-local read as
 /// the death/hit-marker signals). O(FRAG_TABLE_SIZE) bookkeeping — 33
 /// rows worst case, off the per-tick hot path (render-side only).
+///
+/// With teams the outer two numbers are your side's kills and the enemy's.
 fn scoreboardReadout(self: *const Engine) ScoreboardReadout {
+    if (self.sim.teams) |teams| {
+        const top = std.math.maxInt(u16);
+        return .{
+            .your_frags = @intCast(@min(teams.score(&self.sim.match, .west), top)),
+            .your_deaths = self.sim.match.deaths[vitals.HOST_INDEX],
+            .leader_frags = @intCast(@min(teams.score(&self.sim.match, .east), top)),
+        };
+    }
     const frags = &self.sim.match.frags;
     assert(vitals.HOST_INDEX < match.FRAG_TABLE_SIZE); // host row is in range.
     var leader_frags: u16 = 0;

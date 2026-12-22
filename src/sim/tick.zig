@@ -66,6 +66,7 @@ const accel = @import("../core/bvh.zig");
 const components = @import("components.zig");
 const decal = @import("decal_ring.zig");
 const stages = @import("stage.zig");
+const teams = @import("teams.zig");
 const hit_spark = @import("hit_spark_ring.zig");
 const vitals = @import("health.zig");
 const input_log = @import("input_history.zig");
@@ -222,6 +223,9 @@ pub const SimState = struct {
 
     /// Moves the map's sliding pieces. Null on maps that stay still.
     stage: ?*stages.Stage,
+
+    /// Who is on whose side. Null while everyone fights for themselves.
+    teams: ?*const teams.Teams,
 
     /// Lock-free SPSC ring of audio events (Pass 7.5.1). Borrowed
     /// pointer; the engine heap-allocates the 12 KiB ring once at
@@ -468,6 +472,7 @@ pub fn simInitInPlace(
     self.hit_spark_ring = null;
     self.hit_log = null;
     self.stage = null;
+    self.teams = null;
     // Hit-feedback #1 — local-player connect counter starts at 0 so
     // the render watcher's first observation is a clean baseline,
     // and stays 0 across every headless run (no `.capsule` hit ever

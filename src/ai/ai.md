@@ -42,7 +42,8 @@ dependent rename deferred).
 > **Since the audit.** The gameplay AI (`Bot`, `BotContext`, `botUpdate`,
 > patrol and the fire throttle) has left `bot.zig`, so the deferred split and
 > rename below no longer apply. `bot.zig` keeps the random-input `BotDriver`,
-> the shared `aimAt` and spawn picking. The entry below is the original record.
+> the shared `aimAt` and spawn picking, including the spots each team starts
+> from. The entry below is the original record.
 > The layer now also holds:
 >
 > - `routes.zig`: explores a map with the real movement code, then plans and
@@ -50,7 +51,8 @@ dependent rename deferred).
 > - `tactics.zig`: one bot's mind. The offline game and the map scoring share
 >   it, so maps are scored by the bots people meet.
 > - `squad.zig`: the bots as a group, offline or on a server, with limited
->   shooters per person and shared sightings. It feeds `sim/tick.zig` through
+>   shooters per person. Bots share sightings only with their own side, and
+>   sides come from `sim/teams.zig`. It feeds `sim/tick.zig` through
 >   `lookup`.
 > - `director.zig`: decides from a copy of the match who should pin whom, who
 >   flanks and when the map moves. It touches nothing the game owns.

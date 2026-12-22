@@ -46,7 +46,8 @@ pub fn advance(self: *SimState) void {
     // 33-entry scan — trivial) so the value is ready to stamp into
     // `leader_slot` the moment `.live → .over` fires; `nextPhase`
     // ignores it outside `.live`.
-    const winner = self.match.victorySlot();
+    // With teams the limit counts a whole side's kills.
+    const winner = if (self.teams) |teams| teams.victorySlot(&self.match) else self.match.victorySlot();
 
     const next = match.nextPhase(
         self.match.phase,
@@ -161,6 +162,7 @@ fn initRefereeRig(frag_limit: u16) !*SimState {
     vitals.healthInitInPlace(&self.health);
     self.match.initInPlace(frag_limit, 0);
     self.peer_players = null;
+    self.teams = null;
     self.tick_index = 0;
     return self;
 }

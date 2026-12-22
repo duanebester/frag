@@ -26,6 +26,7 @@ const peers = @import("../peer_players.zig");
 const pose_history = @import("../player_history.zig");
 const pawn = @import("../../game/player.zig");
 const vitals = @import("../health.zig");
+const teams = @import("../teams.zig");
 const snapshot = @import("../../core/snapshot.zig");
 const tick = @import("../tick.zig");
 const weapons = @import("../weapons.zig");
@@ -71,6 +72,9 @@ pub fn buildLagcompCapsules(
     // means live targets", not "no history means no targets".
     const hist = self.player_history orelse return packLiveCapsulesForPeerFirer(self, pp, firer_slot, out);
 
+    // Only a server keeps history, and servers have no teams yet. The
+    // rewound path below would let teammates shoot each other.
+    assert(self.teams == null);
     const view_tick = pp.last_input_view_tick[firer_slot];
     const outcome = pose_history.playerHistoryRewind(hist, view_tick);
     const rewind_slot: *const pose_history.PlayerHistorySlot = switch (outcome) {
@@ -196,7 +200,9 @@ fn packLiveCapsulesForPeerFirer(
     // publishing a drawable pose during its respawn delay), so
     // its hit volume must be culled too. CLAUDE rule 11: positive
     // form ("alive host is a target").
-    if (vitals.isAlive(&self.health, vitals.HOST_INDEX)) {
+    // A teammate is no target, so shots pass through instead of being
+    // wasted on whoever runs in front.
+    if (vitals.isAlive(&self.health, vitals.HOST_INDEX) and !teams.allied(self.teams, firer_slot, vitals.HOST_INDEX)) {
         appendPlayerHitboxes(out, &count, self.player.position, @as(u32, snapshot.PLAYER_ID_HOST));
     }
 
@@ -206,6 +212,7 @@ fn packLiveCapsulesForPeerFirer(
     while (slot < limits.MAX_NET_PLAYERS) : (slot += 1) {
         if (pp.state[slot] != .active) continue;
         if (slot == firer_slot) continue;
+        if (teams.allied(self.teams, firer_slot, slot)) continue;
         if (!vitals.isAlive(&self.health, slot)) continue;
         assert(slot < snapshot.PLAYER_ID_HOST);
         appendPlayerHitboxes(out, &count, pp.players[slot].position, @as(u32, slot));
@@ -295,6 +302,7 @@ pub fn packLivePeerCapsules(
         // directly. CLAUDE rule 11: positive form ("alive peer is a
         // target").
         if (!vitals.isAlive(&self.health, slot)) continue;
+        if (teams.allied(self.teams, vitals.HOST_INDEX, slot)) continue;
         // CLAUDE rule 18: explicit cast guard — slot < 32 fits
         // in u8 without alias against `PLAYER_ID_HOST = 0xFE`.
         // `appendPlayerHitboxes` asserts the output cap internally;

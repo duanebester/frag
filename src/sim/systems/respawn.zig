@@ -111,8 +111,13 @@ fn respawnPeerSlot(self: *SimState, slot: u32) void {
     // deterministic rotation across deaths. Wrap into the
     // box-map's spawn array length via the picker.
     const offset = self.health.respawn_count[slot];
-    const spawn = peers.peerSpawnForSlot(slot +% offset);
-    peers.peerActivate(pp, slot, spawn.xy, spawn.yaw);
+    if (self.teams) |teams| {
+        const spot = teams.spotFor(slot, offset);
+        peers.peerActivate(pp, slot, spot.position, spot.yaw);
+    } else {
+        const spawn = peers.peerSpawnForSlot(slot +% offset);
+        peers.peerActivate(pp, slot, spawn.xy, spawn.yaw);
+    }
 
     // Post: peer is alive at the new spawn with a fresh weapon.
     assert(pp.state[slot] == .active);
@@ -133,8 +138,13 @@ fn respawnHost(self: *SimState) void {
     // round-robin; `respawn_count[HOST_INDEX]` increments on
     // each commit.
     const offset = self.health.respawn_count[vitals.HOST_INDEX];
-    const spawn = peers.peerSpawnForSlot(offset);
-    pawn.initInPlace(&self.player, spawn.xy, spawn.yaw);
+    if (self.teams) |teams| {
+        const spot = teams.spotFor(vitals.HOST_INDEX, offset);
+        pawn.initInPlace(&self.player, spot.position, spot.yaw);
+    } else {
+        const spawn = peers.peerSpawnForSlot(offset);
+        pawn.initInPlace(&self.player, spawn.xy, spawn.yaw);
+    }
     weapons.initInPlace(&self.weapon);
 
     // Post: local player is alive at the new spawn with a fresh weapon.

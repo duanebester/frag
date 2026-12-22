@@ -21,7 +21,7 @@ These rules hold the vision together:
 
 Players can fight bots offline on the default arena and on Skyline, a rooftop with an exposed bridge, an underpass and a service block with a vaulted tunnel carved through it. The rifle, the bots and their hit effects are all generated shapes. VOPR explores each map, then plays seeded online matches along every kind of route on it.
 
-Bots fight as a squad: at most two shoot at the same player, and they tell each other where someone was. With `--director`, something watches how you play. Settle in one place and it pins you and sends a flanker; stay on the bridge and the bridge splits.
+Skyline is four against four: you and three orange bots start in the west, four blue bots in the east. Bots fight as a squad: at most two shoot at the same player, and they tell their own side where an enemy was. With `--director`, something watches how you play. Settle in one place and it pins you and sends a flanker; stay on the bridge and the bridge splits.
 
 Two gaps matter most. Skyline cannot be played online yet. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
 
@@ -143,6 +143,8 @@ Next to try: a different arena each round, and prepared walls that break. Ranked
 ## 7. Let people describe and evaluate arenas
 
 - [ ] Accept structured specifications from people or an external model through the same compiler.
+- [x] Put two teams at opposite ends of the map, offline (`sim/teams.zig`). Each side respawns at home, cannot hurt its own and wins on its combined kills.
+- [ ] Send the sides to clients, so a server can host teams.
 - [ ] Add a duel mode with sides, so a match can show whether one side of a map wins more.
 - [x] Build the scoring and a test for it. `zig build map-score -Doptimize=ReleaseFast` plays duels between every pairing of styles on the arena, Skyline and 14 deliberately broken copies. The broken maps must rank last, or the search would optimize for the wrong thing.
 - [x] Teach the duel bots to use cover. At half health they run to the nearest place the other player cannot see, heal there, then come back. Every style sidesteps in close fights; when only rushers did, holders lost two fights in three on Skyline.

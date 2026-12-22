@@ -43,6 +43,7 @@ const ai_bot = @import("ai/bot.zig");
 const advisers = @import("ai/adviser.zig");
 const dispatches = @import("ai/dispatch.zig");
 const squads = @import("ai/squad.zig");
+const teams = @import("sim/teams.zig");
 const tactics = @import("ai/tactics.zig");
 const occlusion = @import("geom/ao.zig");
 const app_delegate = @import("platform/app_delegate.zig");
@@ -502,6 +503,8 @@ pub const Engine = struct {
     /// exploring a map takes most of a second.
     ground: ?tactics.Ground,
     squad: ?*squads.Squad,
+    /// Set up only when the player has teammates; `sim.teams` points here.
+    teams: teams.Teams,
     explore_ns: u64,
 
     /// `--director` only. The stage moves the map's pieces, if it has any,
@@ -802,7 +805,7 @@ pub noinline fn initInPlace(
     errdefer gpa.destroy(self.peer_players);
     peers.peerPlayersInitInPlace(self.peer_players);
 
-    self.bot_count = net_config.bot_count;
+    self.bot_count = net_config.bot_count + net_config.teammate_count;
     self.ground = null;
     self.squad = null;
     self.explore_ns = 0;
@@ -1180,6 +1183,12 @@ pub noinline fn initInPlace(
     if (self.bot_count > 0) {
         assert(net_config.mode != .client);
         const first_slot = net_cli.firstBotSlot(&net_config);
+        if (net_config.teammate_count > 0) {
+            // The host already stands on the first western spot.
+            self.teams.initInPlace(net_config.bot_count, net_config.teammate_count);
+            ai_bot.findTeamSpots(&self.teams, self.bvh);
+            self.sim.teams = &self.teams;
+        }
         activateBotPeerSlots(self, first_slot);
         try initBotsInPlace(self, gpa, first_slot);
         tick.simAttachPeerPlayers(&self.sim, self.peer_players, @ptrCast(self), lookupPeerInput);
@@ -1333,6 +1342,8 @@ fn initBotsInPlace(self: *Engine, gpa: std.mem.Allocator, first_slot: u32) !void
         .health = &self.sim.health,
         .first_slot = first_slot,
         .count = self.bot_count,
+        .teams = self.sim.teams,
+        .enemy_count = self.net_config.bot_count,
         .seed = BOT_SEED_V1,
     });
     self.squad = squad;
@@ -1406,8 +1417,13 @@ fn activateBotPeerSlots(self: *Engine, first_slot: u32) void {
     var index: u32 = 0;
     while (index < self.bot_count) : (index += 1) {
         const slot = first_slot + index;
-        const spawn = ai_bot.botSpawnPose(BOT_SEED_V1, index, host_xy, self.bvh);
-        peers.peerActivate(self.peer_players, slot, spawn.xy, spawn.yaw);
+        if (self.sim.teams) |table| {
+            const spot = table.spotFor(slot, 0);
+            peers.peerActivate(self.peer_players, slot, spot.position, spot.yaw);
+        } else {
+            const spawn = ai_bot.botSpawnPose(BOT_SEED_V1, index, host_xy, self.bvh);
+            peers.peerActivate(self.peer_players, slot, spawn.xy, spawn.yaw);
+        }
         // Mirror the per-slot HP reset the network path does
         // in `reconcilePeerPlayers` so a fresh bot spawn
         // starts at full HP. Symmetric idiom.

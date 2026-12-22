@@ -36,6 +36,8 @@ const net_cli = @import("net/cli.zig");
 /// in `main`) to restore pure single-player on a flagless launch; an
 /// explicit `--bots N` always wins regardless of this value.
 const ARENA_BOTS_DEFAULT: u32 = 4;
+/// On Skyline the player joins these against the bots: four a side.
+const SKYLINE_TEAMMATES_DEFAULT: u32 = 3;
 
 pub fn main(init: std.process.Init) !void {
     // Parse argv first so a bad flag fails fast without firing up
@@ -65,6 +67,14 @@ pub fn main(init: std.process.Init) !void {
     // A director needs someone to direct, on a server too.
     if ((net_config.mode == .offline or net_config.director) and !net_config.bots_explicit) {
         net_config.bot_count = ARENA_BOTS_DEFAULT;
+    }
+    const on_skyline = map == maps.find("skyline").? or map == maps.find("skyline_shifting").?;
+    if (on_skyline and net_config.bot_count > 0 and !net_config.teammates_explicit) {
+        net_config.teammate_count = @min(SKYLINE_TEAMMATES_DEFAULT, net_cli.MAX_TEAM_BOTS -| net_config.bot_count);
+    }
+    if (net_config.teammate_count > 0 and net_config.bot_count + net_config.teammate_count > net_cli.MAX_TEAM_BOTS) {
+        std.debug.print("error: at most {d} bots in both teams together\n", .{net_cli.MAX_TEAM_BOTS});
+        return error.TooManyBots;
     }
     // `net_cli.parseArgs` caps `--bots` and rejects bots on a client, and
     // the default is well under the caps.
@@ -135,10 +145,11 @@ fn printMapNames(unknown: []const u8) void {
 fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
     const program = if (args.len > 0) args[0] else "frag";
     std.debug.print(
-        "error: {s}\nusage: {s} [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--map NAME | --skyline] [--director]\n" ++
+        "error: {s}\nusage: {s} [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--teammates N] [--map NAME | --skyline] [--director]\n" ++
             "  --adviser HOST:PORT       --director, with a local language model's advice (llama-server)\n" ++
             "  --director                offline or server: bots are led; offline, Skyline splits its bridge\n" ++
             "  --map NAME                play another map offline; a wrong name lists them all\n" ++
+            "  --teammates N             N bots on your side (offline; 3 on Skyline, 0 elsewhere)\n" ++
             "  --skyline                 the same as --map skyline\n" ++
             "  --offline                 single-player (default)\n" ++
             "  --server [{d}]            listen on UDP/IPv4 (default port {d})\n" ++
@@ -453,6 +464,7 @@ comptime {
     _ = @import("ai/director.zig");
     _ = @import("ai/dispatch.zig");
     _ = @import("ai/squad.zig");
+    _ = @import("sim/teams.zig");
 
     // Phase 8 Pass 8.9 — ECS-driven 8-bot LAN deathmatch soak test.
     // The shared bench timing reducer lifted from `parallel_for_bench.zig`,

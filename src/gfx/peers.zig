@@ -57,6 +57,7 @@ const metal_api = @import("../platform/metal_api.zig");
 const objc = @import("../platform/objc.zig");
 const shaders = @import("shaders.zig");
 const snapshot = @import("../core/snapshot.zig");
+const teams = @import("../sim/teams.zig");
 
 // =============================================================================
 // Constants
@@ -277,6 +278,8 @@ pub const ProduceInputs = struct {
     eye: math.Vec3,
     /// Health at or below this means the shield is gone.
     body_hp: u16,
+    /// Null while everyone fights for themselves.
+    teams: ?*const teams.Teams,
 };
 
 /// Stage one instance per living peer, and one per recently killed peer.
@@ -304,7 +307,8 @@ pub fn produce(frame: *PeerFrame, inputs: ProduceInputs) void {
         // The writer pins only trailing slots to NONE; a stale one in
         // range must not draw.
         if (id == snapshot.PLAYER_ID_NONE) continue;
-        const reaction = &frame.reactions[if (id == snapshot.PLAYER_ID_HOST) limits.MAX_NET_PLAYERS else id];
+        const fighter = if (id == snapshot.PLAYER_ID_HOST) limits.MAX_NET_PLAYERS else id;
+        const reaction = &frame.reactions[fighter];
         observe(reaction, player, &inputs);
         if (player.health > 0) {
             reaction.pose = blendedPose(inputs.prev, player, id, inputs.alpha);
@@ -313,7 +317,7 @@ pub fn produce(frame: *PeerFrame, inputs: ProduceInputs) void {
             if (reaction.death_ns == 0) continue;
             if (secondsSince(reaction.death_ns, inputs.now_ns) >= WRECK_SECONDS) continue;
         }
-        appendPeer(frame, reaction, id, inputs.now_ns);
+        appendPeer(frame, reaction, if (inputs.teams) |table| sideColor(table.sides[fighter]) else colorForId(id), inputs.now_ns);
     }
     assert(frame.instance_count <= MAX_PEER_INSTANCES);
 }
@@ -405,7 +409,7 @@ fn blendedPose(
 
 /// Encode one peer. Yaw's `cos`/`sin` are worked out here so the vertex
 /// shader rotates without trig.
-fn appendPeer(frame: *PeerFrame, reaction: *const Reaction, id: u8, now_ns: u64) void {
+fn appendPeer(frame: *PeerFrame, reaction: *const Reaction, tint: [3]f32, now_ns: u64) void {
     assert(frame.instance_count < MAX_PEER_INSTANCES);
     const pose = reaction.pose;
     assert(pose.position.isFinite());
@@ -413,7 +417,6 @@ fn appendPeer(frame: *PeerFrame, reaction: *const Reaction, id: u8, now_ns: u64)
     const flash = if (reaction.hit_ns == 0) 0.0 else fade * fade;
     // At least a hair above 0, which the shader reads as alive.
     const dead_s = if (reaction.death_ns == 0) 0.0 else @max(secondsSince(reaction.death_ns, now_ns), 1e-4);
-    const tint = colorForId(id);
 
     frame.instances[frame.instance_count] = .{
         .centre = math.Vec4.fromVec3(pose.position, dead_s),
@@ -422,6 +425,15 @@ fn appendPeer(frame: *PeerFrame, reaction: *const Reaction, id: u8, now_ns: u64)
         .push = math.Vec4.fromVec3(reaction.push, if (reaction.shielded) 1.0 else 0.0),
     };
     frame.instance_count += 1;
+}
+
+/// Teams wear the colour their end of the map is painted in, so one glance
+/// says friend or enemy.
+fn sideColor(side: teams.Side) [3]f32 {
+    return switch (side) {
+        .west => .{ 0.95, 0.30, 0.02 },
+        .east => .{ 0.04, 0.24, 0.95 },
+    };
 }
 
 /// Pick a per-peer tint from a small palette indexed by
@@ -461,7 +473,7 @@ fn emptySnapshot() snapshot.WorldSnapshot {
 }
 
 fn testInputs(prev: *const snapshot.WorldSnapshot, snap: *const snapshot.WorldSnapshot, alpha: f32) ProduceInputs {
-    return .{ .prev = prev, .snap = snap, .alpha = alpha, .now_ns = std.time.ns_per_s, .eye = math.Vec3.zero, .body_hp = 45 };
+    return .{ .prev = prev, .snap = snap, .alpha = alpha, .now_ns = std.time.ns_per_s, .eye = math.Vec3.zero, .body_hp = 45, .teams = null };
 }
 
 test "peerFrameInitInPlace produces an empty frame" {

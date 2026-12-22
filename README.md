@@ -43,7 +43,10 @@ zig build run
 # Optimized build (recommended for anything perf-related)
 zig build run -Doptimize=ReleaseFast
 
-# Explore Project Skyline offline. Omit --bots 0 to play against four bots.
+# Four against four on Skyline: you and three orange bots against four blue
+zig build run -Doptimize=ReleaseFast -- --skyline --windowed
+
+# Explore Skyline alone
 zig build run -Doptimize=ReleaseFast -- --skyline --windowed --bots 0
 
 # Fight on a Skyline whose bridge splits when you camp it
@@ -59,7 +62,7 @@ The binary accepts a small set of flags (everything after `--` is forwarded
 by `zig build run`):
 
 ```
-frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N]
+frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--teammates N]
      [--map NAME | --skyline]
      [--director] [--adviser HOST:PORT] [--windowed]
 
@@ -83,6 +86,11 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
   --bots N             spawn N AI bots, offline (0–32) or on a server
                        (0–30, taken from the client slots). A client never
                        runs bots; it sees them as players
+  --teammates N        N bots on your side (offline only): 3 by default on
+                       Skyline, 0 elsewhere. With any, there are two teams:
+                       each spawns at its own end, shots pass through
+                       teammates, and the first side to 30 kills wins. The
+                       score reads your team's kills, your deaths, theirs
 ```
 
 Examples:

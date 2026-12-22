@@ -114,6 +114,10 @@ pub const Config = struct {
     bot_count: u32 = 0,
     /// An empty rooftop is useful for inspecting routes and baked shadows.
     bots_explicit: bool = false,
+    /// `--teammates N`: bots on the player's side, offline. With any, the
+    /// match has two teams and `bot_count` is the other one.
+    teammate_count: u32 = 0,
+    teammates_explicit: bool = false,
     /// `--map NAME`, or null for the default map. `main` looks it up.
     map: ?[]const u8 = null,
     /// `--windowed`. Never enter native fullscreen.
@@ -127,6 +131,8 @@ pub const Config = struct {
 /// A snapshot carries `MAX_PLAYERS` players. The host is one, and a server
 /// needs room for at least one client.
 pub const MAX_SERVER_BOTS: u32 = limits.MAX_PLAYERS - 2;
+/// Both teams' bots together. The player is the last one in a snapshot.
+pub const MAX_TEAM_BOTS: u32 = limits.MAX_PLAYERS - 1;
 
 /// The first player slot that belongs to a bot. On a server, clients take
 /// the slots below it, so every player still fits in a snapshot.
@@ -362,12 +368,22 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
             i += 1;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--teammates")) {
+            if (i + 1 >= args.len) return ParseError.MissingArgument;
+            cfg.teammate_count = try parseBotCount(args[i + 1]);
+            cfg.teammates_explicit = true;
+            i += 1;
+            continue;
+        }
         return ParseError.UnknownFlag;
     }
     // Checked after the loop so that flags work in any order. The server
     // runs the bots and their director; a client stays slim.
     if (cfg.mode == .client and (cfg.bot_count > 0 or cfg.director)) return ParseError.ConflictingModes;
     if (cfg.mode == .server and cfg.bot_count > MAX_SERVER_BOTS) return ParseError.BadBotCount;
+    // Clients could not tell the sides apart: snapshots do not carry them.
+    if (cfg.teammate_count > 0 and cfg.mode != .offline) return ParseError.ConflictingModes;
+    if (cfg.teammate_count > 0 and cfg.bot_count + cfg.teammate_count > MAX_TEAM_BOTS) return ParseError.BadBotCount;
     // Until the handshake includes map identity, peers must use the arena.
     if (cfg.map != null and cfg.mode != .offline) return ParseError.ConflictingModes;
     return cfg;
@@ -694,6 +710,13 @@ test "parseArgs: --bots 0 + --server is allowed (no conflict at zero)" {
     const cfg = try parseArgs(&.{ "frag", "--server", "--bots", "0" });
     try testing.expectEqual(Mode.server, cfg.mode);
     try testing.expectEqual(@as(u32, 0), cfg.bot_count);
+}
+
+test "parseArgs: --teammates fits beside the enemies and stays offline" {
+    const cfg = try parseArgs(&.{ "frag", "--teammates", "15", "--bots", "16" });
+    try testing.expectEqual(15, cfg.teammate_count);
+    try testing.expectError(ParseError.BadBotCount, parseArgs(&.{ "frag", "--teammates", "16", "--bots", "16" }));
+    try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--server", "--teammates", "1" }));
 }
 
 test "--windowed sets the flag in any position" {

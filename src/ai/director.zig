@@ -60,7 +60,10 @@ pub const State = struct {
     /// Everyone who is not a bot; see `squads.MAX_FIGHTERS`.
     people: [squads.MAX_FIGHTERS]Fighter,
     bots: [squads.MAX_MEMBERS]Fighter,
+    /// Only the bots the director leads.
     bot_count: u32,
+    /// Bots on the people's side.
+    teammates: u32,
     /// Where the map's pieces are or are heading, and whether they still
     /// slide. Both false on a map that stays still.
     out: bool,
@@ -141,7 +144,7 @@ pub const Director = struct {
         try writer.print("The player has held {s} for {d} seconds.\nLanes:", .{ zones[hot.zone].name, pressure * THINK_TICKS / HZ });
         for (ground.lanes[0..ground.lane_count]) |zone| try writer.print(" {s}", .{zones[zone].name});
         if (self.last_flank) |lane| try writer.print(".\nThe last flank came by {s}", .{zones[ground.lanes[lane]].name});
-        var others: u32 = 0;
+        var others: u32 = state.teammates;
         for (&state.people, 0..) |*person, index| others += @intFromBool(person.here and index != hot.person);
         try writer.print(".\nThe player has {d}% health and {d} teammates. People have died {d} times and bots {d} times.\nBots:", .{
             percent(state.people[hot.person].hp), others, self.people_deaths, self.bot_deaths,
@@ -369,7 +372,7 @@ const Rehearsal = struct {
         pawn.initInPlace(&self.player, map.spawns[0], 0);
         decal.initInPlace(&self.decals);
         for (0..4) |slot| peers.peerActivate(&self.peer_players, @intCast(slot), map.spawns[slot % 2 * 2 + 1], 0);
-        self.squad.initInPlace(&.{ .ground = &self.grounds[0], .peer_players = &self.peer_players, .host = &self.player, .health = &self.health, .first_slot = 0, .count = 4, .seed = 5 });
+        self.squad.initInPlace(&.{ .ground = &self.grounds[0], .peer_players = &self.peer_players, .host = &self.player, .health = &self.health, .first_slot = 0, .count = 4, .teams = null, .enemy_count = 4, .seed = 5 });
         self.dispatch.initInPlace(&.{
             .squad = &self.squad,
             .stage = &self.stage,

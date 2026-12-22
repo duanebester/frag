@@ -75,7 +75,7 @@ pub const Dispatch = struct {
     };
 
     pub fn initInPlace(self: *Dispatch, options: *const Options) void {
-        assert(options.squad.count > 0);
+        assert(options.squad.enemy_count > 0);
         assert(options.grounds[0].lane_count == options.grounds[1].lane_count);
         assert((options.stage == null) == (options.shift == null));
         self.turn = .init(.game);
@@ -163,14 +163,15 @@ pub const Dispatch = struct {
             .tick = t,
             .people = @splat(.{ .position = math.Vec3.zero, .hp = 0, .here = false }),
             .bots = undefined,
-            .bot_count = squad.count,
+            .bot_count = squad.enemy_count,
+            .teammates = squad.count - squad.enemy_count,
             .out = if (self.stage) |stage| stage.out else false,
             .moving = if (self.stage) |stage| stage.moving() else false,
         };
         for (&state.people, 0..) |*person, index| if (squad.person(@intCast(index))) |player| {
             person.* = .{ .position = player.position, .hp = squad.health.hp[index], .here = true };
         };
-        for (state.bots[0..squad.count], 0..) |*bot, index| {
+        for (state.bots[0..squad.enemy_count], 0..) |*bot, index| {
             bot.* = .{ .position = squad.bot(@intCast(index)).position, .hp = squad.botHealth(@intCast(index)), .here = true };
         }
         assert(state.people[vitals.HOST_INDEX].here);

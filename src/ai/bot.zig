@@ -16,6 +16,7 @@ const limits = @import("../limits.zig");
 const maps = @import("../maps/maps.zig");
 const math = @import("../core/math.zig");
 const peers = @import("../sim/peer_players.zig");
+const teams = @import("../sim/teams.zig");
 const pawn = @import("../game/player.zig");
 const figure = @import("../geom/figure.zig");
 const random = @import("../core/rng.zig");
@@ -375,6 +376,38 @@ pub fn hasStandingRoom(bvh: *const accel.Bvh, x: f32, y: f32) bool {
         if (faceNormal(hit.tri_id).dot(direction) > 0) return false;
     }
     return true;
+}
+
+/// Sideways gap between teammates at the start.
+const TEAM_GAP_M: f32 = 1.6;
+
+/// Fill in where each side spawns: the map's own spawns, then places in
+/// line beside them, nearest first. `maps.active` must alternate its
+/// spawns west and east.
+pub fn findTeamSpots(table: *teams.Teams, bvh: *const accel.Bvh) void {
+    const count: u32 = @intCast(maps.active.spawns.len);
+    assert(count >= 2);
+    assert(count % 2 == 0);
+    for (0..teams.MAX_SPOTS) |ring| {
+        // 0, 1, -1, 2, -2 and so on.
+        const steps: f32 = @floatFromInt((ring + 1) / 2);
+        const offset = TEAM_GAP_M * if (ring % 2 == 1) steps else -steps;
+        for (0..count) |index| {
+            const spawn = peers.peerSpawnForSlot(@intCast(index));
+            const beside = math.Vec3.init(-@sin(spawn.yaw), @cos(spawn.yaw), 0).scale(offset);
+            const position = spawn.xy.add(beside);
+            if (ring > 0) {
+                if (!hasStandingRoom(bvh, position.x(), position.y())) continue;
+                // Not on the far side of a wall.
+                const way = beside.normalize();
+                const waist = math.Vec3.init(spawn.xy.x(), spawn.xy.y(), figure.PLAYER_HEIGHT * 0.5);
+                if (accel.traceRay(bvh, math.Ray.init(waist, way), @abs(offset)).hit) continue;
+            }
+            table.addSpot(if (index % 2 == 0) .west else .east, .{ .position = position, .yaw = spawn.yaw });
+        }
+    }
+    assert(table.spot_counts[0] > 0);
+    assert(table.spot_counts[1] > 0);
 }
 
 /// Outward normal of baked triangle `tri_id` in `maps.active`. Brushes
@@ -779,4 +812,22 @@ test "hasStandingRoom: rejects points inside or against arena geometry" {
     try testing.expect(hasStandingRoom(bvh, 15, 0)); // open floor
     try testing.expect(hasStandingRoom(bvh, 0, 10)); // between the ramps
     for (maps.active.spawns) |spawn| try testing.expect(hasStandingRoom(bvh, spawn.x(), spawn.y()));
+}
+
+test "findTeamSpots: a full team starts at its own end with room between" {
+    const bvh = try activeMapBvhForTest();
+    defer testing.allocator.destroy(bvh);
+    var table: teams.Teams = undefined;
+    table.initInPlace(4, 3);
+    findTeamSpots(&table, bvh);
+    for (0..table.sides.len) |index| {
+        const spot = table.spotFor(@intCast(index), 0);
+        const west = table.sides[index] == .west;
+        try testing.expect(if (west) spot.position.x() < 0 else spot.position.x() > 0);
+        try testing.expect(hasStandingRoom(bvh, spot.position.x(), spot.position.y()));
+    }
+    for (0..4) |a| for (0..a) |b| {
+        const gap = table.spotFor(@intCast(a), 0).position.sub(table.spotFor(@intCast(b), 0).position);
+        try testing.expect(gap.length() > 2 * figure.PLAYER_RADIUS);
+    };
 }

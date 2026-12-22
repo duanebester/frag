@@ -13,6 +13,7 @@ const assert = std.debug.assert;
 const limits = @import("../../limits.zig");
 const snapshot = @import("../../core/snapshot.zig");
 const vitals = @import("../health.zig");
+const teams = @import("../teams.zig");
 const tick = @import("../tick.zig");
 const weapons = @import("../weapons.zig");
 
@@ -75,6 +76,7 @@ pub fn applyDamageFromCapsuleHit(
     assert(weapon_out.last_shot_capsule_id <= 0xFF);
     const target_id: u8 = @intCast(weapon_out.last_shot_capsule_id);
     assert(target_id != firer_id);
+    assert(!teams.allied(self.teams, vitals.healthIndexForId(firer_id), vitals.healthIndexForId(target_id)));
     if (self.hit_log) |log| recordHit(self, log, firer_id, target_id, weapon_out);
 
     // Region selects the damage magnitude. The switch is total over

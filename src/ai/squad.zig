@@ -1,4 +1,4 @@
-//! The bots people fight, offline or on a server: one shared
+//! The bots people play with and against, offline or on a server: one shared
 //! mind (`tactics.zig`) per bot, plus what makes a group of them fun to
 //! fight.
 //!
@@ -6,6 +6,10 @@
 //! one person would end every fight in two seconds, so only a couple may
 //! shoot at the same person and the rest move. They also tell each other
 //! where someone was last seen, the way a team talks.
+//!
+//! With teams, bots fight everyone on the other side, bots included, and
+//! only share what their own side has seen. Without, they all go after the
+//! people.
 //!
 //! Bots live where the match is decided. A client sees them as players in
 //! its snapshots and never runs any of this.
@@ -21,6 +25,7 @@ const pawn = @import("../game/player.zig");
 const peers = @import("../sim/peer_players.zig");
 const rng = @import("../core/rng.zig");
 const tactics = @import("tactics.zig");
+const teams = @import("../sim/teams.zig");
 const vitals = @import("../sim/health.zig");
 
 const HZ = limits.SIM_HZ;
@@ -68,7 +73,7 @@ const Member = struct {
     next_burst: u32,
 };
 
-/// Where any bot last saw someone, and when.
+/// Where a side last saw an enemy, and when.
 const Sighting = struct { at: math.Vec3, tick: ?u32 };
 
 /// ~2 MiB, mostly the route planner. Heap-allocate it.
@@ -81,13 +86,19 @@ pub const Squad = struct {
     /// Bots take the player slots from here on; people have those below.
     first_slot: u32,
     count: u32,
+    /// Null while bots fight only people.
+    teams: ?*const teams.Teams,
+    /// The first this many bots are the enemy, and the director leads
+    /// them. The rest are on the host's side.
+    enemy_count: u32,
     members: [MAX_MEMBERS]Member,
     planner: pathing.Planner,
     /// Where each fighter was over the last few ticks.
     trails: [MAX_FIGHTERS][tactics.AIM_LAG_TICKS]math.Vec3,
     here: [MAX_FIGHTERS]bool,
     tick: u32,
-    sighting: Sighting,
+    /// By `teams.Side`.
+    sightings: [2]Sighting,
 
     pub const Options = struct {
         ground: *const tactics.Ground,
@@ -96,22 +107,28 @@ pub const Squad = struct {
         health: *const vitals.HealthState,
         first_slot: u32,
         count: u32,
+        teams: ?*const teams.Teams,
+        enemy_count: u32,
         seed: u64,
     };
 
     pub noinline fn initInPlace(self: *Squad, options: *const Options) void {
         assert(options.first_slot + options.count <= limits.MAX_NET_PLAYERS);
         assert(options.ground.lane_count > 0);
+        assert(options.enemy_count <= options.count);
+        if (options.teams == null) assert(options.enemy_count == options.count);
         self.ground = options.ground;
         self.peer_players = options.peer_players;
         self.host = options.host;
         self.health = options.health;
         self.first_slot = options.first_slot;
         self.count = options.count;
+        self.teams = options.teams;
+        self.enemy_count = options.enemy_count;
         self.trails = @splat(@splat(math.Vec3.zero));
         self.here = @splat(false);
         self.tick = 0;
-        self.sighting = .{ .at = math.Vec3.zero, .tick = null };
+        self.sightings = @splat(.{ .at = math.Vec3.zero, .tick = null });
         var state = options.seed;
         for (&self.members) |*member| {
             rng.initInPlace(&member.mind.random, rng.splitMix64(&state));
@@ -149,7 +166,16 @@ pub const Squad = struct {
     /// Whether bot `index` should fight `who`, who is alive.
     fn hunts(self: *const Squad, index: u32, who: u32) bool {
         assert(index < self.count);
-        return self.living(who) and self.person(who) != null;
+        if (!self.living(who)) return false;
+        if (self.teams == null) return self.person(who) != null;
+        const me = self.first_slot + index;
+        return who != me and !teams.allied(self.teams, me, who);
+    }
+
+    fn sideOf(self: *const Squad, index: u32) teams.Side {
+        assert(index < self.count);
+        const table = self.teams orelse return .east;
+        return table.sides[self.first_slot + index];
     }
 
     pub fn bot(self: *const Squad, index: u32) *const pawn.Player {
@@ -249,7 +275,7 @@ pub fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.Fram
         .t = t,
     });
     if (member.mind.seen_since) |since| {
-        self.sighting = .{ .at = foe.position, .tick = t };
+        self.sightings[@backingInt(self.sideOf(index))] = .{ .at = foe.position, .tick = t };
         if (t - since < WARNING_TICKS) command.fire = 0;
     }
     if (command.fire > 0.5) {
@@ -282,7 +308,7 @@ fn notice(self: *Squad, index: u32, me: *const pawn.Player, hp: u16, t: u32) voi
         member.order = null;
     };
     // Its own idea of where to end up: wherever anyone was last seen.
-    if (member.order == null) member.mind.spot = if (member.mind.style == .holder) null else lastSeen(self, t);
+    if (member.order == null) member.mind.spot = if (member.mind.style == .holder) null else lastSeen(self, self.sideOf(index), t);
 }
 
 /// Turn to whoever shot. Damage does not say who that was, so an unseen
@@ -340,15 +366,15 @@ fn enter(self: *Squad, index: u32, me: *const pawn.Player, t: u32) void {
     member.mind.enter(me.position, .{
         .style = if (order) |o| o.style else @fromBackingInt(@intCast(rng.next_u32_below(random, tactics.STYLE_COUNT))),
         .lane = if (order) |o| o.lane else rng.next_u32_below(random, self.ground.lane_count),
-        .side = 1, // The far end from the host.
+        .side = @backingInt(self.sideOf(index)),
     }, t);
     if (order) |o| member.mind.spot = o.spot;
     member.turn_until = 0;
     assert(member.mind.lane < self.ground.lane_count);
 }
 
-fn lastSeen(self: *const Squad, t: u32) ?u32 {
-    const sighting = &self.sighting;
+fn lastSeen(self: *const Squad, side: teams.Side, t: u32) ?u32 {
+    const sighting = &self.sightings[@backingInt(side)];
     const when = sighting.tick orelse return null;
     assert(t >= when);
     assert(sighting.at.isFinite());
@@ -432,7 +458,7 @@ const Drill = struct {
         vitals.healthInitInPlace(&self.health);
         pawn.initInPlace(&self.player, map.spawns[0], 0);
         for (0..count) |slot| peers.peerActivate(&self.peer_players, @intCast(slot), map.spawns[slot % 2 * 2 + 1], 0);
-        self.squad.initInPlace(&.{ .ground = &self.ground, .peer_players = &self.peer_players, .host = &self.player, .health = &self.health, .first_slot = 0, .count = count, .seed = 5 });
+        self.squad.initInPlace(&.{ .ground = &self.ground, .peer_players = &self.peer_players, .host = &self.player, .health = &self.health, .first_slot = 0, .count = count, .teams = null, .enemy_count = count, .seed = 5 });
         self.tick = 0;
         return self;
     }
@@ -495,7 +521,7 @@ test "squad: on a server, bots share the shooting and let go of someone who leav
     // The client stands where bots start. The host is at the far end.
     peers.peerActivate(&drill.peer_players, client, map.spawns[1], 0);
     for (0..4) |index| peers.peerActivate(&drill.peer_players, @intCast(first + index), map.spawns[index % map.spawns.len], 0);
-    drill.squad.initInPlace(&.{ .ground = &drill.ground, .peer_players = &drill.peer_players, .host = &drill.player, .health = &drill.health, .first_slot = first, .count = 4, .seed = 5 });
+    drill.squad.initInPlace(&.{ .ground = &drill.ground, .peer_players = &drill.peer_players, .host = &drill.player, .health = &drill.health, .first_slot = first, .count = 4, .teams = null, .enemy_count = 4, .seed = 5 });
     try testing.expectEqual(null, lookup(&drill.squad, client, 0));
     var shots: [MAX_FIGHTERS]u32 = @splat(0);
     for (0..80 * HZ) |tick| {
@@ -519,4 +545,38 @@ test "squad: on a server, bots share the shooting and let go of someone who leav
     }
     try testing.expectEqual(0, shots[client]);
     try testing.expect(shots[vitals.HOST_INDEX] > 5);
+}
+
+test "squad: teams fight each other from their own ends, and spare their own" {
+    const skyline = @import("../maps/skyline.zig");
+    const drill = try Drill.init(&skyline.desc, 0);
+    defer drill.deinit();
+    const map = drill.ground.map;
+    var table: teams.Teams = undefined;
+    table.initInPlace(3, 3);
+    for (map.spawns, 0..) |spawn, index| table.addSpot(if (index % 2 == 0) .west else .east, .{ .position = spawn, .yaw = 0 });
+    for (0..6) |slot| {
+        const spot = table.spotFor(@intCast(slot), 0);
+        peers.peerActivate(&drill.peer_players, @intCast(slot), spot.position, spot.yaw);
+    }
+    drill.squad.initInPlace(&.{ .ground = &drill.ground, .peer_players = &drill.peer_players, .host = &drill.player, .health = &drill.health, .first_slot = 0, .count = 6, .teams = &table, .enemy_count = 3, .seed = 5 });
+    var shots: [2]u32 = @splat(0);
+    var at_bots: u32 = 0;
+    for (0..40 * HZ) |_| {
+        for (0..6) |index| {
+            const slot: u32 = @intCast(index);
+            const command = lookup(&drill.squad, slot, drill.tick).?;
+            pawn.update(&drill.peer_players.players[slot], &command, 1.0 / @as(f32, HZ), &drill.bvh);
+            if (command.fire < 0.5) continue;
+            const foe = drill.squad.members[index].foe;
+            try testing.expect(foe != slot);
+            try testing.expect(table.sides[foe] != table.sides[slot]);
+            shots[@backingInt(table.sides[slot])] += 1;
+            at_bots += @intFromBool(foe != vitals.HOST_INDEX);
+        }
+        drill.tick += 1;
+    }
+    try testing.expect(shots[0] > 5);
+    try testing.expect(shots[1] > 5);
+    try testing.expect(at_bots > shots[0]); // The east shoots at bots too.
 }
