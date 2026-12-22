@@ -56,9 +56,12 @@ The binary accepts a small set of flags (everything after `--` is forwarded
 by `zig build run`):
 
 ```
-frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--skyline]
+frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--map NAME | --skyline]
 
-  --skyline            play the Skyline rooftop (offline only)
+  --map NAME           play another map (offline only): arena, skyline, or a
+                       map from the scoring test, such as sniper_perch,
+                       sky_perch or watched_door
+  --skyline            the same as --map skyline
   --offline            single-player (default)
   --server [PORT]      listen on UDP/IPv4 (default port)
   --client HOST:PORT   connect to a server (IPv4 dotted-decimal)

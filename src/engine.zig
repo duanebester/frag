@@ -286,7 +286,7 @@ pub const Engine = struct {
     // from the snapshot ring).
     mesh: gfx_buffers.StaticMesh,
     opaque_pso: gfx_pipelines.OpaquePso,
-    /// Only Skyline has one; the arena is lit without shadows.
+    /// Only the Skyline look has one; plain maps are lit without shadows.
     sun: ?gfx_sun_map.SunMap,
     camera: gfx_camera.Camera,
 
@@ -592,11 +592,12 @@ pub const Engine = struct {
 /// `gpa` is borrowed for the lifetime of the engine; `deinit` calls
 /// it back to free the heap allocations. After `initInPlace` returns,
 /// the caller arms its sentinel allocator and the engine touches the
-/// gpa no further until `deinit`.
+/// gpa no further until `deinit`. `description` is only read here.
 pub noinline fn initInPlace(
     self: *Engine,
     gpa: std.mem.Allocator,
     net_config: net_cli.Config,
+    description: *const map_bake.MapDesc,
 ) !void {
     // Field-by-field init to avoid creating a struct literal on the
     // stack (CLAUDE rule 14). Order matters: clock first because
@@ -706,7 +707,6 @@ pub noinline fn initInPlace(
     errdefer gpa.destroy(self.map_pool);
 
     const t_map_start = clock.nowNanoseconds();
-    const description = if (net_config.skyline) &skyline.desc else maps.default_desc;
     const baked_map = map_bake.bake(self.map_pool, description) catch |err| {
         std.debug.print("frag: map rejected at init: {s}\n", .{@errorName(err)});
         return err;
@@ -734,7 +734,7 @@ pub noinline fn initInPlace(
     occlusion.initInPlace(self.ao);
 
     const t_ao_start = clock.nowNanoseconds();
-    const surface = if (net_config.skyline) try skyline.finish(gpa, self.map_pool, self.bvh, self.ao) else arena: {
+    const surface = if (description.look == .skyline) try skyline.finish(gpa, description, self.map_pool, self.bvh, self.ao) else arena: {
         occlusion.bakeFromMesh(self.ao, self.bvh, maps.active.vertices);
         break :arena skyline.Surface{
             .vertices = maps.active.vertices,
@@ -936,13 +936,13 @@ pub noinline fn initInPlace(
         self.renderer.depth_format,
         self.renderer.surface_format,
         1, // sample_count -- no MSAA in 6.1
-        if (net_config.skyline) gfx_shaders.opaque_common ++ @embedFile("gfx/skyline.metal") else gfx_shaders.opaque_msl,
+        if (description.look == .skyline) gfx_shaders.opaque_common ++ @embedFile("gfx/skyline.metal") else gfx_shaders.opaque_msl,
     );
     self.pso_build_ns = clock.nowNanoseconds() - t_pso_start;
     self.opaque_pso.build_ns = self.pso_build_ns;
 
     self.sun = null;
-    if (net_config.skyline) {
+    if (description.look == .skyline) {
         // Typed, so the optional itself is set and only its payload is undefined.
         self.sun = @as(gfx_sun_map.SunMap, undefined);
         try gfx_sun_map.initInPlace(&self.sun.?, &.{

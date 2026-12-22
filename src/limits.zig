@@ -143,6 +143,10 @@ pub const MAX_DRAW_CALLS: u32 = 256;
 pub const MAX_INSTANCES_PER_DRAW: u32 = 4096;
 pub const MAX_VERTICES_TOTAL: u32 = 1 << 18; // 256k vertices resident
 pub const MAX_INDICES_TOTAL: u32 = 1 << 19; // 512k indices
+/// Collision and drawing together. The Skyline look divides surfaces finely
+/// to hold baked light, so it needs far more than collision, whose smaller
+/// cap also sizes the BVH.
+pub const MAX_DRAW_INDICES: u32 = 1 << 20;
 
 // The field lab samples one quadrant at a time, then mirrors the contour.
 pub const FIELD_CELLS: u32 = 36;

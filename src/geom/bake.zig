@@ -135,6 +135,15 @@ pub const MapDesc = struct {
     zones: []const geom.Zone = &.{},
     /// Optional facing per spawn (radians); empty or one per spawn.
     spawn_yaws: []const f32 = &.{},
+    look: Look = .plain,
+};
+
+/// How a map is drawn. It never changes what a player can touch.
+pub const Look = enum {
+    /// The baked mesh as it is, lit without shadows.
+    plain,
+    /// Bevels, sun shadows and the city around the roof.
+    skyline,
 };
 
 pub const BakeError = error{
@@ -159,13 +168,13 @@ pub const BakeError = error{
     ZoneOutsideMap,
 };
 
-/// Fixed-capacity output of `bake`. ~15 MiB (8 MiB of vertices), so it
+/// Fixed-capacity output of `bake`. ~17 MiB (8 MiB of vertices), so it
 /// is always heap-allocated with `gpa.create` before the sentinel arms
 /// (CLAUDE rules 2, 14). `map`'s slices point into the arrays above it,
 /// so the pool must outlive every reader of `map`.
 pub const MapPool = struct {
     vertices: [limits.MAX_VERTICES_TOTAL]Vertex,
-    indices: [limits.MAX_INDICES_TOTAL]u32,
+    indices: [limits.MAX_DRAW_INDICES]u32,
     spawns: [limits.MAX_MAP_SPAWNS]math.Vec3,
     spawn_yaws: [limits.MAX_MAP_SPAWNS]f32,
     zones: [limits.MAX_MAP_ZONES]geom.Zone,
@@ -482,7 +491,7 @@ pub fn bake(pool: *MapPool, desc: *const MapDesc) BakeError!*const geom.BakedMap
     var vertex_offset: u32 = 0;
     var index_offset: u32 = 0;
     for (desc.brushes) |brush| {
-        try emitBrush(&pool.carver, &pool.vertices, &pool.indices, &vertex_offset, &index_offset, brush);
+        try emitBrush(&pool.carver, &pool.vertices, pool.indices[0..limits.MAX_INDICES_TOTAL], &vertex_offset, &index_offset, brush);
     }
     const vertices = pool.vertices[0..vertex_offset];
     const indices = pool.indices[0..index_offset];

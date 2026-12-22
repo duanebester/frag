@@ -19,8 +19,11 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const arena = @import("core/arena.zig");
+const broken_maps = @import("bench/broken_maps.zig");
 const engine = @import("engine.zig");
 const limits = @import("limits.zig");
+const map_bake = @import("geom/bake.zig");
+const maps = @import("maps/maps.zig");
 const net_cli = @import("net/cli.zig");
 
 /// Default AI bot population for a plain offline launch (no `--bots`
@@ -44,6 +47,11 @@ pub fn main(init: std.process.Init) !void {
     var net_config = net_cli.parseArgs(args) catch |err| {
         printNetCliUsage(args, err);
         return err;
+    };
+
+    const map = findMap(net_config.map) orelse {
+        printMapNames(net_config.map.?);
+        return error.UnknownMap;
     };
 
     // Populate the offline arena with bots by default. Without this,
@@ -76,7 +84,7 @@ pub fn main(init: std.process.Init) !void {
     const eng = try gpa.create(engine.Engine);
     defer gpa.destroy(eng);
 
-    try engine.initInPlace(eng, gpa, net_config);
+    try engine.initInPlace(eng, gpa, net_config, map);
     // Note: `engine.deinit` is called *after* the disarm below; we
     // can't `defer` it ahead of `sentinel.armed = false` because
     // teardown frees memory and a still-armed sentinel would abort.
@@ -97,6 +105,26 @@ pub fn main(init: std.process.Init) !void {
     engine.deinit(eng);
 }
 
+/// The map called `name`, or the default one. The scoring's broken maps
+/// count too: only a person can tell whether some of them really are broken.
+fn findMap(name: ?[]const u8) ?*const map_bake.MapDesc {
+    comptime assert(maps.named.len > 0);
+    const wanted = name orelse return maps.default_desc;
+    const found = maps.find(wanted) orelse broken_maps.find(wanted) orelse return null;
+    assert(found.brushes.len > 0);
+    return found;
+}
+
+fn printMapNames(unknown: []const u8) void {
+    assert(findMap(unknown) == null);
+    assert(maps.named.len > 0);
+    std.debug.print("error: no map named {s}\nmaps:", .{unknown});
+    inline for (.{ &maps.named, &broken_maps.all, &broken_maps.unseen, &broken_maps.harmless }) |list| {
+        for (list) |entry| std.debug.print(" {s}", .{entry.name});
+    }
+    std.debug.print("\n", .{});
+}
+
 /// One-shot usage hint printed when argv parsing fails. Kept tiny
 /// — the binary's `--help` surface lives in this comment block
 /// rather than a dedicated flag, because we'd otherwise have to
@@ -104,8 +132,9 @@ pub fn main(init: std.process.Init) !void {
 fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
     const program = if (args.len > 0) args[0] else "frag";
     std.debug.print(
-        "error: {s}\nusage: {s} [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--skyline]\n" ++
-            "  --skyline                 play the Skyline rooftop offline\n" ++
+        "error: {s}\nusage: {s} [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--map NAME | --skyline]\n" ++
+            "  --map NAME                play another map offline; a wrong name lists them all\n" ++
+            "  --skyline                 the same as --map skyline\n" ++
             "  --offline                 single-player (default)\n" ++
             "  --server [{d}]            listen on UDP/IPv4 (default port {d})\n" ++
             "  --client HOST:PORT        connect to a server (IPv4 dotted-decimal)\n" ++

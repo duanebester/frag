@@ -117,7 +117,8 @@ pub const Config = struct {
     bot_count: u32 = 0,
     /// An empty rooftop is useful for inspecting routes and baked shadows.
     bots_explicit: bool = false,
-    skyline: bool = false,
+    /// `--map NAME`, or null for the default map. `main` looks it up.
+    map: ?[]const u8 = null,
     /// `--windowed`. Never enter native fullscreen.
     windowed: bool = false,
 };
@@ -315,7 +316,13 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
             continue;
         }
         if (std.mem.eql(u8, arg, "--skyline")) {
-            cfg.skyline = true;
+            cfg.map = "skyline";
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--map")) {
+            if (i + 1 >= args.len) return ParseError.MissingArgument;
+            cfg.map = args[i + 1];
+            i += 1;
             continue;
         }
         if (std.mem.eql(u8, arg, "--bots")) {
@@ -337,7 +344,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
     // failure mode is a single class of CLI error rather than
     // a runtime surprise after init begins.
     // Until the handshake includes map identity, peers must use the arena.
-    if ((cfg.bot_count > 0 or cfg.skyline) and cfg.mode != .offline) {
+    if ((cfg.bot_count > 0 or cfg.map != null) and cfg.mode != .offline) {
         return ParseError.ConflictingModes;
     }
     return cfg;
@@ -599,12 +606,17 @@ test "parseArgs: --offline --bots 4 explicit" {
     try testing.expectEqual(@as(u32, 4), cfg.bot_count);
 }
 
-test "Skyline is offline only and permits an empty inspection run" {
+test "a chosen map is offline only and permits an empty inspection run" {
     // Reject mismatched collision maps in either argument order.
     const config = try parseArgs(&.{ "frag", "--skyline", "--bots", "0" });
-    try testing.expect(config.skyline);
+    try testing.expectEqualStrings("skyline", config.map.?);
     try testing.expect(config.bots_explicit);
-    try testing.expect(!DEFAULT_CONFIG.skyline);
+    try testing.expectEqual(null, DEFAULT_CONFIG.map);
+    const named = try parseArgs(&.{ "frag", "--map", "sky_perch", "--windowed" });
+    try testing.expectEqualStrings("sky_perch", named.map.?);
+    try testing.expect(named.windowed);
+    try testing.expectError(ParseError.MissingArgument, parseArgs(&.{ "frag", "--map" }));
+    try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--server", "--map", "sky_perch" }));
     try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--skyline", "--server" }));
     try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--client", "127.0.0.1:1234", "--skyline" }));
 }

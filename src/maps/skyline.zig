@@ -21,6 +21,7 @@ pub const desc = bake.MapDesc{
     .spawns = &.{ v(-25, -8.5, 1), v(25, -8.5, 1), v(-25, 10.5, 1), v(25, 10.5, 1) },
     .spawn_yaws = &.{ 0.53, std.math.pi - 0.53, -0.65, std.math.pi + 0.65 },
     .sun_dir = v(0.48, -0.64, -0.6),
+    .look = .skyline,
     .zones = &.{
         .{ .name = "west", .bounds_min = v(-30, -20, 0), .bounds_max = v(-17, 20, 6) },
         .{ .name = "east", .bounds_min = v(17, -20, 0), .bounds_max = v(30, 20, 6) },
@@ -171,17 +172,20 @@ pub const Surface = struct {
     light: []const f32,
 };
 
-pub fn finish(gpa: std.mem.Allocator, pool: *bake.MapPool, tree: *const accel.Bvh, ambient: *occlusion.AoPool) !Surface {
+/// Draw `map`, which is Skyline or a variant of it. Its first brush is the
+/// roof.
+pub fn finish(gpa: std.mem.Allocator, map: *const bake.MapDesc, pool: *bake.MapPool, tree: *const accel.Bvh, ambient: *occlusion.AoPool) !Surface {
     assert(tree.tri_count * 3 == pool.map.indices.len);
-    assert(desc.sun_dir.z() < 0);
+    assert(map.look == .skyline);
+    assert(map.sun_dir.z() < 0);
     const canvas = try gpa.create(surfaces.Canvas);
     defer gpa.destroy(canvas);
 
     const vertices = pool.vertices[pool.map.vertices.len..];
     const indices = pool.indices[pool.map.indices.len..];
     canvas.initInPlace(vertices, indices, &ambient.ao_values);
-    for (&brushes, 0..) |*brush, index| try draw(canvas, &pool.carver, brush, if (index == 0) .roof else null);
-    try canvas.bakeLight(tree, desc.sun_dir.neg());
+    for (map.brushes, 0..) |*brush, index| try draw(canvas, &pool.carver, brush, if (index == 0) .roof else null);
+    try canvas.bakeLight(tree, map.sun_dir.neg());
     canvas.finishLight();
     lamps(canvas);
     city(canvas);
@@ -334,7 +338,7 @@ test "Skyline: the visual mesh hides nothing solid and leaves the routes open" {
     accel.initInPlace(tree);
     accel.buildFromMesh(tree, map.vertices, map.indices);
     occlusion.initInPlace(ambient);
-    const surface = try finish(testing.allocator, pool, tree, ambient);
+    const surface = try finish(testing.allocator, &desc, pool, tree, ambient);
     try testing.expectEqual(map.indices.len, tree.tri_count * 3);
     try testing.expectEqual(surface.vertices.len, surface.light.len);
     for (surface.indices) |index| try testing.expect(index < surface.vertices.len);

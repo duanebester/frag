@@ -68,7 +68,7 @@ pub const StaticMesh = struct {
     /// `MTLBuffer` of `[u32]` -- pass to `drawIndexedPrimitives:`.
     index_buffer: objc.Id,
     /// Number of indices in `index_buffer`. Matches the source
-    /// `indices.len`. Bound by `MAX_INDICES_TOTAL`.
+    /// `indices.len`. Bound by `MAX_DRAW_INDICES`.
     index_count: u32,
     /// Number of vertices in `vertex_buffer`. Matches both
     /// `vertices.len` and `ao_values.len` -- they're parallel arrays.
@@ -109,7 +109,7 @@ pub noinline fn initInPlace(
     assert(indices.len % 3 == 0); // Triangles only.
     assert(ao_values.len == vertices.len);
     assert(vertices.len <= limits.MAX_VERTICES_TOTAL);
-    assert(indices.len <= limits.MAX_INDICES_TOTAL);
+    assert(indices.len <= limits.MAX_DRAW_INDICES);
 
     const new_buffer_with_bytes = objc.sel("newBufferWithBytes:length:options:");
     const shared: c_ulong = @backingInt(metal_api.MTLResourceOptions.storage_mode_shared);

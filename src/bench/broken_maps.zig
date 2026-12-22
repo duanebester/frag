@@ -52,6 +52,18 @@ pub const harmless = [_]struct { name: []const u8, desc: *const map_bake.MapDesc
     .{ .name = "sky_extra", .desc = &sky_extra },
 };
 
+/// The test map called `name`, so that people can play it too.
+pub fn find(name: []const u8) ?*const map_bake.MapDesc {
+    inline for (.{ &all, &unseen, &harmless }) |list| {
+        comptime assert(list.len > 0);
+        for (list) |entry| {
+            assert(entry.name.len > 0);
+            if (std.mem.eql(u8, entry.name, name)) return entry.desc;
+        }
+    }
+    return null;
+}
+
 const whole = arena.desc.brushes;
 // Positions in the arena's brush list, checked below.
 const SOUTH_WALL = 4;
