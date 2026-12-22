@@ -1,0 +1,95 @@
+//! The last hits, in the order they landed.
+//!
+//! The simulation writes and the HUD reads. Several ticks can run between
+//! two frames, so the reader keeps its own place and catches up, instead
+//! of watching flags that live for one tick. Nothing in the simulation
+//! reads the log, so it cannot change the outcome of a match.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const limits = @import("../limits.zig");
+const math = @import("../core/math.zig");
+const vitals = @import("health.zig");
+
+pub const Kind = enum(u8) { body, head };
+
+pub const Hit = struct {
+    /// Where the attacker stood when it landed. They may be dead, or
+    /// somewhere else, by the time it is drawn.
+    from: math.Vec3,
+    /// Health table slots, like `teams.Teams`.
+    attacker: u8,
+    victim: u8,
+    kind: Kind,
+    killed: bool,
+};
+
+/// One fighter lands at most one hit per tick, so a reader that looks every
+/// frame never misses one.
+pub const CAPACITY: u32 = 256;
+
+comptime {
+    assert(CAPACITY >= vitals.HEALTH_TABLE_SIZE * limits.MAX_SUBSTEPS_PER_FRAME);
+}
+
+pub const CombatLog = struct {
+    hits: [CAPACITY]Hit,
+    /// Hits ever written. Hit number `n` is at `n % CAPACITY`.
+    total: u64,
+
+    pub fn initInPlace(self: *CombatLog) void {
+        // Slots are only read below `total`, so they can stay undefined.
+        self.total = 0;
+        assert(self.total == 0);
+    }
+
+    pub fn push(self: *CombatLog, hit: Hit) void {
+        assert(hit.attacker < vitals.HEALTH_TABLE_SIZE);
+        assert(hit.victim < vitals.HEALTH_TABLE_SIZE);
+        assert(hit.attacker != hit.victim);
+        assert(hit.from.isFinite());
+        self.hits[@intCast(self.total % CAPACITY)] = hit;
+        self.total += 1;
+    }
+
+    /// The next hit for a reader that has seen `seen` of them, or null when
+    /// it is up to date. A reader too far behind skips what was overwritten.
+    pub fn next(self: *const CombatLog, seen: *u64) ?Hit {
+        assert(seen.* <= self.total);
+        if (seen.* == self.total) return null;
+        seen.* = @max(seen.*, self.total -| CAPACITY);
+        const hit = self.hits[@intCast(seen.* % CAPACITY)];
+        seen.* += 1;
+        assert(seen.* <= self.total);
+        return hit;
+    }
+};
+
+const testing = std.testing;
+
+test "combat log: a reader sees every hit once, and skips only overwritten ones" {
+    const log = try testing.allocator.create(CombatLog);
+    defer testing.allocator.destroy(log);
+    log.initInPlace();
+    var seen: u64 = 0;
+    try testing.expectEqual(null, log.next(&seen));
+
+    var hit: Hit = .{ .from = math.Vec3.zero, .attacker = 1, .victim = 2, .kind = .body, .killed = false };
+    log.push(hit);
+    hit.victim = 3;
+    log.push(hit);
+    try testing.expectEqual(2, log.next(&seen).?.victim);
+    try testing.expectEqual(3, log.next(&seen).?.victim);
+    try testing.expectEqual(null, log.next(&seen));
+
+    // Two past a full lap: the reader restarts at the oldest one left.
+    for (0..CAPACITY + 2) |index| {
+        hit.victim = if (index == 2) 9 else 4;
+        log.push(hit);
+    }
+    try testing.expectEqual(9, log.next(&seen).?.victim);
+    var left: u32 = 0;
+    while (log.next(&seen)) |_| left += 1;
+    try testing.expectEqual(CAPACITY - 1, left);
+}

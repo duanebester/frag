@@ -212,10 +212,16 @@ module below is **CLEANED** (audited, with actions done or deliberately triaged)
   - Strengths: walks the `HEALTH_TABLE_SIZE`-capped table; gated on `isRespawnReady`; deterministic round-robin spawn picker keyed by `respawn_count[slot]` (rule 11 positive ordering); well-asserted for its size (5 / 3 clears the 2/fn bar).
 - **Status:** CLEANED
 
-## `sim/systems/damage.zig` (68 lines, rank 3)
+## `sim/combat_log.zig` (rank 3)
 
-- **Does:** The single function extracted from `tick.zig` that turns a resolved `.capsule` shot into an HP deduction — `.head` → `headshotDamage` (lethal once shields are down), `.body` → `DAMAGE_PER_HIT` — on the target's health-table slot. Called from both the host (`tickOnce`) and peer (`peer_input`) fire paths.
-- **Interface:** pub fn `applyDamageFromCapsuleHit` (→`void`). 3 asserts / 1 fn.
+- **Does:** Keeps the last 256 hits for the HUD. Nothing in the simulation reads it.
+- **Interface:** `CombatLog` (`push`, `next`), `Hit`, `Kind`.
+- **Used by:** `sim/systems/damage.zig` writes it; `gfx/combat_hud.zig` reads it.
+
+## `sim/systems/damage.zig` (rank 3)
+
+- **Does:** Every hit ends in `strike`: it applies damage, records the hit and scores a kill in the live phase. `applyDamageFromCapsuleHit` turns a resolved `.capsule` shot into an HP deduction — `.head` → `headshotDamage` (lethal once shields are down), `.body` → `DAMAGE_PER_HIT` — on the target's health-table slot. Called from both the host (`tickOnce`) and peer (`peer_input`) fire paths.
+- **Interface:** `applyDamageFromCapsuleHit`, `strike`.
 - **Used by:** `sim/tick.zig` (host fire) and `sim/systems/peer_input.zig` (peer fire).
 - **Cleanup:**
   - [x] (rule 16, S) "Architecture Cleanup item 3" doc-drift (shared, all six systems headers). Done: the dead (Architecture Cleanup item N) tag was stripped from this header. Closed under cross-cutting finding 6.

@@ -429,7 +429,7 @@ fn appendPeer(frame: *PeerFrame, reaction: *const Reaction, tint: [3]f32, now_ns
 
 /// Teams wear the colour their end of the map is painted in, so one glance
 /// says friend or enemy.
-fn sideColor(side: teams.Side) [3]f32 {
+pub fn sideColor(side: teams.Side) [3]f32 {
     return switch (side) {
         .west => .{ 0.95, 0.30, 0.02 },
         .east => .{ 0.04, 0.24, 0.95 },

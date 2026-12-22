@@ -11,6 +11,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const limits = @import("../../limits.zig");
+const combat_log = @import("../combat_log.zig");
+const pawn = @import("../../game/player.zig");
 const snapshot = @import("../../core/snapshot.zig");
 const vitals = @import("../health.zig");
 const teams = @import("../teams.zig");
@@ -60,8 +62,6 @@ pub const HitLog = struct {
 /// shield is down, then lethal (`headshotDamage`). Both volumes carry
 /// the same target id, so attribution is identical — only the
 /// magnitude differs.
-///
-/// CLAUDE rule 5: 22 lines.
 pub fn applyDamageFromCapsuleHit(
     self: *SimState,
     firer_id: u8,
@@ -76,7 +76,6 @@ pub fn applyDamageFromCapsuleHit(
     assert(weapon_out.last_shot_capsule_id <= 0xFF);
     const target_id: u8 = @intCast(weapon_out.last_shot_capsule_id);
     assert(target_id != firer_id);
-    assert(!teams.allied(self.teams, vitals.healthIndexForId(firer_id), vitals.healthIndexForId(target_id)));
     if (self.hit_log) |log| recordHit(self, log, firer_id, target_id, weapon_out);
 
     // Region selects the damage magnitude. The switch is total over
@@ -87,35 +86,35 @@ pub fn applyDamageFromCapsuleHit(
         .body => vitals.DAMAGE_PER_HIT,
     };
 
-    const tick_u32: u32 = @intCast(self.tick_index & 0xFFFF_FFFF);
-    const outcome = vitals.applyDamage(
-        &self.health,
-        target_id,
-        damage,
-        tick_u32,
-    );
+    strike(self, firer_id, target_id, damage, if (weapon_out.last_shot_region == .head) .head else .body);
+}
 
-    // Milestone 1 — kill attribution. This single chokepoint covers
-    // host, peer, and bot fire (all three converge here), so capturing
-    // the outcome once credits every kill in the game. Two nested gates
-    // (CLAUDE rule 6: split compound conditions):
-    //
-    //   * `.killed` — the deterministic kill *event*; `.alive` and
-    //     `.already_dead` never score.
-    //   * `phase == .live` — scoring is frozen during the warmup
-    //     countdown and the post-victory scoreboard (`.over`). A kill
-    //     in those phases still deducts HP and triggers a respawn (the
-    //     `applyDamage` above already ran), it just never moves the
-    //     frag table. Gating here rather than at the fire paths keeps
-    //     the freeze uniform across host / peer / bot (rule 8: assert
-    //     and decide on the control plane).
-    if (outcome == .killed) {
-        if (self.match.phase == .live) {
-            const firer_slot = vitals.healthIndexForId(firer_id);
-            const victim_slot = vitals.healthIndexForId(target_id);
-            self.match.recordFrag(firer_slot, victim_slot);
-        }
-    }
+/// Hurt `target_id`, tell the combat log, and score a kill. Every hit in
+/// the game ends here.
+///
+/// Scoring is frozen in warmup and after the victory (`phase != .live`): a
+/// kill then still takes the target down, but moves no score.
+pub fn strike(self: *SimState, attacker_id: u8, target_id: u8, damage: u16, kind: combat_log.Kind) void {
+    assert(attacker_id != target_id);
+    const attacker_slot = vitals.healthIndexForId(attacker_id);
+    const target_slot = vitals.healthIndexForId(target_id);
+    assert(!teams.allied(self.teams, attacker_slot, target_slot));
+    const outcome = vitals.applyDamage(&self.health, target_id, damage, @truncate(self.tick_index));
+    if (outcome == .already_dead) return;
+    self.combat.push(.{
+        .from = playerOf(self, attacker_id).position,
+        .attacker = @intCast(attacker_slot),
+        .victim = @intCast(target_slot),
+        .kind = kind,
+        .killed = outcome == .killed,
+    });
+    if (outcome == .killed and self.match.phase == .live) self.match.recordFrag(attacker_slot, target_slot);
+}
+
+fn playerOf(self: *SimState, id: u8) *pawn.Player {
+    if (id == snapshot.PLAYER_ID_HOST) return &self.player;
+    assert(self.peer_players.?.state[id] == .active);
+    return &self.peer_players.?.players[id];
 }
 
 /// Append one accepted hit to `log`. The host's view tick is 0 (live

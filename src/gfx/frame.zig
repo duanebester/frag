@@ -846,27 +846,9 @@ fn encodeHud(encoder: objc.Id, ctx: ?*const anyopaque) void {
     objc.msg(void, encoder, objc.sel("setRenderPipelineState:"), .{hd.pso.pipeline_state});
     objc.msg(void, encoder, objc.sel("setDepthStencilState:"), .{hd.pso.depth_stencil});
 
-    // Vertex stage:
-    //   slot 0: instance buffer (HudInstance[]) -- inlined via setVertexBytes
-    //   slot 1: uniforms (HudUniforms)         -- inlined via setVertexBytes
-    const instance_bytes: c_ulong = @intCast(instances.len * @sizeOf(shaders.HudInstance));
-    // Apple's `setVertexBytes:` validation layer enforces a hard
-    // 4 KiB ceiling on macOS via the newer
-    // `setVertexBytes:length:attributeStride:atIndex:` selector
-    // (which Metal calls under the hood for buffer-binding-style
-    // instanced draws). Going over silently drops the HUD draw
-    // *only* when validation is on; without validation Metal
-    // accepts up to 64 KiB on macOS, so the bug only surfaces with
-    // `MTL_DEBUG_LAYER=1`. CLAUDE rule 11 -- assert positively.
-    assert(instance_bytes <= 4096);
-
+    // Vertex stage: slot 0 holds the instances and slot 1 the uniforms, both
+    // inlined with `setVertexBytes:`.
     const set_vertex_bytes = objc.sel("setVertexBytes:length:atIndex:");
-    objc.msg(void, encoder, set_vertex_bytes, .{
-        @as(?*const anyopaque, @ptrCast(instances.ptr)),
-        instance_bytes,
-        @as(c_ulong, 0),
-    });
-
     const uniforms = hud.uniforms(hd.frame);
     objc.msg(void, encoder, set_vertex_bytes, .{
         @as(?*const anyopaque, @ptrCast(&uniforms)),
@@ -874,20 +856,29 @@ fn encodeHud(encoder: objc.Id, ctx: ?*const anyopaque) void {
         @as(c_ulong, 1),
     });
 
-    // No fragment-stage bindings -- the fragment shader just reads
-    // the per-instance color from the vertex output.
-
-    // Draw 6 vertices per instance (two CCW tris making a quad);
-    // instance_count instances total. The vertex shader synthesises
-    // the unit-quad corners from `vid % 6`.
+    // Going over 4 KiB silently drops the draw, and only under Metal's
+    // validation layer, so the list goes up in chunks that fit. The chunks
+    // keep their order, and with it what is on top of what.
+    const chunk_max: usize = @divFloor(4096, @sizeOf(shaders.HudInstance));
     const draw_primitives = objc.sel(
         "drawPrimitives:vertexStart:vertexCount:instanceCount:",
     );
-    const instance_count: c_ulong = @intCast(instances.len);
-    objc.msg(void, encoder, draw_primitives, .{
-        @as(c_ulong, @backingInt(metal_api.MTLPrimitiveType.triangle)),
-        @as(c_ulong, 0),
-        @as(c_ulong, 6),
-        instance_count,
-    });
+    var start: usize = 0;
+    while (start < instances.len) : (start += chunk_max) {
+        const chunk = instances[start..@min(start + chunk_max, instances.len)];
+        assert(chunk.len > 0);
+        assert(chunk.len * @sizeOf(shaders.HudInstance) <= 4096);
+        objc.msg(void, encoder, set_vertex_bytes, .{
+            @as(?*const anyopaque, @ptrCast(chunk.ptr)),
+            @as(c_ulong, chunk.len * @sizeOf(shaders.HudInstance)),
+            @as(c_ulong, 0),
+        });
+        // Six vertices make the two triangles of each rectangle.
+        objc.msg(void, encoder, draw_primitives, .{
+            @as(c_ulong, @backingInt(metal_api.MTLPrimitiveType.triangle)),
+            @as(c_ulong, 0),
+            @as(c_ulong, 6),
+            @as(c_ulong, chunk.len),
+        });
+    }
 }

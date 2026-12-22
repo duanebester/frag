@@ -15,6 +15,7 @@
 //!   5 — `SOUND_ID_KILL`     (replaces the confirm on the killing shot).
 //!   6 — `SOUND_ID_ALARM`    (the map is about to move).
 //!   7 — `SOUND_ID_GRIND`    (repeated while it slides).
+//!   8 — `SOUND_ID_HURT`     (you were hit).
 //!
 //! Enemy-hit confirm (hitsound) note
 //! ---------------------------------
@@ -54,7 +55,8 @@
 //!   * silence:  1 ms  = 48 samples   × 2 B = 96 B
 //!   * alarm:   360 ms = 17280 samples × 2 B = 33.8 KiB
 //!   * grind:   500 ms = 24000 samples × 2 B = 46.9 KiB
-//! Total: ~152 KiB in `.rodata`. Bumping any sound to 1 s would
+//!   * hurt:    160 ms = 7680 samples × 2 B = 15 KiB
+//! Total: ~167 KiB in `.rodata`. Bumping any sound to 1 s would
 //! cost 96 KiB; the `MAX_SOUND_DURATION_SAMPLES` cap is the gate.
 
 const std = @import("std");
@@ -153,6 +155,21 @@ const grind_pcm: [synth.samplesFor(0.500)]i16 = synth.envelope(
     .{ .attack_ms = 90, .decay_ms = 200, .peak_gain = 1.0, .sustain_gain = 1.0 },
 );
 
+pub const SOUND_ID_HURT: u8 = 8;
+/// Above gunfire, so a crowded fight cannot swallow the news that you are
+/// being shot.
+pub const HURT_VOICE_PRIORITY: u8 = 220;
+
+/// A low knock with a dull edge. Well below the bright ticks that mean you
+/// hit somebody else.
+const hurt_pcm: [synth.samplesFor(0.160)]i16 = synth.envelope(
+    synth.mix(
+        synth.mix(synth.sine(92.0, 0.160, 0.62), synth.sine(147.0, 0.160, 0.28)),
+        synth.noise(0x4855_5254, 0.160, 0.22), // seed "HURT"
+    ),
+    .{ .attack_ms = 1, .decay_ms = 150, .peak_gain = 1.0, .sustain_gain = 1.0 },
+);
+
 // =============================================================================
 // Sound metadata
 // =============================================================================
@@ -212,6 +229,7 @@ const sounds: [limits.MAX_SOUND_IDS]Sound = .{
     .{ .pcm_ptr = &kill_pcm, .pcm_len = kill_pcm.len, .gain = 0.8 }, // 5 kill
     .{ .pcm_ptr = &alarm_pcm, .pcm_len = alarm_pcm.len, .gain = 0.45 }, // 6 map warning
     .{ .pcm_ptr = &grind_pcm, .pcm_len = grind_pcm.len, .gain = 0.7 }, // 7 map sliding
+    .{ .pcm_ptr = &hurt_pcm, .pcm_len = hurt_pcm.len, .gain = 0.8 }, // 8 hurt
 };
 
 /// Look up a sound by `sound_id`. Returns the silence sentinel for
@@ -317,7 +335,8 @@ test "totalBytes: sums all PCM lengths" {
         @as(u32, hit_head_pcm.len * @sizeOf(i16)) + // slot 4
         @as(u32, kill_pcm.len * @sizeOf(i16)) + // slot 5
         @as(u32, alarm_pcm.len * @sizeOf(i16)) + // slot 6
-        @as(u32, grind_pcm.len * @sizeOf(i16)); // slot 7
+        @as(u32, grind_pcm.len * @sizeOf(i16)) + // slot 7
+        @as(u32, hurt_pcm.len * @sizeOf(i16)); // slot 8
     try testing.expectEqual(expected, totalBytes());
 }
 

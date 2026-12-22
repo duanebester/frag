@@ -21,7 +21,9 @@ These rules hold the vision together:
 
 Players can fight bots offline on the default arena and on Skyline, a rooftop with an exposed bridge, an underpass and a service block with a vaulted tunnel carved through it. The rifle, the bots and their hit effects are all generated shapes. VOPR explores each map, then plays seeded online matches along every kind of route on it.
 
-Skyline is four against four: you and three orange bots start in the west, four blue bots in the east. Bots fight as a squad: at most two shoot at the same player, and they tell their own side where an enemy was. With `--director`, something watches how you play. Settle in one place and it pins you and sends a flanker; stay on the bridge and the bridge splits.
+Skyline is four against four: you and three orange bots start in the west, four blue bots in the east. Bots fight as a squad: at most two shoot at the same player, and they tell their own side where an enemy was. The screen shows the score, who killed whom, your shield and body, and where each hit came from.
+
+With `--director`, something watches how you play. Settle in one place and it pins you and sends a flanker; stay on the bridge and the bridge splits.
 
 Two gaps matter most. Skyline cannot be played online yet. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
 

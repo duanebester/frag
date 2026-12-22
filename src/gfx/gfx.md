@@ -18,7 +18,7 @@ below is **CLEANED** (audited, with actions done or deliberately triaged).
 
 ## `gfx/hud.zig` (1471 lines, rank 3)
 
-- **Does:** HUD pass producer. Reads the `FrameStats` work-ring and builds a fixed list of `HudInstance` quads — a translucent panel plus a frame-time histogram coloured against the display budget, plus a crosshair, a four-square hit-marker, a fullscreen muzzle-flash overlay, and a death dim + respawn bar. A value type with the instance array inline; no allocator is touched per frame. (There is **no** 5×7 bitmap font — the only font reference is a _future_ note at L59.)
+- **Does:** HUD pass producer. Reads the `FrameStats` work-ring and builds a fixed list of `HudInstance` quads — a translucent panel plus a frame-time histogram coloured against the display budget, plus a crosshair, a four-square hit-marker, a fullscreen muzzle-flash overlay, and a death dim + respawn bar. A value type with the instance array inline; no allocator is touched per frame. Text comes from `gfx/glyphs.zig`; `gfx/combat_hud.zig` appends score, health, kill feed and hit direction afterwards.
 - **Interface:** `HudFrame` (`[128]HudInstance` inline + `instance_count` + `viewport_size_px`); fns `initInPlace`, `update`, `computeFlashIntensity`, `computeHitmarkerIntensity`, `uniforms`, `instanceBytes`; a large bank of `pub const` caps/tunables (`HUD_INSTANCE_CAPACITY = 128`, `HUD_BAR_CAPACITY`, colours, durations, layout px). Returns clean (`void`/`f32`/value/slice). `update` (L448–596, ≈148 lines) is far over the 70-line limit; the feature appenders (`appendCrosshair`/`appendHitmarker`/`appendFlash`/`appendDeathOverlay`/`appendBars`) are all ≤~70.
 - **Used by:** Imported as `gfx_hud` by `engine.zig` (`HudFrame`, `initInPlace`, `computeFlashIntensity`, `computeHitmarkerIntensity`), `engine/frame_loop.zig` (`update`, both `compute*` fns), and `engine/diagnostics.zig` (`HUD_BAR_CAPACITY`, `HUD_CROSSHAIR_GAP_PX`, `HUD_FLASH_DURATION_NS`, `HUD_FLASH_PEAK_ALPHA`); named in `main.zig`'s test aggregator. `gfx/frame.zig` consumes `HudFrame`/`uniforms`/`instanceBytes`. No dead public symbols.
 - **Cleanup:**
@@ -28,6 +28,18 @@ below is **CLEANED** (audited, with actions done or deliberately triaged).
   - [x] (rule 16, S) Doc drift — the header (L4) still reads "Phase 6.2," and the audit one-liner's "5×7 bitmap font" does not exist; the only font mention is the future overlay note at L59. — Done: rewrote the header to drop the stale phase label and describe the full HUD surface (panel/histogram/crosshair/hit-marker/flash/death); no false font claim.
   - Otherwise exemplary: rule 4 caps (`HUD_INSTANCE_CAPACITY = 128` comptime-pinned ≤ `MAX_INSTANCES_PER_DRAW` _and_ ≤ the 4096 B `setVertexBytes:` ceiling); rule 3 dense (`update` opens with 9 domain asserts, `appendInstance` asserts `count < cap` on every push); rule 2 clean (inline array, zero per-frame alloc); no buffer bleed — `instanceBytes` returns only `[0..instance_count]`, so the unused tail is never bound; rule 20 (`appendBars` is a primitive-args hot-loop leaf).
 - **Status:** CLEANED
+
+## `gfx/combat_hud.zig` (rank 3)
+
+- **Does:** Shows how the fight is going: score, health bars, kill feed, who killed you, the match result, and an arc towards each attacker. `observe` reads the simulation's combat log once per frame; `append` draws on top of `gfx/hud.zig`'s elements.
+- **Interface:** `CombatHud`, `View`, `append`. A network client passes no match state, because the server does not send the score.
+- **Used by:** `engine.zig` and `engine/frame_loop.zig`.
+
+## `gfx/glyphs.zig` (rank 3)
+
+- **Does:** A 5×7 font. Each letter is 35 bits inside its HUD instance, which the fragment shader reads, so text needs no texture and one quad per letter.
+- **Interface:** `bits`, `widthOf`, `HEADSHOT`.
+- **Used by:** `gfx/hud.zig` and `gfx/combat_hud.zig`.
 
 ## `gfx/pipelines.zig` (801 lines, rank 3)
 

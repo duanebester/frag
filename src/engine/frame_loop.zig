@@ -40,6 +40,9 @@ const gfx_camera = @import("../gfx/camera.zig");
 const gfx_frame = @import("../gfx/frame.zig");
 const gfx_fx = @import("../gfx/fx.zig");
 const gfx_hud = @import("../gfx/hud.zig");
+const gfx_combat_hud = @import("../gfx/combat_hud.zig");
+const sounds = @import("../audio/sounds.zig");
+const audio_event_ring = @import("../audio/event_ring.zig");
 const gfx_peers = @import("../gfx/peers.zig");
 const gfx_viewmodel = @import("../gfx/viewmodel.zig");
 const gfx_shaders = @import("../gfx/shaders.zig");
@@ -628,27 +631,7 @@ fn runRenderPhase(
     // there awaits the networked-death seam — documented, not wired.
     const host_dead = self.sim.health.hp[vitals.HOST_INDEX] == 0;
     const respawn_remaining = hostRespawnRemaining(self, host_dead);
-    const local_hp: u16 = if (self.net) |ns| switch (ns.mode) {
-        .client => network.clientHealth(ns) orelse 0,
-        else => self.sim.health.hp[vitals.HOST_INDEX],
-    } else self.sim.health.hp[vitals.HOST_INDEX];
-    const shield_remaining: ?f32 = if (local_hp > 0)
-        @as(f32, @floatFromInt(@min(local_hp -| vitals.BODY_HP, vitals.SHIELD_HP))) / vitals.SHIELD_HP
-    else
-        null;
 
-    // Milestone 1 §7 (HUD scoreboard) — the always-on seven-segment
-    // you+leader frag readout + phase pip. Read straight off sim's
-    // inline `MatchState` on the same (main) thread that just ran the
-    // tick, so it's current and race-free (the same authoritative,
-    // host-local read as the death/hit-marker signals above). v1 keeps
-    // the board always-on (`show_scoreboard = true` every frame): the
-    // match state machine is always running, so there is no "not in a
-    // match" state to gate against — the flag is the seam for the
-    // deferred Tab/over-only full board (§9). Render-only: the frag
-    // table never serialises into the snapshot, so the determinism
-    // gate is untouched (§8).
-    const readout = scoreboardReadout(self);
     gfx_hud.update(&self.hud, .{
         .stats = &self.stats,
         .display_refresh_hz = self.renderer.display_refresh_hz,
@@ -661,13 +644,8 @@ fn runRenderPhase(
         .hitmarker_kill = self.last_hit_killed,
         .dead = host_dead,
         .respawn_remaining = respawn_remaining,
-        .shield_remaining = shield_remaining,
-        .show_scoreboard = true,
-        .match_phase = self.sim.match.phase,
-        .your_frags = readout.your_frags,
-        .your_deaths = readout.your_deaths,
-        .leader_frags = readout.leader_frags,
     });
+    updateCombatHud(self, now_ns);
 
     // 6. Draw the lit scene + FX + HUD via the render graph. Build
     // the per-pass contexts on the stack — they're small (a few
@@ -1100,54 +1078,40 @@ fn hostRespawnRemaining(self: *const Engine, host_dead: bool) f32 {
     return fraction;
 }
 
-/// The three numbers the always-on scoreboard renders: the host's own
-/// frag count (kills), the host's own death count, and the current
-/// leader's frags. The leader is the running max
-/// across the frag table, resolved here (engine-side) so the HUD leaf
-/// stays primitive (CLAUDE rule 20) and free of any `match` reach
-/// beyond the phase enum. During `.over` the running max is the
-/// winner's row, so the gold leader digits double as the winner
-/// readout with no phase branch.
-///
-/// Reads sim's inline `MatchState` on the main thread, current with
-/// the tick that just ran (the same authoritative host-local read as
-/// the death/hit-marker signals). O(FRAG_TABLE_SIZE) bookkeeping — 33
-/// rows worst case, off the per-tick hot path (render-side only).
-///
-/// With teams the outer two numbers are your side's kills and the enemy's.
-fn scoreboardReadout(self: *const Engine) ScoreboardReadout {
-    if (self.sim.teams) |teams| {
-        const top = std.math.maxInt(u16);
-        return .{
-            .your_frags = @intCast(@min(teams.score(&self.sim.match, .west), top)),
-            .your_deaths = self.sim.match.deaths[vitals.HOST_INDEX],
-            .leader_frags = @intCast(@min(teams.score(&self.sim.match, .east), top)),
-        };
+/// Add score, health, kill feed and hit direction to this frame's HUD, and
+/// play the hurt sound. The ring to the mixer has one producer, the main
+/// thread, and the simulation runs on it too, so pushing from here is safe.
+fn updateCombatHud(self: *Engine, now_ns: u64) void {
+    assert(now_ns > 0);
+    const client: ?*const network.NetState = if (self.net) |ns| (if (ns.mode == .client) ns else null) else null;
+    const health = if (client) |ns|
+        network.clientHealth(ns) orelse 0
+    else
+        self.sim.health.hp[vitals.HOST_INDEX];
+    if (self.combat_hud.observe(&self.sim.combat, @min(health, vitals.MAX_HP), now_ns)) {
+        const at = self.sim.player.position;
+        _ = audio_event_ring.push(self.sim.audio_events, .{
+            .sound_id = sounds.SOUND_ID_HURT,
+            .voice_priority = sounds.HURT_VOICE_PRIORITY,
+            // Where the listener is, so it plays in both ears.
+            .position_x_q15 = snapshot.quantizePos(at.x()),
+            .position_y_q15 = snapshot.quantizePos(at.y()),
+            .position_z_q15 = snapshot.quantizePos(at.z()),
+            .tick_emitted = @truncate(self.sim.tick_index),
+        });
     }
-    const frags = &self.sim.match.frags;
-    assert(vitals.HOST_INDEX < match.FRAG_TABLE_SIZE); // host row is in range.
-    var leader_frags: u16 = 0;
-    var slot: u32 = 0;
-    while (slot < match.FRAG_TABLE_SIZE) : (slot += 1) {
-        // Positive form (CLAUDE rule 11): a strictly-higher row is the
-        // new running leader.
-        if (frags[slot] > leader_frags) leader_frags = frags[slot];
-    }
-    const your_frags: u16 = frags[vitals.HOST_INDEX];
-    const your_deaths: u16 = self.sim.match.deaths[vitals.HOST_INDEX];
-    // The host is one of the scanned rows, so the leader's score can
-    // never be below your own (CLAUDE rule 11, positive invariant).
-    assert(leader_frags >= your_frags);
-    return .{ .your_frags = your_frags, .your_deaths = your_deaths, .leader_frags = leader_frags };
+    gfx_combat_hud.append(&self.combat_hud, &self.hud, &.{
+        .now_ns = now_ns,
+        .width_px = @floatCast(self.renderer.drawable_pixels.width),
+        .height_px = @floatCast(self.renderer.drawable_pixels.height),
+        .eye = self.sim.player.position,
+        .yaw = self.view_yaw,
+        .tick = @truncate(self.sim.tick_index),
+        .match = if (client == null) &self.sim.match else null,
+        .teams = self.sim.teams,
+    });
+    assert(self.hud.instance_count > 0);
 }
-
-/// The scoreboard's three numbers (CLAUDE rule 10: a named triple beats
-/// three loose return values the call site could swap).
-const ScoreboardReadout = struct {
-    your_frags: u16,
-    your_deaths: u16,
-    leader_frags: u16,
-};
 
 /// Reconcile sim's `peer_players` with the transport's connection
 /// table for Pass 8.7.2. For each connection slot:

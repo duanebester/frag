@@ -294,13 +294,32 @@ pub const opaque_fragment_fn_name: [:0]const u8 = "opaque_fragment";
 // HUD -- Phase 6.2
 // =============================================================================
 
+/// What the fragment shader draws inside a HUD instance's rectangle.
+pub const HudShape = extern struct {
+    kind: Kind = .solid,
+    /// `glyph` only: the letter's dots, from `gfx/glyphs.zig`.
+    bits_low: u32 = 0,
+    bits_high: u32 = 0,
+    /// `arc` only: where on the ring the arc is centred, in radians
+    /// clockwise from straight up.
+    angle: f32 = 0,
+
+    pub const Kind = enum(u32) {
+        solid = 0,
+        glyph = 1,
+        arc = 2,
+        /// Clear in the middle, full colour in the corners.
+        edges = 3,
+    };
+};
+
 /// Per-quad instance data for the HUD pass. One instance is one
-/// solid-colored axis-aligned rectangle in *pixel space* (top-left
+/// colored axis-aligned rectangle in *pixel space* (top-left
 /// origin: x grows right, y grows down). The vertex shader converts
 /// pixel space to NDC using `HudUniforms.viewport_size`.
 ///
 /// Layout matches the MSL `HudInstance` struct in `hud_msl`. Both
-/// sides are 32 B = two `float4` lanes; no padding holes.
+/// sides are 48 B = three 16-byte lanes; no padding holes.
 ///
 /// Field meanings:
 ///   * `rect.x`, `rect.y`: top-left corner of the rectangle, pixels.
@@ -317,13 +336,16 @@ pub const HudInstance = extern struct {
     rect: math.Vec4,
     /// Linear-space RGBA. `.a` controls blend weight.
     color: math.Vec4,
+    shape: HudShape = .{},
 };
 
 comptime {
     // Pinned size + offsets so the MSL side and the producer (`hud.zig`)
     // see the same ABI. CLAUDE rule 3 -- split assertions.
-    assert(@sizeOf(HudInstance) == 32);
+    assert(@sizeOf(HudInstance) == 48);
     assert(@alignOf(HudInstance) == 16);
+    assert(@offsetOf(HudInstance, "shape") == 32);
+    assert(@sizeOf(HudShape) == 16);
     assert(@offsetOf(HudInstance, "rect") == 0);
     assert(@offsetOf(HudInstance, "color") == 16);
 }
@@ -370,6 +392,7 @@ pub const hud_msl: [:0]const u8 =
     \\struct HudInstance {
     \\    float4 rect;  // x, y, w, h in pixels (top-left origin)
     \\    float4 color; // linear RGBA
+    \\    uint4  shape; // kind, glyph bits low, glyph bits high, arc angle
     \\};
     \\
     \\struct HudUniforms {
@@ -378,7 +401,9 @@ pub const hud_msl: [:0]const u8 =
     \\
     \\struct VsHudOut {
     \\    float4 position [[position]];
-    \\    float4 color;
+    \\    float4 color [[flat]];
+    \\    uint4  shape [[flat]];
+    \\    float2 uv;
     \\};
     \\
     \\// Six corners of the unit quad in (u, v) space. Two CCW tris
@@ -406,11 +431,39 @@ pub const hud_msl: [:0]const u8 =
     \\    ndc.y = -ndc.y;
     \\    out.position = float4(ndc, 0.0, 1.0);
     \\    out.color    = inst.color;
+    \\    out.shape    = inst.shape;
+    \\    out.uv       = uv;
     \\    return out;
     \\}
     \\
+    \\// How much of the shape covers this point, 0 to 1. Kinds match
+    \\// `HudShape.Kind`.
+    \\static float hud_coverage(uint4 shape, float2 uv) {
+    \\    if (shape.x == 1) {
+    \\        uint2 cell = min(uint2(uv * float2(5.0, 7.0)), uint2(4, 6));
+    \\        uint bit = cell.y * 5 + cell.x;
+    \\        uint word = bit < 32 ? shape.y : shape.z;
+    \\        return float((word >> (bit & 31)) & 1);
+    \\    }
+    \\    float2 p = uv * 2.0 - 1.0;
+    \\    if (shape.x == 2) {
+    \\        // Angle clockwise from up; y grows down in the rectangle.
+    \\        float off = atan2(p.x, -p.y) - as_type<float>(shape.w);
+    \\        off = abs(off - 2.0 * M_PI_F * round(off / (2.0 * M_PI_F)));
+    \\        // Thick in the middle and pointed at both ends, so the eye
+    \\        // goes to the direction itself.
+    \\        float along = off / 0.42;
+    \\        float half_thick = 0.065 * saturate(1.0 - along * along);
+    \\        float edge = abs(length(p) - 0.93) - half_thick;
+    \\        float soft = 0.008;
+    \\        return half_thick > 0.0 ? 1.0 - smoothstep(-soft, soft, edge) : 0.0;
+    \\    }
+    \\    return smoothstep(0.55, 1.35, length(p));
+    \\}
+    \\
     \\fragment float4 hud_fragment(VsHudOut in [[stage_in]]) {
-    \\    return in.color;
+    \\    if (in.shape.x == 0) return in.color;
+    \\    return in.color * hud_coverage(in.shape, in.uv);
     \\}
 ;
 
@@ -738,8 +791,8 @@ test "default uniform values are sane (in range, sRGB-friendly)" {
     try testing.expectEqual(@as(f32, 0.0), default_albedo.w());
 }
 
-test "HudInstance layout is 32 B with rect at 0 / color at 16" {
-    try testing.expectEqual(@as(usize, 32), @sizeOf(HudInstance));
+test "HudInstance layout is 48 B with rect at 0 / color at 16" {
+    try testing.expectEqual(@as(usize, 48), @sizeOf(HudInstance));
     try testing.expectEqual(@as(usize, 16), @alignOf(HudInstance));
     try testing.expectEqual(@as(usize, 0), @offsetOf(HudInstance, "rect"));
     try testing.expectEqual(@as(usize, 16), @offsetOf(HudInstance, "color"));

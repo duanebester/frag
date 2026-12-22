@@ -86,6 +86,7 @@ const gfx_fx = @import("gfx/fx.zig");
 const gfx_peers = @import("gfx/peers.zig");
 const gfx_viewmodel = @import("gfx/viewmodel.zig");
 const gfx_hud = @import("gfx/hud.zig");
+const gfx_combat_hud = @import("gfx/combat_hud.zig");
 const gfx_pipelines = @import("gfx/pipelines.zig");
 const gfx_rg = @import("gfx/rg.zig");
 const input = @import("platform/input.zig");
@@ -324,6 +325,8 @@ pub const Engine = struct {
     graph: gfx_rg.Graph,
     hud_pso: gfx_pipelines.HudPso,
     hud: gfx_hud.HudFrame,
+    /// Score, health, kill feed and hit direction, drawn into `hud`.
+    combat_hud: gfx_combat_hud.CombatHud,
 
     /// HUD PSO build time (MSL compile + pipeline). Phase 6.2 banner
     /// reports it. Smaller than `pso_build_ns` because the HUD MSL
@@ -992,6 +995,7 @@ pub noinline fn initInPlace(
 
     gfx_rg.graphInitInPlace(&self.graph);
     gfx_hud.initInPlace(&self.hud);
+    self.combat_hud.initInPlace();
     self.resize_count = 0;
 
     // 8d. Phase 7 Pass 7.4 — FX pass. Build the PSO (MSL compile +

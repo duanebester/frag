@@ -145,9 +145,9 @@ None of the three has been re-measured on device yet.
 ### Milestone 1 — Frag-limit deathmatch: ✅ functionally done
 
 Deterministic match core (`game/match.zig`): warmup, live, over phases; frag
-table; kill attribution only in `applyDamageFromCapsuleHit` and only while
-`.live`. The HUD shows a seven-segment scoreboard (frags, deaths, leader,
-phase pip) instead of the planned bitmap font.
+table; kill attribution only in `damage.strike`, where every hit ends,
+and only while `.live`. The HUD shows score, health, kill feed, hit direction,
+warmup and result in a 5×7 bitmap font (`gfx/combat_hud.zig`).
 
 Remaining: re-run the full perf gate with the scoreboard on and record the
 result here.

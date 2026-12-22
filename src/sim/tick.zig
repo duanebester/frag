@@ -96,6 +96,7 @@ const movement = @import("systems/movement.zig");
 const snapshot_write = @import("systems/snapshot_write.zig");
 const peer_input = @import("systems/peer_input.zig");
 const lagcomp = @import("systems/lagcomp.zig");
+const combat_log = @import("combat_log.zig");
 const damage = @import("systems/damage.zig");
 const respawn = @import("systems/respawn.zig");
 // Milestone 1 — the match "referee": the `SimState`-aware driver that
@@ -218,8 +219,11 @@ pub const SimState = struct {
     /// Accepted capsule hits, for a checker to validate (the VOPR).
     /// Null everywhere else. Attached via `simAttachHitLog`; written
     /// by `damage.applyDamageFromCapsuleHit`, the one place every
-    /// host, peer, and bot hit passes through.
+    /// host, peer, and bot shot passes through.
     hit_log: ?*damage.HitLog,
+
+    /// The last hits, for the HUD.
+    combat: combat_log.CombatLog,
 
     /// Moves the map's sliding pieces. Null on maps that stay still.
     stage: ?*stages.Stage,
@@ -229,9 +233,9 @@ pub const SimState = struct {
 
     /// Lock-free SPSC ring of audio events (Pass 7.5.1). Borrowed
     /// pointer; the engine heap-allocates the 12 KiB ring once at
-    /// startup. Sim is the sole producer (writes happen here in
-    /// `tickOnce`); the CoreAudio render callback's mixer is the
-    /// sole consumer. Decoupled from the snapshot ring so events
+    /// startup. The main thread is the sole producer (`tickOnce` here,
+    /// and the hurt sound in `engine/frame_loop.zig`); the CoreAudio
+    /// render callback's mixer is the sole consumer. Decoupled from the snapshot ring so events
     /// fired on a tick that's followed by another tick within one
     /// audio polling interval are never overwritten — the bug that
     /// motivated the refactor ("sound misses on rapid fire").
@@ -471,6 +475,7 @@ pub fn simInitInPlace(
     // and `writeSnapshot` writes `hit_spark_count = 0`.
     self.hit_spark_ring = null;
     self.hit_log = null;
+    self.combat.initInPlace();
     self.stage = null;
     self.teams = null;
     // Hit-feedback #1 — local-player connect counter starts at 0 so

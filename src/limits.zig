@@ -575,11 +575,9 @@ pub const MAX_SOUND_DURATION_SAMPLES: u32 = 96000;
 
 /// Number of slots in the comptime sound table (`audio/sounds.zig`).
 /// Index 0 is reserved for silence so a stray `sound_id = 0` event is a
-/// no-op rather than a buffer-OOB read; indices 1..N hold the v1 palette
-/// (`SOUND_ID_FIRE`, `SOUND_ID_IMPACT`, …). Sized 8 to leave headroom
-/// for the planned step / jump / hit / death cues without another
-/// limits bump.
-pub const MAX_SOUND_IDS: u32 = 8;
+/// no-op rather than a buffer-OOB read; indices 1..N hold the palette
+/// (`SOUND_ID_FIRE`, `SOUND_ID_IMPACT`, …). Every slot is in use.
+pub const MAX_SOUND_IDS: u32 = 9;
 
 // =============================================================================
 // Window / platform (Phase 1)

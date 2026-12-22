@@ -38,30 +38,12 @@
 //!
 //! Instance count
 //! --------------
-//! `HUD_INSTANCE_CAPACITY = 128`: total instances <= 128 keeps
-//! `setVertexBytes:` at 128 * 32 B = 4096 B exactly. Apple's Metal
-//! validation layer enforces a hard 4 KiB ceiling on `setVertexBytes:`
-//! payloads (the limit is documented as 4 KiB on iOS / tvOS, but the
-//! macOS validation layer enforces the same value via the newer
-//! `setVertexBytes:length:attributeStride:atIndex:` selector that
-//! gets invoked under the hood for buffer-binding-style instanced
-//! draws). 4128 B trips a validation assertion that drops the HUD
-//! draw entirely.
+//! `setVertexBytes:` takes at most 4 KiB, so `gfx/frame.zig` uploads and
+//! draws the list in chunks of that size. That avoids the bookkeeping a
+//! triple-buffered `MTLBuffer` would need for a few kilobytes a frame.
 //!
-//! Layout: 1 panel background + 127 bars = 128 instances. We don't
-//! pre-pad to 128 anywhere -- the array's static cap *is* 128, and
-//! the producer asserts at append.
-//!
-//! Why no MTLBuffer
-//! ----------------
-//! 4 KiB of instance data per frame is exactly Apple's documented
-//! `setVertexBytes:` ceiling. Apple inlines the payload into the
-//! command-buffer arena on submit, which avoids the triple-buffering
-//! bookkeeping a transient `MTLBuffer` would need (CPU writes frame
-//! N+1 while GPU reads frame N). Phase 7 will revisit when the HUD
-//! grows past 4 KiB -- e.g. when a bitmap-font text overlay or
-//! gameplay readouts (crosshair, ammo, health) push past 128
-//! instances.
+//! Score, health, kill feed and hit direction are appended afterwards by
+//! `gfx/combat_hud.zig`, through `appendRect`, `appendShape` and `appendText`.
 //!
 //! Allocation discipline
 //! ---------------------
@@ -75,41 +57,23 @@ const frame_stats = @import("../telemetry/frame_stats.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const shaders = @import("shaders.zig");
-// Downward import (gfx rank 3 → game rank 2; see build.zig's layer DAG):
-// the scoreboard only needs the `MatchPhase` enum to pick a phase-pip
-// colour. The match *data* (your/leader frag counts) arrives as plain
-// `u16`s through `UpdateInputs`, so this leaf stays free of any deeper
-// `game`/`sim` reach (CLAUDE rule 20: primitive args).
-const match = @import("../game/match.zig");
+const glyphs = @import("glyphs.zig");
 
 // =============================================================================
 // Public caps + tunables
 // =============================================================================
 
-/// Total HUD instance cap. 128 instances * 32 B = 4096 B, which is
-/// exactly the Metal `setVertexBytes:` ceiling. CLAUDE rule 4 (cap
-/// everything).
-///
-/// Slot layout (hit-feedback follow-up):
-///   * `HUD_FLASH_INSTANCES` fullscreen muzzle-flash overlay
-///     (drawn first so the panel + crosshair sit on top of it)
-///   * 1 panel background
-///   * up to `HUD_BAR_CAPACITY` frame-time histogram bars
-///   * `HUD_CROSSHAIR_INSTANCES` crosshair tick rectangles
-///   * `HUD_HITMARKER_INSTANCES` diagonal hit-confirm ticks (on top
-///     of the crosshair so a connect reads over the firing flash)
-///   * `HUD_SCOREBOARD_CAPACITY` seven-segment score readout + phase pip
-///   * `HUD_DEATH_INSTANCES` death dim + respawn bar (topmost)
-pub const HUD_INSTANCE_CAPACITY: u32 = 128;
+/// Total HUD instance cap: this file's own elements plus the room
+/// `gfx/combat_hud.zig` needs for its worst frame.
+pub const HUD_INSTANCE_CAPACITY: u32 = 1 + HUD_BAR_CAPACITY + HUD_FLASH_INSTANCES +
+    HUD_DEATH_INSTANCES + HUD_CROSSHAIR_INSTANCES + HUD_HITMARKER_INSTANCES + HUD_COMBAT_INSTANCES;
+
+/// Room for score, health, kill feed and hit direction, nearly all of it
+/// letters. `combat_hud.zig` proves its worst frame fits.
+pub const HUD_COMBAT_INSTANCES: u32 = 256;
 
 /// Muzzle-flash instance budget (Pass 7.4). Exactly one fullscreen
-/// rect blended on top of the world + FX output. We keep the slot
-/// reserved even on idle frames so `HUD_BAR_CAPACITY` is a single
-/// stable constant the comptime budget check can pin down — the
-/// alternative (variable bar capacity depending on whether the
-/// flash is active this frame) would require runtime arithmetic
-/// at every comptime assert site, for one slot's worth of bar
-/// history that the eye doesn't notice.
+/// rect blended on top of the world + FX output.
 pub const HUD_FLASH_INSTANCES: u32 = 1;
 
 /// Crosshair instance budget (Pass 7.3). 4 small rectangles arranged
@@ -122,82 +86,21 @@ pub const HUD_CROSSHAIR_INSTANCES: u32 = 4;
 /// Hit-marker instance budget (hit-feedback #1). Four small squares
 /// in the diagonal quadrants (NE/NW/SE/SW) — a screen-space "hit
 /// confirmed" mark that lands on a connecting *local-player* shot.
-/// Why four diagonal squares and not a literal rotated `✕`: the
-/// `shaders.HudInstance` ABI is an axis-aligned `rect` (x, y, w, h)
-/// with no rotation lane (pinned 32 B / 4096 B ceiling), so a true
-/// diagonal stroke is impossible without growing the ABI. Four
-/// squares nestled in the *gaps* of the N/S/E/W hollow-plus
-/// crosshair give the hit-marker its own visual channel — exactly
-/// what the colour-collision constraint asks for (a distinct shape,
-/// not just a colour, so the connect never blends into the firing
-/// flash). Reserved as a fixed slot count (like `HUD_FLASH_INSTANCES`)
-/// so `HUD_BAR_CAPACITY` stays one stable comptime constant; the
-/// marks are only *emitted* when the decay intensity is positive.
+/// Four squares nestled in the *gaps* of the N/S/E/W hollow-plus
+/// crosshair give the hit-marker its own shape, not just a colour, so
+/// the connect never blends into the firing flash.
 pub const HUD_HITMARKER_INSTANCES: u32 = 4;
 
-/// Shared budget for the two shield-meter rects or the death overlay. Three
-/// rects, emitted only while the local player is dead: the
-/// fullscreen dim, the respawn-bar track, and the draining fill.
-/// Reserved as a fixed slot count (like `HUD_FLASH_INSTANCES`) so
-/// `HUD_BAR_CAPACITY` stays a single stable comptime constant the
-/// budget check can pin down -- the dead + flash + full-bar frame
-/// is the worst case and must still fit the 4096 B ceiling.
+/// Death overlay: the fullscreen dim, the respawn-bar track and the
+/// draining fill, emitted only while the local player is dead.
 pub const HUD_DEATH_INSTANCES: u32 = 3;
 
-/// Seven-segment scoreboard budget (Milestone 1, §7). The always-on
-/// readout is three numbers (your frags, your deaths, the current
-/// leader's frags), each a fixed two digits, plus two one-rect
-/// separators and a one-rect phase pip. A seven-segment digit lights
-/// at most all 7 segments (CLAUDE rule 4 — budget the `8`, not the
-/// average ~5 lit), so the worst case is
-/// `HUD_SCORE_NUMBERS * HUD_SCORE_DIGITS * 7 + 2 + 1 = 45`.
-///
-/// Why seven-segment and not a bitmap font (CLAUDE rule 16 — say why):
-/// the `shaders.HudInstance` ABI is a textureless axis-aligned `rect`
-/// + `color`, so a 5×7 bitmap glyph would cost ~1 quad per lit pixel
-/// (~12–18 quads/digit) — a 40-glyph board blows the 128 ceiling six
-/// times over and would need a new sampler + atlas + PSO path. Seven
-/// segments reuse the exact primitive the HUD already emits.
-///
-/// Reserved as a fixed slot count (like the flash/death/hit-marker
-/// budgets) so `HUD_BAR_CAPACITY` stays a single stable comptime
-/// constant. We carve it out of the 128 rather than gate the
-/// histogram off, because the *always-on* kills|deaths|leader readout
-/// is small enough to coexist with the (slightly shorter) bar history — the
-/// mutual-exclusion gate the milestone describes is only needed for
-/// the deferred full "top-N" board (§9), not this v1 readout.
-pub const HUD_SCORE_NUMBERS: u32 = 3; // kills, deaths, leader's frags.
-pub const HUD_SCORE_DIGITS: u32 = 2; // frag limit is 30 → two digits.
-pub const HUD_SCORE_SEPARATOR_INSTANCES: u32 = 2; // two centred dots.
-pub const HUD_PHASE_PIP_INSTANCES: u32 = 1; // non-textual phase signal.
-pub const HUD_SCOREBOARD_CAPACITY: u32 =
-    HUD_SCORE_NUMBERS * HUD_SCORE_DIGITS * SEVEN_SEGMENT_COUNT +
-    HUD_SCORE_SEPARATOR_INSTANCES + HUD_PHASE_PIP_INSTANCES;
-
-/// One bar per recent frame. = `HUD_INSTANCE_CAPACITY - 1 (panel) -
-/// HUD_FLASH_INSTANCES - HUD_DEATH_INSTANCES - HUD_CROSSHAIR_INSTANCES
-/// - HUD_HITMARKER_INSTANCES - HUD_SCOREBOARD_CAPACITY`. Sized so the
-/// worst-case frame (dead + flashing + hit-confirmed + a full
-/// `88|88|88` scoreboard + full bar history) hits the 4096 B ceiling on
-/// the nose; producing one extra instance would trip Metal's validation
-/// assertion. The scoreboard reservation shortened the bar history from
-/// 115 to its current value — an explicit, in-spirit trade (§7: shrink
-/// the histogram so the always-on board coexists).
-pub const HUD_BAR_CAPACITY: u32 =
-    HUD_INSTANCE_CAPACITY - 1 - HUD_FLASH_INSTANCES - HUD_DEATH_INSTANCES -
-    HUD_CROSSHAIR_INSTANCES - HUD_HITMARKER_INSTANCES - HUD_SCOREBOARD_CAPACITY;
+/// One bar per recent frame.
+pub const HUD_BAR_CAPACITY: u32 = 70;
 
 comptime {
-    assert(HUD_BAR_CAPACITY > 0);
-    assert(HUD_INSTANCE_CAPACITY >=
-        HUD_FLASH_INSTANCES + HUD_DEATH_INSTANCES + 1 + HUD_BAR_CAPACITY +
-            HUD_CROSSHAIR_INSTANCES + HUD_HITMARKER_INSTANCES +
-            HUD_SCOREBOARD_CAPACITY);
+    assert(HUD_BAR_CAPACITY <= frame_stats.CAPACITY);
     assert(HUD_INSTANCE_CAPACITY <= limits.MAX_INSTANCES_PER_DRAW);
-    // Stays at or under Apple's documented `setVertexBytes:` ceiling.
-    // Going over by even 32 B (one extra instance) trips the
-    // validation layer's assertion and silently drops the HUD draw.
-    assert(HUD_INSTANCE_CAPACITY * @sizeOf(shaders.HudInstance) <= 4096);
 }
 
 // Layout (pixel-space) constants. All values are in *drawable pixels*
@@ -422,79 +325,11 @@ pub const HUD_DEATH_BAR_FILL_COLOR: math.Vec4 = math.Vec4.init(
     0.95,
 );
 
-// Scoreboard (Milestone 1, §7). A seven-segment ("alarm-clock")
-// readout in the top-right corner: your frag count, your death count,
-// the current leader's frag count, separator dots between the numbers,
-// and a phase pip. All pixel-space,
-// top-left origin, like every other HUD element. Colours are opaque
-// (alpha 1.0) straight RGBA — the HUD PSO blends source-over, and an
-// opaque digit reads cleanly over the lit scene without the premul
-// dance the translucent flash/death rects need.
-
-/// Digit cell size (pixels). A digit is a 7-segment grid `W` wide by
-/// `H` tall with stroke thickness `T`; the comptime template below
-/// lays the seven rects out inside this cell. Sized to read at the
-/// 2560×1440-on-Retina default without crowding the histogram across
-/// the top edge.
-pub const HUD_DIGIT_WIDTH_PX: f32 = 11.0;
-pub const HUD_DIGIT_HEIGHT_PX: f32 = 18.0;
-pub const HUD_DIGIT_THICKNESS_PX: f32 = 3.0;
-
-/// Gap between the two digits of one number (pixels).
-pub const HUD_DIGIT_GAP_PX: f32 = 4.0;
-
-/// Gap on each side of the separator dot, between the two numbers
-/// (pixels).
-pub const HUD_SCORE_GROUP_GAP_PX: f32 = 8.0;
-
-/// Phase pip: a small square left of the readout that signals the
-/// match phase without glyphs (§7 — seven-segment is digits only).
-/// `SIZE` is the square's side; `GAP` separates it from the first
-/// digit.
-pub const HUD_PHASE_PIP_SIZE_PX: f32 = 12.0;
-pub const HUD_PHASE_PIP_GAP_PX: f32 = 8.0;
-
-/// Largest score the two-digit readout can show. A value past this
-/// clamps to `99` for display (the digit extraction stays a clean
-/// `% 10` / `/ 10`); v1's `MATCH_FRAG_LIMIT_DEFAULT` is 30, so the
-/// match ends long before this matters — the clamp is pure defensive
-/// negative space (CLAUDE rule 11) for a misconfigured high limit.
-pub const HUD_SCORE_VALUE_MAX: u16 = 99;
-
-/// Your-frags (kills) digit colour: near-white cyan, opaque. Distinct
-/// from the deaths salmon and the leader's gold so the three numbers
-/// never read as one figure.
-pub const HUD_SCORE_YOU_COLOR: math.Vec4 = math.Vec4.init(0.85, 0.95, 1.0, 1.0);
-
-/// Your-deaths digit colour: warm salmon, opaque. Reads as "damage
-/// taken" — deliberately warmer than the cyan kills and clear of the
-/// leader's gold, so the middle number stands on its own.
-pub const HUD_SCORE_DEATHS_COLOR: math.Vec4 = math.Vec4.init(0.95, 0.50, 0.45, 1.0);
-
-/// Leader-frags digit colour: warm gold, opaque. During `.over` the
-/// leader is the winner, so the gold doubles as the "who won" signal
-/// alongside the phase pip.
-pub const HUD_SCORE_LEADER_COLOR: math.Vec4 = math.Vec4.init(1.0, 0.82, 0.30, 1.0);
-
-/// Separator-dot colour: dim neutral white. Reads as a divider between
-/// the scores without competing with any digit colour.
-pub const HUD_SCORE_SEPARATOR_COLOR: math.Vec4 = math.Vec4.init(0.7, 0.7, 0.7, 0.85);
-
-/// Phase-pip colours, one per `MatchPhase`. Yellow = warmup (input
-/// live, scoring frozen), green = live (frags count), red = over
-/// (winner decided, scoreboard frozen). Mirrors the histogram's
-/// good/warn/bad palette so the "red = stop" language stays shared
-/// across the HUD (CLAUDE rule 16).
-pub const HUD_PHASE_PIP_COLOR_WARMUP: math.Vec4 = math.Vec4.init(0.95, 0.85, 0.20, 0.95);
-pub const HUD_PHASE_PIP_COLOR_LIVE: math.Vec4 = math.Vec4.init(0.30, 0.85, 0.30, 0.95);
-pub const HUD_PHASE_PIP_COLOR_OVER: math.Vec4 = math.Vec4.init(0.90, 0.25, 0.25, 0.98);
-
 // =============================================================================
 // HudFrame
 // =============================================================================
 
-/// One frame's worth of HUD instance data, ready to upload via
-/// `setVertexBytes:`. Owned inline by `Engine`. The renderer reads
+/// One frame's worth of HUD instance data. Owned inline by `Engine`. The renderer reads
 /// `instances[0..instance_count]`; the rest of the array is
 /// undefined.
 pub const HudFrame = struct {
@@ -566,42 +401,10 @@ pub const UpdateInputs = struct {
     /// the instant the player dies, draining to 0.0 at respawn-ready.
     /// Ignored when `dead` is false.
     respawn_remaining: f32,
-    /// Shield fraction from the authoritative player state; null before
-    /// it arrives or while dead. Zero still draws the empty track.
-    shield_remaining: ?f32 = null,
-    /// Gates the seven-segment scoreboard: when true, the
-    /// kills/deaths/leader readout + phase pip are appended. The engine passes `true`
-    /// every frame in v1 (the match state machine is always running,
-    /// so the board is always-on); the flag is the explicit hook for
-    /// the deferred "hold Tab" / over-only full board (§9) and the
-    /// histogram mutual-exclusion gate. CLAUDE rule 11: positive form.
-    ///
-    /// The five scoreboard fields carry inert defaults (board off,
-    /// zeroed) so the HUD's focused unit tests need not spell them out
-    /// — the same backward-compatible-addition rationale `net/cli.zig`'s
-    /// `Config` documents. The one real call site (`frame_loop`) still
-    /// passes all five explicitly (CLAUDE rule 19).
-    show_scoreboard: bool = false,
-    /// Current match phase, drives the non-textual phase pip colour
-    /// (warmup/live/over). Ignored when `show_scoreboard` is false.
-    match_phase: match.MatchPhase = .live,
-    /// The local player's frag count (left number, kills). Clamped to
-    /// `HUD_SCORE_VALUE_MAX` for the two-digit display. Ignored when
-    /// `show_scoreboard` is false.
-    your_frags: u16 = 0,
-    /// The local player's death count (middle number). Clamped to
-    /// `HUD_SCORE_VALUE_MAX` like the others. Ignored when
-    /// `show_scoreboard` is false.
-    your_deaths: u16 = 0,
-    /// The current leader's frag count (right number) -- the running
-    /// max across the frag table, resolved engine-side. During
-    /// `.over` this is the winner's score. Ignored when
-    /// `show_scoreboard` is false.
-    leader_frags: u16 = 0,
 };
 
 /// Rebuild the instance list for the current frame: muzzle-flash →
-/// histogram panel + bars → crosshair → hit-marker → scoreboard →
+/// histogram panel + bars → crosshair → hit-marker →
 /// death overlay, in submission order (HUD blends source-over, so
 /// later instances draw on top). Each feature is its own appender
 /// leaf; this parent is the orchestration skeleton (CLAUDE rule 5).
@@ -665,52 +468,14 @@ pub fn update(self: *HudFrame, inputs: UpdateInputs) void {
         );
     }
 
-    // Seven-segment scoreboard: the always-on kills | deaths | leader
-    // frag readout plus a non-textual phase pip, top-right corner. After the
-    // hit-marker so the digits sit above the crosshair cluster, but
-    // before the death overlay so a dead player's dim covers the board
-    // too (you can't score while dead). Skipped entirely when the
-    // engine gates it off. CLAUDE rule 11: positive form ("shown draws
-    // the board").
-    if (inputs.show_scoreboard) {
-        appendScoreboard(
-            self,
-            inputs.drawable_width_px,
-            inputs.your_frags,
-            inputs.your_deaths,
-            inputs.leader_frags,
-            inputs.match_phase,
-        );
-    }
-
-    // Death overlay strictly last so the dim + respawn bar sit on
-    // top of everything else, including the crosshair (a dead player
+    // Death overlay last here so the dim + respawn bar sit on top of
+    // everything above, including the crosshair (a dead player
     // can't aim, so dimming the reticle reinforces the state). Emits
     // nothing when alive. CLAUDE rule 11: positive form ("dead draws
     // the overlay").
     if (inputs.dead) {
         appendDeathOverlay(self, inputs.drawable_width_px, inputs.drawable_height_px, inputs.respawn_remaining);
-    } else if (inputs.shield_remaining) |remaining| {
-        appendShieldMeter(self, inputs.drawable_width_px, inputs.drawable_height_px, remaining);
     }
-}
-
-fn appendShieldMeter(self: *HudFrame, width_px: f32, height_px: f32, remaining: f32) void {
-    assert(remaining >= 0.0);
-    assert(remaining <= 1.0);
-    assert(self.instance_count + 2 <= HUD_INSTANCE_CAPACITY);
-    const width = width_px * 0.22;
-    const height = height_px * 0.009;
-    const left = (width_px - width) * 0.5;
-    const top = height_px * 0.06;
-    appendInstance(self, .{
-        .rect = math.Vec4.init(left, top, width, height),
-        .color = math.Vec4.init(0.02, 0.03, 0.04, 0.8),
-    });
-    if (remaining > 0) appendInstance(self, .{
-        .rect = math.Vec4.init(left, top, width * remaining, height),
-        .color = math.Vec4.init(0.23, 0.77, 0.95, 1.0),
-    });
 }
 
 // =============================================================================
@@ -1070,236 +835,6 @@ fn appendDeathOverlay(
     });
 }
 
-// =============================================================================
-// Scoreboard (seven-segment)
-// =============================================================================
-//
-// A textureless score readout built from the same axis-aligned
-// `HudInstance` rect the rest of the HUD emits. Each decimal digit is
-// a classic seven-segment cell: three horizontal bars (top/middle/
-// bottom) and four vertical bars (the two left + two right strokes).
-// A comptime `[10]u7` table picks which of the seven light per digit;
-// a comptime rect template places the seven inside one cell. The
-// appenders translate the template by each digit's origin — no
-// per-frame trig, no allocation (CLAUDE rule 2/20).
-
-/// Segments per digit cell. Pinned so the mask width (`u7`), the
-/// template length, and the `HUD_SCOREBOARD_CAPACITY` budget all key
-/// off one constant (CLAUDE rule 4/18).
-pub const SEVEN_SEGMENT_COUNT: u32 = 7;
-
-// Segment bit indices within a digit mask. Standard calculator
-// labelling a..g; `g` is the middle bar. The template array below is
-// indexed by these same values, so a lit bit `i` maps directly to
-// `DIGIT_TEMPLATE[i]`.
-const SEG_A: u3 = 0; // top horizontal
-const SEG_B: u3 = 1; // upper-right vertical
-const SEG_C: u3 = 2; // lower-right vertical
-const SEG_D: u3 = 3; // bottom horizontal
-const SEG_E: u3 = 4; // lower-left vertical
-const SEG_F: u3 = 5; // upper-left vertical
-const SEG_G: u3 = 6; // middle horizontal
-
-/// Which segments light for digits 0..9. Bit `i` set ↔ segment `i`
-/// (see `SEG_*`) is lit. Worst case is `8` (all seven), which is
-/// exactly what `HUD_SCORE_DIGITS * 7` budgets against (CLAUDE
-/// rule 4 — budget the `8`, not the average).
-const DIGIT_SEGMENTS: [10]u7 = .{
-    0b0111111, // 0: a b c d e f
-    0b0000110, // 1: b c
-    0b1011011, // 2: a b d e g
-    0b1001111, // 3: a b c d g
-    0b1100110, // 4: b c f g
-    0b1101101, // 5: a c d f g
-    0b1111101, // 6: a c d e f g
-    0b0000111, // 7: a b c
-    0b1111111, // 8: a b c d e f g
-    0b1101111, // 9: a b c d f g
-};
-
-/// Per-segment rects in cell-local pixels (top-left origin), indexed
-/// by `SEG_*`. Built once at comptime from the digit-cell geometry so
-/// the seven strokes meet cleanly at the corners (horizontals inset by
-/// `T` on each side; verticals split above/below the middle bar). A
-/// `Vec4` is `(x, y, w, h)`, matching `HudInstance.rect`.
-const DIGIT_TEMPLATE: [SEVEN_SEGMENT_COUNT]math.Vec4 = buildDigitTemplate();
-
-fn buildDigitTemplate() [SEVEN_SEGMENT_COUNT]math.Vec4 {
-    @setEvalBranchQuota(2000);
-    const w: f32 = HUD_DIGIT_WIDTH_PX;
-    const h: f32 = HUD_DIGIT_HEIGHT_PX;
-    const t: f32 = HUD_DIGIT_THICKNESS_PX;
-    // Top of the middle bar; the verticals split into an upper run
-    // (`T..mid_y`) and a lower run (`mid_y+T..H-T`).
-    const mid_y: f32 = (h - t) / 2.0;
-    const horiz_w: f32 = w - 2.0 * t; // inset so corners don't double up.
-    const upper_h: f32 = mid_y - t;
-    const lower_h: f32 = h - mid_y - 2.0 * t;
-    // The cell must be large enough that every stroke has positive
-    // extent, or a digit would emit degenerate (zero-area) rects
-    // (CLAUDE rule 18: prove the geometry, don't assume it).
-    assert(horiz_w > 0);
-    assert(upper_h > 0);
-    assert(lower_h > 0);
-
-    var template: [SEVEN_SEGMENT_COUNT]math.Vec4 = undefined;
-    template[SEG_A] = math.Vec4.init(t, 0.0, horiz_w, t);
-    template[SEG_B] = math.Vec4.init(w - t, t, t, upper_h);
-    template[SEG_C] = math.Vec4.init(w - t, mid_y + t, t, lower_h);
-    template[SEG_D] = math.Vec4.init(t, h - t, horiz_w, t);
-    template[SEG_E] = math.Vec4.init(0.0, mid_y + t, t, lower_h);
-    template[SEG_F] = math.Vec4.init(0.0, t, t, upper_h);
-    template[SEG_G] = math.Vec4.init(t, mid_y, horiz_w, t);
-    return template;
-}
-
-/// Append one seven-segment digit at `(origin_x, origin_y)` (the
-/// cell's top-left). Emits one rect per lit segment — between 2 (the
-/// `1`) and 7 (the `8`) instances. The caller reserves the worst case
-/// up front, so this only restates the cell-level bound (CLAUDE
-/// rule 3). Primitive args, no `self`-field chasing in the inner walk
-/// (CLAUDE rule 20).
-fn appendSevenSegDigit(
-    self: *HudFrame,
-    digit: u8,
-    origin_x: f32,
-    origin_y: f32,
-    color: math.Vec4,
-) void {
-    assert(digit < 10);
-    assert(self.instance_count + SEVEN_SEGMENT_COUNT <= HUD_INSTANCE_CAPACITY);
-    const mask: u7 = DIGIT_SEGMENTS[digit];
-    inline for (0..SEVEN_SEGMENT_COUNT) |seg| {
-        // Positive form (CLAUDE rule 11): a set bit lights the segment.
-        if ((mask >> @as(u3, @intCast(seg))) & 1 == 1) {
-            const cell = DIGIT_TEMPLATE[seg];
-            appendInstance(self, .{
-                .rect = math.Vec4.init(
-                    origin_x + cell.x(),
-                    origin_y + cell.y(),
-                    cell.z(),
-                    cell.w(),
-                ),
-                .color = color,
-            });
-        }
-    }
-}
-
-/// Append a fixed two-digit number (leading zero, alarm-clock style)
-/// starting at `(origin_x, origin_y)`. Returns the x just past the
-/// number's right edge so the caller can chain the next element
-/// without re-deriving the width. Values past `HUD_SCORE_VALUE_MAX`
-/// clamp to `99` (defensive — the match ends at the frag limit long
-/// before this; see `HUD_SCORE_VALUE_MAX`).
-fn appendScoreNumber(
-    self: *HudFrame,
-    value: u16,
-    origin_x: f32,
-    origin_y: f32,
-    color: math.Vec4,
-) f32 {
-    const shown: u16 = if (value <= HUD_SCORE_VALUE_MAX) value else HUD_SCORE_VALUE_MAX;
-    const tens: u8 = @intCast(shown / 10);
-    const ones: u8 = @intCast(shown % 10);
-    // The clamp guarantees both digits land in 0..9 (CLAUDE rule 11).
-    assert(tens < 10);
-    assert(ones < 10);
-    const advance: f32 = HUD_DIGIT_WIDTH_PX + HUD_DIGIT_GAP_PX;
-    appendSevenSegDigit(self, tens, origin_x, origin_y, color);
-    appendSevenSegDigit(self, ones, origin_x + advance, origin_y, color);
-    return origin_x + HUD_SCORE_DIGITS * HUD_DIGIT_WIDTH_PX +
-        (HUD_SCORE_DIGITS - 1) * HUD_DIGIT_GAP_PX;
-}
-
-/// Resolve the phase pip's colour. One place so the pip can't drift
-/// out of sync with the phase enum (CLAUDE rule 10); exhaustive switch
-/// so a future phase forces a colour decision (CLAUDE rule 11).
-fn phasePipColor(phase: match.MatchPhase) math.Vec4 {
-    return switch (phase) {
-        .warmup => HUD_PHASE_PIP_COLOR_WARMUP,
-        .live => HUD_PHASE_PIP_COLOR_LIVE,
-        .over => HUD_PHASE_PIP_COLOR_OVER,
-    };
-}
-
-/// One separator dot, vertically centred in the digit cell. Two of
-/// these divide the three score numbers (kills | deaths | leader);
-/// factored out so the pair can't drift apart (CLAUDE rule 10). `cell_top_y`
-/// is the number's top edge, so the dot centres against the digits.
-fn appendScoreSeparator(self: *HudFrame, origin_x: f32, cell_top_y: f32) void {
-    const cell_h: f32 = HUD_DIGIT_HEIGHT_PX;
-    const sep_w: f32 = HUD_DIGIT_THICKNESS_PX; // a small square dot.
-    appendInstance(self, .{
-        .rect = math.Vec4.init(origin_x, cell_top_y + (cell_h - sep_w) * 0.5, sep_w, sep_w),
-        .color = HUD_SCORE_SEPARATOR_COLOR,
-    });
-}
-
-/// Append the always-on scoreboard to the top-right corner: a phase
-/// pip, then `kills | deaths | leader` — the local player's frag count,
-/// a separator dot, the local player's death count, a separator dot,
-/// and the current leader's frag count. Always reserves
-/// `HUD_SCOREBOARD_CAPACITY` slots (the `88|88|88` worst case); fewer
-/// are emitted when segments are dark, but the reservation is fixed so
-/// the budget is a single comptime constant. Anchored to the right edge
-/// so the readout grows leftward and never collides with the top-left
-/// histogram panel.
-///
-/// Only `viewport_w` is needed (not height): the board hugs the top
-/// edge at `HUD_PADDING_Y`, like the panel.
-fn appendScoreboard(
-    self: *HudFrame,
-    viewport_w: f32,
-    your_frags: u16,
-    your_deaths: u16,
-    leader_frags: u16,
-    phase: match.MatchPhase,
-) void {
-    assert(viewport_w > 0);
-    // Reservation invariant (CLAUDE rule 3): the worst-case slot count
-    // must fit what `HUD_BAR_CAPACITY` was shrunk to make room for.
-    assert(self.instance_count + HUD_SCOREBOARD_CAPACITY <= HUD_INSTANCE_CAPACITY);
-
-    const pip_size: f32 = HUD_PHASE_PIP_SIZE_PX;
-    const cell_h: f32 = HUD_DIGIT_HEIGHT_PX;
-    const number_w: f32 = HUD_SCORE_DIGITS * HUD_DIGIT_WIDTH_PX +
-        (HUD_SCORE_DIGITS - 1) * HUD_DIGIT_GAP_PX;
-    const sep_w: f32 = HUD_DIGIT_THICKNESS_PX; // a small square dot.
-    const group_gap: f32 = HUD_SCORE_GROUP_GAP_PX;
-
-    // pip | gap | kills | (gap sep gap) | deaths | (gap sep gap) | leader.
-    const sep_span: f32 = group_gap + sep_w + group_gap;
-    const total_w: f32 = pip_size + HUD_PHASE_PIP_GAP_PX + number_w +
-        sep_span + number_w + sep_span + number_w;
-    const origin_x: f32 = viewport_w - HUD_PADDING_X - total_w;
-    const origin_y: f32 = HUD_PADDING_Y;
-
-    // Phase pip, vertically centred against the digit cell.
-    appendInstance(self, .{
-        .rect = math.Vec4.init(origin_x, origin_y + (cell_h - pip_size) * 0.5, pip_size, pip_size),
-        .color = phasePipColor(phase),
-    });
-
-    // kills (cyan) | deaths (salmon) | leader (gold), each preceded by a
-    // separator dot. `appendScoreNumber` returns the right edge so the
-    // layout chains without re-deriving widths (CLAUDE rule 18).
-    const you_x: f32 = origin_x + pip_size + HUD_PHASE_PIP_GAP_PX;
-    const you_end: f32 = appendScoreNumber(self, your_frags, you_x, origin_y, HUD_SCORE_YOU_COLOR);
-
-    const sep1_x: f32 = you_end + group_gap;
-    appendScoreSeparator(self, sep1_x, origin_y);
-
-    const deaths_x: f32 = sep1_x + sep_w + group_gap;
-    const deaths_end: f32 = appendScoreNumber(self, your_deaths, deaths_x, origin_y, HUD_SCORE_DEATHS_COLOR);
-
-    const sep2_x: f32 = deaths_end + group_gap;
-    appendScoreSeparator(self, sep2_x, origin_y);
-
-    const leader_x: f32 = sep2_x + sep_w + group_gap;
-    _ = appendScoreNumber(self, leader_frags, leader_x, origin_y, HUD_SCORE_LEADER_COLOR);
-}
-
 /// Render-side accessor: the `HudUniforms` blob to bind at slot 1.
 pub fn uniforms(self: *const HudFrame) shaders.HudUniforms {
     assert(self.viewport_size_px.x() > 0);
@@ -1318,10 +853,52 @@ pub fn instanceBytes(self: *const HudFrame) []const shaders.HudInstance {
 // Internals
 // =============================================================================
 
-inline fn appendInstance(self: *HudFrame, inst: shaders.HudInstance) void {
+fn appendInstance(self: *HudFrame, inst: shaders.HudInstance) void {
     assert(self.instance_count < HUD_INSTANCE_CAPACITY);
     self.instances[self.instance_count] = inst;
     self.instance_count += 1;
+}
+
+pub const Box = struct { x: f32, y: f32, width: f32, height: f32 };
+
+/// Append a plain rectangle. `color` is premultiplied, as in every appender.
+pub fn appendRect(self: *HudFrame, box: Box, color: math.Vec4) void {
+    appendShape(self, box, color, .{});
+}
+
+/// Append a shape the fragment shader draws inside `box`.
+pub fn appendShape(self: *HudFrame, box: Box, color: math.Vec4, shape: shaders.HudShape) void {
+    assert(box.width >= 0);
+    assert(box.height >= 0);
+    assert(color.w() >= 0);
+    assert(color.w() <= 1);
+    appendInstance(self, .{
+        .rect = math.Vec4.init(box.x, box.y, box.width, box.height),
+        .color = color,
+        .shape = shape,
+    });
+}
+
+/// Append `text` with its top left corner at (`x`, `y`). `dot` is the size
+/// of one font dot, in whole pixels so that edges stay sharp. A space
+/// costs no instance.
+pub fn appendText(self: *HudFrame, text: []const u8, x: f32, y: f32, dot: f32, color: math.Vec4) void {
+    assert(dot >= 1);
+    assert(dot == @round(dot));
+    for (text, 0..) |character, index| {
+        if (character == ' ') continue;
+        const bits: u64 = glyphs.bits(character);
+        appendShape(self, .{
+            .x = @round(x) + @as(f32, @floatFromInt(index * glyphs.ADVANCE)) * dot,
+            .y = @round(y),
+            .width = glyphs.WIDTH * dot,
+            .height = glyphs.HEIGHT * dot,
+        }, color, .{
+            .kind = .glyph,
+            .bits_low = @truncate(bits),
+            .bits_high = @intCast(bits >> 32),
+        });
+    }
 }
 
 /// Convert a refresh-rate Hz to a per-frame budget in nanoseconds.
@@ -1539,19 +1116,6 @@ test "crosshair sits on the screen centre" {
     try testing.expect(@abs(right.rect.y() - (cy - HUD_CROSSHAIR_THICKNESS_PX * 0.5)) < 1e-3);
 }
 
-test "HUD instance budget: flash + panel + max bars + crosshair + hitmarker + scoreboard fits exactly" {
-    // Catch a silent budget regression at test time. CLAUDE rule 4
-    // (cap everything) — the comptime block above asserts the size
-    // budget; this asserts the slot accounting, now including the
-    // scoreboard reservation carved out for Milestone 1 §7.
-    try testing.expectEqual(
-        HUD_INSTANCE_CAPACITY,
-        HUD_FLASH_INSTANCES + HUD_DEATH_INSTANCES + 1 + HUD_BAR_CAPACITY +
-            HUD_CROSSHAIR_INSTANCES + HUD_HITMARKER_INSTANCES +
-            HUD_SCOREBOARD_CAPACITY,
-    );
-}
-
 test "uniforms returns the recorded viewport size" {
     var hud: HudFrame = undefined;
     initInPlace(&hud);
@@ -1565,21 +1129,7 @@ test "uniforms returns the recorded viewport size" {
     try testing.expectEqual(@as(f32, 1080.0), u.viewport_size.y());
 }
 
-test "update never overflows HUD_INSTANCE_CAPACITY at the dead + flash + full-bar + full-scoreboard worst case" {
-    // Record `HUD_BAR_CAPACITY * 2` frames so the ring saturates at
-    // its capacity; bar_count clamps to HUD_BAR_CAPACITY. The true
-    // worst case is every overlay active at once: flash on
-    // (intensity = 1.0), dead (the 3 death-overlay rects), the
-    // hit-marker (4 slots, armed only when intensity > 0), AND a
-    // fully-lit `88|88|88` scoreboard (every segment of all six
-    // digits, all three numbers — the 45-slot reservation maxed). Total
-    // = HUD_FLASH_INSTANCES + HUD_DEATH_INSTANCES + 1 panel +
-    // HUD_BAR_CAPACITY bars + crosshair + hitmarker +
-    // HUD_SCOREBOARD_CAPACITY, which must equal HUD_INSTANCE_CAPACITY
-    // exactly -- every other combination is strictly less. A
-    // regression here would trip Metal's 4096 B `setVertexBytes:`
-    // ceiling. All three numbers at 88 force all seven segments of
-    // each digit lit, exercising the true `HUD_SCOREBOARD_CAPACITY` peak.
+test "update never overflows its share of the instances when everything shows at once" {
     const clock = @import("../platform/clock.zig");
     clock.init();
     var stats: frame_stats.FrameStats = undefined;
@@ -1591,42 +1141,9 @@ test "update never overflows HUD_INSTANCE_CAPACITY at the dead + flash + full-ba
 
     var hud: HudFrame = undefined;
     initInPlace(&hud);
-    update(&hud, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = 1280.0, .drawable_height_px = 720.0, .firing = false, .flash_intensity = 1.0, .hitmarker_intensity = 1.0, .hitmarker_headshot = true, .dead = true, .respawn_remaining = 1.0, .show_scoreboard = true, .match_phase = .over, .your_frags = 88, .your_deaths = 88, .leader_frags = 88 });
+    update(&hud, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = 1280.0, .drawable_height_px = 720.0, .firing = false, .flash_intensity = 1.0, .hitmarker_intensity = 1.0, .hitmarker_headshot = true, .dead = true, .respawn_remaining = 1.0 });
 
-    try testing.expectEqual(HUD_INSTANCE_CAPACITY, hud.instance_count);
-}
-
-test "shield meter fills to the reported fraction and leaves an empty track at zero" {
-    // At partial charge the fill must stop before the track does.
-    @import("../platform/clock.zig").init();
-    var stats: frame_stats.FrameStats = undefined;
-    frame_stats.initInPlace(&stats);
-    var hud: HudFrame = undefined;
-    initInPlace(&hud);
-    var inputs: UpdateInputs = .{
-        .stats = &stats,
-        .display_refresh_hz = 60.0,
-        .drawable_width_px = 1920.0,
-        .drawable_height_px = 1080.0,
-        .firing = false,
-        .flash_intensity = 0,
-        .hitmarker_intensity = 0,
-        .hitmarker_headshot = false,
-        .dead = false,
-        .respawn_remaining = 0,
-        .shield_remaining = 0.25,
-    };
-    update(&hud, inputs);
-    const track = hud.instances[hud.instance_count - 2];
-    const fill = hud.instances[hud.instance_count - 1];
-    try testing.expectApproxEqAbs(@as(f32, 105.6), fill.rect.z(), 0.01);
-    try testing.expectApproxEqAbs(@as(f32, 960), track.rect.x() + track.rect.z() * 0.5, 0.01);
-
-    const count_with_fill = hud.instance_count;
-    inputs.shield_remaining = 0;
-    update(&hud, inputs);
-    try testing.expectEqual(count_with_fill - 1, hud.instance_count);
-    try testing.expectEqual(track.rect, hud.instances[hud.instance_count - 1].rect);
+    try testing.expectEqual(HUD_INSTANCE_CAPACITY - HUD_COMBAT_INSTANCES, hud.instance_count);
 }
 
 test "computeFlashIntensity: returns 0 when never fired" {
@@ -1942,210 +1459,4 @@ test "hit-marker: headshot reads tighter + fatter + gold vs body" {
     // our tints keep green + blue high relative to red's lead.
     try testing.expect(HUD_HITMARKER_BODY_RGB.z() > 0.5); // strong blue, cool white
     try testing.expect(HUD_HITMARKER_HEAD_RGB.y() > 0.6); // strong green → gold, not red
-}
-
-// =============================================================================
-// Scoreboard tests
-// =============================================================================
-//
-// Goal: prove the seven-segment readout's slot accounting, layout
-// anchoring, phase-pip colour, and digit-table well-formedness with no
-// sim/match setup — the appender is pure in its args (CLAUDE rule 20),
-// so a bare `HudFrame` plus literal frag counts exercise it fully. The
-// histogram is left empty (no recorded frames) so the baseline is just
-// the panel + crosshair and the scoreboard slots stand out in the
-// count. Phase enums come straight from `game/match.zig` (the legal
-// downward import this leaf already uses for the pip colour).
-
-/// The HUD slot count with no flash, no bars, no hit-marker, and no
-/// death overlay: one panel + the crosshair. The scoreboard, when
-/// shown, appends strictly after these.
-const SCOREBOARD_BASELINE: u32 = 1 + HUD_CROSSHAIR_INSTANCES;
-
-/// Lit-segment total for one rendered two-digit number (leading
-/// zero), summed from the real `DIGIT_SEGMENTS` table so the
-/// expectation tracks the table itself rather than a hand-copied
-/// constant (CLAUDE rule 10: one source of truth).
-fn expectedNumberSegments(value: u16) u32 {
-    const tens: u8 = @intCast(value / 10);
-    const ones: u8 = @intCast(value % 10);
-    return @as(u32, @popCount(DIGIT_SEGMENTS[tens])) +
-        @as(u32, @popCount(DIGIT_SEGMENTS[ones]));
-}
-
-test "seven-segment table and digit template are well-formed" {
-    // `1` lights exactly two segments; `8` lights all seven — the two
-    // anchors of the table. Pinning them catches a transcription slip
-    // in any of the eight digits between.
-    try testing.expectEqual(@as(u32, 2), @as(u32, @popCount(DIGIT_SEGMENTS[1])));
-    try testing.expectEqual(SEVEN_SEGMENT_COUNT, @as(u32, @popCount(DIGIT_SEGMENTS[8])));
-    // No digit is blank or near-blank (every glyph reads as a digit),
-    // and none exceeds the cell's seven segments.
-    for (DIGIT_SEGMENTS) |mask| {
-        try testing.expect(@popCount(mask) >= 2);
-        try testing.expect(@as(u32, @popCount(mask)) <= SEVEN_SEGMENT_COUNT);
-    }
-    // Every template stroke has positive extent — no degenerate quad
-    // (the comptime builder asserts this too; restated as a runtime
-    // gate so a geometry tweak can't silently produce a zero-area
-    // segment).
-    for (DIGIT_TEMPLATE) |seg| {
-        try testing.expect(seg.z() > 0.0);
-        try testing.expect(seg.w() > 0.0);
-    }
-}
-
-test "scoreboard is appended only when show_scoreboard is set" {
-    const clock = @import("../platform/clock.zig");
-    clock.init();
-    var stats: frame_stats.FrameStats = undefined;
-    frame_stats.initInPlace(&stats);
-
-    // Off: only the baseline panel + crosshair (the four scoreboard
-    // data fields are inert defaults).
-    var off: HudFrame = undefined;
-    initInPlace(&off);
-    update(&off, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = 1280.0, .drawable_height_px = 720.0, .firing = false, .flash_intensity = 0.0, .hitmarker_intensity = 0.0, .hitmarker_headshot = false, .dead = false, .respawn_remaining = 0.0, .show_scoreboard = false });
-    try testing.expectEqual(SCOREBOARD_BASELINE, off.instance_count);
-
-    // On: baseline + pip + two separators + the lit segments of all
-    // three two-digit numbers (here `08|08|08`).
-    var on: HudFrame = undefined;
-    initInPlace(&on);
-    update(&on, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = 1280.0, .drawable_height_px = 720.0, .firing = false, .flash_intensity = 0.0, .hitmarker_intensity = 0.0, .hitmarker_headshot = false, .dead = false, .respawn_remaining = 0.0, .show_scoreboard = true, .match_phase = .live, .your_frags = 8, .your_deaths = 8, .leader_frags = 8 });
-    const expected: u32 = SCOREBOARD_BASELINE + HUD_PHASE_PIP_INSTANCES +
-        HUD_SCORE_SEPARATOR_INSTANCES + expectedNumberSegments(8) +
-        expectedNumberSegments(8) + expectedNumberSegments(8);
-    try testing.expectEqual(expected, on.instance_count);
-}
-
-test "scoreboard at 88|88|88 fills exactly HUD_SCOREBOARD_CAPACITY" {
-    // `88` lights every segment of both digits, so each number is at
-    // its 14-quad peak; with the pip + two separators this hits the
-    // reservation on the nose. Proves the budget carved out of the 128
-    // is exactly the worst case (CLAUDE rule 4).
-    const clock = @import("../platform/clock.zig");
-    clock.init();
-    var stats: frame_stats.FrameStats = undefined;
-    frame_stats.initInPlace(&stats);
-
-    var hud: HudFrame = undefined;
-    initInPlace(&hud);
-    update(&hud, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = 1280.0, .drawable_height_px = 720.0, .firing = false, .flash_intensity = 0.0, .hitmarker_intensity = 0.0, .hitmarker_headshot = false, .dead = false, .respawn_remaining = 0.0, .show_scoreboard = true, .match_phase = .live, .your_frags = 88, .your_deaths = 88, .leader_frags = 88 });
-    try testing.expectEqual(SCOREBOARD_BASELINE + HUD_SCOREBOARD_CAPACITY, hud.instance_count);
-}
-
-test "scoreboard clamps a past-limit value to the two-digit max" {
-    // A value above `HUD_SCORE_VALUE_MAX` must render as `99`, not
-    // index past the digit table or smear a third digit. The emitted
-    // segment count must match `99`'s, proving the clamp (CLAUDE
-    // rule 11: defensive negative space).
-    const clock = @import("../platform/clock.zig");
-    clock.init();
-    var stats: frame_stats.FrameStats = undefined;
-    frame_stats.initInPlace(&stats);
-
-    var hud: HudFrame = undefined;
-    initInPlace(&hud);
-    update(&hud, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = 1280.0, .drawable_height_px = 720.0, .firing = false, .flash_intensity = 0.0, .hitmarker_intensity = 0.0, .hitmarker_headshot = false, .dead = false, .respawn_remaining = 0.0, .show_scoreboard = true, .match_phase = .over, .your_frags = 1234, .your_deaths = 0, .leader_frags = 0 });
-    const expected: u32 = SCOREBOARD_BASELINE + HUD_PHASE_PIP_INSTANCES +
-        HUD_SCORE_SEPARATOR_INSTANCES + expectedNumberSegments(99) +
-        expectedNumberSegments(0) + expectedNumberSegments(0);
-    try testing.expectEqual(expected, hud.instance_count);
-}
-
-test "phase pip colour tracks the match phase" {
-    const clock = @import("../platform/clock.zig");
-    clock.init();
-    var stats: frame_stats.FrameStats = undefined;
-    frame_stats.initInPlace(&stats);
-
-    // The pip is the first scoreboard instance, so it lands right at
-    // the baseline slot (panel + crosshair precede it; the histogram
-    // is empty here).
-    const pip_slot: u32 = SCOREBOARD_BASELINE;
-
-    var warmup: HudFrame = undefined;
-    initInPlace(&warmup);
-    update(&warmup, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = 1280.0, .drawable_height_px = 720.0, .firing = false, .flash_intensity = 0.0, .hitmarker_intensity = 0.0, .hitmarker_headshot = false, .dead = false, .respawn_remaining = 0.0, .show_scoreboard = true, .match_phase = .warmup, .your_frags = 0, .leader_frags = 0 });
-
-    var live: HudFrame = undefined;
-    initInPlace(&live);
-    update(&live, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = 1280.0, .drawable_height_px = 720.0, .firing = false, .flash_intensity = 0.0, .hitmarker_intensity = 0.0, .hitmarker_headshot = false, .dead = false, .respawn_remaining = 0.0, .show_scoreboard = true, .match_phase = .live, .your_frags = 0, .leader_frags = 0 });
-
-    var over: HudFrame = undefined;
-    initInPlace(&over);
-    update(&over, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = 1280.0, .drawable_height_px = 720.0, .firing = false, .flash_intensity = 0.0, .hitmarker_intensity = 0.0, .hitmarker_headshot = false, .dead = false, .respawn_remaining = 0.0, .show_scoreboard = true, .match_phase = .over, .your_frags = 0, .leader_frags = 0 });
-
-    try testing.expectEqual(HUD_PHASE_PIP_COLOR_WARMUP.x(), warmup.instances[pip_slot].color.x());
-    try testing.expectEqual(HUD_PHASE_PIP_COLOR_LIVE.y(), live.instances[pip_slot].color.y());
-    try testing.expectEqual(HUD_PHASE_PIP_COLOR_OVER.x(), over.instances[pip_slot].color.x());
-    // The three phases must read as three distinct colours, not just
-    // map to the same default. The red channel separates all three
-    // (warmup 0.95 vs live 0.30 vs over 0.90); the green channels of
-    // warmup and live happen to coincide, so x() is the discriminator.
-    try testing.expect(warmup.instances[pip_slot].color.x() != live.instances[pip_slot].color.x());
-    try testing.expect(live.instances[pip_slot].color.x() != over.instances[pip_slot].color.x());
-}
-
-test "kills, deaths, and leader scores use distinct colours" {
-    const clock = @import("../platform/clock.zig");
-    clock.init();
-    var stats: frame_stats.FrameStats = undefined;
-    frame_stats.initInPlace(&stats);
-
-    var hud: HudFrame = undefined;
-    initInPlace(&hud);
-    update(&hud, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = 1280.0, .drawable_height_px = 720.0, .firing = false, .flash_intensity = 0.0, .hitmarker_intensity = 0.0, .hitmarker_headshot = false, .dead = false, .respawn_remaining = 0.0, .show_scoreboard = true, .match_phase = .live, .your_frags = 8, .your_deaths = 8, .leader_frags = 8 });
-
-    // The instance right after the pip is the first lit segment of the
-    // kills number (cyan). The deaths number (salmon) follows after
-    // the kills segments and one separator. The very last appended
-    // instance is the final segment of the leader number (gold).
-    const first_you = hud.instances[SCOREBOARD_BASELINE + HUD_PHASE_PIP_INSTANCES];
-    const first_deaths = hud.instances[
-        SCOREBOARD_BASELINE + HUD_PHASE_PIP_INSTANCES +
-            expectedNumberSegments(8) + 1
-    ];
-    const last_leader = hud.instances[hud.instance_count - 1];
-    try testing.expectEqual(HUD_SCORE_YOU_COLOR.x(), first_you.color.x());
-    try testing.expectEqual(HUD_SCORE_DEATHS_COLOR.x(), first_deaths.color.x());
-    try testing.expectEqual(HUD_SCORE_LEADER_COLOR.x(), last_leader.color.x());
-    // All three read as three distinct colours (the red channel
-    // separates cyan 0.85, salmon 0.95, gold 1.0 — close, so also
-    // check the green channel, where they diverge sharply).
-    try testing.expect(first_you.color.y() != first_deaths.color.y());
-    try testing.expect(first_deaths.color.y() != last_leader.color.y());
-    try testing.expect(first_you.color.y() != last_leader.color.y());
-}
-
-test "scoreboard anchors top-right, clear of the left histogram panel" {
-    const clock = @import("../platform/clock.zig");
-    clock.init();
-    var stats: frame_stats.FrameStats = undefined;
-    frame_stats.initInPlace(&stats);
-
-    const w: f32 = 1280.0;
-    var hud: HudFrame = undefined;
-    initInPlace(&hud);
-    // Widest case (`88|88|88`) so the right-edge check is the tightest.
-    update(&hud, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = w, .drawable_height_px = 720.0, .firing = false, .flash_intensity = 0.0, .hitmarker_intensity = 0.0, .hitmarker_headshot = false, .dead = false, .respawn_remaining = 0.0, .show_scoreboard = true, .match_phase = .live, .your_frags = 88, .your_deaths = 88, .leader_frags = 88 });
-
-    const pip = hud.instances[SCOREBOARD_BASELINE];
-    // The pip (leftmost scoreboard element) sits well into the right
-    // half, clear of the top-left histogram panel.
-    try testing.expect(pip.rect.x() > w * 0.5);
-    // The pip top-aligns to the padding band.
-    try testing.expect(pip.rect.y() >= HUD_PADDING_Y);
-    // Every scoreboard rect stays within the right padding inset — the
-    // readout is right-anchored, so the rightmost edge lands at
-    // `w - HUD_PADDING_X` (within float slack).
-    var max_right: f32 = 0.0;
-    var i: u32 = SCOREBOARD_BASELINE;
-    while (i < hud.instance_count) : (i += 1) {
-        const r = hud.instances[i].rect;
-        const right = r.x() + r.z();
-        if (right > max_right) max_right = right;
-    }
-    try testing.expect(max_right <= w - HUD_PADDING_X + 0.5);
 }

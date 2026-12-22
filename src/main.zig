@@ -465,6 +465,9 @@ comptime {
     _ = @import("ai/dispatch.zig");
     _ = @import("ai/squad.zig");
     _ = @import("sim/teams.zig");
+    _ = @import("sim/combat_log.zig");
+    _ = @import("gfx/glyphs.zig");
+    _ = @import("gfx/combat_hud.zig");
 
     // Phase 8 Pass 8.9 — ECS-driven 8-bot LAN deathmatch soak test.
     // The shared bench timing reducer lifted from `parallel_for_bench.zig`,
