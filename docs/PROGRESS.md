@@ -41,7 +41,8 @@ zig build bot-soak       # 8-bot LAN deathmatch, 0% and 5% loss
 zig build stress         # render stress sweep
 zig build latency        # click-to-photon model
 zig build vopr           # seeded simulated matches (fresh seeds each run)
-zig build vopr -- --skyline  # the same on Skyline; its bots stay on the ground floor
+zig build vopr -- --map skyline  # another built-in map, or the path of a .zon map file
+zig build vopr -- --scenario scenarios/skyline_crossing.zon  # scripted steps instead of one long fight
 zig build perf-gate      # all of the above, VOPR on 32 pinned seeds; non-zero exit on any [FAIL]
 ```
 
@@ -231,11 +232,17 @@ Grouped by area, most game-relevant first. None blocks Milestone 2.
   to `LDAR`; on Apple Silicon LLVM emits `LDAPR`, which can pass the
   preceding `STLR`. The index accesses are now `seq_cst` (still `STLR`/`LDAR`,
   no `DMB`), and a threaded race test in `jobs/deque.zig` catches the bug.
-- `zig build vopr` plays seeded matches (1–7 bot clients, latency, jitter,
-  loss, duplicates) twice per seed and checks they replay identically, stay
-  connected, and decode cleanly. Its bots aim at the nearest live player in
-  their own view with the gameplay bot's aim, so every seed has kills that
-  go through lag-comp and respawn.
+- `zig build vopr` first explores the map: from every spawn it walks and
+  jumps with the real movement code (`ai/routes.zig`) and refuses a map with
+  a way off, a cut-off spawn, a pit nobody can leave or an unreachable zone.
+  Then it plays seeded matches (1–7 bot clients, latency, jitter, loss,
+  duplicates) twice per seed and checks they replay identically, stay
+  connected, decode cleanly, and never put a player off the map or inside a
+  wall. Bots follow the explored routes, jumps included, and aim at the
+  nearest live player in their own view with the gameplay bot's aim, so
+  every seed has kills that go through lag-comp and respawn. A batch of 16
+  or more must visit every zone. `vopr.run` in `bench/vopr.zig` is the API;
+  `bench/scenario.zig` and `maps/file.zig` describe the two file formats.
   After a settle phase each client's prediction must sit within 1 cm of
   the server. Bugs it found, both fixed: a late (reordered) snapshot
   rewound the client's view and could fail to decode; and reconcile's
@@ -278,6 +285,8 @@ Non-obvious rules learned the hard way. Read before touching these areas.
 
 **Sim and determinism**
 
+- A jump climbs 1.75 m, not the 1.40 m it rises: the capsule's rounded foot
+  slides up over an edge it meets. Walls meant to hold players must be higher.
 - Component IDs come from `register` call order; keep that order stable.
 - Mouse delta is split evenly across substeps; never apply it per substep.
 - `TICK_PERIOD_S = 1/128` is exactly representable; keep it that way.

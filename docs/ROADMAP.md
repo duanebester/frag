@@ -19,13 +19,13 @@ These rules hold the vision together:
 
 ## Where we are
 
-Players can fight bots offline on the default arena and on Skyline, a rooftop with an exposed bridge, an underpass and a covered service route. The rifle, the bots and their hit effects are all generated shapes. VOPR plays seeded online matches on both maps, and 200 Skyline seeds passed.
+Players can fight bots offline on the default arena and on Skyline, a rooftop with an exposed bridge, an underpass and a covered service route. The rifle, the bots and their hit effects are all generated shapes. VOPR explores each map, then plays seeded online matches along every kind of route on it.
 
-Three gaps matter most. VOPR's bots almost never leave Skyline's ground floor. Skyline cannot be played online yet. Nothing in the game can carve or blend 3D shapes; Skyline uses boxes, ramps, cylinders and arches.
+Two gaps matter most. Skyline cannot be played online yet. Nothing in the game can carve or blend 3D shapes; Skyline uses boxes, ramps, cylinders and arches.
 
 ## Build order
 
-1. **VOPR as an API**, with the map explorer and bots that follow real routes (stage 3).
+1. **VOPR as an API**, with the map explorer and bots that follow real routes (stage 3). Built; disconnects and full rounds remain.
 2. **The carved wall**, the first proof of the flexible geometry (stage 4).
 3. **The scoring test**: matches between bots with different styles must score deliberately broken maps lowest (stages 5 and 7).
 4. **The map generator**, then the search across many generated maps (stages 4 and 7).
@@ -52,25 +52,26 @@ Online match state (stage 2) can proceed alongside these. Avatars (stage 9) can 
 ### One map, everywhere
 
 - [x] Run VOPR on Skyline. All 200 seeds passed.
-- [ ] Load maps from ZON files, the data format Zig already parses, and select them by name. A trial parse of a small `MapDesc` passed the existing validation.
+- [x] Load maps from ZON files, the data format Zig already parses, and select them by name. VOPR does this today (`--map`); the game and server still use built-in maps.
 - [ ] Feed the game, dedicated server and VOPR the same versioned `MapDesc`. Verify map identity before play and keep the result immutable during the match. Allow Skyline online once this works.
 - [ ] Honour each spawn's height. Spawning ignores it today and always places players on the floor at z = 0, which rules out raised spawns.
 
 ### The map explorer
 
-- [ ] Start at every spawn and try walking and jumping with the real movement code. Record everywhere a player can reach. Fail on a way off the map, a sealed spawn or a named zone nobody can reach.
+- [x] Start at every spawn and try walking and jumping with the real movement code. Record everywhere a player can reach. Fail on a way off the map, a sealed spawn or a named zone nobody can reach.
 - [ ] Extend the startup bake beyond bounds checks. Validate standing room, support, exits, independent routes, opening sightlines and time to first contact. Reject a sealed spawn and an unreachable catwalk in tests.
 - [ ] Bake a bounded route graph from the explorer's result, with zone names and cover points. Prove it on the hand-built arena first. Keep fixed capacities, no post-init allocation and a 128 Hz simulation throughout.
 
 ### The VOPR API
 
-- [ ] Expose `vopr.run(map, scenario, seed)`, which plays one match and returns the result. The command line, `zig build test` and the map search all call it.
-- [ ] Describe scenarios in ZON. The file says what must happen and the seed varies the network, player count, routes and timing. Start with `go_to` and `fight`, then add disconnects and full rounds. Keep the steps to a short fixed list with no loops or conditions, so a failure is easy to read and replay.
-- [ ] Send bots along explored routes, including high ones and jumps.
-- [ ] Check positions on every map without anyone writing a scenario: no player leaves the map or enters a wall.
-- [ ] Report the share of reachable space and the zones visited. Fail a batch that misses a required zone.
+- [x] Expose `vopr.run(course, scenario, seed)`, which plays one match and returns the result. A course is a baked map with its explored routes. The command line and `zig build test` call it, and the map search will. A process plays one map, so a search runs one process per map.
+- [x] Describe scenarios in ZON with `go_to` and `fight` steps. The file says what must happen and the seed varies the network, player count, routes and timing. Keep the steps to a short fixed list with no loops or conditions, so a failure is easy to read and replay.
+- [x] Send bots along explored routes, including high ones and jumps.
+- [x] Check positions on every map without anyone writing a scenario: no player leaves the map or enters a wall.
+- [x] Report the share of reachable space and the zones visited. Fail a batch that misses a required zone.
+- [ ] Add disconnect and full-round steps, which stage 2 needs.
 
-A scenario could look like this:
+A scenario looks like this:
 
 ```zig
 .{

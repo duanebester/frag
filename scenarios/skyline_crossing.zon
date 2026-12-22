@@ -1,0 +1,15 @@
+// Both ways across Skyline's middle: everyone over the exposed bridge, then
+// everyone under it, each followed by a fight.
+//
+//   zig build vopr -Doptimize=ReleaseSafe -- --scenario scenarios/skyline_crossing.zon
+.{
+    .map = "skyline",
+    .clients = .{ .min = 2, .max = 7 },
+    .steps = .{
+        .{ .go_to = "bridge" },
+        .{ .fight = .{ .seconds = 8 } },
+        .{ .go_to = "underpass" },
+        .{ .fight = .{ .seconds = 8 } },
+    },
+    .must_visit = .{ "bridge", "underpass" },
+}

@@ -180,8 +180,18 @@ pub fn build(b: *std.Build) void {
     const vopr_step = b.step("vopr", "Run the deterministic simulation tester over random seeds");
     vopr_step.dependOn(&run_vopr.step);
 
-    // One fixed seed of the VOPR runs under `zig build test`.
-    const vopr_tests = b.addTest(.{ .root_module = vopr_exe.root_module, .filters = test_filters });
+    // One fixed seed of the VOPR runs under `zig build test`. Exploring a
+    // map takes 2 s with optimization and 50 s without, so a Debug build
+    // tests this in ReleaseSafe, which keeps every assert.
+    const vopr_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/vopr.zig"),
+            .target = target,
+            .optimize = if (optimize == .debug) .safe else optimize,
+        }),
+        .filters = test_filters,
+    });
+    vopr_tests.root_module.link_libc = true;
     const run_vopr_tests = b.addRunArtifact(vopr_tests);
     test_step.dependOn(&run_vopr_tests.step);
 

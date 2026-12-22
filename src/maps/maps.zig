@@ -21,6 +21,7 @@ const assert = std.debug.assert;
 const geom = @import("../geom/comptime.zig");
 const map_bake = @import("../geom/bake.zig");
 const arena = @import("arena.zig");
+const skyline = @import("skyline.zig");
 
 /// The shape every map producer feeds into. An alias today
 /// (`geom.BakedMap`); kept as its own name so future producers can
@@ -36,6 +37,22 @@ pub var active: *const Map = &arena.map;
 /// Description the engine bakes at init. One place to change when the
 /// map comes from a CLI flag, a file, or the handshake.
 pub const default_desc: *const map_bake.MapDesc = &arena.desc;
+
+/// The built-in maps, default first.
+pub const named = [_]struct { name: []const u8, desc: *const map_bake.MapDesc }{
+    .{ .name = "arena", .desc = default_desc },
+    .{ .name = "skyline", .desc = &skyline.desc },
+};
+
+/// The built-in map called `name`.
+pub fn find(name: []const u8) ?*const map_bake.MapDesc {
+    comptime assert(named[0].desc == default_desc);
+    for (named) |entry| {
+        assert(entry.name.len > 0);
+        if (std.mem.eql(u8, entry.name, name)) return entry.desc;
+    }
+    return null;
+}
 
 var activated: bool = false;
 

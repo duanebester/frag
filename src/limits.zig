@@ -182,6 +182,12 @@ pub const MAX_ZONE_NAME_BYTES: u32 = 16;
 /// the 24-bit mantissa limit and rejects garbage coordinates early.
 pub const MAX_MAP_EXTENT_M: f32 = 2048.0;
 
+/// Places the map explorer (`ai/routes.zig`) can record, one per 0.5 m
+/// cell a player can stand in. Skyline's 60 × 40 m roof is 9,600 cells of
+/// floor plus its raised areas; 65,536 covers a map several times that.
+/// Must be a power of two: the cell table masks with twice this.
+pub const MAX_ROUTE_PLACES: u32 = 1 << 16;
+
 /// 2 × (triangle count) is a safe upper bound for a binary BVH; with
 /// 512k indices that's at most ~170k tris, so ~340k nodes. Round up.
 pub const MAX_BVH_NODES: u32 = 1 << 19;
