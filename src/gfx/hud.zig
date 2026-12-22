@@ -375,6 +375,13 @@ pub const HUD_HITMARKER_BODY_RGB: math.Vec4 = math.Vec4.init(0.90, 0.95, 1.0, 0.
 /// the shape/size difference.
 pub const HUD_HITMARKER_HEAD_RGB: math.Vec4 = math.Vec4.init(1.0, 0.82, 0.30, 0.0);
 
+/// Kill marker: red, bigger and longer than a hit, so it is the one mark
+/// you can read without looking at it.
+pub const HUD_KILL_MARKER_DURATION_NS: u64 = 450_000_000;
+const HUD_KILL_MARKER_GAP_PX: f32 = 9.0;
+const HUD_KILL_MARKER_SIZE_PX: f32 = 7.0;
+const HUD_KILL_MARKER_RGB: math.Vec4 = math.Vec4.init(1.0, 0.10, 0.08, 0.0);
+
 // Death overlay + respawn-bar tunables (death-freeze follow-up).
 // Drawn last in the HUD pass (topmost in source-over order) when
 // the local player is dead: a fullscreen dim to read as "you're
@@ -554,6 +561,8 @@ pub const UpdateInputs = struct {
     /// wider/thinner near-white body variant; ignored when
     /// `hitmarker_intensity` is zero.
     hitmarker_headshot: bool,
+    /// Selects the red kill marker over either hit variant.
+    hitmarker_kill: bool = false,
     /// Gates the death overlay: when true, a fullscreen dim + a
     /// draining respawn bar are appended last (topmost). The engine
     /// derives it from sim's health table.
@@ -657,7 +666,7 @@ pub fn update(self: *HudFrame, inputs: UpdateInputs) void {
             inputs.drawable_width_px,
             inputs.drawable_height_px,
             inputs.hitmarker_intensity,
-            inputs.hitmarker_headshot,
+            if (inputs.hitmarker_kill) .kill else if (inputs.hitmarker_headshot) .head else .body,
         );
     }
 
@@ -852,7 +861,7 @@ fn appendHitmarker(
     viewport_w: f32,
     viewport_h: f32,
     intensity: f32,
-    headshot: bool,
+    kind: enum { body, head, kill },
 ) void {
     assert(self.instance_count + HUD_HITMARKER_INSTANCES <= HUD_INSTANCE_CAPACITY);
     assert(intensity > 0.0);
@@ -865,9 +874,11 @@ fn appendHitmarker(
     // Resolve geometry + tint from the region in one place so the
     // two never fall out of sync (CLAUDE rule 10), mirroring
     // `weapons.pushHitSpark`'s single region→FX table.
-    const gap: f32 = if (headshot) HUD_HITMARKER_HEAD_GAP_PX else HUD_HITMARKER_BODY_GAP_PX;
-    const size: f32 = if (headshot) HUD_HITMARKER_HEAD_SIZE_PX else HUD_HITMARKER_BODY_SIZE_PX;
-    const rgb: math.Vec4 = if (headshot) HUD_HITMARKER_HEAD_RGB else HUD_HITMARKER_BODY_RGB;
+    const gap: f32, const size: f32, const rgb: math.Vec4 = switch (kind) {
+        .body => .{ HUD_HITMARKER_BODY_GAP_PX, HUD_HITMARKER_BODY_SIZE_PX, HUD_HITMARKER_BODY_RGB },
+        .head => .{ HUD_HITMARKER_HEAD_GAP_PX, HUD_HITMARKER_HEAD_SIZE_PX, HUD_HITMARKER_HEAD_RGB },
+        .kill => .{ HUD_KILL_MARKER_GAP_PX, HUD_KILL_MARKER_SIZE_PX, HUD_KILL_MARKER_RGB },
+    };
     assert(gap > 0);
     assert(size > 0);
 
@@ -937,6 +948,10 @@ pub fn computeFlashIntensity(last_fire_ns: u64, now_ns: u64) f32 {
 /// primitive args, no `Engine` chasing.
 pub fn computeHitmarkerIntensity(last_hit_ns: u64, now_ns: u64) f32 {
     return linearFadeIntensity(last_hit_ns, now_ns, HUD_HITMARKER_DURATION_NS);
+}
+
+pub fn computeKillMarkerIntensity(last_hit_ns: u64, now_ns: u64) f32 {
+    return linearFadeIntensity(last_hit_ns, now_ns, HUD_KILL_MARKER_DURATION_NS);
 }
 
 /// Shared linear fade-out from 1.0 at `start_ns` to 0.0 at

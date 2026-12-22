@@ -75,9 +75,20 @@ const snapshot = @import("../core/snapshot.zig");
 /// Layout:
 ///   * up to `MAX_DECALS` decal quads
 ///   * up to `MAX_TRACERS` tracer quads
-///   * up to `MAX_HIT_SPARKS` hit-spark quads
+///   * up to `MAX_HIT_SPARKS` hit flashes, each with its spray
+///   * up to one kill burst per other player
 pub const MAX_FX_INSTANCES: u32 =
-    limits.MAX_DECALS + limits.MAX_TRACERS + limits.MAX_HIT_SPARKS;
+    limits.MAX_DECALS + limits.MAX_TRACERS + limits.MAX_HIT_SPARKS * (1 + HIT_SPRAY_COUNT) +
+    (limits.MAX_PLAYERS - 1) * (1 + KILL_SPRAY_COUNT);
+
+/// Glowing streaks thrown off by one hit, and by a kill.
+const HIT_SPRAY_COUNT: u32 = 8;
+const KILL_SPRAY_COUNT: u32 = 28;
+const HIT_SPRAY_SECONDS: f32 = 0.30;
+const KILL_SPRAY_SECONDS: f32 = 0.60;
+/// The white flash at the heart of a kill.
+const KILL_FLASH_SECONDS: f32 = 0.14;
+const KILL_FLASH_RADIUS_M: f32 = 1.1;
 
 /// One GPU buffer slot per in-flight frame. Matches `MAX_DRAWABLES`
 /// (the max frames the swap chain has in flight) so the slot the CPU
@@ -123,10 +134,8 @@ pub const FX_HIT_SPARK_LIFETIME_TICKS: u32 = 12;
 /// renderer reads `instances[0..instance_count]` and the rest of
 /// the array is undefined.
 ///
-/// Sized at `MAX_FX_INSTANCES * 64 B`. With `MAX_DECALS = 512`,
-/// `MAX_TRACERS = 128`, `MAX_HIT_SPARKS = 64` = 704 instances *
-/// 64 B ≈ 44 KiB. Inline-OK per CLAUDE rule 14 (the engine struct
-/// is already heap-allocated; we're sub-50 KB).
+/// About 132 KiB at the caps, inside the heap-allocated engine. Only the
+/// live instances are copied to the GPU, usually a few hundred.
 pub const FxFrame = struct {
     instances: [MAX_FX_INSTANCES]shaders.FxInstance,
     instance_count: u32,
@@ -237,6 +246,11 @@ pub const ProduceInputs = struct {
     /// angle. The muzzle flash, which previously needed the full
     /// camera basis here, lives in the HUD pass now.
     eye: math.Vec3,
+    /// Progress from `snap` toward the next tick, so sparks move smoothly
+    /// when frames and ticks do not line up.
+    alpha: f32,
+    /// This frame's peers. Those with a death time get a kill burst.
+    peers: []const shaders.PeerInstance,
 };
 
 /// Build the per-frame instance list. Reads decals + tracers from
@@ -261,7 +275,8 @@ pub fn produce(frame: *FxFrame, inputs: ProduceInputs) void {
     // Hit sparks last so they draw on top of any overlapping decal
     // or tracer — the "I connected" flash should never be punched
     // out by an older effect sharing the same pixels.
-    appendHitSparks(frame, inputs.snap, inputs.eye);
+    appendHitSparks(frame, inputs);
+    appendKills(frame, inputs.peers, inputs.eye);
 
     assert(frame.instance_count <= MAX_FX_INSTANCES);
 }
@@ -382,12 +397,10 @@ fn appendTracers(
 /// it reads as a bright pop regardless of view angle: both quad axes
 /// lie in the plane perpendicular to the view direction
 /// (`eye -> spark`).
-fn appendHitSparks(
-    frame: *FxFrame,
-    snap: *const snapshot.WorldSnapshot,
-    eye: math.Vec3,
-) void {
+fn appendHitSparks(frame: *FxFrame, inputs: ProduceInputs) void {
+    const snap = inputs.snap;
     assert(snap.hit_spark_count <= limits.MAX_HIT_SPARKS);
+    assert(inputs.alpha >= 0);
 
     const tick_now: u32 = @intCast(snap.tick & 0xFFFF_FFFF);
     var i: u32 = 0;
@@ -396,22 +409,121 @@ fn appendHitSparks(
         assert(s.radius_metres > 0);
 
         const age = if (tick_now >= s.tick_spawned) tick_now - s.tick_spawned else 0;
+        const age_s = (@as(f32, @floatFromInt(age)) + inputs.alpha) / limits.SIM_HZ;
+        appendSpray(frame, .{
+            .origin = s.position,
+            .push = s.normal.scale(2.5),
+            .color = unpackRgbaWithFade(s.color, 1),
+            .speed = 5.0,
+            .age_s = age_s,
+            .life_s = HIT_SPRAY_SECONDS,
+            .count = HIT_SPRAY_COUNT,
+            .seed = s.tick_spawned,
+        }, inputs.eye);
         if (age >= FX_HIT_SPARK_LIFETIME_TICKS) continue;
 
         const fade: f32 = 1.0 - @as(f32, @floatFromInt(age)) /
             @as(f32, @floatFromInt(FX_HIT_SPARK_LIFETIME_TICKS));
+        appendFlash(frame, .{ .position = s.position, .radius_metres = s.radius_metres, .color = unpackRgbaWithFade(s.color, fade) }, inputs.eye);
+    }
+}
 
-        const axes = facingAxes(eye, s.position);
-        const side = s.radius_metres * 2.0;
-        const color = unpackRgbaWithFade(s.color, fade);
-
-        appendInstance(frame, .{
-            .center = math.Vec4.fromVec3(s.position, @backingInt(shaders.FxShape.spark)),
-            .axis_u = math.Vec4.fromVec3(axes[0], side),
-            .axis_v = math.Vec4.fromVec3(axes[1], side),
+/// A flash and a wide spray for every peer killed moments ago.
+fn appendKills(frame: *FxFrame, peers: []const shaders.PeerInstance, eye: math.Vec3) void {
+    assert(peers.len < limits.MAX_PLAYERS);
+    assert(eye.isFinite());
+    for (peers, 0..) |*peer, index| {
+        const age_s = peer.centre.w();
+        if (age_s == 0) continue;
+        const centre = math.Vec3.init(peer.centre.x(), peer.centre.y(), peer.centre.z());
+        const color = math.Vec4.init(peer.color.x(), peer.color.y(), peer.color.z(), 1);
+        appendSpray(frame, .{
+            .origin = centre,
+            .push = math.Vec3.init(peer.push.x(), peer.push.y(), 2.0),
             .color = color,
+            .speed = 8.0,
+            .age_s = age_s,
+            .life_s = KILL_SPRAY_SECONDS,
+            .count = KILL_SPRAY_COUNT,
+            .seed = @intCast(index),
+        }, eye);
+        if (age_s >= KILL_FLASH_SECONDS) continue;
+        const fade = 1.0 - age_s / KILL_FLASH_SECONDS;
+        appendFlash(frame, .{
+            .position = centre,
+            .radius_metres = KILL_FLASH_RADIUS_M * (1.3 - 0.8 * fade),
+            .color = math.Vec4.init(color.x(), color.y(), color.z(), fade),
+        }, eye);
+    }
+}
+
+fn appendFlash(frame: *FxFrame, flash: struct { position: math.Vec3, radius_metres: f32, color: math.Vec4 }, eye: math.Vec3) void {
+    assert(flash.radius_metres > 0);
+    assert(flash.color.w() >= 0);
+    const axes = facingAxes(eye, flash.position);
+    appendInstance(frame, .{
+        .center = math.Vec4.fromVec3(flash.position, @backingInt(shaders.FxShape.spark)),
+        .axis_u = math.Vec4.fromVec3(axes[0], flash.radius_metres * 2.0),
+        .axis_v = math.Vec4.fromVec3(axes[1], flash.radius_metres * 2.0),
+        .color = flash.color,
+    });
+}
+
+const Spray = struct {
+    origin: math.Vec3,
+    /// Velocity every streak shares.
+    push: math.Vec3,
+    color: math.Vec4,
+    /// Top speed of each streak's own random direction, in m/s.
+    speed: f32,
+    age_s: f32,
+    life_s: f32,
+    count: u32,
+    seed: u32,
+};
+
+/// Streaks thrown from one point. Each is a formula of its number and
+/// age, so nothing is stored or stepped between frames.
+fn appendSpray(frame: *FxFrame, spray: Spray, eye: math.Vec3) void {
+    assert(spray.count <= KILL_SPRAY_COUNT);
+    assert(spray.age_s >= 0);
+    var i: u32 = 0;
+    while (i < spray.count) : (i += 1) {
+        const seed = spray.seed *% 977 +% i *% 4;
+        const life = spray.life_s * (0.5 + 0.5 * unitHash(seed));
+        if (spray.age_s >= life) continue;
+        const aim = math.Vec3.init(unitHash(seed +% 1) - 0.5, unitHash(seed +% 2) - 0.5, unitHash(seed +% 3) - 0.35);
+        const start = spray.push.add(aim.scale(2.0 * spray.speed));
+        const fall = math.Vec3.init(0, 0, -9.8 * spray.age_s);
+        const velocity = start.add(fall);
+        if (velocity.length() < 0.1) continue;
+        const head = spray.origin.add(start.add(fall.scale(0.5)).scale(spray.age_s));
+        // As long as the distance covered in 35 ms, or since the start.
+        const tail_s = @min(spray.age_s, 0.035);
+        if (tail_s < 0.001) continue;
+        const along = velocity.normalize();
+        const middle = head.sub(velocity.scale(0.5 * tail_s));
+        const side = along.cross(middle.sub(eye));
+        const color = spray.color;
+        appendInstance(frame, .{
+            .center = math.Vec4.fromVec3(middle, @backingInt(shaders.FxShape.streak)),
+            .axis_u = math.Vec4.fromVec3(along, velocity.length() * tail_s),
+            .axis_v = math.Vec4.fromVec3(if (side.length() > 1e-4) side.normalize() else orthogonalAxis(along), 0.05),
+            .color = math.Vec4.init(color.x(), color.y(), color.z(), 1.0 - spray.age_s / life),
         });
     }
+}
+
+/// An even-looking value in `[0, 1)` for each seed.
+fn unitHash(seed: u32) f32 {
+    var x = seed +% 0x9E37_79B9;
+    x = (x ^ (x >> 16)) *% 0x045D_9F3B;
+    x = (x ^ (x >> 16)) *% 0x045D_9F3B;
+    x ^= x >> 16;
+    const value = @as(f32, @floatFromInt(x >> 8)) / (1 << 24);
+    assert(value >= 0);
+    assert(value < 1);
+    return value;
 }
 
 // =============================================================================
@@ -489,6 +601,8 @@ fn neutralInputs(snap: *const snapshot.WorldSnapshot) ProduceInputs {
     return .{
         .snap = snap,
         .eye = math.Vec3.init(0, 0, 1.6),
+        .alpha = 0,
+        .peers = &.{},
     };
 }
 
@@ -708,9 +822,9 @@ test "produce: one hit spark becomes one camera-facing instance with non-zero al
     try testing.expectApproxEqAbs(@as(f32, 0.24), inst.axis_v.w(), 1e-5);
 }
 
-test "produce: hit spark older than FX_HIT_SPARK_LIFETIME_TICKS is skipped" {
+test "produce: a hit leaves nothing once its flash and spray have ended" {
     var snap = emptySnapshot();
-    snap.tick = FX_HIT_SPARK_LIFETIME_TICKS + 5;
+    snap.tick = limits.SIM_HZ;
     snap.hit_spark_count = 1;
     snap.hit_sparks[0] = .{
         .position = math.Vec3.init(5, 0, 1.5),
@@ -753,9 +867,31 @@ test "unpackRgbaWithFade: fade=0 zeroes alpha but not rgb" {
     try testing.expect(c.x() > 0); // still has chroma
 }
 
-test "MAX_FX_INSTANCES sums decals + tracers + hit sparks correctly" {
-    try testing.expectEqual(
-        limits.MAX_DECALS + limits.MAX_TRACERS + limits.MAX_HIT_SPARKS,
-        MAX_FX_INSTANCES,
-    );
+test "every hit and every kill bursting at once stays inside the cap" {
+    // The appenders assert the cap, so an undersized buffer would crash
+    // the game in the busiest fight. Streaks need some age to have length,
+    // and must still be alive, so the kills are 20 ms old.
+    var snap = emptySnapshot();
+    snap.tick = 102;
+    snap.hit_spark_count = limits.MAX_HIT_SPARKS;
+    for (&snap.hit_sparks) |*spark| spark.* = .{
+        .position = math.Vec3.init(5, 0, 1.5),
+        .normal = math.Vec3.x_axis,
+        .color = 0xFFCC66_FF,
+        .radius_metres = 0.12,
+        .tick_spawned = 100,
+    };
+    const dead = shaders.PeerInstance{
+        .centre = math.Vec4.init(5, 0, 0.9, 0.02),
+        .facing = math.Vec4.init(1, 0, 0, 0),
+        .color = math.Vec4.init(1, 0, 0, 0),
+        .push = math.Vec4.init(4, 0, 0, 0),
+    };
+    const peers: [limits.MAX_PLAYERS - 1]shaders.PeerInstance = @splat(dead);
+    var inputs = neutralInputs(&snap);
+    inputs.peers = &peers;
+    var frame: FxFrame = undefined;
+    fxFrameInitInPlace(&frame);
+    produce(&frame, inputs);
+    try testing.expectEqual(MAX_FX_INSTANCES - limits.MAX_DECALS - limits.MAX_TRACERS, frame.instance_count);
 }

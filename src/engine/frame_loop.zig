@@ -602,10 +602,14 @@ fn runRenderPhase(
         assert(is_new_hit);
         self.last_hit_ns = now_ns;
         self.last_hit_was_headshot = self.sim.host_last_hit_region == .head;
+        self.last_hit_killed = self.sim.host_last_hit_killed;
         self.last_observed_capsule_hits = latest_hits;
         assert(self.last_observed_capsule_hits == latest_hits);
     }
-    const hitmarker_intensity = gfx_hud.computeHitmarkerIntensity(self.last_hit_ns, now_ns);
+    const hitmarker_intensity = if (self.last_hit_killed)
+        gfx_hud.computeKillMarkerIntensity(self.last_hit_ns, now_ns)
+    else
+        gfx_hud.computeHitmarkerIntensity(self.last_hit_ns, now_ns);
 
     // Pass 7.7 follow-up (death freeze) — local-player death state
     // for the HUD's dim overlay + draining respawn bar. Read
@@ -649,6 +653,7 @@ fn runRenderPhase(
         .flash_intensity = flash_intensity,
         .hitmarker_intensity = hitmarker_intensity,
         .hitmarker_headshot = self.last_hit_was_headshot,
+        .hitmarker_kill = self.last_hit_killed,
         .dead = host_dead,
         .respawn_remaining = respawn_remaining,
         .shield_remaining = shield_remaining,
@@ -682,6 +687,8 @@ fn runRenderPhase(
     // function would push `runOneFrame` past its 70-line budget.
     // Threads the same anchored `now_ns` the camera eye used so the
     // FX basis interp matches the rendered camera (CLAUDE rule 16).
+    // Peers come first because the FX pass adds a burst to each kill.
+    producePeerFrame(self, now_ns);
     produceFxFrame(self, now_ns);
     const fx_buffer = gfx_fx.fxBuffersUpload(&self.fx_buffers, self.frame_index, &self.fx_frame);
     const fx_uniforms: gfx_shaders.FxUniforms = .{
@@ -698,13 +705,11 @@ fn runRenderPhase(
         .uniforms = &fx_uniforms,
     };
 
-    // 6b. Pass 7.7 — produce the per-frame peer instance list
-    // from the published snapshot. Skips `players[0]` (the local
+    // 6b. Pass 7.7 — upload the peer instances. The list skips `players[0]` (the local
     // viewer); emits one instance per active peer slot. The
     // upload is null when there are no peers, which the render
     // graph uses to skip the peer pass entirely (saves a Metal
     // command-encoder allocation in single-player frames).
-    producePeerFrame(self, now_ns);
     const peer_buffer = gfx_peers.peerBuffersUpload(
         &self.peer_buffers,
         self.frame_index,
@@ -718,6 +723,7 @@ fn runRenderPhase(
             maps.active.sun_dir.z(),
             gfx_shaders.default_ambient,
         } },
+        .eye = math.Vec4.fromVec3(self.fx_frame.eye, 0),
     };
     const peer_ctx = gfx_frame.PeerContext{
         .pso = &self.peer_pso,
@@ -918,6 +924,8 @@ fn produceFxFrame(self: *Engine, now_ns: u64) void {
     gfx_fx.produce(&self.fx_frame, .{
         .snap = view.latest,
         .eye = cam.eye,
+        .alpha = alpha,
+        .peers = self.peer_frame.instances[0..self.peer_frame.instance_count],
     });
 }
 
@@ -939,7 +947,15 @@ fn producePeerFrame(self: *Engine, now_ns: u64) void {
         self.peer_frame.instance_count = 0;
         return;
     }
-    gfx_peers.produce(&self.peer_frame, view.prev, view.latest, renderInterpAlpha(self, now_ns));
+    const alpha = renderInterpAlpha(self, now_ns);
+    gfx_peers.produce(&self.peer_frame, .{
+        .prev = view.prev,
+        .snap = view.latest,
+        .alpha = alpha,
+        .now_ns = now_ns,
+        .eye = gfx_camera.fromPlayerSnapshots(&view.prev.players[0], &view.latest.players[0], alpha).eye,
+        .body_hp = vitals.BODY_HP,
+    });
 }
 
 /// Compute the snapshot-interp alpha for the current render frame.

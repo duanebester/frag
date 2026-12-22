@@ -342,6 +342,8 @@ pub const SimState = struct {
     /// `host_capsule_hits_landed`; defaults to `.body` and is
     /// inert on every no-connect tick (CLAUDE rule 21).
     host_last_hit_region: weapons.HitRegion,
+    /// Whether that connect killed its target.
+    host_last_hit_killed: bool,
 
     // Per-tick state.
     /// Sim's monotonic tick index. Starts at 0; incremented after
@@ -467,6 +469,7 @@ pub fn simInitInPlace(
     // lands under `cmd.fire = 0`), preserving the determinism gate.
     self.host_capsule_hits_landed = 0;
     self.host_last_hit_region = .body;
+    self.host_last_hit_killed = false;
     self.tick_index = 0;
     self.last_tick_ns = 0;
     self.initialised = false;
@@ -790,6 +793,9 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     if (weapon_out.last_shot_kind == .capsule) {
         self.host_capsule_hits_landed +%= 1;
         self.host_last_hit_region = weapon_out.last_shot_region;
+        // Dead peers have no hit volume, so a target at zero died just now.
+        const target = vitals.healthIndexForId(@intCast(weapon_out.last_shot_capsule_id));
+        self.host_last_hit_killed = !vitals.isAlive(&self.health, target);
 
         // Hit-feedback #2 (hitsound) — same connect fact, second
         // channel. Retarget the host's own impact event from the
@@ -805,7 +811,7 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
         // listener position) so the confirm reads at full gain even
         // for a distant headshot. CLAUDE rule 11: positive form on
         // the connect.
-        weapons.retargetHostHitConfirm(&weapon_out, self.player.position);
+        weapons.retargetHostHitConfirm(&weapon_out, self.player.position, self.host_last_hit_killed);
     }
 
     // Milestone 1 — advance the match phase clock now that *every*

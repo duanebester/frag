@@ -119,16 +119,11 @@ module below is **CLEANED** (audited, with actions done or deliberately triaged)
 
 ## `geom/bot_proxy.zig` (410 lines, rank 1)
 
-- **Does:** Comptime-bakes a two-cylinder humanoid render proxy (wide body +
-  narrow head, both capped) into `.rodata`, in model space with z=0 at the
-  capsule centre. Shares `geom/figure.zig` dimensions with the hitscan volumes so
-  render silhouette == hitbox.
-- **Interface:** Const `RING_SEGMENTS:u32=12` (comptime-capped 3..64). Derived
-  z-extents `BODY_BOTTOM_Z`/`BODY_TOP_Z`/`HEAD_TOP_Z`. Count consts
-  `SIDE_VERTS`/`CAP_VERTS`/`CYL_VERTS`/`TOTAL_VERTS`/`SIDE_INDICES`/`CAP_INDICES`/`CYL_INDICES`/`TOTAL_INDICES`.
-  `Mesh{vertices, indices}`. Pub fn `bake()` (L~118, `inline`, ~50). Private
-  leaves: `appendCappedCylinder`, `appendCylinderSide`, `appendCap` — all
-  primitive-arg, no `self`. No fn exceeds the rule-5 cap.
+- **Does:** Comptime-bakes the player figure from 22 tapered plates into
+  `.rodata`, in model space with z=0 at the capsule centre. Tests hold every
+  vertex inside the `geom/figure.zig` cylinders that hitscan uses.
+- **Interface:** `bake()` returns `Mesh{vertices, indices}`. `TOTAL_VERTS`,
+  `TOTAL_INDICES`; `PIECE_VERTS`, `HIP_Z` and `KNEE_Z` go into the peer shader.
 - **Used by:** `gfx/peers.zig` (L48) and `engine/diagnostics.zig` (L167).
   `main.zig` test-references it. Externally only `TOTAL_VERTS` and
   `TOTAL_INDICES` are read.

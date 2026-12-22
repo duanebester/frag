@@ -1,0 +1,107 @@
+//! Bakes flat-plate models: lists of tapered boxes turned into triangles.
+//!
+//! The runner (`bot_proxy.zig`) is built this way. Every box has its own
+//! 24 vertices. Unshared corners give each
+//! face one normal, which is the flat-plate look, and a shader can find a
+//! vertex's box from its index alone.
+//!
+//! Model space: +X is forward, +Y is left, +Z is up.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const math = @import("../core/math.zig");
+const mesh = @import("../core/mesh.zig");
+
+pub const PIECE_VERTS: u32 = 24;
+pub const PIECE_INDICES: u32 = 36;
+
+/// A box from `from` to `to`. Each end has its own half sizes: first the
+/// extent across the model's front-to-back plane, then sideways. For a box
+/// that points forward these are its half height and half width.
+///
+/// `Material` and `Joint` are the model's own enums. Their value 0 is the
+/// default, and the shader reads them from `normal.w` and `position.w`.
+pub fn Piece(comptime Material: type, comptime Joint: type) type {
+    return struct {
+        from: [3]f32,
+        to: [3]f32,
+        from_half: [2]f32,
+        to_half: [2]f32,
+        material: Material = @fromBackingInt(0),
+        joint: Joint = @fromBackingInt(0),
+    };
+}
+
+/// Slices into `.rodata` after evaluation.
+pub const Mesh = struct {
+    vertices: []const mesh.Vertex,
+    indices: []const u32,
+};
+
+/// Build a mesh at comptime. Triangles wind CCW seen from outside, to
+/// match the back-face culling of the passes that draw them.
+pub inline fn bake(comptime pieces: anytype) Mesh {
+    @setEvalBranchQuota(200_000);
+    var vertices: [pieces.len * PIECE_VERTS]mesh.Vertex = undefined;
+    var indices: [pieces.len * PIECE_INDICES]u32 = undefined;
+    for (pieces, 0..) |piece, index| {
+        vertices[index * PIECE_VERTS ..][0..PIECE_VERTS].* = boxVertices(piece);
+        for (0..PIECE_VERTS / 4) |face| {
+            const base: u32 = @intCast(index * PIECE_VERTS + face * 4);
+            indices[index * PIECE_INDICES + face * 6 ..][0..6].* = .{ base, base + 1, base + 2, base, base + 2, base + 3 };
+        }
+    }
+    const vertices_const = vertices;
+    const indices_const = indices;
+    return .{ .vertices = &vertices_const, .indices = &indices_const };
+}
+
+/// Four vertices for each of six faces. Vertices 0 and 6 are opposite
+/// corners, so their midpoint is the piece's centre.
+fn boxVertices(piece: anytype) [PIECE_VERTS]mesh.Vertex {
+    const from = math.Vec3.init(piece.from[0], piece.from[1], piece.from[2]);
+    const to = math.Vec3.init(piece.to[0], piece.to[1], piece.to[2]);
+    assert(to.sub(from).length() > 0.001);
+    const along = to.sub(from).normalize();
+    // No piece runs straight sideways, so this cross never vanishes.
+    assert(@abs(along.y()) < 0.95);
+    const across = math.Vec3.y_axis.cross(along).normalize();
+    const sideways = along.cross(across);
+
+    const a = ring(from, across, sideways, piece.from_half);
+    const b = ring(to, across, sideways, piece.to_half);
+    const faces = [6][4]math.Vec3{
+        .{ a[0], a[3], a[2], a[1] },
+        .{ b[0], b[1], b[2], b[3] },
+        .{ a[0], a[1], b[1], b[0] },
+        .{ a[1], a[2], b[2], b[1] },
+        .{ a[2], a[3], b[3], b[2] },
+        .{ a[3], a[0], b[0], b[3] },
+    };
+    var out: [PIECE_VERTS]mesh.Vertex = undefined;
+    for (faces, 0..) |face, index| {
+        var normal = face[2].sub(face[0]).cross(face[3].sub(face[1])).normalize();
+        normal.v[3] = @floatFromInt(@backingInt(piece.material));
+        for (face, 0..) |corner, k| {
+            var position = corner;
+            position.v[3] = @floatFromInt(@backingInt(piece.joint));
+            out[index * 4 + k] = .{ .position = position, .normal = normal };
+        }
+    }
+    return out;
+}
+
+/// The four corners of one end, CCW seen from the far end's side.
+fn ring(centre: math.Vec3, across: math.Vec3, sideways: math.Vec3, half: [2]f32) [4]math.Vec3 {
+    assert(half[0] > 0);
+    assert(half[1] > 0);
+    const u = across.scale(half[0]);
+    const v = sideways.scale(half[1]);
+    return .{
+        centre.sub(u).sub(v),
+        centre.add(u).sub(v),
+        centre.add(u).add(v),
+        centre.sub(u).add(v),
+    };
+}

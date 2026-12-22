@@ -106,15 +106,10 @@ pub fn buildLagcompCapsules(
 /// all route through it so a future pose change (crouch, prone) lands
 /// in one spot (CLAUDE rule 10: don't duplicate state derivation).
 ///
-/// Both volumes are `.cylinder`, not `.capsule`: the rendered proxy
-/// (`geom/bot_proxy.zig`) is two capped cylinders, and a capsule
-/// inscribed in a cylinder leaves the rim uncovered — that gap is
-/// exactly the "headshots don't always connect" report (a shot on
-/// the visible head's edge passes through the inscribed sphere). The
-/// `height`/`radius`/`centre` here are already the rendered cylinder
-/// dimensions, so flipping the shape to `.cylinder` makes the hitbox
-/// equal the silhouette pixel-for-pixel (CLAUDE rule 1: solve it
-/// right; CLAUDE rule 10: one source of truth for both).
+/// Both volumes are `.cylinder`, not `.capsule`: the drawn body
+/// (`geom/bot_proxy.zig`) fills the cylinders out to their rims, and an
+/// inscribed capsule leaves the rim uncovered. That gap was the
+/// "headshots don't always connect" report.
 ///
 /// `centre` is the player's capsule centre (= `position`); the body
 /// and head sub-volumes are offset from it by the model constants in

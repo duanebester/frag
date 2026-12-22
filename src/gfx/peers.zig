@@ -5,7 +5,7 @@
 //! The render-side complement to `geom/bot_proxy.zig`. The
 //! engine owns:
 //!
-//!   * One **static two-cylinder mesh** uploaded once at init
+//!   * One **static plate-figure mesh** uploaded once at init
 //!     (the vertex + index buffers live inside `PeerBuffers`).
 //!   * One **ring with one `MTLBuffer` per in-flight frame**
 //!     holding `PeerInstance[]` -- one slot per inflight drawable so
@@ -25,7 +25,9 @@
 //!   * `centre = transform.position` (capsule centre in world
 //!     space; the player code keeps this at `PLAYER_HEIGHT/2`
 //!     above the floor when grounded).
-//!   * `params = (cos(yaw), sin(yaw), 0, 0)`.
+//!   * `facing` = cos and sin of yaw, then the running stride.
+//!   * `push` and the `.w` lanes = how it reacts to hits and death,
+//!     worked out from changes in `health` between frames.
 //!   * `color` from a small palette indexed by `player_ids[i]`, so
 //!     each connection slot reads as a distinct silhouette.
 //!
@@ -79,15 +81,46 @@ pub const PEER_INFLIGHT_SLOTS: u32 = limits.MAX_DRAWABLES;
 
 /// Staged instance list for the current frame. Sized at
 /// `MAX_PEER_INSTANCES * sizeof(PeerInstance)` =
-/// 31 * 48 B = 1488 B -- inline-OK (CLAUDE rule 14, < 50 KiB cap).
+/// 31 * 64 B = 1984 B -- inline-OK (CLAUDE rule 14, < 50 KiB cap).
 pub const PeerFrame = struct {
     instances: [MAX_PEER_INSTANCES]shaders.PeerInstance,
     instance_count: u32,
+    /// Indexed by connection slot, with the host last.
+    reactions: [limits.MAX_NET_PLAYERS + 1]Reaction,
+    last_ns: u64,
+};
+
+/// What one peer was last seen doing. Render-only: hits and deaths are
+/// read from changes in snapshot health, so this works the same for bots
+/// and for players seen over the network.
+const Reaction = struct {
+    health: u16,
+    shielded: bool,
+    /// Last living pose. A kill plays out here, wherever the slot goes.
+    pose: Pose,
+    push: math.Vec3,
+    /// 0 for never.
+    hit_ns: u64,
+    /// 0 while alive, or if the peer was already dead when first seen.
+    death_ns: u64,
+    stride_angle: f32,
+    stride_size: f32,
 };
 
 /// Initialise an empty peer frame. Out-pointer per CLAUDE rule 13.
 pub fn peerFrameInitInPlace(self: *PeerFrame) void {
     self.instance_count = 0;
+    self.last_ns = 0;
+    self.reactions = @splat(.{
+        .health = 0,
+        .shielded = false,
+        .pose = .{ .position = math.Vec3.zero, .yaw = 0 },
+        .push = math.Vec3.zero,
+        .hit_ns = 0,
+        .death_ns = 0,
+        .stride_angle = 0,
+        .stride_size = 0,
+    });
     // `instances` left undefined -- `produce` overwrites every slot
     // it uses before bumping the count.
 }
@@ -96,7 +129,7 @@ pub fn peerFrameInitInPlace(self: *PeerFrame) void {
 // PeerBuffers -- triple-buffered GPU ring + the shared static mesh
 // =============================================================================
 
-/// Bundles the static two-cylinder mesh handles and the triple-
+/// Bundles the static plate-figure mesh handles and the triple-
 /// buffered instance MTLBuffer ring. The mesh's vertex/index buffers
 /// are uploaded once at init from `bot_proxy.bake()`; the instance
 /// ring is re-written every frame.
@@ -116,7 +149,7 @@ pub const PeerBuffers = struct {
     index_buffer: objc.Id,
     /// Triple-buffered ring of instance buffers, one per inflight
     /// drawable. Each is sized at
-    /// `MAX_PEER_INSTANCES * sizeof(PeerInstance)` = 1488 B.
+    /// `MAX_PEER_INSTANCES * sizeof(PeerInstance)` = 1984 B.
     instance_buffers: [PEER_INFLIGHT_SLOTS]objc.Id,
     /// Bytes per instance buffer; pinned at init, asserted by the
     /// per-frame upload.
@@ -128,7 +161,7 @@ pub const PeerBuffers = struct {
     index_count: u32,
 };
 
-/// Allocate the static capsule mesh on the GPU + the triple-
+/// Allocate the static figure mesh on the GPU + the triple-
 /// buffered instance ring. Out-pointer per CLAUDE rule 13;
 /// `noinline` per CLAUDE rule 14 -- we pull in several `objc_msgSend`
 /// trampolines and the inlined version would bloat engine init.
@@ -224,76 +257,114 @@ pub fn peerBuffersUpload(
 // Produce -- walk the snapshot and stage one instance per peer
 // =============================================================================
 
-/// Build the per-frame peer instance list from the latest published
-/// snapshot. Skips `players[0]` (the local viewer, always at slot 0
-/// per `sim/tick.zig:writePlayers` invariant), then appends one
-/// instance per active peer slot whose HP > 0.
-///
-/// We *do* check `player_ids[i]` against `PLAYER_ID_NONE` even
-/// though the snapshot writer pins trailing slots to that sentinel
-/// already. The check is defensive (CLAUDE rule 11: positive
-/// invariant on the visible range) -- if a future producer bug ever
-/// left a stale slot in the visible range it would surface as a
-/// rendering glitch (wrong colour, possibly identity-quat orientation),
-/// not a crash.
-///
-/// Pass 7.7 follow-up -- skip slots with `health == 0`. Without
-/// this gate, a killed bot's capsule stays parked at its
-/// death-tick position for the full 8-second respawn window
-/// (peer-player state is *not* deactivated on death; deactivate
-/// is reserved for the disconnect lifecycle in `peer_players.zig`).
-/// The shooter then sees no visual feedback for a kill -- the
-/// capsule sits there absorbing tracers, dies silently, and 8 s
-/// later "teleports" to a new spawn. Reading `health` from the
-/// per-peer snapshot keeps the producer pure (no need for a
-/// `HealthState` pointer) and matches the writer side, which
-/// already populates `players[i].health` from sim's live HP
-/// table every tick. CLAUDE rule 11: positive form -- render the
-/// alive set, not "render minus the dead set."
-/// Peers are drawn between their pose in `prev` and `latest` by
-/// `alpha`, the same blend the local camera uses. Without it, peers
-/// jump by however many ticks ran this frame: at 60 Hz that alternates
-/// 2 and 3 ticks (128 / 60), so moving players visibly lurch. A peer is
-/// matched across snapshots by `player_ids`, because slot indices shift
-/// when players join or leave; one missing from `prev`, dead in `prev`,
-/// or teleported (respawn) is drawn at `latest` without blending.
-pub fn produce(
-    frame: *PeerFrame,
+/// How long a killed figure's pieces stay. `peers.metal` shrinks them
+/// away by the end, and no one respawns sooner.
+const WRECK_SECONDS: f32 = 1.6;
+const HIT_FLASH_SECONDS: f32 = 0.18;
+/// Speed a kill throws the pieces away from the viewer, in m/s.
+const KILL_PUSH_MPS: f32 = 4.5;
+/// Ground covered by one full left-right stride.
+const STRIDE_LENGTH_M: f32 = 2.6;
+/// Speed at which the legs swing fully; about a normal run.
+const FULL_STRIDE_MPS: f32 = 6.0;
+
+pub const ProduceInputs = struct {
     prev: *const snapshot.WorldSnapshot,
     snap: *const snapshot.WorldSnapshot,
+    /// Blend from `prev` to `snap`, the same one the camera uses.
     alpha: f32,
-) void {
-    assert(alpha >= 0.0);
-    assert(alpha <= 1.0);
-    frame.instance_count = 0;
+    now_ns: u64,
+    eye: math.Vec3,
+    /// Health at or below this means the shield is gone.
+    body_hp: u16,
+};
 
-    // `player_count` includes the local player at slot 0. Walk
-    // `[1, player_count)` so we render every peer but never the
-    // local viewer's own capsule (first-person camera; the player
-    // wouldn't see their own feet anyway).
-    if (snap.player_count <= 1) return;
-    assert(snap.player_count <= limits.MAX_PLAYERS);
+/// Stage one instance per living peer, and one per recently killed peer.
+/// Skips `players[0]`, the local viewer.
+///
+/// Peers are drawn between their poses in `prev` and `snap`. Without
+/// that they jump by however many ticks ran this frame: at 60 Hz that
+/// alternates 2 and 3 ticks (128 / 60), so moving players visibly lurch.
+/// A peer is matched across snapshots by `player_ids`, because slot
+/// indices shift when players join or leave; one missing from `prev`,
+/// dead in `prev`, or teleported (respawn) is drawn without blending.
+pub fn produce(frame: *PeerFrame, inputs: ProduceInputs) void {
+    assert(inputs.alpha >= 0.0);
+    assert(inputs.alpha <= 1.0);
+    assert(inputs.snap.player_count <= limits.MAX_PLAYERS);
+    frame.instance_count = 0;
+    // A stall must not whirl the legs, so one frame counts for 0.1 s at most.
+    const step_s = @min(secondsSince(frame.last_ns, inputs.now_ns), 0.1);
+    frame.last_ns = inputs.now_ns;
 
     var i: u32 = 1;
-    while (i < snap.player_count) : (i += 1) {
-        const p = &snap.players[i];
-        const id: u8 = snap.player_ids[i];
-        // Defensive guard -- see doc comment above.
+    while (i < inputs.snap.player_count) : (i += 1) {
+        const player = &inputs.snap.players[i];
+        const id: u8 = inputs.snap.player_ids[i];
+        // The writer pins only trailing slots to NONE; a stale one in
+        // range must not draw.
         if (id == snapshot.PLAYER_ID_NONE) continue;
-        // Pass 7.7 follow-up: dead peers do not render. The
-        // shooter needs immediate visual feedback for kills.
-        // CLAUDE rule 11: positive form.
-        if (p.health == 0) continue;
-
-        appendPeer(frame, blendedPose(prev, p, id, alpha), id);
+        const reaction = &frame.reactions[if (id == snapshot.PLAYER_ID_HOST) limits.MAX_NET_PLAYERS else id];
+        observe(reaction, player, &inputs);
+        if (player.health > 0) {
+            reaction.pose = blendedPose(inputs.prev, player, id, inputs.alpha);
+            run(reaction, player.velocity.linear, step_s);
+        } else {
+            if (reaction.death_ns == 0) continue;
+            if (secondsSince(reaction.death_ns, inputs.now_ns) >= WRECK_SECONDS) continue;
+        }
+        appendPeer(frame, reaction, id, inputs.now_ns);
     }
-
     assert(frame.instance_count <= MAX_PEER_INSTANCES);
 }
 
 // =============================================================================
 // Internals
 // =============================================================================
+
+fn secondsSince(then_ns: u64, now_ns: u64) f32 {
+    const elapsed: f32 = @floatFromInt(now_ns -| then_ns);
+    assert(elapsed >= 0);
+    return elapsed / std.time.ns_per_s;
+}
+
+/// Turn a change in health since the last frame into a flash or a death.
+fn observe(reaction: *Reaction, player: *const snapshot.PlayerSnapshot, inputs: *const ProduceInputs) void {
+    assert(inputs.eye.isFinite());
+    const before = reaction.health;
+    reaction.health = player.health;
+    if (player.health > 0) {
+        reaction.death_ns = 0;
+        if (player.health < before) reaction.hit_ns = inputs.now_ns;
+        reaction.shielded = player.health > inputs.body_hp;
+    } else {
+        if (before == 0) return;
+        assert(reaction.death_ns == 0);
+        reaction.death_ns = inputs.now_ns;
+        reaction.shielded = false;
+        // The snapshot does not say who fired. Away from the viewer is
+        // right for the viewer's own kills, the ones they watch closely.
+        const away = reaction.pose.position.sub(inputs.eye);
+        const flat = math.Vec3.init(away.x(), away.y(), 0);
+        const push = if (flat.length() > 0.01) flat.normalize().scale(KILL_PUSH_MPS) else math.Vec3.zero;
+        reaction.push = push.add(player.velocity.linear.scale(0.5));
+    }
+}
+
+/// Advance the running stride by the ground covered this frame.
+fn run(reaction: *Reaction, velocity: math.Vec3, step_s: f32) void {
+    assert(step_s >= 0);
+    assert(velocity.isFinite());
+    const forward = velocity.x() * @cos(reaction.pose.yaw) + velocity.y() * @sin(reaction.pose.yaw);
+    const speed = @sqrt(velocity.x() * velocity.x() + velocity.y() * velocity.y());
+    // Backing away runs the stride in reverse.
+    const signed = if (forward < -0.1 * speed) -speed else speed;
+    const turn = 2.0 * std.math.pi;
+    reaction.stride_angle = @mod(reaction.stride_angle + signed * step_s / STRIDE_LENGTH_M * turn, turn);
+    const target = @min(speed / FULL_STRIDE_MPS, 1.0);
+    // Ease in and out, so starting and stopping do not snap the legs.
+    reaction.stride_size += (target - reaction.stride_size) * (1.0 - @exp(-12.0 * step_s));
+}
 
 /// A peer's drawn position and facing for this frame.
 const Pose = struct { position: math.Vec3, yaw: f32 };
@@ -332,31 +403,23 @@ fn blendedPose(
     return latest;
 }
 
-/// Encode one peer's `PlayerSnapshot` + stable id into a
-/// `PeerInstance`. Pre-computes `cos`/`sin` of the yaw so the
-/// vertex shader runs the 2x2 rotation without trig.
-inline fn appendPeer(
-    frame: *PeerFrame,
-    pose: Pose,
-    id: u8,
-) void {
+/// Encode one peer. Yaw's `cos`/`sin` are worked out here so the vertex
+/// shader rotates without trig.
+fn appendPeer(frame: *PeerFrame, reaction: *const Reaction, id: u8, now_ns: u64) void {
     assert(frame.instance_count < MAX_PEER_INSTANCES);
-
-    const yaw = pose.yaw;
-    const cos_yaw: f32 = @cos(yaw);
-    const sin_yaw: f32 = @sin(yaw);
-
-    const color_xyz = colorForId(id);
+    const pose = reaction.pose;
+    assert(pose.position.isFinite());
+    const fade = 1.0 - @min(secondsSince(reaction.hit_ns, now_ns) / HIT_FLASH_SECONDS, 1.0);
+    const flash = if (reaction.hit_ns == 0) 0.0 else fade * fade;
+    // At least a hair above 0, which the shader reads as alive.
+    const dead_s = if (reaction.death_ns == 0) 0.0 else @max(secondsSince(reaction.death_ns, now_ns), 1e-4);
+    const tint = colorForId(id);
 
     frame.instances[frame.instance_count] = .{
-        .centre = math.Vec4.init(
-            pose.position.x(),
-            pose.position.y(),
-            pose.position.z(),
-            0.0, // CLAUDE rule 21 -- explicit zero on the unused lane.
-        ),
-        .params = math.Vec4.init(cos_yaw, sin_yaw, 0.0, 0.0),
-        .color = math.Vec4.init(color_xyz[0], color_xyz[1], color_xyz[2], 1.0),
+        .centre = math.Vec4.fromVec3(pose.position, dead_s),
+        .facing = math.Vec4.init(@cos(pose.yaw), @sin(pose.yaw), reaction.stride_angle, reaction.stride_size),
+        .color = math.Vec4.init(tint[0], tint[1], tint[2], flash),
+        .push = math.Vec4.fromVec3(reaction.push, if (reaction.shielded) 1.0 else 0.0),
     };
     frame.instance_count += 1;
 }
@@ -371,18 +434,17 @@ inline fn appendPeer(
 /// host's accent colour (used by a future spectator camera that
 /// would render the host).
 fn colorForId(id: u8) [3]f32 {
-    // Eight pleasant linear-space RGB triples (gamma-aware would
-    // be slightly off; close enough for v1). Indexed by
-    // `id & 0x07` so the palette wraps at slot 8.
+    // Linear RGB, kept saturated: paler tints wash out in shade against
+    // Skyline's white concrete. The palette wraps at slot 8.
     const palette: [8][3]f32 = .{
-        .{ 0.95, 0.30, 0.30 }, // red
-        .{ 0.30, 0.55, 0.95 }, // blue
-        .{ 0.35, 0.85, 0.40 }, // green
-        .{ 0.95, 0.75, 0.20 }, // amber
-        .{ 0.75, 0.40, 0.95 }, // purple
-        .{ 0.95, 0.50, 0.20 }, // orange
-        .{ 0.20, 0.85, 0.85 }, // cyan
-        .{ 0.95, 0.50, 0.70 }, // pink
+        .{ 0.95, 0.06, 0.05 }, // red
+        .{ 0.04, 0.24, 0.95 }, // blue
+        .{ 0.05, 0.62, 0.12 }, // green
+        .{ 0.95, 0.52, 0.02 }, // amber
+        .{ 0.42, 0.08, 0.90 }, // purple
+        .{ 0.95, 0.22, 0.02 }, // orange
+        .{ 0.02, 0.62, 0.70 }, // cyan
+        .{ 0.95, 0.12, 0.42 }, // pink
     };
     if (id == snapshot.PLAYER_ID_HOST) return palette[0];
     return palette[id & 0x07];
@@ -398,6 +460,10 @@ fn emptySnapshot() snapshot.WorldSnapshot {
     return std.mem.zeroes(snapshot.WorldSnapshot);
 }
 
+fn testInputs(prev: *const snapshot.WorldSnapshot, snap: *const snapshot.WorldSnapshot, alpha: f32) ProduceInputs {
+    return .{ .prev = prev, .snap = snap, .alpha = alpha, .now_ns = std.time.ns_per_s, .eye = math.Vec3.zero, .body_hp = 45 };
+}
+
 test "peerFrameInitInPlace produces an empty frame" {
     var frame: PeerFrame = undefined;
     peerFrameInitInPlace(&frame);
@@ -408,7 +474,7 @@ test "produce on an empty snapshot emits zero instances" {
     var frame: PeerFrame = undefined;
     peerFrameInitInPlace(&frame);
     const snap = emptySnapshot();
-    produce(&frame, &snap, &snap, 0.0);
+    produce(&frame, testInputs(&snap, &snap, 0.0));
     try testing.expectEqual(@as(u32, 0), frame.instance_count);
 }
 
@@ -422,7 +488,7 @@ test "produce on a 1-player snapshot emits zero instances (slot 0 is local)" {
     var snap = emptySnapshot();
     snap.player_count = 1;
     snap.player_ids[0] = snapshot.PLAYER_ID_HOST;
-    produce(&frame, &snap, &snap, 0.0);
+    produce(&frame, testInputs(&snap, &snap, 0.0));
     try testing.expectEqual(@as(u32, 0), frame.instance_count);
 }
 
@@ -443,7 +509,7 @@ test "produce on a host + 1 peer snapshot emits one peer instance" {
     // mirror the live writer side's at-spawn value.
     snap.players[1].health = 100;
 
-    produce(&frame, &snap, &snap, 0.0);
+    produce(&frame, testInputs(&snap, &snap, 0.0));
     try testing.expectEqual(@as(u32, 1), frame.instance_count);
 
     const inst = frame.instances[0];
@@ -453,13 +519,13 @@ test "produce on a host + 1 peer snapshot emits one peer instance" {
     try testing.expectApproxEqAbs(@as(f32, 0.9), inst.centre.z(), 1e-6);
     // Unused lanes pinned to zero.
     try testing.expectEqual(@as(f32, 0.0), inst.centre.w());
-    // params.x = cos(pi/2) ~ 0, params.y = sin(pi/2) = 1.
-    try testing.expectApproxEqAbs(@as(f32, 0.0), inst.params.x(), 1e-6);
-    try testing.expectApproxEqAbs(@as(f32, 1.0), inst.params.y(), 1e-6);
-    try testing.expectEqual(@as(f32, 0.0), inst.params.z());
-    try testing.expectEqual(@as(f32, 0.0), inst.params.w());
-    // Color alpha is solid 1.0.
-    try testing.expectEqual(@as(f32, 1.0), inst.color.w());
+    // cos(pi/2) ~ 0, sin(pi/2) = 1, and a standing peer has no stride.
+    try testing.expectApproxEqAbs(@as(f32, 0.0), inst.facing.x(), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), inst.facing.y(), 1e-6);
+    try testing.expectEqual(@as(f32, 0.0), inst.facing.z());
+    try testing.expectEqual(@as(f32, 0.0), inst.facing.w());
+    // Not hit, so no flash.
+    try testing.expectEqual(@as(f32, 0.0), inst.color.w());
 }
 
 test "produce skips trailing PLAYER_ID_NONE slots even within player_count" {
@@ -482,7 +548,7 @@ test "produce skips trailing PLAYER_ID_NONE slots even within player_count" {
     // PLAYER_ID_NONE check is what should skip it, NOT the
     // dead-peer gate. CLAUDE rule 11 -- isolate each invariant.
 
-    produce(&frame, &snap, &snap, 0.0);
+    produce(&frame, testInputs(&snap, &snap, 0.0));
     // Only slot 1 is rendered.
     try testing.expectEqual(@as(u32, 1), frame.instance_count);
 }
@@ -506,7 +572,7 @@ test "produce skips peers with health == 0 (Pass 7.7 follow-up)" {
     snap.players[2].transform.position = math.Vec3.init(-5, 0, 0.9);
     snap.players[2].health = 0; // just-killed bot
 
-    produce(&frame, &snap, &snap, 0.0);
+    produce(&frame, testInputs(&snap, &snap, 0.0));
 
     // Only the alive peer (slot 1, id 7) is rendered.
     try testing.expectEqual(@as(u32, 1), frame.instance_count);
@@ -533,7 +599,7 @@ test "produce with the maximum visible peers stays under the instance cap" {
         // test to exercise the instance-cap, not the HP gate.
         snap.players[i].health = 100;
     }
-    produce(&frame, &snap, &snap, 0.0);
+    produce(&frame, testInputs(&snap, &snap, 0.0));
     try testing.expectEqual(MAX_PEER_INSTANCES, frame.instance_count);
     // CLAUDE rule 11 -- positive form on the invariant.
     try testing.expect(frame.instance_count <= MAX_PEER_INSTANCES);
@@ -595,8 +661,51 @@ test "produce blends each peer by id, and snaps a respawn" {
 
     var frame: PeerFrame = undefined;
     peerFrameInitInPlace(&frame);
-    produce(&frame, &prev, &latest, 0.25);
+    produce(&frame, testInputs(&prev, &latest, 0.25));
     try testing.expectEqual(@as(u32, 2), frame.instance_count);
     try testing.expectApproxEqAbs(@as(f32, 4.02), frame.instances[0].centre.x(), 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 15.0), frame.instances[1].centre.x(), 1e-6);
+}
+
+test "a hit flashes, a kill leaves a wreck where the peer stood, then clears" {
+    // Drives one peer through hit, death and respawn using only health,
+    // which is all a client sees. The dead slot also moves, because the
+    // wreck must stay at the spot of the kill.
+    var frame: PeerFrame = undefined;
+    peerFrameInitInPlace(&frame);
+    var snap = emptySnapshot();
+    snap.player_count = 2;
+    snap.player_ids[0] = snapshot.PLAYER_ID_HOST;
+    snap.player_ids[1] = 4;
+    snap.players[1].transform.position = math.Vec3.init(6, 0, 0.9);
+    snap.players[1].health = 115;
+    var inputs = testInputs(&snap, &snap, 0);
+    produce(&frame, inputs);
+    try testing.expectEqual(@as(f32, 0), frame.instances[0].color.w());
+
+    snap.players[1].health = 60;
+    inputs.now_ns += 10 * std.time.ns_per_ms;
+    produce(&frame, inputs);
+    try testing.expectEqual(@as(f32, 1), frame.instances[0].color.w());
+    try testing.expectEqual(@as(f32, 1), frame.instances[0].push.w()); // Still shielded.
+
+    snap.players[1].health = 0;
+    snap.players[1].transform.position = math.Vec3.init(-20, 0, 0.9);
+    inputs.now_ns += 10 * std.time.ns_per_ms;
+    produce(&frame, inputs);
+    inputs.now_ns += 500 * std.time.ns_per_ms;
+    produce(&frame, inputs);
+    try testing.expectEqual(@as(u32, 1), frame.instance_count);
+    try testing.expectApproxEqAbs(@as(f32, 6), frame.instances[0].centre.x(), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), frame.instances[0].centre.w(), 1e-3);
+    try testing.expect(frame.instances[0].push.x() > 1); // Away from the eye at the origin.
+
+    inputs.now_ns += 1200 * std.time.ns_per_ms;
+    produce(&frame, inputs);
+    try testing.expectEqual(@as(u32, 0), frame.instance_count);
+
+    snap.players[1].health = 115;
+    produce(&frame, inputs);
+    try testing.expectEqual(@as(u32, 1), frame.instance_count);
+    try testing.expectEqual(@as(f32, 0), frame.instances[0].centre.w());
 }

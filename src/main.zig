@@ -393,7 +393,7 @@ comptime {
     _ = @import("sim/peer_players.zig");
 
     // Phase 7 Pass 7.7 — peer/bot render proxies.
-    // `geom/bot_proxy.zig` bakes a static two-cylinder (body + head)
+    // `geom/bot_proxy.zig` bakes the static plate-figure
     // mesh into `.rodata` at comptime; `gfx/peers.zig` walks the
     // snapshot's peer slots each frame to produce one `PeerInstance`
     // per visible remote player or bot, uploads to a triple-buffered

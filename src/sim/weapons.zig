@@ -186,6 +186,8 @@ pub const SOUND_ID_IMPACT: u8 = 2;
 /// the host can't raise the host's confirm.
 pub const SOUND_ID_HIT_BODY: u8 = 3;
 pub const SOUND_ID_HIT_HEAD: u8 = 4;
+/// Replaces the hit confirm on the shot that kills.
+pub const SOUND_ID_KILL: u8 = 5;
 
 /// Voice priority for the gunshot, on the 0..255 scale used by
 /// `AudioEvent.voice_priority`. The mixer (Phase 7.5) will evict
@@ -355,10 +357,10 @@ pub const ShotHit = struct {
 /// magic-number comparison (CLAUDE rule 11).
 pub const HIT_ID_NONE: u32 = std.math.maxInt(u32);
 
-/// Which solid a `CapsuleTarget` is hit-tested as. The rendered
-/// bot/peer proxy is a stack of two *capped cylinders* (see
+/// Which solid a `CapsuleTarget` is hit-tested as. The drawn
+/// body reaches the rims of two *capped cylinders* (see
 /// `geom/bot_proxy.zig`), so production player hitboxes use
-/// `.cylinder` to match the silhouette exactly — a capsule
+/// `.cylinder` — a capsule
 /// inscribed in that cylinder would leave the rim uncovered and
 /// drop edge-of-head shots (the "headshots don't always connect"
 /// report). `.capsule` is kept as the default because the older
@@ -409,8 +411,8 @@ pub const CapsuleTarget = struct {
     /// Which solid to hit-test this volume as. Defaults to
     /// `.capsule` so existing capsule-era tests and fixtures are
     /// unchanged; `sim/systems/lagcomp.zig` sets `.cylinder` for
-    /// the production body + head volumes so the hitbox matches
-    /// the rendered two-cylinder proxy pixel-for-pixel.
+    /// the production body + head volumes, which enclose
+    /// everything drawn.
     shape: TargetShape = .capsule,
 };
 
@@ -1113,6 +1115,7 @@ fn makeAudioEvent(
 pub fn retargetHostHitConfirm(
     out: *UpdateOutputs,
     listener_pos: math.Vec3,
+    killed: bool,
 ) void {
     // Only ever called on a resolved opponent connect, where the
     // fire + impact pair is guaranteed present. CLAUDE rule 3:
@@ -1123,7 +1126,7 @@ pub fn retargetHostHitConfirm(
     assert(out.audio_event_count == 2);
     assert(out.audio_events_out[1].sound_id == SOUND_ID_IMPACT);
 
-    const sound_id: u8 = switch (out.last_shot_region) {
+    const sound_id: u8 = if (killed) SOUND_ID_KILL else switch (out.last_shot_region) {
         .head => SOUND_ID_HIT_HEAD,
         .body => SOUND_ID_HIT_BODY,
     };
@@ -2049,7 +2052,7 @@ fn capsuleHitOutputs(region: HitRegion) UpdateOutputs {
 test "retargetHostHitConfirm: body hit swaps the wall-thunk for the body confirm" {
     var out = capsuleHitOutputs(.body);
     const listener = math.Vec3.init(3.0, 4.0, 0.9);
-    retargetHostHitConfirm(&out, listener);
+    retargetHostHitConfirm(&out, listener, false);
 
     // Fire event is untouched.
     try testing.expectEqual(SOUND_ID_FIRE, out.audio_events_out[0].sound_id);
@@ -2077,7 +2080,7 @@ test "retargetHostHitConfirm: body hit swaps the wall-thunk for the body confirm
 
 test "retargetHostHitConfirm: headshot picks the pitched-up head confirm" {
     var out = capsuleHitOutputs(.head);
-    retargetHostHitConfirm(&out, math.Vec3.zero);
+    retargetHostHitConfirm(&out, math.Vec3.zero, false);
     try testing.expectEqual(SOUND_ID_HIT_HEAD, out.audio_events_out[1].sound_id);
     // Body and head resolve to *different* ids — the whole point of
     // the variant. CLAUDE rule 3: a second, independent property.

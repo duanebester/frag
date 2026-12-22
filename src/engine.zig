@@ -343,7 +343,7 @@ pub const Engine = struct {
     /// Pass 7.7 — peer-capsule render state.
     /// `peer_pso` is the compiled MSL + pipeline + depth-stencil
     /// for the peer pass (one instanced capsule per visible peer).
-    /// `peer_buffers` holds the shared static two-cylinder bot mesh
+    /// `peer_buffers` holds the shared static bot mesh
     /// (vertex + index buffers uploaded once at init from
     /// `geom/bot_proxy.zig`) plus the per-in-flight-frame ring
     /// (`MAX_DRAWABLES` slots) of per-frame instance MTLBuffers.
@@ -567,6 +567,8 @@ pub const Engine = struct {
     /// Meaningless until the first connect; the HUD reads it only
     /// when `computeHitmarkerIntensity > 0`.
     last_hit_was_headshot: bool,
+    /// Whether that connect killed, captured at the same instant.
+    last_hit_killed: bool,
 
     // True until we observe Cmd+Q or some external close request.
     running: bool,
@@ -1039,6 +1041,7 @@ pub noinline fn initInPlace(
     self.last_hit_ns = 0;
     self.last_observed_capsule_hits = 0;
     self.last_hit_was_headshot = false;
+    self.last_hit_killed = false;
 
     // Frame stats anchor on the current clock; must be after
     // `clock.init()` above.

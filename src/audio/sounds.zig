@@ -12,7 +12,8 @@
 //!   2 — `SOUND_ID_IMPACT`   (bullet hit on world/wall — softer thunk).
 //!   3 — `SOUND_ID_HIT_BODY` (enemy body-hit confirm — clean high tick).
 //!   4 — `SOUND_ID_HIT_HEAD` (enemy headshot confirm — body tick, up a fifth).
-//!   5..7 — reserved for the future step / jump / death cues.
+//!   5 — `SOUND_ID_KILL`     (replaces the confirm on the killing shot).
+//!   6..7 — reserved for the future step / jump cues.
 //!
 //! Enemy-hit confirm (hitsound) note
 //! ---------------------------------
@@ -45,11 +46,12 @@
 //! -------------
 //! v1 palette:
 //!   * fire:    320 ms = 15360 samples × 2 B = 30 KiB
+//!   * kill:    300 ms = 14400 samples × 2 B = 28.1 KiB
 //!   * impact:   60 ms = 2880 samples × 2 B = 5.6 KiB
 //!   * hit_body: 45 ms = 2160 samples × 2 B = 4.2 KiB
 //!   * hit_head: 35 ms = 1680 samples × 2 B = 3.3 KiB
 //!   * silence:  1 ms  = 48 samples   × 2 B = 96 B
-//! Total: ~43 KiB in `.rodata`. Bumping any sound to 1 s would
+//! Total: ~71 KiB in `.rodata`. Bumping any sound to 1 s would
 //! cost 96 KiB; the `MAX_SOUND_DURATION_SAMPLES` cap is the gate.
 
 const std = @import("std");
@@ -125,6 +127,16 @@ const hit_head_pcm: [synth.samplesFor(0.035)]i16 = synth.envelope(
     },
 );
 
+/// Kill confirm: two notes a fifth apart that ring out over a hiss of
+/// debris. Longer than any hit tick, so a kill is clear by ear alone.
+const kill_pcm: [synth.samplesFor(0.300)]i16 = synth.envelope(
+    synth.mix(
+        synth.mix(synth.sine(784.0, 0.300, 0.38), synth.sine(1176.0, 0.300, 0.38)),
+        synth.noise(0x4B49_4C4C, 0.300, 0.16), // seed "KILL"
+    ),
+    .{ .attack_ms = 1, .decay_ms = 290, .peak_gain = 1.0, .sustain_gain = 1.0 },
+);
+
 // =============================================================================
 // Sound metadata
 // =============================================================================
@@ -169,7 +181,7 @@ comptime {
 /// pass).
 ///
 /// Per-sound `gain`: your own gun is the loudest thing you hear, and the
-/// confirms (3/4) stay audible over it because they are tonal. A burst
+/// confirms (3/4/5) stay audible over it because they are tonal. A burst
 /// overlaps three shots and still peaks near 0.85, short of clipping.
 ///
 /// Private: every consumer (the mixer, the diagnostics banner) reaches
@@ -181,7 +193,7 @@ const sounds: [limits.MAX_SOUND_IDS]Sound = .{
     .{ .pcm_ptr = &impact_pcm, .pcm_len = impact_pcm.len, .gain = 0.5 }, // 2 impact (wall)
     .{ .pcm_ptr = &hit_body_pcm, .pcm_len = hit_body_pcm.len, .gain = 0.7 }, // 3 enemy body
     .{ .pcm_ptr = &hit_head_pcm, .pcm_len = hit_head_pcm.len, .gain = 0.8 }, // 4 enemy head
-    .{ .pcm_ptr = &silence_pcm, .pcm_len = silence_pcm.len, .gain = 1.0 }, // 5 reserved
+    .{ .pcm_ptr = &kill_pcm, .pcm_len = kill_pcm.len, .gain = 0.8 }, // 5 kill
     .{ .pcm_ptr = &silence_pcm, .pcm_len = silence_pcm.len, .gain = 1.0 }, // 6 reserved
     .{ .pcm_ptr = &silence_pcm, .pcm_len = silence_pcm.len, .gain = 1.0 }, // 7 reserved
 };
@@ -287,7 +299,8 @@ test "totalBytes: sums all PCM lengths" {
         @as(u32, impact_pcm.len * @sizeOf(i16)) + // slot 2
         @as(u32, hit_body_pcm.len * @sizeOf(i16)) + // slot 3
         @as(u32, hit_head_pcm.len * @sizeOf(i16)) + // slot 4
-        @as(u32, silence_pcm.len * @sizeOf(i16)) * 3; // slots 5..7 (silence)
+        @as(u32, kill_pcm.len * @sizeOf(i16)) + // slot 5
+        @as(u32, silence_pcm.len * @sizeOf(i16)) * 2; // slots 6..7 (silence)
     try testing.expectEqual(expected, totalBytes());
 }
 

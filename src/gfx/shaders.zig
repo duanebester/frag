@@ -13,8 +13,8 @@
 //!    pass; ABIs `HudInstance` + `HudUniforms`.
 //! 3. `fx_msl` (`fx_vertex`/`fx_fragment`) -- the FX pass (decals,
 //!    tracers, hit sparks); ABIs `FxInstance` + `FxUniforms`.
-//! 4. `peer_msl` (`peer_vertex`/`peer_fragment`) -- the peer-capsule
-//!    pass; ABIs `PeerInstance` + `PeerUniforms`.
+//! 4. `peer_msl` (`peer_vertex`/`peer_fragment`) -- the player and
+//!    bot pass, in `peers.metal`; ABIs `PeerInstance` + `PeerUniforms`.
 //!
 //! Each producer fills its uniforms/instances per frame and binds
 //! them at the buffer slots documented next to each MSL source.
@@ -66,6 +66,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const bot_proxy = @import("../geom/bot_proxy.zig");
 const math = @import("../core/math.zig");
 
 // =============================================================================
@@ -616,169 +617,41 @@ pub const fx_fragment_fn_name: [:0]const u8 = "fx_fragment";
 // Peer pass -- Phase 7 Pass 7.7
 // =============================================================================
 
-/// Per-peer instance data for the peer render pass. One instance is
-/// one peer (a remote player or AI bot) rendered as a
-/// `geom/bot_proxy.zig` two-cylinder mesh translated to `centre.xyz`
-/// and rotated about +Z by the per-instance yaw.
-///
-/// Encoding
-/// --------
-///   * `centre.xyz` is the capsule centre in world space (matches
-///     `PlayerSnapshot.transform.position`, which the player code
-///     keeps at `PLAYER_HEIGHT/2` above the floor when grounded).
-///   * `centre.w` is unused; pinned to 0 by the producer so a
-///     future field add lights up in a diff (CLAUDE rule 21:
-///     buffer bleeds — explicit zero-fill of unused lanes).
-///   * `params.x` = `cos(yaw)`, `params.y` = `sin(yaw)`. The vertex
-///     shader rotates `(local_x, local_y)` by this 2×2 matrix and
-///     leaves `local_z` alone. Pre-computing on the CPU side saves
-///     one `sin`+`cos` per peer per frame in the vertex stage
-///     (called `RING_SEGMENTS * HEMI_RINGS * 2 + ...` times — well
-///     over a thousand vertex invocations per peer).
-///   * `params.z`/`.w` are reserved (must be 0). A future per-peer
-///     vertical squash (crouch) or `pitch` lean would land here
-///     without an ABI change.
-///   * `color` is linear-space straight-alpha RGBA. The fragment
-///     shader writes `color.rgb * lit_factor` with alpha = 1.0;
-///     the peer pass is opaque (no blend) so the alpha channel is
-///     effectively unused. Pinned in the layout so a future
-///     translucent ghost effect lands without a struct bump.
-///
-/// Layout: 48 B (16-aligned). Matches MSL `PeerInstance` byte-for-byte.
+/// One visible player or bot, as `peers.metal` reads it.
 pub const PeerInstance = extern struct {
+    /// Capsule centre; `.w` is seconds since death, 0 while alive.
     centre: math.Vec4,
-    params: math.Vec4,
+    /// Cos and sin of yaw, then the stride's angle and size in `[0, 1]`.
+    facing: math.Vec4,
+    /// Linear team tint; `.w` is the hit flash in `[0, 1]`.
     color: math.Vec4,
+    /// Velocity a kill gives the pieces; `.w` is 1 while shielded.
+    push: math.Vec4,
 };
 
 comptime {
-    // CLAUDE rule 3 — split assertions. A future field add must
-    // also bump the size; pinning each offset catches a silent
-    // reorder.
-    assert(@sizeOf(PeerInstance) == 48);
+    assert(@sizeOf(PeerInstance) == 64);
     assert(@alignOf(PeerInstance) == 16);
-    assert(@offsetOf(PeerInstance, "centre") == 0);
-    assert(@offsetOf(PeerInstance, "params") == 16);
-    assert(@offsetOf(PeerInstance, "color") == 32);
 }
 
-/// Per-frame uniforms for the peer pass. `view_proj` is the same
-/// matrix the opaque pass uses (so peer capsules project into the
-/// same screen frame as the level geometry); `sun_dir.xyz` is the
-/// unit direction from the sun toward the world (Lambert uses
-/// `dot(n, -sun_dir.xyz)`) and `sun_dir.w` carries the ambient floor.
-///
-/// Why we don't reuse `FrameUniforms`: the opaque pass binds its
-/// uniforms at MSL slot 2; the peer pass also binds at slot 2 but
-/// passes a *different* struct so a future field add (e.g.
-/// per-peer rim-light direction, fog) doesn't have to grow the
-/// opaque struct. CLAUDE rule 10 — shrink scope.
 pub const PeerUniforms = extern struct {
     view_proj: math.Mat4,
     /// `xyz` = unit sun direction (toward world). `.w` = ambient floor in [0,1].
     sun_dir: math.Vec4,
+    /// Camera position; `.w` unused.
+    eye: math.Vec4,
 };
 
 comptime {
-    assert(@sizeOf(PeerUniforms) == 64 + 16);
-    assert(@sizeOf(PeerUniforms) == 80);
+    assert(@sizeOf(PeerUniforms) == 96);
     assert(@alignOf(PeerUniforms) == 16);
-    assert(@offsetOf(PeerUniforms, "view_proj") == 0);
-    assert(@offsetOf(PeerUniforms, "sun_dir") == 64);
 }
 
-/// Peer pass vertex + fragment MSL. Reads a shared static capsule
-/// mesh from `buffer(0)`, walks `buffer(1)` per instance to find
-/// the (centre, yaw, colour) for the peer, transforms the local
-/// position by yaw + translation, and projects via
-/// `PeerUniforms.view_proj`. The fragment stage runs the same
-/// Lambert + ambient floor the opaque pass uses, modulated by the
-/// per-instance colour so each peer reads as a distinct silhouette.
-///
-/// Why depth write on (vs FX's read-only): peer capsules are
-/// opaque solid geometry. Two peers that overlap on screen must
-/// resolve via depth; an FX tracer that passes behind a peer must
-/// be occluded. CLAUDE rule 11 (positive form): "writes depth so
-/// downstream passes occlude correctly".
-pub const peer_msl: [:0]const u8 =
-    \\#include <metal_stdlib>
-    \\using namespace metal;
-    \\
-    \\struct Vertex {
-    \\    float4 position;
-    \\    float4 normal;
-    \\};
-    \\
-    \\struct PeerInstance {
-    \\    float4 centre;  // xyz = world-space capsule centre
-    \\    float4 params;  // x = cos(yaw), y = sin(yaw), z/w reserved
-    \\    float4 color;   // linear RGBA tint
-    \\};
-    \\
-    \\struct PeerUniforms {
-    \\    float4x4 view_proj;
-    \\    float4   sun_dir; // xyz = unit dir from sun, w = ambient floor
-    \\};
-    \\
-    \\struct Surface {
-    \\    float4 color [[color(0)]];
-    \\    float depth [[color(1)]];
-    \\};
-    \\
-    \\struct VsPeerOut {
-    \\    float4 position [[position]];
-    \\    float3 normal_world;
-    \\    float3 tint;
-    \\};
-    \\
-    \\vertex VsPeerOut peer_vertex(
-    \\    uint vid                                [[vertex_id]],
-    \\    uint iid                                [[instance_id]],
-    \\    device   const Vertex*       vertices  [[buffer(0)]],
-    \\    device   const PeerInstance* instances [[buffer(1)]],
-    \\    constant const PeerUniforms& U         [[buffer(2)]])
-    \\{
-    \\    Vertex v = vertices[vid];
-    \\    PeerInstance inst = instances[iid];
-    \\    float c = inst.params.x;
-    \\    float s = inst.params.y;
-    \\
-    \\    // Rotate local (x, y) about +Z by yaw. Leaves local z alone.
-    \\    float3 lp = v.position.xyz;
-    \\    float3 world_pos = float3(
-    \\        c * lp.x - s * lp.y,
-    \\        s * lp.x + c * lp.y,
-    \\        lp.z
-    \\    ) + inst.centre.xyz;
-    \\
-    \\    // Same rotation for the normal (orthonormal rotation
-    \\    // preserves unit length).
-    \\    float3 ln = v.normal.xyz;
-    \\    float3 world_n = float3(
-    \\        c * ln.x - s * ln.y,
-    \\        s * ln.x + c * ln.y,
-    \\        ln.z
-    \\    );
-    \\
-    \\    VsPeerOut out;
-    \\    out.position     = U.view_proj * float4(world_pos, 1.0);
-    \\    out.normal_world = world_n;
-    \\    out.tint         = inst.color.xyz;
-    \\    return out;
-    \\}
-    \\
-    \\fragment Surface peer_fragment(
-    \\    VsPeerOut in                            [[stage_in]],
-    \\    constant const PeerUniforms& U          [[buffer(2)]])
-    \\{
-    \\    float3 n        = normalize(in.normal_world);
-    \\    float  lambert  = saturate(dot(n, -U.sun_dir.xyz));
-    \\    float  ambient  = U.sun_dir.w;
-    \\    float3 lit      = in.tint * (ambient + (1.0 - ambient) * lambert);
-    \\    // Depth 0 keeps holes in the wall from painting a passing player.
-    \\    return { float4(lit, 1.0), 0.0 };
-    \\}
-;
+/// The figure's joints come from the mesh, so the two cannot disagree.
+pub const peer_msl: [:0]const u8 = std.fmt.comptimePrint(
+    "constant float HIP_Z = {d}, KNEE_Z = {d};\nconstant unsigned int PIECE_VERTS = {d};\n",
+    .{ bot_proxy.HIP_Z, bot_proxy.KNEE_Z, bot_proxy.PIECE_VERTS },
+) ++ @embedFile("peers.metal");
 
 pub const peer_vertex_fn_name: [:0]const u8 = "peer_vertex";
 pub const peer_fragment_fn_name: [:0]const u8 = "peer_fragment";
@@ -859,21 +732,6 @@ test "fx_msl is non-empty, null-terminated, and contains both entry points" {
     try testing.expectEqual(@as(u8, 0), fx_msl.ptr[fx_msl.len]);
     try testing.expect(std.mem.indexOf(u8, fx_msl, fx_vertex_fn_name) != null);
     try testing.expect(std.mem.indexOf(u8, fx_msl, fx_fragment_fn_name) != null);
-}
-
-test "PeerInstance layout: 48 B, fields at 0/16/32" {
-    try testing.expectEqual(@as(usize, 48), @sizeOf(PeerInstance));
-    try testing.expectEqual(@as(usize, 16), @alignOf(PeerInstance));
-    try testing.expectEqual(@as(usize, 0), @offsetOf(PeerInstance, "centre"));
-    try testing.expectEqual(@as(usize, 16), @offsetOf(PeerInstance, "params"));
-    try testing.expectEqual(@as(usize, 32), @offsetOf(PeerInstance, "color"));
-}
-
-test "PeerUniforms layout: 80 B (mat4 + sun_dir)" {
-    try testing.expectEqual(@as(usize, 80), @sizeOf(PeerUniforms));
-    try testing.expectEqual(@as(usize, 16), @alignOf(PeerUniforms));
-    try testing.expectEqual(@as(usize, 0), @offsetOf(PeerUniforms, "view_proj"));
-    try testing.expectEqual(@as(usize, 64), @offsetOf(PeerUniforms, "sun_dir"));
 }
 
 test "peer_msl is non-empty, null-terminated, and contains both entry points" {

@@ -2343,6 +2343,37 @@ test "damage: host fire passes through a dead peer's corpse (no connect, no dama
     try testing.expectEqual(@as(u16, 0), rig.sim.health.hp[3]);
 }
 
+test "kill confirm: only the host's killing shot raises it" {
+    // The first hit leaves the peer alive and must sound like a hit; the
+    // next round of the burst kills and must sound like a kill. Reading
+    // the health before the damage lands would shift both by one shot.
+    var rig = try TestRig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+
+    const pp = try allocPeerPlayers(testing.allocator);
+    defer testing.allocator.destroy(pp);
+
+    peers.peerActivate(pp, 3, math.Vec3.init(5, 0, 1), 0);
+    aimLookAt(&rig.sim.player, bodyCentreWorld(5, 0));
+    rig.sim.health.hp[3] = vitals.DAMAGE_PER_HIT + 1;
+    var stub: FireWithViewTickStub = .{ .target_slot = 999, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
+    simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), fireWithViewTickLookupFn);
+
+    var cmd = input_state.zero_command;
+    cmd.fire = 1;
+    tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+    try testing.expect(!rig.sim.host_last_hit_killed);
+    for (0..weapons.BURST_ROUND_INTERVAL_TICKS) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+    try testing.expectEqual(@as(u32, 2), rig.sim.host_capsule_hits_landed);
+    try testing.expect(rig.sim.host_last_hit_killed);
+
+    const expected = [_]u8{ weapons.SOUND_ID_FIRE, weapons.SOUND_ID_HIT_BODY, weapons.SOUND_ID_FIRE, weapons.SOUND_ID_KILL };
+    for (expected) |sound_id| {
+        const event = audio_event_ring.tryConsume(rig.sim.audio_events) orelse return error.MissingSound;
+        try testing.expectEqual(sound_id, event.sound_id);
+    }
+}
+
 test "hit spark: host body hit pushes one spark into the ring + snapshot" {
     // End-to-end FX feedback path: the local player's connecting
     // `.capsule` shot must push exactly one hit spark, and the

@@ -254,7 +254,8 @@ frag/
     ├── geom/
     │   ├── comptime.zig             comptime geometry generators + map bake
     │   ├── ao.zig                   per-vertex AO baker (raycasts vs BVH)
-    │   └── bot_proxy.zig            two-cylinder humanoid render proxy
+    │   ├── plates.zig               tapered-box baker for flat-shaded models
+    │   └── bot_proxy.zig            plate-figure body, inside the hit cylinders
     │
     ├── audio/
     │   ├── synth.zig                comptime PCM synth primitives

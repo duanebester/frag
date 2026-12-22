@@ -7,7 +7,7 @@
 //! derive their geometry from these exact numbers so they can never
 //! drift apart (CLAUDE rule 10 — one source of truth):
 //!
-//!   * `geom/bot_proxy.zig`      — bakes the rendered two-cylinder mesh.
+//!   * `geom/bot_proxy.zig`      — fits the drawn body inside the volumes.
 //!   * `sim/systems/lagcomp.zig` — builds the two `.cylinder` hit
 //!                                  volumes the bullets test against.
 //!   * `sim/weapons.zig`         — sizes the hit-spark FX off the
@@ -48,14 +48,14 @@ pub const PLAYER_HEIGHT: f32 = 1.8;
 pub const PLAYER_RADIUS: f32 = 0.4;
 
 // =============================================================================
-// Two-cylinder bot model — body + head
+// Two-cylinder hit model — body + head
 // =============================================================================
 //
 // The rendered peer/bot proxy (`geom/bot_proxy.zig`) and the hitscan hit
 // volumes (`sim/systems/lagcomp.zig` builds two `.cylinder`
-// `weapons.CapsuleTarget`s per player) share these constants so the
-// silhouette the player aims at and the volume the bullet tests are the
-// *same cylinder*. Both live in model space with z = 0 at the *capsule
+// `weapons.CapsuleTarget`s per player) share these constants. The body
+// you see is always inside the cylinders bullets test, so nothing visible
+// is safe to hit; a near miss beside a leg still counts. Both live in model space with z = 0 at the *capsule
 // centre* (= `Player.position`): the feet sit at `-PLAYER_HEIGHT/2`, the
 // crown at `+PLAYER_HEIGHT/2`.
 //
@@ -66,11 +66,10 @@ pub const PLAYER_RADIUS: f32 = 0.4;
 // rule 1: solve it correctly the first time).
 //
 // Why the hit volumes are *cylinders*, not capsules: a capsule inscribed
-// in the rendered cylinder leaves the cylinder's rim corners uncovered, so
-// a shot on the visible head's edge passes through the inscribed sphere
-// and misses (the "headshots don't always connect" report). Hit-testing
-// the exact rendered cylinder (see `math.rayIntersectVerticalCylinder`)
-// makes the hitbox equal the silhouette with no gaps and no phantom area.
+// in the cylinder leaves its rim corners uncovered, so a shot on the
+// visible head's edge passes through the inscribed sphere and misses (the
+// "headshots don't always connect" report). See
+// `math.rayIntersectVerticalCylinder`.
 
 /// Head cylinder radius. Under half the body radius — a clearly smaller
 /// target that rewards precise aim. Drives both the rendered head and the
