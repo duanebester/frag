@@ -1,8 +1,38 @@
 # frag competitive roadmap
 
-Build a competitive shooter where a small description of the fight becomes a playable arena. Keep ranked layouts fixed and learnable. Use daily seeds, custom games and training to discover new layouts and tactics.
+## The vision
 
-The first playable target is a rooftop duel: two protected starts, a fast exposed bridge and a longer covered flank. A bot should be able to take either route on command. A player should be able to read the routes, peek over cover and trust every shot at the edge of a wall.
+**Everything is math, described as data and baked once.** frag is a fast competitive shooter with no textures and no downloaded art. A small description becomes an arena, a player's body or a weapon. The engine turns it into triangles at startup, so players get the flexibility without paying for it every frame.
+
+- **Maps** come from a seed, a file or a person's description. Tunnels and windows are carved out of solid walls, and curves blend into flat ones.
+- **Avatars** are bodies that players design from simple shapes. Every body has the same hitboxes, so looks never change a fight.
+- **Weapons and scenery** change their look through a few numbers.
+- **VOPR**, the seeded match simulator, plays every generated map and rejects the broken or unfair ones. That is what lets the maps vary this much and stay competitive.
+
+These rules hold the vision together:
+
+- What you see is what stops a shot. Combat surfaces use the same shape for drawing and collision.
+- Keep GPU time at 1–2 ms per frame. Bake at startup and never evaluate fields per pixel during play.
+- Keep the Mirror's Edge look: white structure, strong colour for routes, clear silhouettes.
+- Keep ranked maps fixed and learnable. Use daily seeds, custom games and training to discover new ones.
+- Simulations shortlist maps. People decide which ones are fun.
+
+## Where we are
+
+Players can fight bots offline on the default arena and on Skyline, a rooftop with an exposed bridge, an underpass and a covered service route. The rifle, the bots and their hit effects are all generated shapes. VOPR plays seeded online matches on both maps, and 200 Skyline seeds passed.
+
+Three gaps matter most. VOPR's bots almost never leave Skyline's ground floor. Skyline cannot be played online yet. Nothing in the game can carve or blend 3D shapes; Skyline uses boxes, ramps, cylinders and arches.
+
+## Build order
+
+1. **VOPR as an API**, with the map explorer and bots that follow real routes (stage 3).
+2. **The carved wall**, the first proof of the flexible geometry (stage 4).
+3. **The scoring test**: matches between bots with different styles must score deliberately broken maps lowest (stages 5 and 7).
+4. **The map generator**, then the search across many generated maps (stages 4 and 7).
+
+The first playable target is still a rooftop duel on Skyline: two protected starts, a fast exposed bridge and a longer covered flank. A bot should be able to take either route on command. A player should be able to read the routes, peek over cover and trust every shot at the edge of a wall.
+
+Online match state (stage 2) can proceed alongside these. Avatars (stage 9) can follow the carved wall.
 
 ## 1. Spend CPU time on the match
 
@@ -15,19 +45,57 @@ The first playable target is a rooftop duel: two protected starts, a fast expose
 - [ ] Replicate phase, scores, winner and respawn timing from the server. Read the local player's assigned slot on clients. Agree on wire compatibility before changing packets.
 - [ ] Pick spawns deterministically. Reject occupied positions, prefer hidden candidates, then rank distance and recent use. Test simultaneous spawns and the case where every point is exposed.
 - [ ] Add a scripted fight to the loopback soak. Require shield recharge, kills, respawns, victory and reset with 0% and 5% loss. Check both client views against the server. The current random-input soak passed both runs with zero respawns.
+- [ ] Teach VOPR the parts of a match it never reaches: victory and round reset, late joins, disconnects, reconnects and long outages. Test up to 32 clients and corrupt packets. Matches average about 8 deaths today, while a win takes 30 kills by one player.
 
-## 3. Compile a playable map once
+## 3. Compile a playable map and prove it with VOPR
 
-- [ ] Feed the game and dedicated server the same versioned `MapDesc`. Verify map identity before play and keep the result immutable during the match.
-- [ ] Extend the startup bake beyond bounds checks. Validate standing room, support, exits, independent routes, opening sightlines and time to first contact. Use capsule sweeps and actual movement limits to verify graph edges. Reject a sealed spawn and an unreachable catwalk in tests.
-- [ ] Bake a bounded route graph with zone names and cover points. Prove it on the hand-built arena first. Keep fixed capacities, no post-init allocation and a 128 Hz simulation throughout.
+### One map, everywhere
+
+- [x] Run VOPR on Skyline. All 200 seeds passed.
+- [ ] Load maps from ZON files, the data format Zig already parses, and select them by name. A trial parse of a small `MapDesc` passed the existing validation.
+- [ ] Feed the game, dedicated server and VOPR the same versioned `MapDesc`. Verify map identity before play and keep the result immutable during the match. Allow Skyline online once this works.
+- [ ] Honour each spawn's height. Spawning ignores it today and always places players on the floor at z = 0, which rules out raised spawns.
+
+### The map explorer
+
+- [ ] Start at every spawn and try walking and jumping with the real movement code. Record everywhere a player can reach. Fail on a way off the map, a sealed spawn or a named zone nobody can reach.
+- [ ] Extend the startup bake beyond bounds checks. Validate standing room, support, exits, independent routes, opening sightlines and time to first contact. Reject a sealed spawn and an unreachable catwalk in tests.
+- [ ] Bake a bounded route graph from the explorer's result, with zone names and cover points. Prove it on the hand-built arena first. Keep fixed capacities, no post-init allocation and a 128 Hz simulation throughout.
+
+### The VOPR API
+
+- [ ] Expose `vopr.run(map, scenario, seed)`, which plays one match and returns the result. The command line, `zig build test` and the map search all call it.
+- [ ] Describe scenarios in ZON. The file says what must happen and the seed varies the network, player count, routes and timing. Start with `go_to` and `fight`, then add disconnects and full rounds. Keep the steps to a short fixed list with no loops or conditions, so a failure is easy to read and replay.
+- [ ] Send bots along explored routes, including high ones and jumps.
+- [ ] Check positions on every map without anyone writing a scenario: no player leaves the map or enters a wall.
+- [ ] Report the share of reachable space and the zones visited. Fail a batch that misses a required zone.
+
+A scenario could look like this:
+
+```zig
+.{
+    .map = "skyline",
+    .clients = .{ .min = 2, .max = 7 },
+    .steps = .{
+        .{ .go_to = "bridge" },
+        .{ .fight = .{ .seconds = 10 } },
+    },
+    .must_visit = .{ "bridge", "underpass" },
+}
+```
 
 ## 4. Generate routes before architecture
 
 - [ ] Turn a seeded arena specification (lanes, elevation, cover, connections) into brushes, zones and spawn poses. Reproduce each layout from its version and seed. Reject invalid layouts within a fixed attempt budget.
 - [ ] Use white structure, grey recesses, red traversal routes, orange and blue orientation cues and contrasting player silhouettes. Keep skyline detail outside combat sightlines. Test the rooftop duel and a second layout with different engagement distances.
 
-### Experiment: use fields to author geometry
+### Carve shapes from fields
+
+A field is a formula that says how far any point is from a surface. Fields make it easy to subtract a tunnel from a wall or melt two shapes together, which is where the flexibility in the vision comes from.
+
+- [x] Compare baked and live fields in the [field lab](FIELD_LAB.md). Baking won: 0.21 ms against 7.78 ms at 5K.
+- [ ] Carve a tunnel and windows out of one solid wall in 3D, bake it and make it playable. Edges must stay sharp and thin walls must hold. Shots and sightlines must match what players see, including moving peeks. GPU time must stay within 1–2 ms per frame.
+- [ ] If the wall passes, add a field brush to `MapDesc` so generated maps can use it.
 
 [Mote](https://github.com/3merillon/mote/tree/bd31d2a4c35c494bd1c3c4315b0c4477aaa15176) samples a density field in blocks and emits surface splats. Borrow its separation of generation from drawing and its independent reference checks. A signed distance field measures clearance; an arbitrary density value only classifies solid and air by sign. Never use the latter as a safe movement step.
 
@@ -41,12 +109,13 @@ The first playable target is a rooftop duel: two protected starts, a fast expose
 
 Prefer startup extraction for curved profiles. Each path agreed with all 72,000 sampled collision rays on hit status and depth within 1 cm across both sizes. Tests also check shots 1 mm either side of the arch, standing clearance and a jump into the crown. The timings exclude readback, gameplay and presentation. With 64 samples, p99 is the slowest draw.
 
-Next, check thin walls and moving peeks in a playable arena before promoting a field brush. Reject openings that change who can see or shoot whom. Compare GPU splats with instanced meshes separately for distant scenery. No GPU readback in simulation.
+Reject openings that change who can see or shoot whom. Compare GPU splats with instanced meshes separately for distant scenery. No GPU readback in simulation.
 
 ## 5. Give bots destinations and opponents
 
 - [ ] First script “hold catwalk” and “flank south.” Test from both sides with blocked paths. Choose visible opponents beyond the host, retreat to recharge and re-engage through ordinary player commands.
 - [ ] Start with staggered 8 Hz tactics and 8–16 Hz path updates. Keep aim, movement and shooting at 128 Hz. Cap work per tick and test the busiest tick, not just the average.
+- [ ] Give bots distinct styles, such as rusher, flanker and long-range holder. The map search needs them to tell whether one way of playing always wins.
 
 ## 6. Direct encounters outside ranked play
 
@@ -55,8 +124,36 @@ Next, check thin walls and moving peeks in a playable arena before promoting a f
 
 ## 7. Let people describe and evaluate arenas
 
-- [ ] Accept structured specifications from people or an external model through the same compiler. Batch headless matches across seeds. Rank by side advantage, spawn deaths, engagement range, route use and tick cost. Require human playtests before promoting a layout to ranked.
+- [ ] Accept structured specifications from people or an external model through the same compiler.
+- [ ] Add a duel mode with sides, so a match can show whether one side of a map wins more.
+- [ ] Test the scoring before searching. Score the arena, Skyline and a few deliberately broken maps, such as one with an overpowered sniper perch and one with a useless flank. The broken maps must rank last, or the search would optimize for the wrong thing.
+
+### Search many maps for good ones
+
+- [ ] Generate a map from a seed, then reject bad layouts with the explorer before playing a match.
+- [ ] Play the survivors through `vopr.run` with every pairing of bot styles.
+- [ ] Keep the best of each kind, such as tight, open and vertical, then vary those and repeat. One overall score would return many copies of the same map.
+- [ ] Have people playtest the finalists before any layout becomes ranked. Bots cannot judge whether a map is fun or readable.
+
+| Score | Question it answers |
+| --- | --- |
+| Fairness | Does either side win more often? |
+| Route balance | Is every route used, and does one dominate? |
+| Style balance | Does one way of playing always win? |
+| Pacing | How soon is first contact, how far apart are fights, and how often do players die just after spawning? |
+| Comebacks | Does the first kill decide the match? |
+| Cost | Does the busiest tick stay within budget? |
+
+Telling a 55/45 imbalance from an even split takes about 400 matches. At today's speed of roughly half a second per 22-second match, that is three to four minutes per map on one core. Smarter bots and full rounds will cost more. Separate maps can run in parallel processes.
 
 ## 8. Make matches reviewable
 
 - [ ] Replay map identity, initial state, inputs and authoritative events. Verify matching fingerprints through a round reset. Build spectator views, kill cams, training ghosts and match analysis on that record. Reuse the same rules and maps for team and objective modes.
+
+## 9. Let players design their own look
+
+- [ ] Describe an avatar as a short list of shapes. The bots' bodies already work this way, with 22 plates each. Bake it once when the player joins, into memory reserved at startup, so a late join never causes a hitch.
+- [ ] Keep the same two hit cylinders for every body. Limit how far shapes can extend past them or fall short, so an avatar can neither hide its hitbox nor mislead a shooter.
+- [ ] Keep silhouettes readable and team colours visible. Cap the shape count so a full server stays within the GPU budget.
+- [ ] Send the description when a player joins and validate it on the server like any untrusted input.
+- [ ] Offer weapon looks through the same system. Looks never change how a weapon shoots.
