@@ -270,6 +270,9 @@ pub const Transport = struct {
     /// grows; we never compact.
     connection_high_water: u32,
 
+    /// Slots open to peers. A server with bots keeps the rest for them.
+    connection_limit: u32,
+
     /// Total packets the kernel handed us via `recvfrom` (after
     /// the initial `WouldBlock` filter), including ones we later
     /// dropped at the parse step.
@@ -334,6 +337,7 @@ fn initInPlace(self: *Transport, role: TransportRole) void {
         connection.connectionReset(c);
     }
     self.connection_high_water = 0;
+    self.connection_limit = limits.MAX_NET_CONNECTIONS;
     self.packets_received_total = 0;
     self.packets_dropped_too_short = 0;
     self.packets_dropped_bad_protocol = 0;
@@ -491,7 +495,8 @@ pub fn transportCreateConnection(
     }
 
     var i: u32 = 0;
-    while (i < limits.MAX_NET_CONNECTIONS) : (i += 1) {
+    assert(self.connection_limit <= limits.MAX_NET_CONNECTIONS);
+    while (i < self.connection_limit) : (i += 1) {
         const c = &self.connections[i];
         if (c.state == .invalid or c.state == .disconnected) {
             connection.connectionInit(c, source, now_tick);
@@ -972,6 +977,13 @@ test "transportCreateConnection returns TableFull when all slots are live" {
     const overflow = socket.Endpoint{ .host_addr = 0x0A000001, .host_port = 30000, ._pad = 0 };
     const result = transportCreateConnection(&t, overflow, 0);
     try testing.expectError(CreateConnectionError.TableFull, result);
+
+    // Slots kept for bots stay out of reach.
+    initInPlace(&t, .server);
+    t.connection_limit = 1;
+    _ = try transportCreateConnection(&t, overflow, 0);
+    const second = socket.Endpoint{ .host_addr = 0x0A000001, .host_port = 30001, ._pad = 0 };
+    try testing.expectError(CreateConnectionError.TableFull, transportCreateConnection(&t, second, 0));
 }
 
 test "transportPollOnce on empty socket returns 0 and does not call handler" {

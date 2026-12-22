@@ -211,19 +211,14 @@ pub fn logStartupBanner(self: *const Engine) void {
     // zero-bot run to keep the banner block compact for the
     // single-player case.
     if (self.bot_count > 0) {
-        // Bot fire cadence in seconds, derived from the tap
-        // interval so the banner can't drift from the constant.
-        const bot_fire_period_s: f32 =
-            @as(f32, @floatFromInt(ai_bot.BOT_FIRE_INTERVAL_TICKS)) /
-            @as(f32, @floatFromInt(limits.SIM_HZ));
         std.debug.print(
-            "frag phase 7.6: bots={d} sight={d:.0}m aim_cap={d:.0}pts/tick fire_thresh={d:.3}rad fire_every={d:.1}s seed=0x{x}\n",
+            "frag phase 7.6: bots={d} places={d} explore_ms={d:.0} aim_cap={d:.0}pts/tick fire_thresh={d:.3}rad seed=0x{x}\n",
             .{
                 self.bot_count,
-                ai_bot.SIGHT_RANGE_M,
+                self.ground.?.routes.count,
+                @as(f64, @floatFromInt(self.explore_ns)) / 1.0e6,
                 ai_bot.MAX_AIM_DELTA_POINTS_PER_TICK,
                 ai_bot.FIRE_ANGLE_THRESHOLD_RAD,
-                bot_fire_period_s,
                 engine_root.BOT_SEED_V1,
             },
         );
@@ -249,7 +244,7 @@ fn logNetStartupBanner(self: *const Engine) void {
                 "frag phase 8.7.2: net=server bound=0.0.0.0:{d} max_peers={d} history_slots={d} input_ring={d} peer_players={d}\n",
                 .{
                     ep.host_port,
-                    limits.MAX_NET_CONNECTIONS,
+                    ns.transport.connection_limit,
                     @import("../net/snapshot_history.zig").SNAPSHOT_HISTORY_CAPACITY,
                     limits.INPUT_RING_TICKS_PER_PEER,
                     limits.MAX_NET_PLAYERS,
@@ -440,7 +435,7 @@ pub fn logNetDiagnostic(self: *Engine) void {
                 "[net] server peers={d}/{d} pending={d} sent={d} bytes={d} errors={d} baseline_hit={d:.1}% inputs_in={d} accepted={d} dec_err={d} stale={d} dup={d} peer_sim={d} lagcomp latest={d} rewound={d} cap_hits={d} oow={d} dmg={d} deaths={d} respawns={d} host_hp={d} loss_send={d} input_on_time={d} input_late_or_lost={d}\n",
                 .{
                     connected,
-                    limits.MAX_NET_CONNECTIONS,
+                    ns.transport.connection_limit,
                     pending,
                     c.deltas_sent_total,
                     c.delta_bytes_sent_total,

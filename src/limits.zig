@@ -195,6 +195,9 @@ pub const MAX_ZONE_NAME_BYTES: u32 = 16;
 /// the 24-bit mantissa limit and rejects garbage coordinates early.
 pub const MAX_MAP_EXTENT_M: f32 = 2048.0;
 
+/// Threads that explore a map (`ai/routes.zig`, `ai/tactics.zig`).
+pub const EXPLORE_WORKERS: u32 = 8;
+
 /// Places the map explorer (`ai/routes.zig`) can record, one per 0.5 m
 /// cell a player can stand in. Skyline's 60 × 40 m roof is 9,600 cells of
 /// floor plus its raised areas; 65,536 covers a map several times that.

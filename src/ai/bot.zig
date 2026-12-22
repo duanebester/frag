@@ -1,71 +1,11 @@
-//! AI bot module.
+//! Pieces every bot shares.
 //!
-//! Two surfaces under one roof:
-//!
-//!   1. **`BotDriver`** — deterministic synthetic input generator.
-//!      The soak harness (`bench/soak_peer.zig`, `bot_soak.zig`)
-//!      drives its peers off this. The driver's purpose is to
-//!      exercise the sim+net surface with a reproducible random
-//!      walk through `FrameCommand` space — it is *not* an AI.
-//!
-//!   2. **`Bot`** — actual gameplay AI: perception (BVH ray to the
-//!      observer's eye), aim (yaw/pitch snap rate-limited so the
-//!      snap isn't superhuman), patrol (pick random arena waypoints
-//!      and drive `move_*` axes toward them), and shoot (hold the
-//!      `fire` bit when aim is on-target and line-of-sight is
-//!      clear). `botUpdate` returns one `FrameCommand` per tick.
-//!
-//!   3. **`BotContext` + `botContextLookup`** — adapter matching
-//!      `sim/tick.zig`'s `PeerInputLookupFn` signature. The engine
-//!      registers this as sim's per-peer input lookup in
-//!      `--offline --bots N` mode; the same code path the network
-//!      server uses (`net.netLookupInputForSim`) then feeds each
-//!      tick's bot command into `applyOnePeerInput`. Zero new
-//!      sim-side branches — bots ride the existing peer-apply
-//!      machinery.
-//!
-//! Why this lives in `ai/`, not `bench/` or `game/`
-//! ------------------------------------------------
-//!
-//!   * `bench/` is harness-only and the soak driver's purpose
-//!     (deterministic stress-test inputs) is a degenerate case of
-//!     the real bot's "drive the FrameCommand surface" — keeping
-//!     them in one module makes the relationship visible.
-//!   * `game/` is *local-player* state (`player.zig`,
-//!     `input_state.zig`); a peer driven by AI is conceptually
-//!     adjacent but not identical to the held-key state machine,
-//!     so a sibling directory keeps the two surfaces from
-//!     bleeding into each other's headers.
-//!   * The PLAN.md §4 source tree calls out `src/ai/bot.zig` by
-//!     name as the home for this code.
-//!
-//! Spawn / lifecycle
-//! -----------------
-//!
-//! Bots use the same `peer_players` machinery the network server
-//! does. The engine activates slots `[0, bot_count)` at init via
-//! `peerActivate` and never deactivates them — bots in v1 are
-//! permanent fixtures of the offline match. Spawn poses come from
-//! `peer_players.peerSpawnForSlot`, which round-robins over the
-//! box map's two opposing spawns.
-//!
-//! Engineering rules
-//! -----------------
-//!
-//!   * Zero allocations after init (CLAUDE rule 2). The `Bot`
-//!     array lives inline on `Engine`; the patrol target lives
-//!     on `Bot`.
-//!   * Hard caps (CLAUDE rule 4): bot_count <= `MAX_BOTS` =
-//!     `MAX_NET_PLAYERS`. Patrol waypoint repath bounded by
-//!     `PATROL_ARRIVE_RADIUS_M`. Aim rate-limited by
-//!     `MAX_AIM_DELTA_POINTS_PER_TICK`.
-//!   * Each public function under 70 lines (CLAUDE rule 5).
-//!   * Two-plus assertions per function (CLAUDE rule 3).
-//!   * Primitive args on hot leaves (CLAUDE rule 20):
-//!     `checkLineOfSight`, `computeAimDeltas` take primitives
-//!     rather than `*Bot` so the compiler can register-cache
-//!     them.
-//!   * Explicit `u32` ticks (CLAUDE rule 15).
+//!   * `BotDriver` makes repeatable random input. The soak test
+//!     (`bot_soak.zig`) drives its players with it to exercise the
+//!     simulation and the network; it does not try to play.
+//!   * `aimAt` turns toward a point like a wrist does and decides when to
+//!     shoot. The game's bots (`tactics.zig`) and VOPR both use it.
+//!   * `botSpawnPose` finds each bot a place to start, away from the player.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -139,7 +79,7 @@ const MOVE_CHANGE_PERIOD_TICKS: u32 = 64;
 /// `Bot` (below) wraps this driver and *replaces* its `next`
 /// output with a perception-driven AI command on every tick.
 /// The driver's RNG state is reused as the bot's source of
-/// pseudo-randomness for patrol waypoint choice, so the
+/// pseudo-randomness, so the
 /// determinism property survives into AI mode for free.
 pub const BotDriver = struct {
     rng: random.Rng,
@@ -251,38 +191,12 @@ pub fn next(self: *BotDriver, tick: u32) input_state.FrameCommand {
 /// are exactly that many slots. CLAUDE rule 4.
 pub const MAX_BOTS: u32 = limits.MAX_NET_PLAYERS;
 
-/// Bot can see at most this far. Beyond it, the bot patrols
-/// regardless of true line-of-sight. Matches the v1 hitscan
-/// range (`HITSCAN_MAX_RANGE_M = 100 m` in `weapons.zig`) but
-/// trimmed to 60 m so the bot's perception envelope is slightly
-/// smaller than its weapon's range — gives the host a beat to
-/// duck behind cover before a bot pivots and fires.
-pub const SIGHT_RANGE_M: f32 = 60.0;
-
-/// When patrolling, the bot is "arrived" within this XY distance
-/// of its current target. Below this it re-rolls a new target.
-/// Tight enough that the bot doesn't dawdle near a corner; loose
-/// enough that capsule sweep slop doesn't trap it in a perpetual
-/// re-roll loop.
-const PATROL_ARRIVE_RADIUS_M: f32 = 1.5;
-
-/// Margin from arena wall for patrol target picking. The capsule
-/// radius is 0.4 m and the BVH sweep handles wall contact, but
-/// keeping targets a couple metres inside avoids the bot
-/// constantly pathing into the wall.
-const PATROL_MARGIN_M: f32 = 4.0;
-
 /// Bot fires when the angle between aim and target is below this
 /// threshold. ~3° total (yaw + pitch combined), tight enough that
 /// blind firing is rare, loose enough that the rate-limited aim
 /// snap can usually settle into the firing cone within a couple
 /// of ticks.
 pub const FIRE_ANGLE_THRESHOLD_RAD: f32 = 0.05;
-
-/// Approach distance when chasing. Bot advances when target is
-/// farther than this; holds position when closer. Stops the bot
-/// from walking into the host's capsule on point-blank engagements.
-const APPROACH_DISTANCE_M: f32 = 6.0;
 
 /// Hard cap on per-tick mouse delta the AI emits. Equivalent to
 /// 60 points × 0.0025 rad/point = 0.15 rad/tick = 19.2 rad/s,
@@ -293,50 +207,13 @@ const APPROACH_DISTANCE_M: f32 = 6.0;
 /// between "AI" and "aimbot".
 pub const MAX_AIM_DELTA_POINTS_PER_TICK: f32 = 60.0;
 
-/// Patrol-mode aim is gentler — the bot rotates toward its
-/// heading at this fraction of the chase rate. Without the
-/// damping the bot would spin to face every patrol re-roll, which
-/// looks twitchy. CLAUDE rule 11: positive form of "patrol is
-/// 30% as fast as chase".
-const PATROL_AIM_RATE_FRACTION: f32 = 0.30;
-
-/// Minimum ticks between two bot shots. `SIM_HZ * 10 = 1280` →
-/// one bullet every 10 seconds. The host's weapon is full-auto
-/// (~10 rounds/s, `weapons.FIRE_COOLDOWN_TICKS = 13`); a bot
-/// deliberately taps at this far slower cadence so a 4-bot arena
-/// doesn't delete the player the instant they spawn. The AI still
-/// *holds* the trigger whenever it's on target (see
-/// `chaseAndShoot`); this interval is what collapses those held
-/// ticks down to a single shot. Per-bot phase is offset by slot
-/// (`botFirstFireOffset`) so the bots don't all fire on the same
-/// tick and alpha-strike the player for 4×25 = 100 damage at
-/// once. Tunable: raise for gentler bots, lower toward
-/// `FIRE_COOLDOWN_TICKS` for something closer to full-auto.
-pub const BOT_FIRE_INTERVAL_TICKS: u32 = limits.SIM_HZ * 10;
-
-/// Ticks a bot must hold the host in *continuous* line of sight
-/// before it is allowed to fire — a reaction / spawn-protection
-/// window. `SIM_HZ * 3 / 2 = 192` → 1.5 s. This is the fix for the
-/// "I spawn and instantly die" problem: at match start, and again
-/// on every host respawn or corner-peek, the bot sees the host but
-/// holds fire until it has tracked them this long — long enough for
-/// the host to move off the spawn line. The streak resets whenever
-/// line of sight breaks (host ducks behind cover, or respawns out
-/// of view), so the window re-applies on every fresh engagement,
-/// not just the opening one. CLAUDE rule 16: the *why* is
-/// anti-spawn-kill, not realism for its own sake.
-pub const BOT_SIGHT_ACQUIRE_TICKS: u32 = limits.SIM_HZ * 3 / 2;
-
 /// Minimum distance (m) a fresh bot spawn keeps from the host. The
 /// arena is 64 m wide; 24 m means even a bot running straight in
-/// needs ~3 s to reach the host (move speed ~7 m/s) — comfortably
-/// longer than `BOT_SIGHT_ACQUIRE_TICKS`. CLAUDE rule 7:
-/// back-of-envelope keeps the opening fair.
+/// needs ~4 s to reach the host, which keeps the opening fair.
 pub const BOT_SPAWN_MIN_DISTANCE_M: f32 = 24.0;
 
 /// Keep bot spawns this far inside the arena walls so the capsule
-/// sweep never starts embedded in a wall brush. Mirrors
-/// `PATROL_MARGIN_M`.
+/// sweep never starts embedded in a wall brush.
 const BOT_SPAWN_MARGIN_M: f32 = 4.0;
 
 /// Bounded rejection-sampling budget for a far-enough spawn.
@@ -346,156 +223,20 @@ const BOT_SPAWN_MARGIN_M: f32 = 4.0;
 /// sampled rather than looping forever.
 const BOT_SPAWN_MAX_ATTEMPTS: u32 = 32;
 
-/// Bounded rejection-sampling budget for an open patrol waypoint. A map
-/// with cover rejects points inside brushes; after this many misses
-/// `pickPatrolTarget` falls back to a map spawn, which is open by design.
-const PATROL_PICK_MAX_ATTEMPTS: u32 = 16;
-
-/// Every `STUCK_CHECK_TICKS` (0.5 s) a patrolling bot compares its
-/// position with the last checkpoint. Less than `STUCK_MIN_PROGRESS_M`
-/// of movement means it is pinned against cover, so it re-rolls its
-/// target instead of pushing into the wall forever. Walking speed is
-/// ~7 m/s, so an unblocked bot covers ~3.5 m per check.
-const STUCK_CHECK_TICKS: u32 = 64;
-const STUCK_MIN_PROGRESS_M: f32 = 0.5;
-
 /// Clearance used by `hasStandingRoom`, beyond the player capsule.
 const STANDING_CLEARANCE_M: f32 = 0.3;
 
 comptime {
-    assert(SIGHT_RANGE_M > 0.0);
-    assert(PATROL_ARRIVE_RADIUS_M > 0.0);
-    assert(PATROL_MARGIN_M > 0.0);
-    // `PATROL_MARGIN_M < (playable width)` used to be checked here
-    // against `box_map.ARENA_HALF`, but docs/MILESTONE_MAPS.md §6.1
-    // retires that scalar: the live map is `maps.active`, a runtime
-    // pointer, so this isn't comptime-known even though today's box
-    // map happens to bake at comptime. The equivalent check now runs
-    // at the top of `pickPatrolTarget`, the one place that has both
-    // the tunable and the live map in scope.
     assert(FIRE_ANGLE_THRESHOLD_RAD > 0.0);
-    assert(APPROACH_DISTANCE_M > 0.0);
     assert(MAX_AIM_DELTA_POINTS_PER_TICK > 0.0);
-    assert(PATROL_AIM_RATE_FRACTION > 0.0);
-    assert(PATROL_AIM_RATE_FRACTION <= 1.0);
-    // The tap cadence must be at least a second — the whole point
-    // is a slow, deliberate shot, not a faster-than-the-gun cap
-    // that would never bind. CLAUDE rule 11: positive form.
-    assert(BOT_FIRE_INTERVAL_TICKS >= limits.SIM_HZ);
-    assert(BOT_SIGHT_ACQUIRE_TICKS > 0);
     assert(BOT_SPAWN_MIN_DISTANCE_M > 0.0);
     assert(BOT_SPAWN_MARGIN_M > 0.0);
-    // `BOT_SPAWN_MARGIN_M < (playable width)` and "the standoff fits
-    // inside the playable rectangle" used to be checked here against
-    // `box_map.ARENA_HALF`. Same reason as `PATROL_MARGIN_M` above:
-    // `maps.active` is a runtime pointer, not comptime-known. Both
-    // checks now run at the top of `botSpawnPose`, against the live
-    // per-axis bounds.
     assert(BOT_SPAWN_MAX_ATTEMPTS > 0);
 }
 
 // =============================================================================
-// Bot
+// Spawning
 // =============================================================================
-
-/// One AI agent. Wraps a `BotDriver` (whose RNG state we reuse
-/// for patrol waypoint picking) plus the perception / aim state
-/// that the driver doesn't have. ~80 B, inlined in `Engine`.
-///
-/// Field ordering (CLAUDE rule 9): the driver comes first
-/// because it's the largest contiguous block; per-tick scratch
-/// follows in update order.
-pub const Bot = struct {
-    /// Source of pseudo-randomness for patrol waypoint picking.
-    /// Driver's RNG is seeded from `(global_seed, slot)` so the
-    /// AI's choices are reproducible from the engine seed alone
-    /// — a future replay harness can re-derive an entire match
-    /// from `(seed, bot_count, player_input_log)`.
-    driver: BotDriver,
-
-    /// Current patrol destination in world XY (z component is
-    /// the bot's own z and is ignored). Valid iff `has_target`.
-    patrol_target: math.Vec3,
-
-    /// `true` once the bot has picked at least one patrol
-    /// target. Starts `false` so the first `botUpdate` call
-    /// rolls one rather than walking toward `(0, 0)`.
-    has_target: bool,
-
-    /// Last tick at which `checkLineOfSight` returned true.
-    /// `0` is the "never seen" sentinel — fine because tick
-    /// 0 is also the snapshot-history sentinel and bots can
-    /// never legitimately fire on tick 0 (they spawn that
-    /// tick and need at least one update to set up their aim).
-    last_seen_player_tick: u32,
-
-    /// First tick of the bot's *current* continuous line-of-sight
-    /// streak on the host. `botUpdate` restarts it whenever the
-    /// streak breaks (a gap since `last_seen_player_tick`) and
-    /// suppresses fire until `tick >= sight_acquired_tick +
-    /// BOT_SIGHT_ACQUIRE_TICKS` — the spawn / peek reaction window
-    /// that stops a freshly-spawned host being deleted on sight.
-    /// Pairs with `last_seen_player_tick`: the two bracket the
-    /// streak (its first and latest tick).
-    sight_acquired_tick: u32,
-
-    /// Earliest tick at which this bot may fire again. Enforces
-    /// the `BOT_FIRE_INTERVAL_TICKS` tap cadence: `botUpdate`
-    /// suppresses the on-target fire bit until `tick` reaches
-    /// this, then pushes it a full interval into the future on
-    /// the shot. Seeded per-slot by `botFirstFireOffset` so the
-    /// bots' opening shots are spread across the interval rather
-    /// than landing on the same tick.
-    next_fire_tick: u32,
-
-    /// Stuck detection checkpoint (see `STUCK_CHECK_TICKS`).
-    stuck_check_tick: u32,
-    stuck_check_position: math.Vec3,
-};
-
-/// Initialise a bot in place. CLAUDE rule 13 — out-pointer.
-/// Driver seeding follows the same `(seed, slot)` contract the
-/// soak harness uses, so a `bot_count = 4, seed = X` run is
-/// byte-deterministic in the AI's choices.
-///
-/// CLAUDE rule 5: 12 lines.
-pub fn botInitInPlace(self: *Bot, global_seed: u64, slot: u32) void {
-    assert(slot < MAX_BOTS);
-
-    botDriverInitInPlace(&self.driver, global_seed, slot);
-    self.patrol_target = math.Vec3.zero;
-    self.has_target = false;
-    self.last_seen_player_tick = 0;
-    self.sight_acquired_tick = 0;
-    self.next_fire_tick = botFirstFireOffset(slot);
-    self.stuck_check_tick = 0;
-    self.stuck_check_position = math.Vec3.zero;
-
-    // Post: subsequent botUpdate sees the "no target yet" branch
-    // on its first invocation. CLAUDE rule 11: positive form.
-    assert(!self.has_target);
-    // Post: the staggered first-fire offset lands within one
-    // interval, so no bot waits more than 10 s for its first shot.
-    assert(self.next_fire_tick < BOT_FIRE_INTERVAL_TICKS);
-}
-
-/// Deterministic per-slot offset in `[0, BOT_FIRE_INTERVAL_TICKS)`
-/// for a bot's first shot. Multiplying the slot by the 32-bit
-/// golden-ratio constant (Knuth multiplicative hash; odd, so a
-/// bijection mod 2^32 that throws adjacent slots far apart) and
-/// reducing mod the interval spreads the slots across the whole
-/// window. Without it a freshly-spawned 4-bot arena would fire
-/// all four opening shots on the same tick. Pure function of
-/// `slot` (CLAUDE rule 20); deterministic, so a replay re-derives
-/// the same opening cadence from the bot count alone.
-fn botFirstFireOffset(slot: u32) u32 {
-    assert(slot < MAX_BOTS);
-    const scattered = slot *% 0x9E3779B1;
-    const offset = scattered % BOT_FIRE_INTERVAL_TICKS;
-    // Post: the offset stays inside one fire interval (CLAUDE rule 3).
-    assert(offset < BOT_FIRE_INTERVAL_TICKS);
-    return offset;
-}
 
 /// Pick a deterministic-random spawn pose for an offline bot,
 /// biased far from the host. Rejection-samples up to
@@ -507,8 +248,7 @@ fn botFirstFireOffset(slot: u32) u32 {
 /// box map's two fixed spawns, which put bot slot 0 *on* the host's
 /// own spawn and kept every bot ~20 m away on the same axis. This
 /// scatters bots across the arena and guarantees a standoff so the
-/// host isn't deleted before it can move (pairs with
-/// `BOT_SIGHT_ACQUIRE_TICKS`). Seeded from `(global_seed, slot)` so
+/// host isn't deleted before it can move. Seeded from `(global_seed, slot)` so
 /// the opening layout replays from CLI args alone. The z component
 /// is ignored downstream — `peerActivate` lifts the capsule to
 /// `PLAYER_HEIGHT/2`.
@@ -670,260 +410,9 @@ fn farthestSpawn(from: math.Vec3) math.Vec3 {
     return best;
 }
 
-/// Produce one `FrameCommand` for this bot at `tick`. Three
-/// behaviours:
-///
-///   * **Chase + shoot**: when line-of-sight to `observer` is
-///     clear (BVH ray hits nothing before the observer's eye,
-///     within `SIGHT_RANGE_M`), snap aim toward the observer
-///     and hold fire when the aim error is small enough.
-///   * **Patrol**: when LOS is blocked, walk toward the current
-///     patrol target. Re-roll the target on arrival or when
-///     none has been picked yet.
-///   * (No third state in v1 — chase and patrol cover the PLAN
-///     §7 Phase 7 "patrol + see-player + shoot" surface.)
-///
-/// CLAUDE rule 5: 22 lines.
-pub fn botUpdate(
-    self: *Bot,
-    me: *const pawn.Player,
-    observer: *const pawn.Player,
-    bvh: *const accel.Bvh,
-    tick_index: u32,
-) input_state.FrameCommand {
-    // Two preconditions per CLAUDE rule 3 — finite pose, finite
-    // observer pose. The capsule sweep would already trip if
-    // either were non-finite, but asserting at the AI entry
-    // gives a clearer crash site.
-    assert(std.math.isFinite(me.yaw));
-    assert(std.math.isFinite(observer.yaw));
-
-    if (checkLineOfSight(me, observer, bvh)) {
-        // Track the continuous-sight streak. A gap since the last
-        // seen tick — first acquisition, or re-acquisition after the
-        // host broke line of sight / respawned out of view — restarts
-        // the reaction window. CLAUDE rule 11: act on the implication
-        // with a single-line `if`.
-        const reacquired = (self.last_seen_player_tick +% 1 != tick_index);
-        if (reacquired) self.sight_acquired_tick = tick_index;
-        self.last_seen_player_tick = tick_index;
-
-        var cmd = chaseAndShoot(me, observer);
-        // Spawn / acquisition protection (see BOT_SIGHT_ACQUIRE_TICKS):
-        // hold fire until the bot has tracked the host for the
-        // reaction window. Positive form — fire is allowed once the
-        // streak is old enough.
-        const acquired = (tick_index >= self.sight_acquired_tick +% BOT_SIGHT_ACQUIRE_TICKS);
-        if (!acquired) cmd.fire = 0;
-
-        return throttleFire(&self.next_fire_tick, cmd, tick_index);
-    }
-    return patrol(self, me, bvh, tick_index);
-}
-
-/// Gate `cmd.fire` through the per-bot tap cadence. `chaseAndShoot`
-/// sets `fire` on every on-target tick (the AI holds the trigger);
-/// this lets that through only once per `BOT_FIRE_INTERVAL_TICKS`,
-/// then pushes the next allowed shot a full interval out. A
-/// suppressed tick leaves `next_fire_tick` untouched, so the bot
-/// fires on the first on-target tick *after* the interval elapses
-/// rather than needing to be aimed on one exact tick. Takes a
-/// `*u32` rather than `*Bot` so the leaf stays primitive (CLAUDE
-/// rule 20) and `botUpdate` keeps all bot-state mutation visible.
-fn throttleFire(
-    next_fire_tick: *u32,
-    cmd: input_state.FrameCommand,
-    tick: u32,
-) input_state.FrameCommand {
-    // Two preconditions per CLAUDE rule 3.
-    assert(cmd.fire == 0.0 or cmd.fire == 1.0);
-    assert(std.math.isFinite(cmd.mouse_delta_x));
-
-    var out = cmd;
-    if (out.fire > 0.5) {
-        if (tick >= next_fire_tick.*) {
-            next_fire_tick.* = tick +% BOT_FIRE_INTERVAL_TICKS;
-        } else {
-            out.fire = 0;
-        }
-    }
-
-    // Post: still a clean 0/1 fire bit for the weapon gate.
-    assert(out.fire == 0.0 or out.fire == 1.0);
-    return out;
-}
-
 // =============================================================================
-// BotContext — PeerInputLookupFn adapter
+// Aiming
 // =============================================================================
-
-/// Adapter context the engine hands to sim alongside
-/// `botContextLookup` in `--offline --bots N` mode. Holds the
-/// borrowed pointers the AI needs per call.
-///
-/// Why a struct rather than four separate sim attach helpers:
-/// `PeerInputLookupFn` takes a single `*anyopaque` ctx, and the
-/// AI needs four pointers (bots, peer_players for self-pose,
-/// observer, bvh). Bundling them keeps the adapter call shape
-/// stable and the lookup function trivially testable.
-///
-/// Lifetime: borrowed for the engine's lifetime. The struct is
-/// stored inline on `Engine` so its address is stable across
-/// the run (engine itself is heap-allocated). CLAUDE rule 10
-/// (shrink scope): no copies, no aliases.
-pub const BotContext = struct {
-    /// Per-slot AI state. Same indexing as `peer_players` — bot
-    /// at slot N corresponds to peer slot N. The array is
-    /// sized for `MAX_BOTS = MAX_NET_PLAYERS` slots and only
-    /// `[0, bot_count)` are valid.
-    bots: *[MAX_BOTS]Bot,
-
-    /// Peer players ring. The bot reads its own pose from
-    /// `peer_players.players[slot]`; the engine reads its
-    /// output and applies the command via the same per-peer
-    /// apply path the network server uses.
-    peer_players: *const peers.PeerPlayers,
-
-    /// The local player — the bot's perception target. v1 has
-    /// exactly one observer (the host); a future cooperative
-    /// mode would extend the AI to scan multiple targets.
-    observer: *const pawn.Player,
-
-    /// Static-level BVH for line-of-sight ray tests.
-    bvh: *const accel.Bvh,
-
-    /// Number of active bots. Slot indices `[0, bot_count)` are
-    /// AI-driven; anything ≥ is unused and the adapter returns
-    /// `null`, falling sim through to the carry-forward path
-    /// (which for a slot the engine never activated is a no-op
-    /// because `peer_players.state[slot] == .inactive`).
-    bot_count: u32,
-};
-
-/// `PeerInputLookupFn`-shape adapter. Called once per active
-/// peer slot per tick from `sim/tick.zig:applyOnePeerInput`.
-///
-/// Returns `null` when `slot >= bot_count`, matching the
-/// "no input ring entry for this peer" semantic the network
-/// server uses for a peer-with-no-recent-input. In bot mode
-/// the only legitimate path through that branch is "slot
-/// beyond bot_count", because we always have an AI command
-/// to hand back for an active bot slot.
-///
-/// CLAUDE rule 5: 16 lines.
-pub fn botContextLookup(
-    ctx: *anyopaque,
-    slot: u32,
-    tick: u64,
-) ?input_state.FrameCommand {
-    const self: *BotContext = @ptrCast(@alignCast(ctx));
-    // Two preconditions per CLAUDE rule 3.
-    assert(slot < limits.MAX_NET_PLAYERS);
-    assert(tick <= std.math.maxInt(u32));
-
-    if (slot >= self.bot_count) return null;
-
-    const me = &self.peer_players.players[slot];
-    var cmd = botUpdate(
-        &self.bots[slot],
-        me,
-        self.observer,
-        self.bvh,
-        @intCast(tick),
-    );
-    // Bots never lag-comp rewind — they fire against the live
-    // host pose via the offline live-capsule fallback in
-    // `buildLagcompCapsules`. Stamp 0 so the rewind path stays
-    // on the "no rewind requested" branch (which the offline
-    // engine's `player_history == null` also takes).
-    cmd.view_tick = 0;
-    return cmd;
-}
-
-// =============================================================================
-// Internal AI helpers (CLAUDE rule 20: primitive-ish leaves)
-// =============================================================================
-
-/// Ray from `me`'s eye to `target`'s eye against the static BVH.
-/// Returns true when the ray reaches the target without the BVH
-/// reporting a hit at a smaller `t`. The 0.1 m tolerance below
-/// the distance accounts for the target standing slightly past
-/// a wall edge — without it, glancing geometry near the eye
-/// trips a false-blocked.
-///
-/// Treats the target as a point (its eye position), not a
-/// capsule — conservative toward "we can see them" which is the
-/// right bias for AI perception: a partial line-of-sight to the
-/// eye is good enough to take a shot. The shot itself goes
-/// through the proper capsule trace in `weapons.update`.
-///
-/// CLAUDE rule 5: 22 lines.
-fn checkLineOfSight(
-    me: *const pawn.Player,
-    target: *const pawn.Player,
-    bvh: *const accel.Bvh,
-) bool {
-    const eye = pawn.eyePosition(me);
-    const target_eye = pawn.eyePosition(target);
-    const delta = target_eye.sub(eye);
-    const dist_sq = delta.lengthSquared();
-
-    // Two early-out branches: degenerate (target at our eye) and
-    // out-of-range. CLAUDE rule 11 (positive form): both are
-    // "no line of sight".
-    if (dist_sq < 1e-6) return false;
-    if (dist_sq > SIGHT_RANGE_M * SIGHT_RANGE_M) return false;
-
-    const dist = std.math.sqrt(dist_sq);
-    const dir = delta.scale(1.0 / dist);
-    // `math.Ray.init` asserts unit length within 1e-3; the
-    // explicit normalise above guarantees it within float
-    // round-off.
-    const ray = math.Ray.init(eye, dir);
-    const hit = accel.traceRay(bvh, ray, dist);
-    if (!hit.hit) return true;
-    // Hit at a smaller `t` means a wall blocks the shot.
-    return hit.t >= dist - 0.1;
-}
-
-/// Chase + shoot mode. Snap aim toward `target` at the rate-
-/// limited speed; advance if far, hold position if close;
-/// hold fire when aim is on-target.
-///
-/// `me` is read but never mutated — the caller (sim's
-/// per-peer apply path) integrates the resulting command
-/// through `pawn.update`.
-///
-/// CLAUDE rule 5: 38 lines.
-fn chaseAndShoot(
-    me: *const pawn.Player,
-    target: *const pawn.Player,
-) input_state.FrameCommand {
-    // Aim at the target's body centre, not its eye. The eye line sits
-    // in the head band of the two-cylinder model, so aiming there
-    // would make the bot land one-tap headshots; the torso aim gives
-    // the intended 4-shot body TTK. Perception (`checkLineOfSight`)
-    // still probes the eye — that's a visibility question, not where
-    // the shot lands.
-    const aim = aimAt(me, pawn.bodyCenterPosition(target));
-    assert(aim.fire == 0.0 or aim.fire == 1.0);
-    assert(aim.horizontal_distance_m >= 0.0);
-
-    // Approach: advance until close. Strafe is zero in chase
-    // mode — straight-line approach simplifies the AI without
-    // making it visibly trivial (the host can still juke
-    // because the rate-limited aim doesn't track instantly).
-    const move_forward: f32 = if (aim.horizontal_distance_m > APPROACH_DISTANCE_M) 1.0 else 0.0;
-
-    return .{
-        .move_forward = move_forward,
-        .move_right = 0,
-        .jump = 0,
-        .fire = aim.fire,
-        .mouse_delta_x = aim.dx,
-        .mouse_delta_y = aim.dy,
-    };
-}
 
 /// One tick of turning toward `aim_point` from `me`'s eye, rate-limited
 /// like a human wrist, with the trigger pulled once the aim settles.
@@ -992,138 +481,6 @@ fn fireGate(yaw_err: f32, pitch_err: f32) bool {
     assert(std.math.isFinite(pitch_err));
     return @abs(yaw_err) < FIRE_ANGLE_THRESHOLD_RAD and
         @abs(pitch_err) < FIRE_ANGLE_THRESHOLD_RAD;
-}
-
-/// Every `STUCK_CHECK_TICKS`, compare the bot's position with the last
-/// checkpoint and move the checkpoint. Returns true when the bot moved
-/// less than `STUCK_MIN_PROGRESS_M` since then. Tick-driven, so it is
-/// deterministic like the rest of the bot.
-fn patrolCheckStuck(self: *Bot, my_pos: math.Vec3, tick_index: u32) bool {
-    assert(std.math.isFinite(my_pos.x()));
-    assert(STUCK_CHECK_TICKS > 0);
-    if (tick_index -% self.stuck_check_tick < STUCK_CHECK_TICKS) return false;
-
-    const moved_sq = horizontalDistanceSquared(my_pos, self.stuck_check_position);
-    self.stuck_check_tick = tick_index;
-    self.stuck_check_position = my_pos;
-    return moved_sq < STUCK_MIN_PROGRESS_M * STUCK_MIN_PROGRESS_M;
-}
-
-/// Patrol mode. Pick a new random arena waypoint when none is
-/// set or the current one is reached; otherwise drive
-/// `move_forward` / `move_right` toward the target and slowly
-/// rotate facing.
-///
-/// CLAUDE rule 5: 38 lines.
-fn patrol(
-    self: *Bot,
-    me: *const pawn.Player,
-    bvh: *const accel.Bvh,
-    tick_index: u32,
-) input_state.FrameCommand {
-    // Finite-pose precondition (CLAUDE rule 3): the projections
-    // and the aim rotation below assume finite inputs.
-    assert(std.math.isFinite(me.yaw));
-    assert(std.math.isFinite(me.position.x()));
-    const my_pos = me.position;
-    const dx_t = self.patrol_target.x() - my_pos.x();
-    const dy_t = self.patrol_target.y() - my_pos.y();
-    const dist_sq = dx_t * dx_t + dy_t * dy_t;
-
-    // Re-roll if no target yet or arrived. Re-roll is the only
-    // RNG consumption in the AI path — kept here so the
-    // determinism story is "one re-roll per arrival".
-    // A bot pinned against cover (no progress since the last
-    // checkpoint) re-rolls too, so it never pushes into a wall forever.
-    const arrived = dist_sq < PATROL_ARRIVE_RADIUS_M * PATROL_ARRIVE_RADIUS_M;
-    const stuck = patrolCheckStuck(self, my_pos, tick_index);
-    if (!self.has_target or arrived or stuck) {
-        pickPatrolTarget(self, my_pos, bvh);
-    }
-
-    // Re-read target after a possible re-roll, then compute the
-    // direction. `dist_sq` may now be different.
-    const tdx = self.patrol_target.x() - my_pos.x();
-    const tdy = self.patrol_target.y() - my_pos.y();
-    const tdist_sq = tdx * tdx + tdy * tdy;
-    if (tdist_sq < 1e-6) {
-        // Coincident — idle this tick. Next tick the arrive
-        // branch re-rolls.
-        return input_state.zero_command;
-    }
-    const tdist = std.math.sqrt(tdist_sq);
-    const inv = 1.0 / tdist;
-    const tx = tdx * inv;
-    const ty = tdy * inv;
-
-    // Project target unit direction onto the bot's forward /
-    // right unit axes (XY only — pitch doesn't affect walking).
-    // Matches the basis in `player.zig:update`:
-    //   forward = (cos_y,  sin_y, 0)
-    //   right   = (sin_y, -cos_y, 0)
-    const cos_y = std.math.cos(me.yaw);
-    const sin_y = std.math.sin(me.yaw);
-    const forward_proj = tx * cos_y + ty * sin_y;
-    const right_proj = tx * sin_y - ty * cos_y;
-
-    // Gentle aim rotation toward heading.
-    const desired_yaw = std.math.atan2(ty, tx);
-    const patrol_aim = computeAimDeltas(
-        me.yaw,
-        0.0, // patrol levels pitch toward horizon — see below
-        desired_yaw,
-        0.0,
-        MAX_AIM_DELTA_POINTS_PER_TICK * PATROL_AIM_RATE_FRACTION,
-    );
-
-    return .{
-        .move_forward = std.math.clamp(forward_proj, -1.0, 1.0),
-        .move_right = std.math.clamp(right_proj, -1.0, 1.0),
-        .jump = 0,
-        .fire = 0,
-        .mouse_delta_x = patrol_aim.dx,
-        .mouse_delta_y = patrol_aim.dy,
-    };
-}
-
-/// Pick a new random patrol waypoint inside the arena's
-/// playable XY rectangle. Consumes RNG bits from the bot's
-/// driver — deterministic in `(global_seed, slot)` and the
-/// per-bot arrival history.
-fn pickPatrolTarget(self: *Bot, my_pos: math.Vec3, bvh: *const accel.Bvh) void {
-    // Per-axis, per-side sampling bounds (CLAUDE rule 11 — same
-    // rationale as `botSpawnPose`: docs/MILESTONE_MAPS.md §6.1 retires
-    // the square-and-centred `box_map.ARENA_HALF` scalar).
-    const min_x = maps.active.bounds_min.x() + PATROL_MARGIN_M;
-    const max_x = maps.active.bounds_max.x() - PATROL_MARGIN_M;
-    const min_y = maps.active.bounds_min.y() + PATROL_MARGIN_M;
-    const max_y = maps.active.bounds_max.y() - PATROL_MARGIN_M;
-    // Pair assertion (CLAUDE rule 3) replacing the old `max_xy > 0.0`,
-    // and moved from the top-of-file comptime block: `maps.active` is
-    // a runtime pointer, so the check can't run at comptime.
-    assert(min_x < max_x);
-    assert(min_y < max_y);
-    // Rejection-sample an open point (`hasStandingRoom`). The fallback
-    // is a map spawn, open by design, picked with the same RNG so the
-    // choice stays deterministic.
-    const spawns = maps.active.spawns;
-    var target = spawns[random.next_u32_below(&self.driver.rng, @intCast(spawns.len))];
-    var attempt: u32 = 0;
-    while (attempt < PATROL_PICK_MAX_ATTEMPTS) : (attempt += 1) {
-        const x = random.next_range_f32(&self.driver.rng, min_x, max_x);
-        const y = random.next_range_f32(&self.driver.rng, min_y, max_y);
-        if (hasStandingRoom(bvh, x, y)) {
-            target = math.Vec3.init(x, y, 0);
-            break;
-        }
-    }
-    self.patrol_target = math.Vec3.init(target.x(), target.y(), my_pos.z());
-    self.has_target = true;
-    // Post: the new target is inside the map. Positive form, rule 11.
-    assert(self.patrol_target.x() >= maps.active.bounds_min.x());
-    assert(self.patrol_target.x() <= maps.active.bounds_max.x());
-    assert(self.patrol_target.y() >= maps.active.bounds_min.y());
-    assert(self.patrol_target.y() <= maps.active.bounds_max.y());
 }
 
 /// Rate-limited aim-delta computation. Returns the
@@ -1299,17 +656,6 @@ test "BotDriver: movement axes change at most once per MOVE_CHANGE_PERIOD ticks"
 
 // ---- Bot AI tests (Pass 7.6) ----
 
-/// Build a BVH from the frozen test fixture (docs/MILESTONE_MAPS.md
-/// §6.2) for tests that need real line-of-sight occlusion. Test
-/// allocator is fine — the BVH is heap-allocated and freed in the
-/// same scope.
-fn testArenaBvhForTest() !*accel.Bvh {
-    const bvh = try testing.allocator.create(accel.Bvh);
-    accel.initInPlace(bvh);
-    accel.buildFromMesh(bvh, test_arena.map.vertices, test_arena.map.indices);
-    return bvh;
-}
-
 /// Build an empty BVH for tests that don't need wall occlusion.
 /// Sweep / ray APIs short-circuit on `tri_count == 0`.
 /// BVH of `maps.active` (the default arena), for tests whose sampling
@@ -1319,61 +665,6 @@ fn activeMapBvhForTest() !*accel.Bvh {
     accel.initInPlace(bvh);
     accel.buildFromMesh(bvh, maps.active.vertices, maps.active.indices);
     return bvh;
-}
-
-fn emptyBvhForTest() !*accel.Bvh {
-    const bvh = try testing.allocator.create(accel.Bvh);
-    accel.initInPlace(bvh);
-    return bvh;
-}
-
-test "botInitInPlace: bot starts with no patrol target" {
-    var bot: Bot = undefined;
-    botInitInPlace(&bot, 0xAABBCCDD, 2);
-    try testing.expect(!bot.has_target);
-    try testing.expectEqual(@as(u32, 0), bot.last_seen_player_tick);
-    // Driver was seeded — slot field matches.
-    try testing.expectEqual(@as(u32, 2), bot.driver.slot);
-}
-
-test "checkLineOfSight: clear line on empty BVH returns true" {
-    const bvh = try emptyBvhForTest();
-    defer testing.allocator.destroy(bvh);
-
-    var me: pawn.Player = undefined;
-    var them: pawn.Player = undefined;
-    pawn.initInPlace(&me, math.Vec3.init(-5, 0, 1), 0);
-    pawn.initInPlace(&them, math.Vec3.init(5, 0, 1), std.math.pi);
-
-    try testing.expect(checkLineOfSight(&me, &them, bvh));
-}
-
-test "checkLineOfSight: out-of-range targets are not visible" {
-    const bvh = try emptyBvhForTest();
-    defer testing.allocator.destroy(bvh);
-
-    var me: pawn.Player = undefined;
-    var them: pawn.Player = undefined;
-    pawn.initInPlace(&me, math.Vec3.init(0, 0, 1), 0);
-    // Place target well past SIGHT_RANGE_M.
-    pawn.initInPlace(&them, math.Vec3.init(SIGHT_RANGE_M + 10, 0, 1), 0);
-
-    try testing.expect(!checkLineOfSight(&me, &them, bvh));
-}
-
-test "checkLineOfSight: coincident eye positions are not visible" {
-    // Degenerate case — `delta.length < 1e-3` would trip the
-    // Ray.init assertion. The function must catch it before
-    // constructing the ray.
-    const bvh = try emptyBvhForTest();
-    defer testing.allocator.destroy(bvh);
-
-    var me: pawn.Player = undefined;
-    var them: pawn.Player = undefined;
-    pawn.initInPlace(&me, math.Vec3.init(0, 0, 1), 0);
-    pawn.initInPlace(&them, math.Vec3.init(0, 0, 1), 0);
-
-    try testing.expect(!checkLineOfSight(&me, &them, bvh));
 }
 
 test "computeAimDeltas: zero error produces zero delta" {
@@ -1415,212 +706,6 @@ test "wrapToPi: idempotent on values already in (-π, π]" {
 test "wrapToPi: maps +3π/2 to -π/2" {
     const a = wrapToPi(1.5 * std.math.pi);
     try testing.expectApproxEqAbs(-0.5 * std.math.pi, a, 1e-5);
-}
-
-/// Test helper: the pitch that aims `me`'s eye straight at
-/// `target`'s body-volume centre. The bot fires only when its pitch
-/// error against this aim point is inside `FIRE_ANGLE_THRESHOLD_RAD`,
-/// so the fire-gate tests pre-set `me.pitch` to this value to put the
-/// bot on-target for a torso shot.
-fn pitchOntoBody(me: *const pawn.Player, target: *const pawn.Player) f32 {
-    const eye = pawn.eyePosition(me);
-    const body = pawn.bodyCenterPosition(target);
-    const d = body.sub(eye);
-    return std.math.atan2(d.z(), std.math.sqrt(d.x() * d.x() + d.y() * d.y()));
-}
-
-test "botUpdate: when LOS clear, sets fire bit when aim is nearly on-target" {
-    const bvh = try emptyBvhForTest();
-    defer testing.allocator.destroy(bvh);
-
-    // Bot at origin facing +X (yaw = 0). Target at +X, 5 m away.
-    // The bot aims at the torso (below the eye line), so pre-pitch
-    // it onto the body centre; with yaw error ~0 the fire bit sets.
-    var me: pawn.Player = undefined;
-    var them: pawn.Player = undefined;
-    pawn.initInPlace(&me, math.Vec3.zero, 0); // yaw = 0 = +X
-    pawn.initInPlace(&them, math.Vec3.init(5, 0, 0), std.math.pi);
-    me.pitch = pitchOntoBody(&me, &them);
-
-    var bot: Bot = undefined;
-    botInitInPlace(&bot, 1, 0);
-    // Put the bot past its spawn/acquire window: pretend it has
-    // tracked the target continuously up to the previous tick, so
-    // only the on-target aim gate decides the fire bit here (slot 0's
-    // throttle offset is 0, so the cadence gate is already open).
-    const fire_tick = BOT_SIGHT_ACQUIRE_TICKS;
-    bot.sight_acquired_tick = 0;
-    bot.last_seen_player_tick = fire_tick - 1;
-
-    const cmd = botUpdate(&bot, &me, &them, bvh, fire_tick);
-    try testing.expectEqual(@as(f32, 1.0), cmd.fire);
-    // Last-seen-tick advanced to the call tick.
-    try testing.expectEqual(fire_tick, bot.last_seen_player_tick);
-}
-
-test "botUpdate: when LOS clear but aim off, fire bit is zero" {
-    const bvh = try emptyBvhForTest();
-    defer testing.allocator.destroy(bvh);
-
-    // Bot at origin facing +X. Target at +Y (perpendicular). Aim
-    // error is ~π/2, well past the fire threshold → fire = 0.
-    var me: pawn.Player = undefined;
-    var them: pawn.Player = undefined;
-    pawn.initInPlace(&me, math.Vec3.zero, 0);
-    pawn.initInPlace(&them, math.Vec3.init(0, 5, 0), 0);
-
-    var bot: Bot = undefined;
-    botInitInPlace(&bot, 1, 0);
-
-    const cmd = botUpdate(&bot, &me, &them, bvh, 100);
-    try testing.expectEqual(@as(f32, 0.0), cmd.fire);
-    // But aim rotates toward the target — mouse_delta_x non-zero.
-    try testing.expect(@abs(cmd.mouse_delta_x) > 0.0);
-}
-
-test "botUpdate: when LOS blocked, falls into patrol mode" {
-    const bvh = try testArenaBvhForTest();
-    defer testing.allocator.destroy(bvh);
-
-    // Bot outside the arena (no LOS to anywhere — ray escapes
-    // through the wall and reports a hit immediately) shouldn't
-    // be a great test. Instead, place both at legal poses with
-    // a wall between them.
-    // Target at one spawn, bot at the *opposite* spawn but with
-    // yaw pointing away — wait, LOS doesn't depend on facing
-    // direction, only the world geometry. The box map's two
-    // spawns face each other across an open arena, no occlusion.
-    // To get a blocked LOS we need the bot at +Z above the
-    // ceiling — impossible in v1. So we use sight-range falloff
-    // (a target beyond SIGHT_RANGE_M is "not visible" and the
-    // bot falls into patrol).
-    var me: pawn.Player = undefined;
-    var them: pawn.Player = undefined;
-    pawn.initInPlace(&me, math.Vec3.init(-10, 0, 1), 0);
-    // Place them at the far corner — sight range = 60 m, the
-    // arena diagonal is √(64² + 64²) ≈ 90 m. Past 60 m → patrol.
-    // But spawn 1 is at (+10, 0, 1) which is only 20 m away.
-    // For this test we synthesise an out-of-range target.
-    pawn.initInPlace(&them, math.Vec3.init(SIGHT_RANGE_M + 10, 0, 1), 0);
-
-    var bot: Bot = undefined;
-    botInitInPlace(&bot, 42, 0);
-
-    const cmd = botUpdate(&bot, &me, &them, bvh, 100);
-    // Patrol never fires.
-    try testing.expectEqual(@as(f32, 0.0), cmd.fire);
-    // Patrol picked a target.
-    try testing.expect(bot.has_target);
-    // Last-seen tick was NOT bumped (LOS check failed).
-    try testing.expectEqual(@as(u32, 0), bot.last_seen_player_tick);
-}
-
-test "botUpdate: throttles fire to one shot per BOT_FIRE_INTERVAL_TICKS" {
-    // Goal: a bot with clear LOS and on-target aim would hold
-    // full-auto without the cadence gate; verify it instead fires
-    // exactly once, stays silent for the whole interval, then
-    // fires again on the first tick past it. Methodology: empty
-    // BVH (always-clear LOS), target dead ahead with the bot
-    // pre-pitched onto the torso (yaw error ~0, pitch on the body
-    // → chaseAndShoot wants to fire).
-    const bvh = try emptyBvhForTest();
-    defer testing.allocator.destroy(bvh);
-
-    var me: pawn.Player = undefined;
-    var them: pawn.Player = undefined;
-    pawn.initInPlace(&me, math.Vec3.zero, 0); // yaw = 0 = +X
-    pawn.initInPlace(&them, math.Vec3.init(5, 0, 0), std.math.pi);
-    me.pitch = pitchOntoBody(&me, &them);
-
-    var bot: Bot = undefined;
-    botInitInPlace(&bot, 1, 0); // slot 0 → first-fire offset 0
-
-    // Drive the *throttle* in isolation. Start past the spawn/acquire
-    // window and re-stamp the sight streak before every call so the
-    // reaction gate (BOT_SIGHT_ACQUIRE_TICKS) stays open and only the
-    // tap cadence decides the fire bit — without the re-stamp each
-    // tick jump below would read as a fresh acquisition and suppress.
-    const start = BOT_SIGHT_ACQUIRE_TICKS;
-    bot.next_fire_tick = start;
-
-    // First on-target tick at/after the cadence window fires.
-    bot.sight_acquired_tick = 0;
-    bot.last_seen_player_tick = start - 1;
-    try testing.expectEqual(@as(f32, 1.0), botUpdate(&bot, &me, &them, bvh, start).fire);
-
-    // Every tick within the interval is suppressed.
-    bot.sight_acquired_tick = 0;
-    bot.last_seen_player_tick = start;
-    try testing.expectEqual(@as(f32, 0.0), botUpdate(&bot, &me, &them, bvh, start + 1).fire);
-
-    bot.sight_acquired_tick = 0;
-    bot.last_seen_player_tick = start + BOT_FIRE_INTERVAL_TICKS - 2;
-    try testing.expectEqual(
-        @as(f32, 0.0),
-        botUpdate(&bot, &me, &them, bvh, start + BOT_FIRE_INTERVAL_TICKS - 1).fire,
-    );
-
-    // The first tick past the interval fires again.
-    bot.sight_acquired_tick = 0;
-    bot.last_seen_player_tick = start + BOT_FIRE_INTERVAL_TICKS - 1;
-    try testing.expectEqual(
-        @as(f32, 1.0),
-        botUpdate(&bot, &me, &them, bvh, start + BOT_FIRE_INTERVAL_TICKS).fire,
-    );
-}
-
-test "botUpdate: holds fire through the spawn/acquire window, then fires" {
-    // Goal: a bot with clear LOS and on-target aim still must track
-    // the host for BOT_SIGHT_ACQUIRE_TICKS before it may shoot — the
-    // anti-instant-spawn-kill gate. Methodology: empty BVH (always-
-    // clear LOS), torso-pitched aim, slot 0 (throttle offset 0 so the
-    // cadence gate is open), driving *continuous* sight from tick 2.
-    const bvh = try emptyBvhForTest();
-    defer testing.allocator.destroy(bvh);
-
-    var me: pawn.Player = undefined;
-    var them: pawn.Player = undefined;
-    pawn.initInPlace(&me, math.Vec3.zero, 0);
-    pawn.initInPlace(&them, math.Vec3.init(5, 0, 0), std.math.pi);
-    me.pitch = pitchOntoBody(&me, &them);
-
-    var bot: Bot = undefined;
-    botInitInPlace(&bot, 1, 0);
-
-    // Acquisition starts at tick 2 (the first tick with a gap from the
-    // zero-initialised last_seen), so the earliest legal shot is
-    // tick 2 + BOT_SIGHT_ACQUIRE_TICKS. Every earlier tick holds fire.
-    const acquire_tick: u32 = 2;
-    const expect_fire_tick = acquire_tick + BOT_SIGHT_ACQUIRE_TICKS;
-    var fired_tick: u32 = 0;
-    var tick: u32 = acquire_tick;
-    while (tick <= expect_fire_tick) : (tick += 1) {
-        if (botUpdate(&bot, &me, &them, bvh, tick).fire > 0.5) {
-            fired_tick = tick;
-            break;
-        }
-    }
-    try testing.expectEqual(expect_fire_tick, fired_tick);
-    try testing.expectEqual(acquire_tick, bot.sight_acquired_tick);
-}
-
-test "botFirstFireOffset: stays within one interval and staggers slots" {
-    // Goal: the per-slot opening offset is always a legal phase
-    // (< interval) and distinct slots don't all collapse to the
-    // same tick (the alpha-strike the stagger exists to prevent).
-    var slot: u32 = 0;
-    while (slot < MAX_BOTS) : (slot += 1) {
-        try testing.expect(botFirstFireOffset(slot) < BOT_FIRE_INTERVAL_TICKS);
-    }
-    // The first four arena bots (default `--bots 4`) land on four
-    // different opening ticks.
-    const a = botFirstFireOffset(0);
-    const b = botFirstFireOffset(1);
-    const c = botFirstFireOffset(2);
-    const d = botFirstFireOffset(3);
-    try testing.expect(a != b);
-    try testing.expect(b != c);
-    try testing.expect(c != d);
 }
 
 test "botSpawnPose: every spawn lands inside the playable rectangle" {
@@ -1681,110 +766,6 @@ test "botSpawnPose: deterministic in (seed, slot); distinct slots diverge" {
     try testing.expect(a.xy.x() != c.xy.x() or a.xy.y() != c.xy.y());
 }
 
-test "botUpdate: patrol target stays inside the arena" {
-    const bvh = try emptyBvhForTest();
-    defer testing.allocator.destroy(bvh);
-
-    var me: pawn.Player = undefined;
-    var them: pawn.Player = undefined;
-    pawn.initInPlace(&me, math.Vec3.zero, 0);
-    // Force patrol via out-of-range target.
-    pawn.initInPlace(&them, math.Vec3.init(1000, 0, 1), 0);
-
-    var bot: Bot = undefined;
-    botInitInPlace(&bot, 123, 0);
-
-    // Run a few updates to exercise the re-roll path.
-    var i: u32 = 0;
-    while (i < 32) : (i += 1) {
-        _ = botUpdate(&bot, &me, &them, bvh, i);
-        if (bot.has_target) {
-            try testing.expect(bot.patrol_target.x() > maps.active.bounds_min.x());
-            try testing.expect(bot.patrol_target.x() < maps.active.bounds_max.x());
-            try testing.expect(bot.patrol_target.y() > maps.active.bounds_min.y());
-            try testing.expect(bot.patrol_target.y() < maps.active.bounds_max.y());
-        }
-    }
-}
-
-test "botContextLookup: returns command for in-range bot slot" {
-    const bvh = try emptyBvhForTest();
-    defer testing.allocator.destroy(bvh);
-
-    var pp: peers.PeerPlayers = undefined;
-    peers.peerPlayersInitInPlace(&pp);
-    peers.peerActivate(&pp, 0, math.Vec3.init(-5, 0, 1), 0);
-
-    var observer: pawn.Player = undefined;
-    pawn.initInPlace(&observer, math.Vec3.init(5, 0, 1), std.math.pi);
-
-    var bots: [MAX_BOTS]Bot = undefined;
-    botInitInPlace(&bots[0], 0xDEAD, 0);
-
-    var ctx: BotContext = .{
-        .bots = &bots,
-        .peer_players = &pp,
-        .observer = &observer,
-        .bvh = bvh,
-        .bot_count = 1,
-    };
-
-    const got = botContextLookup(@ptrCast(&ctx), 0, 42);
-    try testing.expect(got != null);
-    // view_tick is stamped to 0 — bots never request rewind.
-    try testing.expectEqual(@as(u32, 0), got.?.view_tick);
-}
-
-test "botContextLookup: returns null for slot beyond bot_count" {
-    const bvh = try emptyBvhForTest();
-    defer testing.allocator.destroy(bvh);
-
-    var pp: peers.PeerPlayers = undefined;
-    peers.peerPlayersInitInPlace(&pp);
-
-    var observer: pawn.Player = undefined;
-    pawn.initInPlace(&observer, math.Vec3.zero, 0);
-
-    var bots: [MAX_BOTS]Bot = undefined;
-    botInitInPlace(&bots[0], 1, 0);
-
-    var ctx: BotContext = .{
-        .bots = &bots,
-        .peer_players = &pp,
-        .observer = &observer,
-        .bvh = bvh,
-        .bot_count = 1, // Only slot 0 active.
-    };
-
-    // Slot 1 is past bot_count → null.
-    const got = botContextLookup(@ptrCast(&ctx), 1, 42);
-    try testing.expectEqual(@as(?input_state.FrameCommand, null), got);
-}
-
-test "Bot determinism: same seed + slot produces identical patrol target sequence" {
-    const bvh = try emptyBvhForTest();
-    defer testing.allocator.destroy(bvh);
-
-    var me: pawn.Player = undefined;
-    var them: pawn.Player = undefined;
-    pawn.initInPlace(&me, math.Vec3.zero, 0);
-    // Force patrol mode with out-of-range observer.
-    pawn.initInPlace(&them, math.Vec3.init(1000, 0, 1), 0);
-
-    var bot_a: Bot = undefined;
-    var bot_b: Bot = undefined;
-    botInitInPlace(&bot_a, 0xFEED, 5);
-    botInitInPlace(&bot_b, 0xFEED, 5);
-
-    var i: u32 = 0;
-    while (i < 16) : (i += 1) {
-        _ = botUpdate(&bot_a, &me, &them, bvh, i);
-        _ = botUpdate(&bot_b, &me, &them, bvh, i);
-        try testing.expectEqual(bot_a.patrol_target.x(), bot_b.patrol_target.x());
-        try testing.expectEqual(bot_a.patrol_target.y(), bot_b.patrol_target.y());
-    }
-}
-
 test "hasStandingRoom: rejects points inside or against arena geometry" {
     // Known points on the default arena. The pillar case is the one a
     // short-ray check gets wrong: it is wider than capsule reach and its
@@ -1798,28 +779,4 @@ test "hasStandingRoom: rejects points inside or against arena geometry" {
     try testing.expect(hasStandingRoom(bvh, 15, 0)); // open floor
     try testing.expect(hasStandingRoom(bvh, 0, 10)); // between the ramps
     for (maps.active.spawns) |spawn| try testing.expect(hasStandingRoom(bvh, spawn.x(), spawn.y()));
-}
-
-test "patrol: a bot that cannot move re-rolls its target" {
-    // The bot's position never changes (as if pinned against cover). It
-    // must pick new targets on the stuck checks instead of keeping one
-    // target forever. 4 s of ticks covers several 0.5 s checks.
-    const bvh = try emptyBvhForTest();
-    defer testing.allocator.destroy(bvh);
-    var me: pawn.Player = undefined;
-    var them: pawn.Player = undefined;
-    pawn.initInPlace(&me, math.Vec3.init(-20, 0, 1), 0);
-    pawn.initInPlace(&them, math.Vec3.init(1000, 0, 1), 0);
-    var bot: Bot = undefined;
-    botInitInPlace(&bot, 99, 0);
-
-    var changes: u32 = 0;
-    var last_target = math.Vec3.zero;
-    var tick: u32 = 1;
-    while (tick < 128 * 4) : (tick += 1) {
-        _ = botUpdate(&bot, &me, &them, bvh, tick);
-        if (bot.patrol_target.x() != last_target.x()) changes += 1;
-        last_target = bot.patrol_target;
-    }
-    try testing.expect(changes >= 4);
 }

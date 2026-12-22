@@ -40,6 +40,8 @@ const assert = std.debug.assert;
 const builtin = @import("builtin");
 
 const ai_bot = @import("ai/bot.zig");
+const squads = @import("ai/squad.zig");
+const tactics = @import("ai/tactics.zig");
 const occlusion = @import("geom/ao.zig");
 const app_delegate = @import("platform/app_delegate.zig");
 // Singular module noun (`audio_event`) so the import doesn't shadow
@@ -493,32 +495,11 @@ pub const Engine = struct {
     /// intensity helper treats that as "never fired".
     last_fire_ns: u64,
 
-    /// Pass 7.6 — inline AI agent pool. One `Bot` per peer slot;
-    /// only `[0, bot_count)` are valid. Sized for `MAX_BOTS =
-    /// MAX_NET_PLAYERS = 32` so the slot index space matches
-    /// `peer_players` exactly. ~2.3 KiB inline (`Bot` is ~73 B
-    /// post-padding); fits comfortably alongside the other
-    /// inline sim-state fields.
-    ///
-    /// `bot_count = 0` means no AI — the array is initialised
-    /// but never read. The engine activates peer slots
-    /// `[0, bot_count)` once at init and registers
-    /// `botContextLookup` as sim's per-peer input adapter
-    /// (replacing the network path's `netLookupInputForSim`).
-    bots: [ai_bot.MAX_BOTS]ai_bot.Bot,
-
-    /// Pass 7.6 — adapter context handed to sim alongside
-    /// `botContextLookup`. Holds borrowed pointers into
-    /// `peer_players`, `sim.player` (the observer), `bvh`, and
-    /// the `bots` array above. Stored inline because (a) sim
-    /// keeps a `*anyopaque` to its address forever, so the
-    /// address must be stable (and Engine is heap-allocated
-    /// — inline is fine), and (b) it's tiny (~48 B).
-    ///
-    /// Initialised to a sentinel on `Engine.initInPlace` even
-    /// when `bot_count == 0` so a future hot-reload that
-    /// flips bots on doesn't need to mutate the struct shape.
-    bot_context: ai_bot.BotContext,
+    /// What the bots know about the map, and the bots. Null without bots:
+    /// exploring a map takes most of a second.
+    ground: ?tactics.Ground,
+    squad: ?*squads.Squad,
+    explore_ns: u64,
 
     /// Pass 7.6 — active bot count, mirroring
     /// `net_config.bot_count` but kept inline so the runtime
@@ -795,15 +776,10 @@ pub noinline fn initInPlace(
     errdefer gpa.destroy(self.peer_players);
     peers.peerPlayersInitInPlace(self.peer_players);
 
-    // 8.4d.1. Pass 7.6 — initialise the AI bot pool + adapter
-    // context. The bot array always exists (zero-cost when
-    // bot_count == 0; the adapter is never wired into sim in
-    // that case). Seeding is deterministic in (engine seed,
-    // slot) so a future replay harness can re-derive bot
-    // choices from CLI args alone. The seed is a fixed
-    // constant for v1 — a future `--bot-seed N` flag is
-    // trivial to add once we have a use case.
-    initBotsInPlace(self, net_config.bot_count);
+    self.bot_count = net_config.bot_count;
+    self.ground = null;
+    self.squad = null;
+    self.explore_ns = 0;
 
     // 8.4e. Pass 8.7.3 — client-side input history ring. Conditional
     // on client mode because the ring is only meaningful when there's
@@ -1164,29 +1140,23 @@ pub noinline fn initInPlace(
         }
     }
 
-    // 9d. Pass 7.6 — offline bot mode. When `bot_count > 0`
-    // (CLI gate already enforced `mode == .offline`), activate
-    // peer slots `[0, bot_count)` and wire sim's peer-apply
-    // loop into the bot adapter. The bot's `botContextLookup`
-    // replaces the network's `netLookupInputForSim` as the
-    // per-peer input source; from sim's perspective the wires
-    // are identical. CLAUDE rule 8: control plane in init,
-    // data plane in tick.
+    // 9d. Bots take player slots that nobody else will, and the squad
+    // answers for them wherever sim asks for a peer's input. A server that
+    // failed to open its socket has fallen back to offline by now, but its
+    // bots keep the slots they were promised.
     if (self.bot_count > 0) {
-        assert(net_config.mode == .offline);
-        activateBotPeerSlots(self);
-        tick.simAttachPeerPlayers(
-            &self.sim,
-            self.peer_players,
-            @ptrCast(&self.bot_context),
-            ai_bot.botContextLookup,
-        );
+        assert(net_config.mode != .client);
+        const first_slot = net_cli.firstBotSlot(&net_config);
+        activateBotPeerSlots(self, first_slot);
+        try initBotsInPlace(self, gpa, first_slot);
+        tick.simAttachPeerPlayers(&self.sim, self.peer_players, @ptrCast(self), lookupPeerInput);
         // Bots respawn on a short cadence (3 s) rather than the
         // human delay (4 s), so they stay in the fight. The host
         // keeps the human delay (resolved separately in
         // `applyRespawns`). See `health.BOT_RESPAWN_DELAY_TICKS`
         // for the rationale.
-        self.sim.peer_respawn_delay_ticks = vitals.BOT_RESPAWN_DELAY_TICKS;
+        // On a server the delay also covers clients, so it stays human.
+        if (self.net == null) self.sim.peer_respawn_delay_ticks = vitals.BOT_RESPAWN_DELAY_TICKS;
     }
 
     // 10. Show the window. Done last so the first user-visible frame is
@@ -1268,6 +1238,8 @@ pub fn deinit(self: *Engine) void {
     // failed during init) still cleans up safely.
     mouse.release(&self.mouse_capture);
 
+    if (self.squad) |squad| self.gpa.destroy(squad);
+    if (self.ground) |*ground| ground.deinit(self.gpa);
     self.gpa.destroy(self.mixer);
     if (self.player_history) |h| self.gpa.destroy(h);
     if (self.input_history) |h| self.gpa.destroy(h);
@@ -1283,54 +1255,40 @@ pub fn deinit(self: *Engine) void {
     self.gpa.destroy(self.world);
 }
 
-/// Pass 7.6 — initialise the AI bot pool + adapter context.
-/// Called from `initInPlace` after `peer_players` is up but
-/// before sim's attach. The adapter context holds borrowed
-/// pointers that the bot lookup callback dereferences per
-/// tick; storing them inline keeps the address space stable
-/// for the function-pointer pair sim retains.
-///
-/// Seed: fixed constant in v1 (`BOT_SEED_V1`). The seed is
-/// mixed with the per-slot index inside `botInitInPlace` so
-/// every bot gets an independent RNG stream. A future `--bot-
-/// seed N` CLI flag is the trivial generalisation; we don't
-/// add the flag until there's a use case (regression debug,
-/// recorded match replay) that needs to vary it.
-///
-/// `bot_count` is the CLI-validated value; the CLI gate has
-/// already enforced `bot_count <= MAX_NET_PLAYERS`, so the
-/// assertion here is the witness, not a defense.
-///
-/// CLAUDE rule 5: 20 lines.
-fn initBotsInPlace(self: *Engine, bot_count: u32) void {
-    assert(bot_count <= ai_bot.MAX_BOTS);
+/// What a peer presses this tick: a bot's squad decides for it, and a
+/// client's own packets do for the client.
+fn lookupPeerInput(context: *anyopaque, slot: u32, tick_index: u64) ?commands.FrameCommand {
+    const self: *Engine = @ptrCast(@alignCast(context));
+    assert(self.squad != null);
+    assert(slot < limits.MAX_NET_PLAYERS);
+    if (slot >= self.squad.?.first_slot) return squads.lookup(self.squad.?, slot, tick_index);
+    return network.netLookupInputForSim(self.net orelse return null, slot, tick_index);
+}
 
-    self.bot_count = bot_count;
-
-    // Initialise every bot slot — even the unused ones — so a
-    // future hot-reload that flips a slot on doesn't observe
-    // an uninitialised `Bot`. Cost is one `botDriverInitInPlace`
-    // call per slot — a few hundred ns total, paid once.
-    var i: u32 = 0;
-    while (i < ai_bot.MAX_BOTS) : (i += 1) {
-        ai_bot.botInitInPlace(&self.bots[i], BOT_SEED_V1, i);
-    }
-
-    // Adapter context. Holds the pointer pair sim needs at
-    // every lookup. Pointer to `self.sim.player` is the host's
-    // capsule (the AI's perception target); `self.bvh` is the
-    // static-level BVH for line-of-sight rays.
-    self.bot_context = .{
-        .bots = &self.bots,
-        .peer_players = self.peer_players,
-        .observer = &self.sim.player,
-        .bvh = self.bvh,
-        .bot_count = bot_count,
+/// Let the bots explore the map and set them up. Runs after the player and
+/// the health table exist, because the squad watches both.
+fn initBotsInPlace(self: *Engine, gpa: std.mem.Allocator, first_slot: u32) !void {
+    assert(self.bot_count > 0);
+    assert(self.bot_count <= ai_bot.MAX_BOTS);
+    const started = clock.nowNanoseconds();
+    self.ground = tactics.Ground.init(gpa, maps.active, self.bvh) catch |err| {
+        std.debug.print("frag: bots cannot use this map: {s}\n", .{@errorName(err)});
+        return err;
     };
+    errdefer self.ground.?.deinit(gpa);
+    self.explore_ns = clock.nowNanoseconds() - started;
 
-    // Post: bot_count fits and the adapter sees what we set.
-    assert(self.bot_count == bot_count);
-    assert(self.bot_context.bot_count == bot_count);
+    const squad = try gpa.create(squads.Squad);
+    squad.initInPlace(&.{
+        .ground = &self.ground.?,
+        .peer_players = self.peer_players,
+        .host = &self.sim.player,
+        .health = &self.sim.health,
+        .first_slot = first_slot,
+        .count = self.bot_count,
+        .seed = BOT_SEED_V1,
+    });
+    self.squad = squad;
 }
 
 /// Fixed RNG seed for v1's bots. Mixed per-slot in
@@ -1356,7 +1314,7 @@ pub const BOT_SEED_V1: u64 = 0xB07_5EED_BEEF_C0DE;
 /// beat to move. Network peers still use `peerSpawnForSlot`.
 ///
 /// CLAUDE rule 5: 16 lines.
-fn activateBotPeerSlots(self: *Engine) void {
+fn activateBotPeerSlots(self: *Engine, first_slot: u32) void {
     assert(self.bot_count > 0);
     assert(self.bot_count <= ai_bot.MAX_BOTS);
 
@@ -1364,9 +1322,10 @@ fn activateBotPeerSlots(self: *Engine) void {
     // it (see `botSpawnPose`). CLAUDE rule 10: read it once here.
     const host_xy = maps.active.spawns[0];
 
-    var slot: u32 = 0;
-    while (slot < self.bot_count) : (slot += 1) {
-        const spawn = ai_bot.botSpawnPose(BOT_SEED_V1, slot, host_xy, self.bvh);
+    var index: u32 = 0;
+    while (index < self.bot_count) : (index += 1) {
+        const slot = first_slot + index;
+        const spawn = ai_bot.botSpawnPose(BOT_SEED_V1, index, host_xy, self.bvh);
         peers.peerActivate(self.peer_players, slot, spawn.xy, spawn.yaw);
         // Mirror the per-slot HP reset the network path does
         // in `reconcilePeerPlayers` so a fresh bot spawn

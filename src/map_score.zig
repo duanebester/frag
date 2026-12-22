@@ -20,6 +20,7 @@ const map_bake = @import("geom/bake.zig");
 const map_file = @import("maps/file.zig");
 const maps = @import("maps/maps.zig");
 const score = @import("bench/score.zig");
+const tactics = @import("ai/tactics.zig");
 
 const DEFAULT_ROUNDS: u32 = 100;
 const MAX_FILE_BYTES: u32 = 1 << 20;
@@ -102,20 +103,20 @@ fn scoreMap(gpa: std.mem.Allocator, name: []const u8, desc: *const map_bake.MapD
 
 fn printDetail(ground: *const duel.Ground, verdict: *const score.Verdict, started: u64) void {
     const tally = &verdict.tally;
-    assert(ground.lane_count <= duel.MAX_LANES);
+    assert(ground.known.lane_count <= tactics.MAX_LANES);
     std.debug.print("    kills by side {d} : {d}, at best play {d} : {d}   died within 5 s {d}   met after 20 s {d} of {d}   {d:.1} s\n", .{
         tally.side_kills[0], tally.side_kills[1], verdict.final[0],                                                              verdict.final[1], tally.quick_deaths,
         tally.met_late,      tally.met,           @as(f64, @floatFromInt(clock.nowNanoseconds() - started)) / std.time.ns_per_s,
     });
     std.debug.print("    hurt {d}, healed in cover or away {d}\n", .{ tally.hurt, tally.recovered });
-    for (0..duel.STYLE_COUNT) |style| {
-        std.debug.print("    {s:<8} {d} : {d}\n", .{ @tagName(@as(duel.Style, @fromBackingInt(@intCast(style)))), tally.style_kills[style], tally.style_deaths[style] });
+    for (0..tactics.STYLE_COUNT) |style| {
+        std.debug.print("    {s:<8} {d} : {d}\n", .{ @tagName(@as(tactics.Style, @fromBackingInt(@intCast(style)))), tally.style_kills[style], tally.style_deaths[style] });
     }
-    for (ground.lanes[0..ground.lane_count], tally.lanes[0..ground.lane_count]) |zone, *lane| {
+    for (ground.known.lanes[0..ground.known.lane_count], tally.lanes[0..ground.known.lane_count]) |zone, *lane| {
         const minutes = @as(f64, @floatFromInt(lane.ticks)) / (60 * limits.SIM_HZ);
-        assert(zone < ground.map.zones.len);
+        assert(zone < ground.known.map.zones.len);
         std.debug.print("    via {s:<12} {d} : {d}   {d:.1} fights a minute\n", .{
-            ground.map.zones[zone].name, lane.kills, lane.deaths, @as(f64, @floatFromInt(lane.kills + lane.deaths)) / @max(minutes, 0.01),
+            ground.known.map.zones[zone].name, lane.kills, lane.deaths, @as(f64, @floatFromInt(lane.kills + lane.deaths)) / @max(minutes, 0.01),
         });
     }
 }

@@ -71,6 +71,10 @@ pub const Report = struct {
     }
 };
 
+const Landing = struct { position: math.Vec3, ticks: u16, end: enum { nowhere, landed, escaped } };
+/// Places explored between two merges.
+const BATCH_PLACES: u32 = 512;
+
 /// About 7 MiB, so always heap-allocated.
 pub const Routes = struct {
     count: u32,
@@ -84,6 +88,7 @@ pub const Routes = struct {
     /// Working memory for the checks after exploring.
     marks: [limits.MAX_ROUTE_PLACES]bool,
     scratch: [limits.MAX_ROUTE_PLACES]u32,
+    landings: [BATCH_PLACES][MOVES]Landing,
     origin: math.Vec3,
     report: Report,
 };
@@ -147,21 +152,81 @@ pub noinline fn explore(self: *Routes, map: *const geom.BakedMap, bvh: *const ac
     }
 
     var next: u32 = 0;
-    while (next < self.count) : (next += 1) {
-        for (0..MOVES) |move| try tryMove(self, map, bvh, next, @intCast(move));
+    // Every round takes at least one place, and `place` caps those.
+    for (0..limits.MAX_ROUTE_PLACES + 1) |_| {
+        const batch = @min(self.count - next, BATCH_PLACES);
+        if (batch == 0) break;
+        try exploreBatch(self, map, bvh, next, batch);
+        next += batch;
     }
+    assert(next == self.count);
     self.report.sealed_spawns = blocked_spawns + countSealed(self, @intCast(map.spawns.len));
     countTraps(self, @intCast(map.spawns.len));
 }
 
-/// Run one move from `from` and record where it ends.
-fn tryMove(self: *Routes, map: *const geom.BakedMap, bvh: *const accel.Bvh, from: u32, move: u32) ExploreError!void {
-    assert(from < self.count);
+/// Threads try the moves of a batch of places. Which thread tries a move
+/// changes nothing, because a move depends only on where it starts.
+const Scouts = struct {
+    routes: *Routes,
+    map: *const geom.BakedMap,
+    bvh: *const accel.Bvh,
+    first: u32,
+    count: u32,
+    next: std.atomic.Value(u32) = .init(0),
+
+    fn run(self: *Scouts) void {
+        assert(self.count > 0);
+        assert(self.count <= BATCH_PLACES);
+        for (0..self.count) |_| {
+            const index = self.next.fetchAdd(1, .monotonic);
+            if (index >= self.count) return;
+            for (&self.routes.landings[index], 0..) |*landing, move| {
+                landing.* = tryMove(self.map, self.bvh, self.routes.origin, self.routes.positions[self.first + index], @intCast(move));
+            }
+        }
+    }
+};
+
+/// Try every move from `count` places, then record where they end in
+/// order, so the graph is the same as if one thread had done it all.
+fn exploreBatch(self: *Routes, map: *const geom.BakedMap, bvh: *const accel.Bvh, first: u32, count: u32) ExploreError!void {
+    assert(first + count <= self.count);
+    var scouts: Scouts = .{ .routes = self, .map = map, .bvh = bvh, .first = first, .count = count };
+    {
+        var threads: [limits.EXPLORE_WORKERS - 1]std.Thread = undefined;
+        var started: u32 = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        // Fewer threads only take longer, so failing to start one is fine.
+        if (count > 1) for (&threads) |*thread| {
+            thread.* = std.Thread.spawn(.{}, Scouts.run, .{&scouts}) catch break;
+            started += 1;
+        };
+        scouts.run();
+    }
+    for (self.landings[0..count], first..) |*landings, from| for (landings, 0..) |*landing, move| {
+        self.targets[from][move] = NONE;
+        self.ticks[from][move] = 0;
+        switch (landing.end) {
+            .nowhere => {},
+            .escaped => {
+                if (self.report.first_escape == null) self.report.first_escape = .{ .from = self.positions[from], .out = landing.position };
+                self.report.escapes += 1;
+            },
+            .landed => {
+                self.targets[from][move] = try place(self, map, landing.position);
+                self.ticks[from][move] = landing.ticks;
+            },
+        }
+    };
+    assert(self.count >= first + count);
+}
+
+/// Run one move from `start` and say where it ends.
+fn tryMove(map: *const geom.BakedMap, bvh: *const accel.Bvh, origin: math.Vec3, start: math.Vec3, move: u32) Landing {
+    assert(start.isFinite());
     assert(move < MOVES);
-    self.targets[from][move] = NONE;
-    self.ticks[from][move] = 0;
+    const nowhere: Landing = .{ .position = start, .ticks = 0, .end = .nowhere };
     const jumping = move >= HEADINGS;
-    const start = self.positions[from];
     var player: pawn.Player = undefined;
     pawn.initInPlace(&player, start, headingYaw(move % HEADINGS));
     player.position = start;
@@ -175,28 +240,21 @@ fn tryMove(self: *Routes, map: *const geom.BakedMap, bvh: *const accel.Bvh, from
     while (tick <= MOVE_TICKS_MAX) : (tick += 1) {
         pawn.update(&player, &command, DT, bvh);
         command.jump = 0;
-        if (!insideMap(map, player.position)) {
-            if (self.report.first_escape == null) self.report.first_escape = .{ .from = start, .out = player.position };
-            self.report.escapes += 1;
-            return;
-        }
+        if (!insideMap(map, player.position)) return .{ .position = player.position, .ticks = 0, .end = .escaped };
         if (!player.on_ground) continue;
-        if (cellKey(self, player.position) != cellKey(self, start)) {
-            self.targets[from][move] = try place(self, map, player.position);
-            self.ticks[from][move] = @intCast(tick);
-            return;
-        }
-        if (jumping or tick >= WALK_TICKS_MAX) return;
+        if (cellKey(origin, player.position) != cellKey(origin, start)) return .{ .position = player.position, .ticks = @intCast(tick), .end = .landed };
+        if (jumping or tick >= WALK_TICKS_MAX) return nowhere;
     }
     // Never landed: wedged against geometry, not lost, since every tick
     // was inside the map.
+    return nowhere;
 }
 
 /// The place for `position`'s cell, added if this is the first visit.
 fn place(self: *Routes, map: *const geom.BakedMap, position: math.Vec3) ExploreError!u32 {
     assert(position.isFinite());
     assert(self.count <= limits.MAX_ROUTE_PLACES);
-    const slot = tableSlot(self, cellKey(self, position));
+    const slot = tableSlot(self, cellKey(self.origin, position));
     if (self.table[slot] != NONE) return self.table[slot];
     if (self.count == limits.MAX_ROUTE_PLACES) return error.TooManyPlaces;
     const index = self.count;
@@ -207,13 +265,13 @@ fn place(self: *Routes, map: *const geom.BakedMap, position: math.Vec3) ExploreE
     return index;
 }
 
-fn cellKey(self: *const Routes, position: math.Vec3) u64 {
+fn cellKey(origin: math.Vec3, position: math.Vec3) u64 {
     assert(position.isFinite());
     // Half a cell of lift keeps feet resting on a floor, a skin's width
     // above it, off a cell boundary.
-    const feet = position.z() - pawn.PLAYER_HEIGHT * 0.5 - self.origin.z() + CELL_M * 0.5;
-    const key = cellIndex(position.x() - self.origin.x()) |
-        (cellIndex(position.y() - self.origin.y()) << 20) |
+    const feet = position.z() - pawn.PLAYER_HEIGHT * 0.5 - origin.z() + CELL_M * 0.5;
+    const key = cellIndex(position.x() - origin.x()) |
+        (cellIndex(position.y() - origin.y()) << 20) |
         (cellIndex(feet) << 40);
     assert(key >> 60 == 0);
     return key;
@@ -236,7 +294,7 @@ fn tableSlot(self: *const Routes, key: u64) u32 {
     for (0..TABLE_SIZE) |_| {
         const found = self.table[slot];
         if (found == NONE) return slot;
-        if (cellKey(self, self.positions[found]) == key) return slot;
+        if (cellKey(self.origin, self.positions[found]) == key) return slot;
         slot = (slot + 1) & (TABLE_SIZE - 1);
     }
     unreachable;
@@ -310,7 +368,7 @@ fn countTraps(self: *Routes, spawn_count: u32) void {
 pub fn placeAt(self: *const Routes, position: math.Vec3) ?u32 {
     assert(position.isFinite());
     assert(self.count > 0);
-    const found = self.table[tableSlot(self, cellKey(self, position))];
+    const found = self.table[tableSlot(self, cellKey(self.origin, position))];
     return if (found == NONE) null else found;
 }
 

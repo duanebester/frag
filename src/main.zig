@@ -31,9 +31,7 @@ const net_cli = @import("net/cli.zig");
 /// run around the box map" — so the arena is populated the moment
 /// you run `zig build run` with no arguments.
 ///
-/// Scope is offline-only: the override below never touches server /
-/// client mode, so the CLI's `--bots` + networked-mode conflict gate
-/// is unaffected. Set this to `0` (or comment out the override block
+/// A server gets none unless asked. Set this to `0` (or comment out the override block
 /// in `main`) to restore pure single-player on a flagless launch; an
 /// explicit `--bots N` always wins regardless of this value.
 const ARENA_BOTS_DEFAULT: u32 = 4;
@@ -58,19 +56,17 @@ pub fn main(init: std.process.Init) !void {
     // a flagless launch is single-player (CLI default `bot_count = 0`)
     // and you'd have to type `--bots N` every time. We only fill in a
     // default when the user passed no `--bots` flag
-    // *and* we're offline, so networked modes and explicit `--bots 0`
-    // single-player runs are left exactly as parsed.
+    // *and* we're offline, so networked modes and an explicit `--bots 0`
+    // are left exactly as parsed.
     //
     // Comment out this block to keep flagless launches single-player.
     if (net_config.mode == .offline and !net_config.bots_explicit) {
         net_config.bot_count = ARENA_BOTS_DEFAULT;
     }
-    // `net_cli.parseArgs` caps `--bots` at `MAX_NET_PLAYERS` and rejects
-    // bots in any networked mode, and the offline default is well under
-    // that cap — so the populated count is always within the player
-    // budget, and a non-zero count only ever occurs in offline mode.
+    // `net_cli.parseArgs` caps `--bots` and rejects bots on a client, and
+    // the default is well under the caps.
     assert(net_config.bot_count <= limits.MAX_NET_PLAYERS);
-    if (net_config.bot_count > 0) assert(net_config.mode == .offline);
+    if (net_config.bot_count > 0) assert(net_config.mode != .client);
 
     // Wrap `init.gpa` in a sentinel that traps post-init allocations.
     // We don't store the sentinel inside `Engine` because the engine
@@ -140,8 +136,8 @@ fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
             "  --client HOST:PORT        connect to a server (IPv4 dotted-decimal)\n" ++
             "  --loss FRACTION           synthetic send-side packet loss in [0.0, 1.0]\n" ++
             "                            (e.g. 0.05 = 5% drop — PLAN Phase 8 target)\n" ++
-            "  --bots N                  spawn N AI bots in offline mode\n" ++
-            "                            (N in [0, 32]; conflicts with --server / --client)\n",
+            "  --bots N                  spawn N AI bots, offline or on a server\n" ++
+            "                            (0 to 32 offline, 0 to 30 on a server; never on a client)\n",
         .{ @errorName(err), program, net_cli.DEFAULT_PORT, net_cli.DEFAULT_PORT },
     );
 }
@@ -443,6 +439,7 @@ comptime {
     // apply path in `--offline --bots N` mode; the soak harness drives
     // its peers off the same `BotDriver`.
     _ = @import("ai/bot.zig");
+    _ = @import("ai/squad.zig");
 
     // Phase 8 Pass 8.9 — ECS-driven 8-bot LAN deathmatch soak test.
     // The shared bench timing reducer lifted from `parallel_for_bench.zig`,

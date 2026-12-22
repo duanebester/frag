@@ -21,6 +21,8 @@ These rules hold the vision together:
 
 Players can fight bots offline on the default arena and on Skyline, a rooftop with an exposed bridge, an underpass and a service block with a vaulted tunnel carved through it. The rifle, the bots and their hit effects are all generated shapes. VOPR explores each map, then plays seeded online matches along every kind of route on it.
 
+Bots fight as a squad: at most two shoot at the same player, and they tell each other where someone was.
+
 Two gaps matter most. Skyline cannot be played online yet. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
 
 ## Build order
@@ -122,7 +124,7 @@ Reject openings that change who can see or shoot whom. Compare GPU splats with i
 - [ ] First script “hold catwalk” and “flank south.” Test from both sides with blocked paths. Choose visible opponents beyond the host, retreat to recharge and re-engage through ordinary player commands.
 - [ ] Start with staggered 8 Hz tactics and 8–16 Hz path updates. Keep aim, movement and shooting at 128 Hz. Cap work per tick and test the busiest tick, not just the average.
 - [x] Give simulated bots distinct styles: rusher, flanker and holder (`bench/duel.zig`). They see only what is in front of them, react late, miss more at range and run to cover when hurt.
-- [ ] Give the same styles to the bots people play against.
+- [x] Give the same styles to the bots people play against (`ai/tactics.zig`), offline or on a server (`--server --bots 4`). They take turns to shoot, two at a time, and share where they last saw the player (`ai/squad.zig`).
 
 ## 6. Direct encounters outside ranked play
 

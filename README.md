@@ -56,18 +56,22 @@ The binary accepts a small set of flags (everything after `--` is forwarded
 by `zig build run`):
 
 ```
-frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--map NAME | --skyline]
+frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N]
+     [--map NAME | --skyline]
+     [--windowed]
 
   --map NAME           play another map (offline only): arena, skyline, or a
                        map from the scoring test, such as sniper_perch,
                        sky_perch or watched_door
   --skyline            the same as --map skyline
+  --windowed           stay in a window instead of going fullscreen
   --offline            single-player (default)
   --server [PORT]      listen on UDP/IPv4 (default port)
   --client HOST:PORT   connect to a server (IPv4 dotted-decimal)
   --loss FRACTION      synthetic send-side packet loss in [0.0, 1.0]
-  --bots N             spawn N AI bots in offline mode (0–32; conflicts
-                       with --server / --client)
+  --bots N             spawn N AI bots, offline (0–32) or on a server
+                       (0–30, taken from the client slots). A client never
+                       runs bots; it sees them as players
 ```
 
 Examples:
@@ -112,7 +116,7 @@ A walk through the source tree (`src/`, ~105 files, ~63k lines of Zig):
 | **Graphics**  | `src/gfx/`       | tiny render graph, pipelines, camera, HUD (5×7 bitmap font), FX, peer proxies, GPU timers |
 | **Audio**     | `src/audio/`     | comptime synth, mixer, SPSC event ring, sound table                              |
 | **Net**       | `src/net/`       | UDP transport, connection table, handshake, snapshot delta encode/decode, baseline + history rings, client prediction, reconciliation, quantisation |
-| **AI**        | `src/ai/`        | offline deathmatch bots                                                          |
+| **AI**        | `src/ai/`        | bots and their squad |
 | **Telemetry** | `src/telemetry/` | frame/GPU/pass stats, hitch counter, latency stats                               |
 | **Engine**    | `src/engine/`    | frame loop + diagnostics; `src/engine.zig` ties everything together              |
 | **Benches**   | `src/bench/`     | the headless soak/stress harnesses (see below)                                   |

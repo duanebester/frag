@@ -102,16 +102,13 @@ pub const Config = struct {
     /// touch every one for a backward-compatible CLI addition.
     loss_fraction: f32 = 0.0,
 
-    /// `--bots N`. Number of AI-driven peer players to spawn in
-    /// offline mode. Default 0 (single-player). Valid
-    /// only with `--offline`; combined with `--server` or
-    /// `--client` is rejected with `ConflictingModes` because
-    /// v1 doesn't support bots inside the networked match
-    /// (the per-peer apply path would have to disambiguate
-    /// between bot-driven and net-driven slots — out of scope).
+    /// `--bots N`. Number of AI-driven peer players to spawn, offline or
+    /// on a server. Default 0 (single-player). `--client` rejects it with
+    /// `ConflictingModes`: the server runs the bots, and a client only
+    /// draws them.
     ///
-    /// Capped at `ai/bot.zig:MAX_BOTS = MAX_NET_PLAYERS = 32`;
-    /// values above the cap are rejected with `BadBotCount`.
+    /// Capped at `ai/bot.zig:MAX_BOTS = MAX_NET_PLAYERS = 32` offline and
+    /// `MAX_SERVER_BOTS` on a server; more is `BadBotCount`.
     /// Stored as a value (not optional) so the default `0`
     /// flows through the offline path with no extra branches.
     bot_count: u32 = 0,
@@ -122,6 +119,20 @@ pub const Config = struct {
     /// `--windowed`. Never enter native fullscreen.
     windowed: bool = false,
 };
+
+/// A snapshot carries `MAX_PLAYERS` players. The host is one, and a server
+/// needs room for at least one client.
+pub const MAX_SERVER_BOTS: u32 = limits.MAX_PLAYERS - 2;
+
+/// The first player slot that belongs to a bot. On a server, clients take
+/// the slots below it, so every player still fits in a snapshot.
+pub fn firstBotSlot(config: *const Config) u32 {
+    assert(config.mode != .client);
+    if (config.mode == .offline) return 0;
+    if (config.bot_count == 0) return limits.MAX_NET_PLAYERS;
+    assert(config.bot_count <= MAX_SERVER_BOTS);
+    return limits.MAX_PLAYERS - 1 - config.bot_count;
+}
 
 /// Default `Config` for the offline path. Mirrors what `parseArgs`
 /// returns when handed an argv with no flags.
@@ -338,15 +349,12 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
         }
         return ParseError.UnknownFlag;
     }
-    // Bots are only meaningful in offline mode.
-    // Reject `--bots N` combined with `--server` / `--client`
-    // at the same place we'd reject `--server --client` so the
-    // failure mode is a single class of CLI error rather than
-    // a runtime surprise after init begins.
+    // Checked after the loop so that flags work in any order. The server
+    // runs the bots; a client stays slim.
+    if (cfg.mode == .client and cfg.bot_count > 0) return ParseError.ConflictingModes;
+    if (cfg.mode == .server and cfg.bot_count > MAX_SERVER_BOTS) return ParseError.BadBotCount;
     // Until the handshake includes map identity, peers must use the arena.
-    if ((cfg.bot_count > 0 or cfg.map != null) and cfg.mode != .offline) {
-        return ParseError.ConflictingModes;
-    }
+    if (cfg.map != null and cfg.mode != .offline) return ParseError.ConflictingModes;
     return cfg;
 }
 
@@ -647,11 +655,12 @@ test "parseArgs: --bots above MAX_NET_PLAYERS → BadBotCount" {
     );
 }
 
-test "parseArgs: --bots with --server → ConflictingModes" {
-    try testing.expectError(
-        ParseError.ConflictingModes,
-        parseArgs(&.{ "frag", "--server", "--bots", "4" }),
-    );
+test "parseArgs: a server takes bots, and keeps room for people" {
+    const cfg = try parseArgs(&.{ "frag", "--bots", "4", "--server" });
+    try testing.expectEqual(Mode.server, cfg.mode);
+    // Host, 27 clients and 4 bots fill the 32 players of a snapshot.
+    try testing.expectEqual(27, firstBotSlot(&cfg));
+    try testing.expectError(ParseError.BadBotCount, parseArgs(&.{ "frag", "--server", "--bots", "31" }));
 }
 
 test "parseArgs: --bots with --client → ConflictingModes" {

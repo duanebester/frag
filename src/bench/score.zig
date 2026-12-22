@@ -32,8 +32,9 @@ const assert = std.debug.assert;
 const duel = @import("duel.zig");
 const limits = @import("../limits.zig");
 const rng = @import("../core/rng.zig");
+const tactics = @import("../ai/tactics.zig");
 
-const PAIRINGS: u32 = duel.STYLE_COUNT * duel.STYLE_COUNT;
+const PAIRINGS: u32 = tactics.STYLE_COUNT * tactics.STYLE_COUNT;
 pub const MAX_ROUNDS: u32 = 1024;
 const RESAMPLES: u32 = 400;
 /// Even fights mixed into every pair of plans, so that a pair seen only a
@@ -87,18 +88,18 @@ pub const Scores = struct {
 pub const Tally = struct {
     side_kills: [2]u64 = .{ 0, 0 },
     clashes: [duel.MAX_PLANS][duel.MAX_PLANS][2]u32 = @splat(@splat(.{ 0, 0 })),
-    lanes: [duel.MAX_LANES]duel.Lane = @splat(.{}),
+    lanes: [tactics.MAX_LANES]duel.Lane = @splat(.{}),
     /// Kills of each style against the other two, and deaths to them.
     /// Mirror pairings say nothing about which style is stronger.
-    style_kills: [duel.STYLE_COUNT]u64 = @splat(0),
-    style_deaths: [duel.STYLE_COUNT]u64 = @splat(0),
+    style_kills: [tactics.STYLE_COUNT]u64 = @splat(0),
+    style_deaths: [tactics.STYLE_COUNT]u64 = @splat(0),
     met: u64 = 0,
     met_late: u64 = 0,
     quick_deaths: u64 = 0,
     hurt: u64 = 0,
     recovered: u64 = 0,
 
-    fn add(self: *Tally, outcome: *const duel.Outcome, styles: [2]duel.Style) void {
+    fn add(self: *Tally, outcome: *const duel.Outcome, styles: [2]tactics.Style) void {
         assert(outcome.lanes.len == self.lanes.len);
         assert(styles.len == 2);
         for (&self.side_kills, outcome.kills) |*total, kills| total.* += kills;
@@ -128,7 +129,7 @@ pub const Tally = struct {
     /// `final` holds side 0's and side 1's kills at best play.
     pub fn scores(self: *const Tally, final: [2]u64, lane_count: u32) Scores {
         assert(lane_count > 0);
-        assert(lane_count <= duel.MAX_LANES);
+        assert(lane_count <= tactics.MAX_LANES);
         var styles: f32 = 1;
         for (self.style_kills, self.style_deaths) |won, lost| styles = @min(styles, evenness(won, lost, STYLE_LIMIT));
         const deaths = self.side_kills[0] + self.side_kills[1];
@@ -153,8 +154,8 @@ pub const Tally = struct {
     /// in turn answers what the other has done so far (fictitious play).
     pub fn bestMixes(self: *const Tally, lane_count: u32) [2]duel.Mix {
         assert(lane_count > 0);
-        assert(lane_count <= duel.MAX_LANES);
-        const plans = lane_count * duel.STYLE_COUNT;
+        assert(lane_count <= tactics.MAX_LANES);
+        const plans = lane_count * tactics.STYLE_COUNT;
         var share: [duel.MAX_PLANS][duel.MAX_PLANS]f32 = undefined;
         for (share[0..plans], self.clashes[0..plans]) |*row, *clash| {
             for (row[0..plans], clash[0..plans]) |*cell, kills| {
@@ -245,10 +246,10 @@ pub fn judge(gpa: std.mem.Allocator, ground: *const duel.Ground, rounds: u32, se
     try playAll(.{ .ground = ground, .outcomes = first, .seed = seed, .mixes = null, .next = .init(0) }, spaces);
     var tally: Tally = .{};
     for (first, 0..) |*outcome, index| tally.add(outcome, stylesOf(index));
-    const mixes = tally.bestMixes(ground.lane_count);
+    const mixes = tally.bestMixes(ground.known.lane_count);
     const final = outcomes[first.len..];
     try playAll(.{ .ground = ground, .outcomes = final, .seed = seed ^ 0xF1_4A1, .mixes = &mixes, .next = .init(0) }, spaces);
-    return summarize(&tally, first, final, ground.lane_count, seed);
+    return summarize(&tally, first, final, ground.known.lane_count, seed);
 }
 
 fn playAll(plan: Job, spaces: []duel.Workspace) !void {
@@ -280,7 +281,7 @@ const Job = struct {
             const index = self.next.fetchAdd(1, .monotonic);
             if (index >= self.outcomes.len) return;
             var state = self.seed +% index;
-            const lanes = self.ground.lane_count;
+            const lanes = self.ground.known.lane_count;
             const styles = stylesOf(index);
             const pairing: [2]duel.Mix = .{ duel.styleMix(styles[0], lanes), duel.styleMix(styles[1], lanes) };
             self.outcomes[index] = duel.run(space, self.ground, self.mixes orelse &pairing, rng.splitMix64(&state));
@@ -288,10 +289,10 @@ const Job = struct {
     }
 };
 
-fn stylesOf(index: usize) [2]duel.Style {
+fn stylesOf(index: usize) [2]tactics.Style {
     const pairing: u32 = @intCast(index % PAIRINGS);
     assert(pairing < PAIRINGS);
-    return .{ @fromBackingInt(@intCast(pairing / duel.STYLE_COUNT)), @fromBackingInt(@intCast(pairing % duel.STYLE_COUNT)) };
+    return .{ @fromBackingInt(@intCast(pairing / tactics.STYLE_COUNT)), @fromBackingInt(@intCast(pairing % tactics.STYLE_COUNT)) };
 }
 
 /// Score the batch, then many batches drawn from it with repeats. How much
