@@ -525,7 +525,7 @@ fn plan(walker: *Walker, planner: *Planner, self: *const Routes, position: math.
     walker.step_index = 0;
     walker.step_ticks = 0;
     walker.jumped = false;
-    search(walker, planner, self, start, goal);
+    search(walker, planner, self, start, .{ .goal = goal, .ticks_max = NONE });
     if (planner.cost[goal] == NONE or goal == start) return;
 
     var length: u32 = 0;
@@ -543,11 +543,22 @@ fn plan(walker: *Walker, planner: *Planner, self: *const Routes, position: math.
     assert(length == 0);
 }
 
-/// Dijkstra's search: settle places in order of cost until `goal` is next.
-/// Every move takes at least a tick, so a settled place never improves.
-fn search(walker: *const Walker, planner: *Planner, self: *const Routes, start: u32, goal: u32) void {
+/// Ticks to every place within `ticks_max` of `position`. Places beyond
+/// that hold a larger number. Valid until the planner is used again.
+pub fn reach(walker: *const Walker, planner: *Planner, self: *const Routes, position: math.Vec3, ticks_max: u32) []const u32 {
+    assert(position.isFinite());
+    assert(ticks_max < NONE);
+    const start = placeAt(self, position) orelse nearestPlace(self, position);
+    search(walker, planner, self, start, .{ .goal = null, .ticks_max = ticks_max });
+    return planner.cost[0..self.count];
+}
+
+/// Dijkstra's search: settle places in order of cost until the goal is next
+/// or the rest are too far. Every move takes at least a tick, so a settled
+/// place never improves.
+fn search(walker: *const Walker, planner: *Planner, self: *const Routes, start: u32, until: struct { goal: ?u32, ticks_max: u32 }) void {
     assert(start < self.count);
-    assert(goal < self.count);
+    if (until.goal) |goal| assert(goal < self.count);
     @memset(planner.cost[0..self.count], NONE);
     @memset(&planner.first, NONE);
     planner.cost[start] = 0;
@@ -558,10 +569,11 @@ fn search(walker: *const Walker, planner: *Planner, self: *const Routes, start: 
         const from = planner.first[cost % COST_SPAN];
         if (from == NONE) {
             cost += 1;
+            if (cost > until.ticks_max) return;
             continue;
         }
         assert(planner.cost[from] == cost);
-        if (from == goal) return;
+        if (from == until.goal) return;
         planner.remove(from);
         waiting -= 1;
         for (self.targets[from], self.ticks[from], 0..) |target, ticks, move| {
@@ -576,7 +588,7 @@ fn search(walker: *const Walker, planner: *Planner, self: *const Routes, start: 
             planner.insert(target);
         }
     }
-    assert(planner.cost[goal] == NONE);
+    if (until.goal) |goal| assert(planner.cost[goal] == NONE);
 }
 
 fn extraCost(walker: *const Walker, from: u32, move: u32) u32 {

@@ -8,7 +8,8 @@
 //!   * lanes: is any lane much better or worse to choose, or is one so far
 //!     from the action that choosing it is wasted time?
 //!   * styles: does one way of playing beat the others?
-//!   * pacing: do players meet soon after spawning, but not at once?
+//!   * pacing: do players meet soon after spawning, but not at once, and can
+//!     a hurt one get away to heal?
 //!
 //! Fairness needs the "best plans" part. Bots pick lanes and styles evenly,
 //! so an unfair spot that people would use every time decides only a few of
@@ -18,8 +19,9 @@
 //!
 //! Known limits, from the test in `broken_maps.zig`: mirrored maps with
 //! steep climbs can read up to about 5 points unfair, because explored
-//! places are not exact mirror images. An open Skyline scores as well as the
-//! real one. Use a low score to reject a map, never a high one to pick it.
+//! places are not exact mirror images, and bots gain little from a perch, so
+//! high ground that people may find too strong goes unnoticed. Use a low
+//! score to reject a map, never a high one to pick it.
 //!
 //! A map is as good as its worst score. An average would let three good
 //! scores hide a fault that decides every match.
@@ -42,7 +44,7 @@ const SETTLE_ROUNDS: u32 = 1000;
 // Where each score reaches zero. All four use a scale of "how close is this
 // to unplayable", because the lowest one speaks for the map and raw numbers
 // of different kinds cannot be compared. Chosen on the arena and its broken
-// variants, then checked unchanged on Skyline's.
+// variants, except the healing limits, which came after Skyline's.
 
 /// One side winning 60:40. Players already call 55:45 unfair.
 const SIDE_LIMIT: f32 = 0.60;
@@ -54,6 +56,11 @@ const LANE_ACTION_LIMIT: f32 = 0.5;
 const STYLE_LIMIT: f32 = 0.75;
 /// A quarter of lives over before the player had a say, or spent walking.
 const WASTED_LIMIT: f32 = 0.25;
+/// Hurt players who live to heal. At half, being hit first is as likely to
+/// be the end as not, so there is no cover worth running to. Players push
+/// each other even on a good map, so three in four is already ideal.
+const HEALED_LIMIT: f32 = 0.5;
+const HEALED_IDEAL: f32 = 0.75;
 
 pub const Fault = enum(u2) { fairness = 0, lanes = 1, styles = 2, pacing = 3 };
 pub const FAULT_COUNT: u32 = 4;
@@ -88,6 +95,8 @@ pub const Tally = struct {
     met: u64 = 0,
     met_late: u64 = 0,
     quick_deaths: u64 = 0,
+    hurt: u64 = 0,
+    recovered: u64 = 0,
 
     fn add(self: *Tally, outcome: *const duel.Outcome, styles: [2]duel.Style) void {
         assert(outcome.lanes.len == self.lanes.len);
@@ -107,6 +116,8 @@ pub const Tally = struct {
         self.met += outcome.met;
         self.met_late += outcome.met_late;
         self.quick_deaths += outcome.quick_deaths;
+        self.hurt += outcome.hurt;
+        self.recovered += outcome.recovered;
         if (styles[0] == styles[1]) return;
         for (styles, 0..) |style, side| {
             self.style_kills[@backingInt(style)] += outcome.kills[side];
@@ -125,8 +136,17 @@ pub const Tally = struct {
             evenness(final[0], final[1], SIDE_LIMIT),
             self.laneScore(lane_count),
             styles,
-            if (deaths == 0) 0 else @max(0, 1 - (ratio(self.quick_deaths, deaths) + ratio(self.met_late, self.met)) / WASTED_LIMIT),
+            if (deaths == 0) 0 else self.pacingScore(deaths),
         } };
+    }
+
+    fn pacingScore(self: *const Tally, deaths: u64) f32 {
+        assert(deaths > 0);
+        assert(self.recovered <= self.hurt);
+        const wasted = ratio(self.quick_deaths, deaths) + ratio(self.met_late, self.met);
+        const healed = if (self.hurt == 0) 0 else ratio(self.recovered, self.hurt);
+        const escape = std.math.clamp((healed - HEALED_LIMIT) / (HEALED_IDEAL - HEALED_LIMIT), 0, 1);
+        return @min(escape, @max(0, 1 - wasted / WASTED_LIMIT));
     }
 
     /// The mix of plans each side settles on when both keep improving: each
@@ -337,6 +357,8 @@ test "score: each fault lowers its own score and no other" {
         .style_kills = @splat(100),
         .style_deaths = @splat(100),
         .met = 200,
+        .hurt = 800,
+        .recovered = 600,
     };
     const ideal = even.scores(.{ 500, 500 }, 2);
     for (ideal.each) |value| try testing.expectEqual(1, value);
@@ -352,6 +374,10 @@ test "score: each fault lowers its own score and no other" {
     var quick = even;
     quick.quick_deaths = 25;
     try testing.expectApproxEqAbs(0.5, quick.scores(.{ 500, 500 }, 2).each[@backingInt(Fault.pacing)], 1e-4);
+    // Nowhere to hide: 440 of 800 is 55%, a fifth of the way from 50% to 75%.
+    var open = even;
+    open.recovered = 440;
+    try testing.expectApproxEqAbs(0.2, open.scores(.{ 500, 500 }, 2).each[@backingInt(Fault.pacing)], 1e-4);
 }
 
 test "score: a duel replays exactly and the verdict ignores thread timing" {

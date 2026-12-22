@@ -121,7 +121,7 @@ Reject openings that change who can see or shoot whom. Compare GPU splats with i
 
 - [ ] First script “hold catwalk” and “flank south.” Test from both sides with blocked paths. Choose visible opponents beyond the host, retreat to recharge and re-engage through ordinary player commands.
 - [ ] Start with staggered 8 Hz tactics and 8–16 Hz path updates. Keep aim, movement and shooting at 128 Hz. Cap work per tick and test the busiest tick, not just the average.
-- [x] Give simulated bots distinct styles: rusher, flanker and holder (`bench/duel.zig`). They see only what is in front of them, react late and miss more at range.
+- [x] Give simulated bots distinct styles: rusher, flanker and holder (`bench/duel.zig`). They see only what is in front of them, react late, miss more at range and run to cover when hurt.
 - [ ] Give the same styles to the bots people play against.
 
 ## 6. Direct encounters outside ranked play
@@ -133,18 +133,20 @@ Reject openings that change who can see or shoot whom. Compare GPU splats with i
 
 - [ ] Accept structured specifications from people or an external model through the same compiler.
 - [ ] Add a duel mode with sides, so a match can show whether one side of a map wins more.
-- [x] Build the scoring and a test for it. `zig build map-score -Doptimize=ReleaseFast` plays duels between every pairing of styles on the arena, Skyline and eight deliberately broken copies. The broken maps must rank last, or the search would optimize for the wrong thing.
-- [ ] Pass that test. The limits were set on the arena's four broken copies, and all four rank last. Skyline's four were kept unseen until the end:
+- [x] Build the scoring and a test for it. `zig build map-score -Doptimize=ReleaseFast` plays duels between every pairing of styles on the arena, Skyline and 14 deliberately broken copies. The broken maps must rank last, or the search would optimize for the wrong thing.
+- [x] Teach the duel bots to use cover. At half health they run to the nearest place the other player cannot see, heal there, then come back. Every style sidesteps in close fights; when only rushers did, holders lost two fights in three on Skyline.
+- [ ] Pass that test. A broken map is caught when it ranks below both built-in maps, overall and for its own fault. Nine of 14 are caught:
 
-| Broken Skyline | Overall | Result |
-| --- | ---: | --- |
-| Skyline itself, for comparison | 0.53 | |
-| Useless flank | 0.02 | Caught |
-| Camped spawn | 0.12 | Caught |
-| Sniper perch | 0.33 | Ranked last, but the bots did not find the perch strong |
-| No cover | 0.52 | Missed: scored about the same as Skyline |
+| Fault | Caught | Missed |
+| --- | --- | --- |
+| No cover, or only low cover | All four | |
+| A lane that wastes time | All three | |
+| Spawns too close or camped | Skyline camped, arena close | Arena camped (overall caught, fairness not), Skyline close |
+| A perch over a lane or a door | | All three |
 
-Until it passes, use the score to reject maps with an obvious fault, not to choose between good ones. The bots do not use cover on purpose, which is the likely reason that removing it changes so little. Do not tune the limits on these four: that would leave no unseen test. New limits need new broken maps.
+Six of the 14 were built before the bots learned cover and scored once, after bots and limits were final; four of those were caught. Two harmless changes were not marked down. Skyline itself scored 0.62 and 0.76 on two seeds, so a gap smaller than about 0.15 means nothing.
+
+Use the score to reject maps with no cover or a useless lane. It cannot yet judge high ground: bots gain little from a perch, and nobody has checked whether people would gain more. Playtest the three perch maps before changing the bots or the limits for them. All 14 maps have now been seen, so new limits need new broken maps.
 
 ### Search many maps for good ones
 
@@ -158,11 +160,11 @@ Until it passes, use the score to reject maps with an obvious fault, not to choo
 | Fairness | Does either side win more often? |
 | Route balance | Is every route used, and does one dominate? |
 | Style balance | Does one way of playing always win? |
-| Pacing | How soon is first contact, how far apart are fights, and how often do players die just after spawning? |
+| Pacing | How soon is first contact, how far apart are fights, how often do players die just after spawning, and can a hurt player get away to heal? |
 | Comebacks | Does the first kill decide the match? |
 | Cost | Does the busiest tick stay within budget? |
 
-Duels run without the network, because hosting and lag would bias every balance number. A map takes about 15 seconds for 1,800 two-minute duels on eight cores. Fairness, route balance, style balance and pacing are scored; comebacks and cost are not yet. Fairness is judged at best play: a spot that wins every time decides few fights between bots that choose at random.
+Duels run without the network, because hosting and lag would bias every balance number. A map takes 11 to 19 seconds for 1,800 two-minute duels on eight cores. Fairness, route balance, style balance and pacing are scored; comebacks and cost are not yet. Fairness is judged at best play: a spot that wins every time decides few fights between bots that choose at random.
 
 ## 8. Make matches reviewable
 

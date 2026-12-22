@@ -4,8 +4,9 @@
 //! scores lower, that change is the reason. A score that cannot find these
 //! faults would send a map search after the wrong maps.
 //!
-//! The limits in `score.zig` were chosen on the arena's variants. Skyline's
-//! came after and are the real test. Do not tune the limits to them.
+//! The limits in `score.zig` were chosen with the maps in `all` known. Those
+//! in `unseen` are the real test. Do not tune the limits or bots to them:
+//! new limits need new broken maps.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -31,6 +32,24 @@ pub const all = [_]Broken{
     .{ .name = "sky_flank", .desc = &sky_flank, .fault = .lanes },
     .{ .name = "sky_camp", .desc = &sky_camp, .fault = .fairness },
     .{ .name = "sky_no_cover", .desc = &sky_no_cover, .fault = .pacing },
+};
+
+/// Written before the bots learned to use cover, and first scored once both
+/// they and the limits were final.
+pub const unseen = [_]Broken{
+    .{ .name = "close_spawns", .desc = &close_spawns, .fault = .pacing },
+    .{ .name = "dead_end", .desc = &dead_end, .fault = .lanes },
+    .{ .name = "watched_door", .desc = &watched_door, .fault = .fairness },
+    .{ .name = "low_cover", .desc = &low_cover, .fault = .pacing },
+    .{ .name = "sky_close", .desc = &sky_close, .fault = .pacing },
+    .{ .name = "sky_field", .desc = &sky_field, .fault = .pacing },
+};
+
+/// Built-in maps with a harmless change. A score that marks these down
+/// reacts to any change, not to faults.
+pub const harmless = [_]struct { name: []const u8, desc: *const map_bake.MapDesc }{
+    .{ .name = "arena_extra", .desc = &arena_extra },
+    .{ .name = "sky_extra", .desc = &sky_extra },
 };
 
 const whole = arena.desc.brushes;
@@ -177,3 +196,85 @@ const sky_camp = camp: {
 /// The bridge, its ramps, its arch and the parapets. All other cover is gone.
 const sky_no_cover = changed(skyline.desc, roof[0 .. ROOF_BRIDGE + 1] ++ roof[ROOF_ARCH .. ROOF_WEST + 1] ++
     roof[ROOF_WEST + 6 .. ROOF_WEST + 8] ++ roof[ROOF_EAST .. ROOF_EAST + 1] ++ roof[ROOF_EAST + 6 .. ROOF_EAST + 8], skyline.desc.zones);
+
+// =============================================================================
+// Unseen maps
+// =============================================================================
+
+fn pillar(x: f32, y: f32, radius: f32, height: f32) Brush {
+    return .{ .cylinder = .{ .center = v(x, y, 0), .radius = radius, .height = height, .segments = 16 } };
+}
+
+/// Both sides spawn in the middle, 24 m apart.
+const close_spawns = close: {
+    var desc = changed(arena.desc, whole, without(without(arena.desc.zones, "west_spawn"), "east_spawn"));
+    desc.spawns = &.{ v(-12, -4, 1), v(12, -4, 1), v(-12, 4, 1), v(12, 4, 1) };
+    desc.spawn_yaws = &.{};
+    break :close desc;
+};
+
+/// A room at the end of a 26 m corridor, with one way in and nothing in it.
+const dead_end = changed(arena.desc, whole[0..SOUTH_WALL] ++ whole[SOUTH_WALL + 1 ..] ++ &[_]Brush{
+    box(v(-32, -24.5, 0), v(-2, -24, 8)),
+    box(v(2, -24.5, 0), v(32, -24, 8)),
+    box(v(-6.5, -60.5, -0.5), v(6.5, -24, 0)),
+    box(v(-6.5, -60.5, 4), v(6.5, -24.5, 4.5)),
+    box(v(-6.5, -50, 0), v(-2, -24.5, 4)),
+    box(v(2, -50, 0), v(6.5, -24.5, 4)),
+    box(v(-6.5, -60, 0), v(-6, -50, 4)),
+    box(v(6, -60, 0), v(6.5, -50, 4)),
+    box(v(-6.5, -60.5, 0), v(6.5, -60, 4)),
+}, arena.desc.zones ++ &[_]geom.Zone{
+    .{ .name = "room", .bounds_min = v(-6, -60, 0), .bounds_max = v(6, -50, 4) },
+});
+
+/// West's spawn has one door, and a tower with its steps on the east side
+/// looks straight at it from behind a parapet.
+const watched_door = changed(arena.desc, whole[0..FIRST_COVER] ++ whole[FIRST_COVER + 1 ..] ++ &[_]Brush{
+    box(v(-32, 8, 0), v(-22, 8.5, 8)),
+    box(v(-32, -8.5, 0), v(-22, -8, 8)),
+    box(v(-24, 1.2, 0), v(-22, 8, 8)),
+    box(v(-24, -8, 0), v(-22, -1.2, 8)),
+    box(v(-10, -4, 0), v(-6, 4, 5.4)),
+    box(v(-10.3, -4, 0), v(-10, 4, 6.5)),
+    box(v(-6, -4, 0), v(-4, 4, 4.05)),
+    box(v(-4, -4, 0), v(-2, 4, 2.7)),
+    box(v(-2, -4, 0), v(0, 4, 1.35)),
+}, arena.desc.zones ++ &[_]geom.Zone{
+    .{ .name = "perch", .bounds_min = v(-10, -4, 5.4), .bounds_max = v(-6, 4, 8) },
+});
+
+/// Everything that could hide a standing player is cut to waist height.
+const low_cover = changed(arena.desc, whole[0..FIRST_COVER] ++ whole[FIRST_COVER + 3 .. CATWALK - 1] ++ whole[CATWALK .. CATWALK + 3] ++ &[_]Brush{
+    box(v(-24, -8, 0), v(-22, 8, 1.2)),
+    box(v(22, -8, 0), v(24, 8, 1.2)),
+    pillar(0, 0, 1.5, 1.2),
+    pillar(-10, -14, 1, 1.2),
+    pillar(10, -14, 1, 1.2),
+    box(v(-4, -15, 0), v(4, -14, 1.2)),
+    box(v(6, -6, 0), v(8, -2, 1.2)),
+}, arena.desc.zones);
+
+/// Both sides spawn beside the plaza's drum, 14 m apart.
+const sky_close = close: {
+    var desc = changed(skyline.desc, roof, without(without(skyline.desc.zones, "west"), "east"));
+    desc.spawns = &.{ v(-7.5, -7, 1), v(7.5, -7, 1), v(-7.5, 12.5, 1), v(7.5, 12.5, 1) };
+    desc.spawn_yaws = &.{};
+    break :close desc;
+};
+
+/// The bare roof: a floor and its parapets.
+const sky_field = changed(skyline.desc, roof[0..ROOF_BRIDGE] ++ roof[ROOF_SOUTH_COPING .. ROOF_WEST + 1] ++ roof[ROOF_EAST .. ROOF_EAST + 1], &.{
+    .{ .name = "west", .bounds_min = v(-30, -20, 0), .bounds_max = v(-17, 20, 3) },
+    .{ .name = "east", .bounds_min = v(17, -20, 0), .bounds_max = v(30, 20, 3) },
+    .{ .name = "north", .bounds_min = v(-15, 6, 0), .bounds_max = v(15, 19, 3) },
+    .{ .name = "centre", .bounds_min = v(-15, -6, 0), .bounds_max = v(15, 6, 3) },
+    .{ .name = "south", .bounds_min = v(-15, -19, 0), .bounds_max = v(15, -6, 3) },
+});
+
+const arena_extra = changed(arena.desc, whole ++ &[_]Brush{ pillar(-16, -3, 0.8, 8), pillar(16, -3, 0.8, 8) }, arena.desc.zones);
+
+const sky_extra = changed(skyline.desc, roof ++ &[_]Brush{
+    pillar(-16.75, -6.5, 0.75, 6),
+    pillar(16.75, -6.5, 0.75, 6),
+}, skyline.desc.zones);

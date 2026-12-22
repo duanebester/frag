@@ -14,7 +14,8 @@
 //!
 //! The bots are not good players. They stand in for people in the ways that
 //! make a map matter: they see only what is in front of them and not behind
-//! cover, react late, and miss more at range.
+//! cover, react late, and miss more at range. When hurt they run to the
+//! nearest place the other player cannot see, heal there, and come back.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -58,6 +59,10 @@ const ALERT_TICKS: u32 = HZ;
 const CHASE_REPLAN_TICKS: u32 = HZ / 2;
 const STRAFE_DISTANCE_M: f32 = 6;
 const HOLD_TICKS: u32 = 15 * HZ;
+/// A hurt player looks for cover this far away, and looks again this often
+/// while the other can still see it.
+const COVER_REACH_TICKS: u32 = 3 * HZ;
+const COVER_RETRY_TICKS: u32 = HZ / 2;
 /// Candidate spots a holder compares before settling on the best view.
 const HOLD_CHOICES: u32 = 12;
 /// Grid of points on the floor that a place is tested against.
@@ -73,9 +78,10 @@ const CONTACT_LATE_TICKS: u32 = 20 * HZ;
 pub const Style = enum(u2) {
     /// Closes in on whoever it sees.
     rusher = 0,
-    /// Fights while moving, and breaks off for another lane when hurt.
+    /// Fights while moving, and comes back by another lane after healing.
     flanker = 1,
-    /// Finds the best view in its lane and waits there until hurt.
+    /// Finds the best spot in its lane, one with a wide view that shows
+    /// little of itself, and waits there.
     holder = 2,
 };
 pub const STYLE_COUNT: u32 = 3;
@@ -99,7 +105,8 @@ pub const Ground = struct {
     map: *const geom.BakedMap,
     bvh: *accel.Bvh,
     routes: *pathing.Routes,
-    /// How much of the map each place overlooks, 0 to 1.
+    /// How good each place is to hold: the share of the map it overlooks,
+    /// less half the share that can hit its body.
     views: []f32,
     lanes: [MAX_LANES]u32,
     lane_count: u32,
@@ -169,13 +176,16 @@ fn measureViews(views: []f32, map: *const geom.BakedMap, routes: *const pathing.
     const size = map.bounds_max.sub(map.bounds_min);
     for (views, routes.positions[0..routes.count]) |*view, position| {
         var seen: u32 = 0;
+        var exposed: u32 = 0;
         for (0..VIEW_COLUMNS) |column| for (0..VIEW_ROWS) |row| {
             const x = (@as(f32, @floatFromInt(column)) + 0.5) / VIEW_COLUMNS;
             const y = (@as(f32, @floatFromInt(row)) + 0.5) / VIEW_ROWS;
             const point = math.Vec3.init(map.bounds_min.x() + x * size.x(), map.bounds_min.y() + y * size.y(), pawn.PLAYER_HEIGHT * 0.5);
             seen += @intFromBool(clearBetween(bvh, position.add(eye), point));
+            const chest = math.Vec3.init(0, 0, pawn.BODY_CENTER_Z_OFFSET_M);
+            exposed += @intFromBool(clearBetween(bvh, point.add(eye), position.add(chest)));
         };
-        view.* = @as(f32, @floatFromInt(seen)) / (VIEW_COLUMNS * VIEW_ROWS);
+        view.* = (@as(f32, @floatFromInt(seen)) - 0.5 * @as(f32, @floatFromInt(exposed))) / (VIEW_COLUMNS * VIEW_ROWS);
     }
 }
 
@@ -200,6 +210,9 @@ pub const Outcome = struct {
     met: u32 = 0,
     met_late: u32 = 0,
     quick_deaths: u32 = 0,
+    /// Times someone fell to half health, and times they healed fully.
+    hurt: u32 = 0,
+    recovered: u32 = 0,
 };
 
 const Fighter = struct {
@@ -217,12 +230,20 @@ const Fighter = struct {
     /// 1 or -1: which way it turns and strafes first this life. A fixed
     /// way would suit one side of a mirrored map and hurt the other.
     handed: f32,
-    breaking_off: bool,
+    /// Fell to half health and has not healed since.
+    hurt: bool,
+    /// Has somewhere to hide and is going there or waiting there.
+    hiding: bool,
+    cover_after: u32,
+    /// Where the other player's eye was when last seen or felt.
+    threat: math.Vec3,
     chase_after: u32,
     born: u32,
     met: bool,
     /// Tick the other player came into view, null while out of sight.
     seen_since: ?u32,
+    /// Only the other player's head shows, so that is what to shoot at.
+    head_only: bool,
     alert_until: u32,
     aim_error: [2]f32,
     trail: [AIM_LAG_TICKS]math.Vec3,
@@ -283,11 +304,15 @@ fn enter(self: *Fighter, ground: *const Ground, mix: *const Mix, side: u32, t: u
     self.in_lane = false;
     self.hold_until = 0;
     self.handed = if (rng.next_u32_below(&self.random, 2) == 0) 1 else -1;
-    self.breaking_off = false;
+    self.hurt = false;
+    self.hiding = false;
+    self.cover_after = 0;
+    self.threat = self.player.position;
     self.chase_after = 0;
     self.born = t;
     self.met = false;
     self.seen_since = null;
+    self.head_only = false;
     self.alert_until = 0;
     self.aim_error = .{ 0, 0 };
     self.trail = @splat(self.player.position);
@@ -370,6 +395,7 @@ fn land(space: *Workspace, side: u8, region: weapons.HitRegion, t: u32) void {
     };
     const victim = &space.fighters[target];
     victim.alert_until = t + ALERT_TICKS;
+    victim.threat = pawn.eyePosition(&space.fighters[side].player);
     meet(&space.outcome, victim, t);
     if (vitals.applyDamage(&space.health, target, damage, t) != .killed) return;
     space.outcome.kills[side] += 1;
@@ -409,12 +435,15 @@ fn look(space: *Workspace, ground: *const Ground, self: *Fighter, foe: ?*const F
     const distance = @max(way.length(), 0.01);
     assert(std.math.isFinite(distance));
     const facing = pawn.lookDirection(&self.player).dot(way) >= VIEW_COSINE * distance;
-    const visible = (facing or t < self.alert_until) and
-        (clearBetween(ground.bvh, eye, chest) or clearBetween(ground.bvh, eye, pawn.eyePosition(&other.player)));
+    const noticed = facing or t < self.alert_until;
+    const body = noticed and clearBetween(ground.bvh, eye, chest);
+    const visible = body or (noticed and clearBetween(ground.bvh, eye, pawn.eyePosition(&other.player)));
     if (!visible) {
         self.seen_since = null;
         return;
     }
+    self.head_only = !body;
+    self.threat = pawn.eyePosition(&other.player);
     if (self.seen_since == null) self.seen_since = t;
     meet(&space.outcome, self, t);
 }
@@ -444,6 +473,7 @@ fn decide(space: *Workspace, ground: *const Ground, self: *Fighter, foe: *const 
 fn watch(ground: *const Ground, self: *const Fighter, foe: *const Fighter, push: pathing.Steer, t: u32) math.Vec3 {
     assert(ground.map.spawns.len > 1);
     if (t < self.alert_until) return foe.player.position.sub(self.player.position).add(math.Vec3.init(0, 0, 0.01));
+    if (self.hiding) return self.threat.sub(pawn.eyePosition(&self.player)).add(math.Vec3.init(0, 0, 0.01));
     if (push.x != 0 or push.y != 0) return math.Vec3.init(push.x * 10, push.y * 10, 0);
     // Standing still: sweep across the way the other side has to come.
     const spawns = ground.map.spawns;
@@ -461,7 +491,8 @@ fn aimPoint(self: *Fighter, foe: *const Fighter, t: u32) math.Vec3 {
             value.* = AIM_ERROR_RAD * 1.22 * (rng.next_range_f32(&self.random, -1, 1) + rng.next_range_f32(&self.random, -1, 1));
         }
     }
-    const seen = foe.trail[(t + 1) % AIM_LAG_TICKS].add(math.Vec3.init(0, 0, pawn.BODY_CENTER_Z_OFFSET_M));
+    const height: f32 = if (self.head_only) pawn.HEAD_CENTER_Z_OFFSET_M else pawn.BODY_CENTER_Z_OFFSET_M;
+    const seen = foe.trail[(t + 1) % AIM_LAG_TICKS].add(math.Vec3.init(0, 0, height));
     const way = seen.sub(pawn.eyePosition(&self.player));
     const distance = way.length();
     const flat = @max(@sqrt(way.x() * way.x() + way.y() * way.y()), 0.01);
@@ -471,40 +502,104 @@ fn aimPoint(self: *Fighter, foe: *const Fighter, t: u32) math.Vec3 {
     return seen.add(side).add(math.Vec3.init(0, 0, self.aim_error[1] * distance));
 }
 
-/// Where to go. Styles differ here and nowhere else.
+/// Notice being hurt and being healed again.
+fn checkHealth(space: *Workspace, ground: *const Ground, self: *Fighter, hp: u16, t: u32) void {
+    assert(hp > 0);
+    assert(hp <= vitals.MAX_HP);
+    if (!self.hurt) {
+        if (hp > vitals.MAX_HP / 2) return;
+        self.hurt = true;
+        space.outcome.hurt += 1;
+        return;
+    }
+    if (hp < vitals.MAX_HP) return;
+    self.hurt = false;
+    self.hiding = false;
+    space.outcome.recovered += 1;
+    self.walker.goal = null;
+    self.hold_until = t; // A holder leaves its cover for another spot.
+    if (self.style != .flanker) return;
+    if (anotherLane(ground, self)) |goal| self.walker.setGoal(goal, &self.random);
+}
+
+/// The way to cover, or null to fight on because there is none in reach.
+fn retreat(space: *Workspace, ground: *const Ground, self: *Fighter, t: u32) ?pathing.Steer {
+    assert(self.hurt);
+    const engaged = self.seen_since != null;
+    // Turning away from someone this close only helps them.
+    if (engaged and self.threat.sub(self.player.position).length() < STRAFE_DISTANCE_M) {
+        self.hiding = false;
+        return null;
+    }
+    if ((engaged or !self.hiding) and t >= self.cover_after) {
+        self.cover_after = t + COVER_RETRY_TICKS;
+        const place = findCover(space, ground, self);
+        self.hiding = place != null;
+        if (place) |goal| self.walker.setGoal(goal, &self.random);
+    }
+    if (!self.hiding) return null;
+    assert(self.walker.goal != null);
+    var push = pathing.steer(&self.walker, &space.planner, ground.routes, &self.player);
+    push.arrived = false; // Arriving at cover is not arriving at the lane.
+    return push;
+}
+
+/// The place out of the threat's sight that takes least time to reach.
+fn findCover(space: *Workspace, ground: *const Ground, self: *const Fighter) ?u32 {
+    assert(self.threat.isFinite());
+    const ticks = pathing.reach(&self.walker, &space.planner, ground.routes, self.player.position, COVER_REACH_TICKS);
+    assert(ticks.len == ground.routes.count);
+    var best: ?u32 = null;
+    var nearest: u32 = COVER_REACH_TICKS;
+    for (ticks, 0..) |cost, place| {
+        if (cost >= nearest) continue;
+        if (!hiddenFrom(ground.bvh, self.threat, ground.routes.positions[place])) continue;
+        nearest = cost;
+        best = @intCast(place);
+    }
+    return best;
+}
+
+/// Whether head and both shoulders of a player at `position` are covered.
+fn hiddenFrom(bvh: *const accel.Bvh, eye: math.Vec3, position: math.Vec3) bool {
+    assert(eye.isFinite());
+    const way = position.sub(eye);
+    const flat = @max(@sqrt(way.x() * way.x() + way.y() * way.y()), 0.01);
+    assert(std.math.isFinite(flat));
+    const shoulder = math.Vec3.init(-way.y() / flat, way.x() / flat, 0).scale(pawn.PLAYER_RADIUS);
+    if (clearBetween(bvh, eye, position.add(math.Vec3.init(0, 0, pawn.HEAD_CENTER_Z_OFFSET_M)))) return false;
+    return !clearBetween(bvh, eye, position.add(shoulder)) and !clearBetween(bvh, eye, position.sub(shoulder));
+}
+
+/// Close up, everyone moves sideways to be harder to hit.
+fn sidestep(self: *const Fighter, foe: *const Fighter, t: u32) ?pathing.Steer {
+    assert(self.seen_since != null);
+    const way = foe.player.position.sub(self.player.position);
+    const flat = @sqrt(way.x() * way.x() + way.y() * way.y());
+    assert(std.math.isFinite(flat));
+    if (flat >= STRAFE_DISTANCE_M or flat <= 0.5) return null;
+    const turn: f32 = if ((t / (HZ / 2)) % 2 == 0) self.handed else -self.handed;
+    return .{ .x = -way.y() / flat * turn, .y = way.x() / flat * turn, .jump = false, .arrived = false };
+}
+
+/// Where to go. Styles differ mostly here.
 fn travel(space: *Workspace, ground: *const Ground, self: *Fighter, foe: *const Fighter, hp: u16, t: u32) pathing.Steer {
     assert(hp <= vitals.MAX_HP);
     const still: pathing.Steer = .{ .x = 0, .y = 0, .jump = false, .arrived = false };
+    checkHealth(space, ground, self, hp, t);
+    if (self.hurt) if (retreat(space, ground, self, t)) |push| return push;
     const engaged = self.seen_since != null;
+    if (engaged) if (sidestep(self, foe, t)) |push| return push;
     switch (self.style) {
         .rusher => if (engaged) {
-            const way = foe.player.position.sub(self.player.position);
-            const flat = @sqrt(way.x() * way.x() + way.y() * way.y());
-            if (flat < STRAFE_DISTANCE_M and flat > 0.5) {
-                const turn: f32 = if ((t / (HZ / 2)) % 2 == 0) self.handed else -self.handed;
-                return .{ .x = -way.y() / flat * turn, .y = way.x() / flat * turn, .jump = false, .arrived = false };
-            }
             if (t >= self.chase_after) if (pathing.placeAt(ground.routes, foe.player.position)) |place| {
                 self.chase_after = t + CHASE_REPLAN_TICKS;
                 self.walker.setGoal(place, &self.random);
             };
         },
-        .flanker => {
-            if (hp == vitals.MAX_HP) self.breaking_off = false;
-            if (hp <= vitals.MAX_HP / 2 and !self.breaking_off) {
-                self.breaking_off = true;
-                if (anotherLane(ground, self)) |goal| self.walker.setGoal(goal, &self.random);
-            }
-        },
-        .holder => {
-            if (hp == vitals.MAX_HP) self.breaking_off = false;
-            if (hp <= vitals.MAX_HP / 2 and !self.breaking_off) {
-                // A spotted holder moves to another view of the same lane.
-                self.breaking_off = true;
-                self.hold_until = t;
-            }
-            if (self.in_lane and t < self.hold_until) return still;
-        },
+        .flanker => {},
+        // Driven off its spot, it picks another once it has healed.
+        .holder => if (self.in_lane and !self.hurt and self.walker.goal == null and t < self.hold_until) return still,
     }
     if (self.walker.goal == null) pickGoal(ground, self);
     const push = pathing.steer(&self.walker, &space.planner, ground.routes, &self.player);

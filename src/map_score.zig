@@ -6,8 +6,8 @@
 //!   ... -- --rounds 60 --seed 0x7
 //!
 //! Without a map it runs the scoring test: every deliberately broken map
-//! must rank below every built-in one, overall and for its own fault. It
-//! exits with 1 when the scoring fails.
+//! must rank below every built-in one, overall and for its own fault, and
+//! harmless changes must not. It exits with 1 when the scoring fails.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -23,6 +23,9 @@ const score = @import("bench/score.zig");
 
 const DEFAULT_ROUNDS: u32 = 100;
 const MAX_FILE_BYTES: u32 = 1 << 20;
+/// How far below the built-in maps a harmless change may score. Wider
+/// than the spread between most batches of the default size.
+const HARMLESS_DROP: f32 = 0.15;
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -104,6 +107,7 @@ fn printDetail(ground: *const duel.Ground, verdict: *const score.Verdict, starte
         tally.side_kills[0], tally.side_kills[1], verdict.final[0],                                                              verdict.final[1], tally.quick_deaths,
         tally.met_late,      tally.met,           @as(f64, @floatFromInt(clock.nowNanoseconds() - started)) / std.time.ns_per_s,
     });
+    std.debug.print("    hurt {d}, healed in cover or away {d}\n", .{ tally.hurt, tally.recovered });
     for (0..duel.STYLE_COUNT) |style| {
         std.debug.print("    {s:<8} {d} : {d}\n", .{ @tagName(@as(duel.Style, @fromBackingInt(@intCast(style)))), tally.style_kills[style], tally.style_deaths[style] });
     }
@@ -118,10 +122,12 @@ fn printDetail(ground: *const duel.Ground, verdict: *const score.Verdict, starte
 
 /// Every broken map must score below every built-in one, both overall and
 /// for its own fault. It may have other faults too: spawn camping is unfair
-/// and quick at once.
+/// and quick at once. Harmless changes must score about as well as the
+/// built-in maps.
 fn testScoring(gpa: std.mem.Allocator, rounds: u32, seed: u64) !bool {
     assert(rounds > 0);
     assert(broken_maps.all.len > 0);
+    assert(broken_maps.harmless.len > 0);
     var worst_sound: score.Scores = .{ .each = @splat(1) };
     var lowest_overall: f32 = 1;
     for (maps.named) |entry| {
@@ -130,7 +136,7 @@ fn testScoring(gpa: std.mem.Allocator, rounds: u32, seed: u64) !bool {
         for (&worst_sound.each, verdict.scores.each) |*lowest, value| lowest.* = @min(lowest.*, value);
     }
     var passed = true;
-    for (broken_maps.all) |entry| {
+    for (broken_maps.all ++ broken_maps.unseen) |entry| {
         const verdict = try scoreMap(gpa, entry.name, entry.desc, rounds, seed);
         if (verdict.scores.overall() >= lowest_overall) {
             std.debug.print("  FAIL: {s} is broken but does not rank below every built-in map\n", .{entry.name});
@@ -141,6 +147,12 @@ fn testScoring(gpa: std.mem.Allocator, rounds: u32, seed: u64) !bool {
             std.debug.print("  FAIL: {s} should score below every built-in map for {s}\n", .{ entry.name, @tagName(entry.fault) });
             passed = false;
         }
+    }
+    for (broken_maps.harmless) |entry| {
+        const verdict = try scoreMap(gpa, entry.name, entry.desc, rounds, seed);
+        if (verdict.scores.overall() >= lowest_overall - HARMLESS_DROP) continue;
+        std.debug.print("  FAIL: {s} is sound but scores far below the built-in maps\n", .{entry.name});
+        passed = false;
     }
     std.debug.print("scoring test: {s}\n", .{if (passed) "passed" else "FAILED"});
     return passed;
