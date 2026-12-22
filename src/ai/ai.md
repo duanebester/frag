@@ -52,6 +52,10 @@ dependent rename deferred).
 > - `squad.zig`: the bots as a group, offline or on a server, with limited
 >   shooters per person and shared sightings. It feeds `sim/tick.zig` through
 >   `lookup`.
+> - `director.zig`: decides from a copy of the match who should pin whom, who
+>   flanks and when the map moves. It touches nothing the game owns.
+> - `dispatch.zig`: runs the director on its own thread. Twice a second it
+>   carries out the last orders and hands over a new copy of the match.
 
 ---
 

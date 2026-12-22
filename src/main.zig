@@ -31,7 +31,8 @@ const net_cli = @import("net/cli.zig");
 /// run around the box map" — so the arena is populated the moment
 /// you run `zig build run` with no arguments.
 ///
-/// A server gets none unless asked. Set this to `0` (or comment out the override block
+/// A server gets them only with `--director`, which needs someone to
+/// lead; a client never does. Set this to `0` (or comment out the override block
 /// in `main`) to restore pure single-player on a flagless launch; an
 /// explicit `--bots N` always wins regardless of this value.
 const ARENA_BOTS_DEFAULT: u32 = 4;
@@ -47,6 +48,7 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
 
+    if (net_config.director and net_config.mode == .offline and net_config.map == null) net_config.map = "skyline_shifting";
     const map = findMap(net_config.map) orelse {
         printMapNames(net_config.map.?);
         return error.UnknownMap;
@@ -56,17 +58,22 @@ pub fn main(init: std.process.Init) !void {
     // a flagless launch is single-player (CLI default `bot_count = 0`)
     // and you'd have to type `--bots N` every time. We only fill in a
     // default when the user passed no `--bots` flag
-    // *and* we're offline, so networked modes and an explicit `--bots 0`
-    // are left exactly as parsed.
+    // *and* we're offline or directed, so other networked modes and an
+    // explicit `--bots 0` are left exactly as parsed.
     //
     // Comment out this block to keep flagless launches single-player.
-    if (net_config.mode == .offline and !net_config.bots_explicit) {
+    // A director needs someone to direct, on a server too.
+    if ((net_config.mode == .offline or net_config.director) and !net_config.bots_explicit) {
         net_config.bot_count = ARENA_BOTS_DEFAULT;
     }
     // `net_cli.parseArgs` caps `--bots` and rejects bots on a client, and
     // the default is well under the caps.
     assert(net_config.bot_count <= limits.MAX_NET_PLAYERS);
     if (net_config.bot_count > 0) assert(net_config.mode != .client);
+    if (net_config.director and net_config.bot_count == 0) {
+        std.debug.print("error: --director needs at least one bot\n", .{});
+        return error.DirectorNeedsBots;
+    }
 
     // Wrap `init.gpa` in a sentinel that traps post-init allocations.
     // We don't store the sentinel inside `Engine` because the engine
@@ -128,7 +135,8 @@ fn printMapNames(unknown: []const u8) void {
 fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
     const program = if (args.len > 0) args[0] else "frag";
     std.debug.print(
-        "error: {s}\nusage: {s} [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--map NAME | --skyline]\n" ++
+        "error: {s}\nusage: {s} [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--map NAME | --skyline] [--director]\n" ++
+            "  --director                offline or server: bots are led; offline, Skyline splits its bridge\n" ++
             "  --map NAME                play another map offline; a wrong name lists them all\n" ++
             "  --skyline                 the same as --map skyline\n" ++
             "  --offline                 single-player (default)\n" ++
@@ -302,6 +310,7 @@ comptime {
     // above), driven by the `PLAYER_FLAG_FIRING` flag.
     _ = @import("sim/weapons.zig");
     _ = @import("sim/decal_ring.zig");
+    _ = @import("sim/stage.zig");
 
     // Phase 7 Pass 7.4 — FX render pass (decals + tracers + muzzle
     // flash). The tracer ring is the SimState-owned accumulator
@@ -439,6 +448,8 @@ comptime {
     // apply path in `--offline --bots N` mode; the soak harness drives
     // its peers off the same `BotDriver`.
     _ = @import("ai/bot.zig");
+    _ = @import("ai/director.zig");
+    _ = @import("ai/dispatch.zig");
     _ = @import("ai/squad.zig");
 
     // Phase 8 Pass 8.9 — ECS-driven 8-bot LAN deathmatch soak test.

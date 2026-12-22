@@ -18,6 +18,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const ai_bot = @import("../ai/bot.zig");
+const directors = @import("../ai/director.zig");
 const audio_event = @import("../audio/event_ring.zig");
 const audio_mixer = @import("../audio/mixer.zig");
 const audio_sounds = @import("../audio/sounds.zig");
@@ -37,6 +38,21 @@ const transport = @import("../net/transport.zig");
 
 const engine_root = @import("../engine.zig");
 const Engine = engine_root.Engine;
+
+/// One line per decision, so a run can be read back afterwards.
+pub fn logDirector(self: *const Engine, action: directors.Action) void {
+    const zones = maps.active.zones;
+    const ground = &(self.ground orelse return);
+    assert(zones.len > 0);
+    assert(ground.lane_count > 0);
+    const seconds = @as(f32, @floatFromInt(self.sim.tick_index)) / limits.SIM_HZ;
+    switch (action) {
+        .squeeze => |plan| std.debug.print("[director] {d:.1} s: {s} {d} holds {s}; bot {d} flanks by {s}, bot {?d} pins\n", .{
+            seconds, if (plan.person == vitals.HOST_INDEX) "host" else "client", plan.person, zones[plan.zone].name, plan.flank, zones[ground.lanes[plan.by_lane]].name, plan.pin,
+        }),
+        .shift => |move| std.debug.print("[director] {d:.1} s: the map {s}\n", .{ seconds, if (move.out) "opens" else "closes" }),
+    }
+}
 
 /// Print the multi-phase startup banner to stderr. Called once from
 /// `Engine.initInPlace` after every subsystem is up.

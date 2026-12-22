@@ -132,6 +132,7 @@ fn testScoring(gpa: std.mem.Allocator, rounds: u32, seed: u64) !bool {
     var worst_sound: score.Scores = .{ .each = @splat(1) };
     var lowest_overall: f32 = 1;
     for (maps.named) |entry| {
+        if (entry.desc.shift != null) continue; // Duels are played on maps that stay still.
         const verdict = try scoreMap(gpa, entry.name, entry.desc, rounds, seed);
         lowest_overall = @min(lowest_overall, verdict.scores.overall());
         for (&worst_sound.each, verdict.scores.each) |*lowest, value| lowest.* = @min(lowest.*, value);

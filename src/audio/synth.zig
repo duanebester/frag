@@ -327,6 +327,29 @@ fn finishShot(comptime n: u32, comptime dry: [n]f32) [n]i16 {
     return out;
 }
 
+/// Stone dragged over steel: dark noise that shudders, over a low drone.
+pub fn rumble(comptime seed: u64, comptime duration_s: f32) [samplesFor(duration_s)]i16 {
+    @setEvalBranchQuota(4_000_000);
+    const n = comptime samplesFor(duration_s);
+    const fs: f32 = @floatFromInt(limits.AUDIO_SAMPLE_RATE);
+    comptime assert(n > 0);
+    var rng = std.Random.Xoshiro256.init(seed);
+    var out: [n]i16 = @splat(0);
+    var dark: f32 = 0;
+    for (&out, 0..) |*sample, i| {
+        const t: f32 = @as(f32, @floatFromInt(i)) / fs;
+        const high: i32 = @bitCast(@as(u32, @truncate(rng.next() >> 32)));
+        const white: f32 = @as(f32, @floatFromInt(high)) / 2147483648.0;
+        dark += 0.06 * (white - dark);
+        const shudder = 0.65 + 0.35 * @sin(2.0 * std.math.pi * 22.0 * t);
+        const drone = 0.22 * @sin(2.0 * std.math.pi * 70.0 * t) + 0.14 * @sin(2.0 * std.math.pi * 143.0 * t);
+        const driven = 6.0 * dark * shudder + drone;
+        assert(std.math.isFinite(driven));
+        sample.* = @intFromFloat(driven / (1.0 + @abs(driven)) * 31000.0);
+    }
+    return out;
+}
+
 // =============================================================================
 // Mixing helpers
 // =============================================================================

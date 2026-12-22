@@ -21,7 +21,7 @@ These rules hold the vision together:
 
 Players can fight bots offline on the default arena and on Skyline, a rooftop with an exposed bridge, an underpass and a service block with a vaulted tunnel carved through it. The rifle, the bots and their hit effects are all generated shapes. VOPR explores each map, then plays seeded online matches along every kind of route on it.
 
-Bots fight as a squad: at most two shoot at the same player, and they tell each other where someone was.
+Bots fight as a squad: at most two shoot at the same player, and they tell each other where someone was. With `--director`, something watches how you play. Settle in one place and it pins you and sends a flanker; stay on the bridge and the bridge splits.
 
 Two gaps matter most. Skyline cannot be played online yet. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
 
@@ -121,15 +121,23 @@ Reject openings that change who can see or shoot whom. Compare GPU splats with i
 
 ## 5. Give bots destinations and opponents
 
-- [ ] First script “hold catwalk” and “flank south.” Test from both sides with blocked paths. Choose visible opponents beyond the host, retreat to recharge and re-engage through ordinary player commands.
+- [x] Pin a player in place while another bot takes the most sheltered route round.
+- [ ] Script “hold catwalk” and “flank south.” Test from both sides with blocked paths. Choose visible opponents beyond the host, retreat to recharge and re-engage through ordinary player commands.
 - [ ] Start with staggered 8 Hz tactics and 8–16 Hz path updates. Keep aim, movement and shooting at 128 Hz. Cap work per tick and test the busiest tick, not just the average.
 - [x] Give simulated bots distinct styles: rusher, flanker and holder (`bench/duel.zig`). They see only what is in front of them, react late, miss more at range and run to cover when hurt.
-- [x] Give the same styles to the bots people play against (`ai/tactics.zig`), offline or on a server (`--server --bots 4`). They take turns to shoot, two at a time, and share where they last saw the player (`ai/squad.zig`).
+- [x] Give the same styles to the bots people play against (`ai/tactics.zig`). They take turns to shoot, two at a time, and share where they last saw the player (`ai/squad.zig`).
 
 ## 6. Direct encounters outside ranked play
 
-- [ ] Start with a deterministic 2 Hz director. Read zone pressure and issue expiring push, hold, regroup or flank orders. Train different skills by changing encounters rather than granting perfect aim or hidden information.
+- [x] Run the director on its own thread (`--director`). Twice a second the game hands it a copy of the match and carries out the orders from the last one. It reads how long each person stays in each zone and issues expiring pin and flank orders. The bots keep their aim, reactions and eyesight. If it is late, the game plays on. A slower thinker, such as a decision model, can take its place.
+- [x] Run the bots and the director on the server (`--server --bots 4 --director`). Clients only receive the results.
+- [ ] Move the map on a server. Clients need the pieces' position in each snapshot to predict against them, and the handshake must first agree on the map (stage 3).
+- [ ] Add push and regroup orders.
+- [x] Move the map during play. On `skyline_shifting` the bridge splits and cover rises in the plaza. An alarm warns for 1.5 seconds, then the pieces slide for 2.5. People and bullet holes ride along, and a move waits rather than crush anyone. The light is baked for both ends at startup.
 - [ ] Optionally accept external proposals through a bounded queue. Validate zone, slot and expiry. Apply accepted orders on tick boundaries, record them for replay and continue locally if a response never arrives.
+- [ ] Have people play it and tune it. The five seconds before a flank, the nine before the map moves and the alarm's volume are guesses.
+
+Next to try: a different arena each round, and prepared walls that break. Ranked maps stay still.
 
 ## 7. Let people describe and evaluate arenas
 

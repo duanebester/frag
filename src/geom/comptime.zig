@@ -132,6 +132,16 @@ pub const Zone = struct {
 };
 
 /// The product of `bake()`. Slices point into `.rodata`.
+/// Part of a map that slides by `shift` during play. Its vertices and
+/// indices are one run each inside the map's, baked at rest.
+pub const Piece = struct {
+    shift: math.Vec3,
+    first_vertex: u32,
+    vertex_count: u32,
+    first_index: u32,
+    index_count: u32,
+};
+
 pub const BakedMap = struct {
     vertices: []const Vertex,
     indices: []const u32,
@@ -151,6 +161,8 @@ pub const BakedMap = struct {
     zones: []const Zone,
     /// Per-spawn facing; empty or `spawns.len` long.
     spawn_yaws: []const f32,
+    /// Always the last vertices and indices of the map, in order.
+    pieces: []const Piece = &.{},
 };
 
 // =============================================================================

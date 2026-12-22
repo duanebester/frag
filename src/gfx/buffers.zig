@@ -48,7 +48,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const geom = @import("../geom/comptime.zig");
 const limits = @import("../limits.zig");
+const math = @import("../core/math.zig");
 const mesh = @import("../core/mesh.zig");
 const metal_api = @import("../platform/metal_api.zig");
 const objc = @import("../platform/objc.zig");
@@ -73,7 +75,16 @@ pub const StaticMesh = struct {
     /// Number of vertices in `vertex_buffer`. Matches both
     /// `vertices.len` and `ao_values.len` -- they're parallel arrays.
     vertex_count: u32,
+    /// `MTLBuffer` of `[2]f32` -- each vertex's sky and bounce light with
+    /// the pieces slid out. Null for meshes whose shader has no pieces.
+    moved_buffer: objc.Id = null,
+    pieces: [limits.MAX_MAP_PIECES]geom.Piece = undefined,
+    piece_count: u32 = 0,
 };
+
+/// Mirrors `motion` in `skyline.metal`: offset in xyz, phase in w.
+const Motion = math.Vec4;
+const MOTION_SLOT: c_ulong = 5;
 
 comptime {
     // Pinned size keeps the engine struct's growth predictable.
@@ -140,6 +151,58 @@ pub noinline fn initInPlace(
 
     self.vertex_count = @intCast(vertices.len);
     self.index_count = @intCast(indices.len);
+    self.moved_buffer = null;
+    self.piece_count = 0;
+}
+
+/// Tell the mesh which of its parts slide, and how it is lit once they
+/// have. With no pieces `moved` is empty and never read.
+pub fn attachPieces(self: *StaticMesh, device: objc.Id, pieces: []const geom.Piece, moved: []const [2]f32) void {
+    assert(device != null);
+    assert(pieces.len <= self.pieces.len);
+    @memcpy(self.pieces[0..pieces.len], pieces);
+    self.piece_count = @intCast(pieces.len);
+    if (pieces.len == 0) {
+        // Metal wants something bound even where the shader never looks.
+        self.moved_buffer = self.ao_buffer;
+        return;
+    }
+    assert(moved.len == self.vertex_count);
+    self.moved_buffer = objc.msg(objc.Id, device, objc.sel("newBufferWithBytes:length:options:"), .{
+        @as(?*const anyopaque, @ptrCast(moved.ptr)),
+        @as(c_ulong, moved.len * @sizeOf([2]f32)),
+        @as(c_ulong, @backingInt(metal_api.MTLResourceOptions.storage_mode_shared)),
+    });
+    assert(self.moved_buffer != null);
+}
+
+/// Draw a mesh with pieces: the fixed parts, then each piece where it is
+/// at `phase` of its way out.
+pub fn drawPieces(self: *const StaticMesh, encoder: objc.Id, phase: f32) void {
+    assert(encoder != null);
+    assert(phase >= 0 and phase <= 1);
+    var from: u32 = 0;
+    for (self.pieces[0..self.piece_count]) |piece| {
+        assert(piece.first_index >= from);
+        drawRange(self, encoder, from, piece.first_index - from, math.Vec4.init(0, 0, 0, phase));
+        drawRange(self, encoder, piece.first_index, piece.index_count, math.Vec4.fromVec3(piece.shift.scale(phase), phase));
+        from = piece.first_index + piece.index_count;
+    }
+    drawRange(self, encoder, from, self.index_count - from, math.Vec4.init(0, 0, 0, phase));
+}
+
+fn drawRange(self: *const StaticMesh, encoder: objc.Id, first_index: u32, index_count: u32, motion: Motion) void {
+    assert(first_index + index_count <= self.index_count);
+    assert(index_count % 3 == 0);
+    if (index_count == 0) return;
+    objc.msg(void, encoder, objc.sel("setVertexBytes:length:atIndex:"), .{ @as(?*const anyopaque, @ptrCast(&motion)), @as(c_ulong, @sizeOf(Motion)), MOTION_SLOT });
+    objc.msg(void, encoder, objc.sel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"), .{
+        @as(c_ulong, @backingInt(metal_api.MTLPrimitiveType.triangle)),
+        @as(c_ulong, index_count),
+        @as(c_ulong, @backingInt(metal_api.MTLIndexType.uint32)),
+        self.index_buffer,
+        @as(c_ulong, first_index * @sizeOf(u32)),
+    });
 }
 
 /// Total bytes uploaded for diagnostics. Cheap (just adds three

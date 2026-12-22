@@ -40,6 +40,7 @@ const assert = std.debug.assert;
 const builtin = @import("builtin");
 
 const ai_bot = @import("ai/bot.zig");
+const dispatches = @import("ai/dispatch.zig");
 const squads = @import("ai/squad.zig");
 const tactics = @import("ai/tactics.zig");
 const occlusion = @import("geom/ao.zig");
@@ -100,6 +101,7 @@ const vitals = @import("sim/health.zig");
 const input_log = @import("sim/input_history.zig");
 const pose_history = @import("sim/player_history.zig");
 const snapshot = @import("core/snapshot.zig");
+const stages = @import("sim/stage.zig");
 const tick = @import("sim/tick.zig");
 
 // The frame loop and the diagnostic /
@@ -501,6 +503,13 @@ pub const Engine = struct {
     squad: ?*squads.Squad,
     explore_ns: u64,
 
+    /// `--director` only. The stage moves the map's pieces, if it has any,
+    /// and `ground_out` is what the bots know once they have slid out.
+    stage: ?*stages.Stage,
+    ground_out: ?tactics.Ground,
+    /// Runs the director on its own thread.
+    dispatch: ?*dispatches.Dispatch,
+
     /// Pass 7.6 — active bot count, mirroring
     /// `net_config.bot_count` but kept inline so the runtime
     /// branch in `runOneFrame` (if any future work needs one)
@@ -723,6 +732,20 @@ pub noinline fn initInPlace(
             .light = self.ao.slice(),
         };
     };
+    self.stage = null;
+    var moved: [][2]f32 = &.{};
+    defer gpa.free(moved);
+    if (net_config.director and description.pieces.len > 0) {
+        // Only that shader can draw a piece away from where it was baked.
+        if (description.look != .skyline) return error.MovingMapNeedsSkylineLook;
+        const stage = try gpa.create(stages.Stage);
+        errdefer gpa.destroy(stage);
+        stage.initInPlace(maps.active, self.map_pool.vertices[0..maps.active.vertices.len], self.bvh);
+        stage.place(1);
+        moved = try skyline.lightSlidOut(gpa, description, &surface, &self.map_pool.carver, self.bvh);
+        stage.place(0);
+        self.stage = stage;
+    }
     self.ao_bake_ns = clock.nowNanoseconds() - t_ao_start;
 
     // 8.4. Decal ring (Pass 7.3). ~24 KiB heap allocation; lives
@@ -780,6 +803,8 @@ pub noinline fn initInPlace(
     self.ground = null;
     self.squad = null;
     self.explore_ns = 0;
+    self.ground_out = null;
+    self.dispatch = null;
 
     // 8.4e. Pass 8.7.3 — client-side input history ring. Conditional
     // on client mode because the ring is only meaningful when there's
@@ -903,6 +928,10 @@ pub noinline fn initInPlace(
         surface.indices,
         surface.light,
     );
+    if (description.look == .skyline) {
+        const pieces = if (self.stage != null) surface.pieces[0..surface.piece_count] else &.{};
+        gfx_buffers.attachPieces(&self.mesh, self.renderer.device, pieces, moved);
+    }
 
     const t_pso_start = clock.nowNanoseconds();
     try gfx_pipelines.initOpaqueSource(
@@ -1150,6 +1179,8 @@ pub noinline fn initInPlace(
         activateBotPeerSlots(self, first_slot);
         try initBotsInPlace(self, gpa, first_slot);
         tick.simAttachPeerPlayers(&self.sim, self.peer_players, @ptrCast(self), lookupPeerInput);
+        self.sim.stage = self.stage;
+        if (net_config.director) try initDirectorInPlace(self, gpa, description.shift);
         // Bots respawn on a short cadence (3 s) rather than the
         // human delay (4 s), so they stay in the fight. The host
         // keeps the human delay (resolved separately in
@@ -1238,8 +1269,15 @@ pub fn deinit(self: *Engine) void {
     // failed during init) still cleans up safely.
     mouse.release(&self.mouse_capture);
 
+    // The director's thread reads the ground, so it ends first.
+    if (self.dispatch) |dispatch| {
+        dispatch.stop();
+        self.gpa.destroy(dispatch);
+    }
     if (self.squad) |squad| self.gpa.destroy(squad);
+    if (self.ground_out) |*ground| ground.deinit(self.gpa);
     if (self.ground) |*ground| ground.deinit(self.gpa);
+    if (self.stage) |stage| self.gpa.destroy(stage);
     self.gpa.destroy(self.mixer);
     if (self.player_history) |h| self.gpa.destroy(h);
     if (self.input_history) |h| self.gpa.destroy(h);
@@ -1289,6 +1327,33 @@ fn initBotsInPlace(self: *Engine, gpa: std.mem.Allocator, first_slot: u32) !void
         .seed = BOT_SEED_V1,
     });
     self.squad = squad;
+}
+
+/// Put someone in charge of the squad and, on a map that moves, the map.
+fn initDirectorInPlace(self: *Engine, gpa: std.mem.Allocator, shift: ?map_bake.Shift) !void {
+    assert(self.squad != null);
+    assert(self.ground != null);
+    const stage = if (shift != null) self.stage else null;
+    if (stage) |s| {
+        const started = clock.nowNanoseconds();
+        s.place(1);
+        defer s.place(0);
+        self.ground_out = tactics.Ground.init(gpa, maps.active, self.bvh) catch |err| {
+            std.debug.print("frag: bots cannot use this map once it moves: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        self.explore_ns += clock.nowNanoseconds() - started;
+    }
+    const dispatch = try gpa.create(dispatches.Dispatch);
+    errdefer gpa.destroy(dispatch);
+    dispatch.initInPlace(&.{
+        .squad = self.squad.?,
+        .stage = stage,
+        .grounds = .{ &self.ground.?, if (self.ground_out) |*ground| ground else &self.ground.? },
+        .shift = shift,
+    });
+    try dispatch.start();
+    self.dispatch = dispatch;
 }
 
 /// Fixed RNG seed for v1's bots. Mixed per-slot in

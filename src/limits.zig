@@ -178,6 +178,10 @@ pub const SCORE_WORKERS: u32 = 8;
 /// (24 verts each) stay far under it.
 pub const MAX_MAP_BRUSHES: u32 = 1024;
 pub const MAX_MAP_SPAWNS: u32 = 32;
+/// Sliding pieces in one map, and the collision vertices they may have
+/// between them. Every one is rewritten each tick of a move.
+pub const MAX_MAP_PIECES: u32 = 8;
+pub const MAX_PIECE_VERTICES: u32 = 4096;
 /// Carved walls (`geom/carve.zig`). The splits cap is per 0.4 m tile, so
 /// only a tile that many cuts cross at once can reach it.
 pub const MAX_WALL_CUTS: u32 = 16;

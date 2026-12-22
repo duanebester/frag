@@ -13,7 +13,8 @@
 //!   3 — `SOUND_ID_HIT_BODY` (enemy body-hit confirm — clean high tick).
 //!   4 — `SOUND_ID_HIT_HEAD` (enemy headshot confirm — body tick, up a fifth).
 //!   5 — `SOUND_ID_KILL`     (replaces the confirm on the killing shot).
-//!   6..7 — reserved for the future step / jump cues.
+//!   6 — `SOUND_ID_ALARM`    (the map is about to move).
+//!   7 — `SOUND_ID_GRIND`    (repeated while it slides).
 //!
 //! Enemy-hit confirm (hitsound) note
 //! ---------------------------------
@@ -51,7 +52,9 @@
 //!   * hit_body: 45 ms = 2160 samples × 2 B = 4.2 KiB
 //!   * hit_head: 35 ms = 1680 samples × 2 B = 3.3 KiB
 //!   * silence:  1 ms  = 48 samples   × 2 B = 96 B
-//! Total: ~71 KiB in `.rodata`. Bumping any sound to 1 s would
+//!   * alarm:   360 ms = 17280 samples × 2 B = 33.8 KiB
+//!   * grind:   500 ms = 24000 samples × 2 B = 46.9 KiB
+//! Total: ~152 KiB in `.rodata`. Bumping any sound to 1 s would
 //! cost 96 KiB; the `MAX_SOUND_DURATION_SAMPLES` cap is the gate.
 
 const std = @import("std");
@@ -137,6 +140,19 @@ const kill_pcm: [synth.samplesFor(0.300)]i16 = synth.envelope(
     .{ .attack_ms = 1, .decay_ms = 290, .peak_gain = 1.0, .sustain_gain = 1.0 },
 );
 
+/// Two-tone horn that repeats every half second before the map moves.
+const alarm_pcm: [synth.samplesFor(0.360)]i16 = synth.envelope(
+    synth.mix(synth.square(311.0, 0.360, 0.30), synth.square(466.0, 0.360, 0.24)),
+    .{ .attack_ms = 6, .decay_ms = 160, .peak_gain = 1.0, .sustain_gain = 0.9 },
+);
+
+/// Half a second of heavy grinding. It starts again every 0.4 s, so the
+/// slow edges overlap into one long rumble.
+const grind_pcm: [synth.samplesFor(0.500)]i16 = synth.envelope(
+    synth.rumble(0x5354_4F4E, 0.500), // seed "STON"
+    .{ .attack_ms = 90, .decay_ms = 200, .peak_gain = 1.0, .sustain_gain = 1.0 },
+);
+
 // =============================================================================
 // Sound metadata
 // =============================================================================
@@ -194,8 +210,8 @@ const sounds: [limits.MAX_SOUND_IDS]Sound = .{
     .{ .pcm_ptr = &hit_body_pcm, .pcm_len = hit_body_pcm.len, .gain = 0.7 }, // 3 enemy body
     .{ .pcm_ptr = &hit_head_pcm, .pcm_len = hit_head_pcm.len, .gain = 0.8 }, // 4 enemy head
     .{ .pcm_ptr = &kill_pcm, .pcm_len = kill_pcm.len, .gain = 0.8 }, // 5 kill
-    .{ .pcm_ptr = &silence_pcm, .pcm_len = silence_pcm.len, .gain = 1.0 }, // 6 reserved
-    .{ .pcm_ptr = &silence_pcm, .pcm_len = silence_pcm.len, .gain = 1.0 }, // 7 reserved
+    .{ .pcm_ptr = &alarm_pcm, .pcm_len = alarm_pcm.len, .gain = 0.45 }, // 6 map warning
+    .{ .pcm_ptr = &grind_pcm, .pcm_len = grind_pcm.len, .gain = 0.7 }, // 7 map sliding
 };
 
 /// Look up a sound by `sound_id`. Returns the silence sentinel for
@@ -300,7 +316,8 @@ test "totalBytes: sums all PCM lengths" {
         @as(u32, hit_body_pcm.len * @sizeOf(i16)) + // slot 3
         @as(u32, hit_head_pcm.len * @sizeOf(i16)) + // slot 4
         @as(u32, kill_pcm.len * @sizeOf(i16)) + // slot 5
-        @as(u32, silence_pcm.len * @sizeOf(i16)) * 2; // slots 6..7 (silence)
+        @as(u32, alarm_pcm.len * @sizeOf(i16)) + // slot 6
+        @as(u32, grind_pcm.len * @sizeOf(i16)); // slot 7
     try testing.expectEqual(expected, totalBytes());
 }
 

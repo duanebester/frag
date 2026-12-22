@@ -78,7 +78,9 @@ pub const OpaqueContext = struct {
     pso: *const pipelines.OpaquePso,
     uniforms: *const shaders.FrameUniforms,
     /// Baked sun shadows, for maps whose shader reads them.
-    sun: ?*const sun_map.SunMap,
+    sun: ?*sun_map.SunMap,
+    /// How far out the map's sliding pieces are, 0 to 1.
+    phase: f32,
 };
 
 /// Inputs to the HUD pass's encode callback. `frame` carries the
@@ -302,6 +304,7 @@ pub noinline fn encodeAndPresent(
     renderer.in_flight_command_buffer = submitFrame(
         renderer,
         graph,
+        opaque_ctx,
         drawable,
         latency_input_ns,
         present_at_time_s,
@@ -514,6 +517,7 @@ fn addHudPass(graph: *rg.Graph, ctx: *const HudContext, targets: *const FrameTar
 fn submitFrame(
     renderer: *const metal.Renderer,
     graph: *rg.Graph,
+    opaque_ctx: *const OpaqueContext,
     drawable: objc.Id,
     latency_input_ns: u64,
     present_at_time_s: f64,
@@ -529,6 +533,7 @@ fn submitFrame(
     );
     assert(command_buffer != null);
 
+    if (opaque_ctx.sun) |sun| sun_map.refresh(sun, command_buffer, opaque_ctx.mesh, opaque_ctx.phase);
     rg.execute(graph, command_buffer);
 
     // Whole-frame GPU timer, per-pass GPU counter resolver, and the
@@ -651,7 +656,9 @@ fn encodeOpaque(encoder: objc.Id, ctx: ?*const anyopaque) void {
         .uniforms_len = @sizeOf(shaders.FrameUniforms),
     });
     if (op.sun) |sun| sun_map.bind(sun, encoder);
-    drawStaticMesh(encoder, op.mesh);
+    if (op.mesh.moved_buffer == null) return drawStaticMesh(encoder, op.mesh);
+    objc.msg(void, encoder, objc.sel("setVertexBuffer:offset:atIndex:"), .{ op.mesh.moved_buffer, @as(c_ulong, 0), @as(c_ulong, 4) });
+    buffers.drawPieces(op.mesh, encoder, op.phase);
 }
 
 /// One non-instanced indexed draw of a whole mesh.

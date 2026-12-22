@@ -32,6 +32,96 @@ pub const desc = bake.MapDesc{
     },
 };
 
+/// Skyline for the director: the bridge splits in two and slides apart
+/// while cover rises out of the plaza. The strip under the arch stays, so
+/// the gap can still be crossed on a half-metre beam in the open.
+pub const shifting = bake.MapDesc{
+    .brushes = &fixed_brushes,
+    .spawns = desc.spawns,
+    .spawn_yaws = desc.spawn_yaws,
+    .sun_dir = desc.sun_dir,
+    .look = .skyline,
+    .zones = desc.zones ++ &[_]geom.Zone{
+        .{ .name = "plaza", .bounds_min = v(-10, -7.5, 0), .bounds_max = v(10, 4.5, 3) },
+    },
+    .pieces = &.{
+        .{ .shift = v(-4, 0, 0), .brushes = &bridgeHalf(-1) },
+        .{ .shift = v(4, 0, 0), .brushes = &bridgeHalf(1) },
+        .{ .shift = v(0, 0, tall_cover), .brushes = &(cover(-4.4, 3.2, tall_cover) ++ cover(4.4, 3.2, tall_cover)) },
+        .{ .shift = v(0, 0, low_cover), .brushes = &(cover(-3.6, -6.3, low_cover) ++ cover(3.6, -6.3, low_cover)) },
+    },
+    .shift = .{ .out_from = "bridge", .back_from = "plaza" },
+};
+const tall_cover = 2.42;
+const low_cover = 1.12;
+
+/// Skyline without what slides: everything standing on the bridge deck or
+/// hanging under it.
+const fixed_brushes = fixed: {
+    @setEvalBranchQuota(20_000);
+    var kept: [brushes.len]Brush = undefined;
+    var count = 0;
+    for (brushes) |brush| {
+        if (onBridge(brush)) continue;
+        kept[count] = brush;
+        count += 1;
+    }
+    break :fixed kept[0..count].*;
+};
+
+fn onBridge(brush: Brush) bool {
+    const b = switch (brush) {
+        .box => |b| b,
+        else => return false,
+    };
+    assert(b.min.z() < b.max.z());
+    return b.min.z() > 2.7 and @abs(b.min.x() + b.max.x()) < 30 and b.min.y() >= 4.5 and b.min.y() < 10 and b.max.y() <= 10.5;
+}
+
+/// One side of the bridge. Its ribs run between the fixed fins below, and
+/// its portal clears the arch, so nothing slides through anything.
+fn bridgeHalf(comptime side: f32) [12]Brush {
+    assert(@abs(side) == 1);
+    const mast = 8 * side;
+    const team: bake.Material = if (side < 0) .west else .east;
+    var out: [12]Brush = undefined;
+    out[0] = span(side, 0, 15, v(0, 5, 3.05), v(0, 10, deck), .plain);
+    // Shorter than on Skyline: slid out, a longer rail would launch a jump
+    // onto the gate pergola.
+    out[1] = span(side, 0, 8, v(0, 9.6, deck), v(0, 10, 4.4), .plain);
+    out[2] = span(side, 0, 5, v(0, 5, deck), v(0, 5.32, 4.25), .runner);
+    out[3] = box(v(mast - 0.6, 5.35, deck), v(mast + 0.6, 6.1, 9), .plain);
+    out[4] = box(v(mast - 0.6, 8.9, deck), v(mast + 0.6, 9.6, 9), .plain);
+    out[5] = box(v(mast - 0.6, 4.5, 9), v(mast + 0.6, 9.95, 9.5), .plain);
+    out[6] = box(v(mast - 0.6, 5.3, 5), v(mast + 0.6, 5.35, 8.6), team);
+    for (out[7..], 0..) |*rib, index| {
+        const x = (1 + 1.6 * @as(f32, index)) * side;
+        rib.* = box(v(x - 0.12, 6.15, 2.78), v(x + 0.12, 8.85, 3.05), .plain);
+    }
+    return out;
+}
+
+/// A box from `near` to `far` metres out along x on one side.
+fn span(comptime side: f32, near: f32, far: f32, low: Vec3, high: Vec3, material: bake.Material) Brush {
+    assert(near >= 0);
+    assert(near < far);
+    const a = side * near;
+    const b = side * far;
+    return box(v(@min(a, b), low.y(), low.z()), v(@max(a, b), high.y(), high.z()), material);
+}
+
+/// Cover that waits just under the paving, with a red cap that shows
+/// where it is the moment it cracks the surface.
+fn cover(comptime x: f32, comptime y: f32, comptime height: f32) [2]Brush {
+    assert(height > 0.5);
+    assert(@abs(x) < 6);
+    const top = -0.02;
+    return .{
+        box(v(x - 1.3, y - 0.3, top - height), v(x + 1.3, y + 0.3, top - 0.12), .plain),
+        box(v(x - 1.34, y - 0.34, top - 0.12), v(x + 1.34, y + 0.34, top), .runner),
+    };
+}
+
 const brushes = [_]Brush{
     // `finish` paves the top of this first box.
     box(v(-30, -20, -0.5), v(30, 20, 0), .plain),
@@ -170,6 +260,9 @@ pub const Surface = struct {
     vertices: []const geom.Vertex,
     indices: []const u32,
     light: []const f32,
+    /// The drawn vertices and indices of each of the map's pieces.
+    pieces: [limits.MAX_MAP_PIECES]geom.Piece = undefined,
+    piece_count: u32 = 0,
 };
 
 /// Draw `map`, which is Skyline or a variant of it. Its first brush is the
@@ -184,17 +277,75 @@ pub fn finish(gpa: std.mem.Allocator, map: *const bake.MapDesc, pool: *bake.MapP
     const vertices = pool.vertices[pool.map.vertices.len..];
     const indices = pool.indices[pool.map.indices.len..];
     canvas.initInPlace(vertices, indices, &ambient.ao_values);
-    for (map.brushes, 0..) |*brush, index| try draw(canvas, &pool.carver, brush, if (index == 0) .roof else null);
+    var surface: Surface = .{ .vertices = &.{}, .indices = &.{}, .light = &.{}, .piece_count = @intCast(map.pieces.len) };
+    try compose(canvas, &pool.carver, map, 0, surface.pieces[0..map.pieces.len]);
     try canvas.bakeLight(tree, map.sun_dir.neg());
     canvas.finishLight();
-    lamps(canvas);
     city(canvas);
     ambient.count = canvas.vertex_count;
-    return .{
-        .vertices = vertices[0..canvas.vertex_count],
-        .indices = indices[0..canvas.index_count],
-        .light = ambient.slice(),
-    };
+    surface.vertices = vertices[0..canvas.vertex_count];
+    surface.indices = indices[0..canvas.index_count];
+    surface.light = ambient.slice();
+    return surface;
+}
+
+/// Sky light and packed bounce for each drawn vertex once every piece has
+/// slid out. `tree` must hold the map in that shape. Draws the whole roof
+/// again in scratch memory, since light reaches far beyond the pieces.
+/// The caller frees the result.
+pub fn lightSlidOut(gpa: std.mem.Allocator, map: *const bake.MapDesc, surface: *const Surface, carver: *carve.Carver, tree: *const accel.Bvh) ![][2]f32 {
+    assert(map.pieces.len > 0);
+    assert(surface.vertices.len > 0);
+    const canvas = try gpa.create(surfaces.Canvas);
+    defer gpa.destroy(canvas);
+
+    const vertices = try gpa.alloc(geom.Vertex, surface.vertices.len);
+    defer gpa.free(vertices);
+
+    const indices = try gpa.alloc(u32, surface.indices.len);
+    defer gpa.free(indices);
+
+    const sky = try gpa.alloc(f32, surface.vertices.len);
+    defer gpa.free(sky);
+
+    const light = try gpa.alloc([2]f32, surface.vertices.len);
+    errdefer gpa.free(light);
+
+    canvas.initInPlace(vertices, indices, sky);
+    var pieces: [limits.MAX_MAP_PIECES]geom.Piece = undefined;
+    try compose(canvas, carver, map, 1, pieces[0..map.pieces.len]);
+    try canvas.bakeLight(tree, map.sun_dir.neg());
+    canvas.finishLight();
+    // The city is too far away to notice.
+    for (light, surface.vertices, surface.light) |*out, vertex, open| out.* = .{ open, vertex.position.v[3] };
+    for (light[0..canvas.vertex_count], vertices[0..canvas.vertex_count], sky[0..canvas.vertex_count]) |*out, vertex, open| {
+        out.* = .{ open, vertex.position.v[3] };
+    }
+    return light;
+}
+
+/// Draw the roof with its pieces at `phase` of their way out.
+fn compose(canvas: *surfaces.Canvas, carver: *carve.Carver, map: *const bake.MapDesc, phase: f32, pieces: []geom.Piece) !void {
+    assert(pieces.len == map.pieces.len);
+    assert(canvas.vertex_count == 0);
+    for (map.brushes, 0..) |*brush, index| try draw(canvas, carver, brush, if (index == 0) .roof else null);
+    if (pieces.len == 0) lamps(canvas, -7.2, 7.2);
+    for (map.pieces, pieces) |*piece, *out| {
+        const first_vertex = canvas.vertex_count;
+        const first_index = canvas.index_count;
+        for (piece.brushes) |*brush| try draw(canvas, carver, brush, null);
+        // Whatever slides sideways is half of the bridge.
+        if (piece.shift.x() < 0) lamps(canvas, -7.2, -0.3);
+        if (piece.shift.x() > 0) lamps(canvas, 0.3, 7.2);
+        for (canvas.vertices[first_vertex..canvas.vertex_count]) |*vertex| vertex.position = vertex.position.add(piece.shift.scale(phase));
+        out.* = .{
+            .shift = piece.shift,
+            .first_vertex = first_vertex,
+            .vertex_count = canvas.vertex_count - first_vertex,
+            .first_index = first_index,
+            .index_count = canvas.index_count - first_index,
+        };
+    }
 }
 
 /// Render-only materials, after the four in `bake.Material`. Everything
@@ -230,11 +381,11 @@ fn draw(canvas: *surfaces.Canvas, carver: *carve.Carver, brush: *const Brush, to
 }
 
 /// Light strips recessed between the bridge ribs, too thin to touch.
-fn lamps(canvas: *surfaces.Canvas) void {
+fn lamps(canvas: *surfaces.Canvas, from_x: f32, to_x: f32) void {
     assert(canvas.vertex_count > 0);
-    assert(deck > 3.05);
-    block(canvas, v(-7.2, 6.55, 3.03), v(7.2, 6.65, 3.06), .glow, 0);
-    block(canvas, v(-7.2, 8.35, 3.03), v(7.2, 8.45, 3.06), .glow, 0);
+    assert(from_x < to_x);
+    block(canvas, v(from_x, 6.55, 3.03), v(to_x, 6.65, 3.06), .glow, 0);
+    block(canvas, v(from_x, 8.35, 3.03), v(to_x, 8.45, 3.06), .glow, 0);
 }
 
 fn city(canvas: *surfaces.Canvas) void {

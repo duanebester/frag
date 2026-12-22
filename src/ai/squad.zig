@@ -39,6 +39,23 @@ const BURST_PAUSE_TICKS: u32 = HZ * 9 / 10;
 const CALLOUT_TICKS: u32 = 12 * HZ;
 /// Further than anyone moves in a tick, so the bot was put somewhere.
 const TELEPORT_M: f32 = 1.5;
+/// Posts compared when picking where to pin the player from.
+const PIN_CHOICES: u32 = 64;
+const PIN_NEAR_M: f32 = 8;
+const PIN_FAR_M: f32 = 32;
+
+/// What the director wants from one bot. It replaces the bot's own choice
+/// of lane and style until it runs out.
+pub const Order = struct {
+    style: tactics.Style,
+    lane: u32,
+    /// The fighter to go after.
+    foe: u32,
+    /// Where to end up; see `Mind.spot`.
+    spot: ?u32,
+    until: u32,
+};
+
 const Member = struct {
     mind: tactics.Mind,
     /// The fighter it is up against, or looks for right now.
@@ -46,6 +63,7 @@ const Member = struct {
     alive: bool,
     hp: u16,
     position: math.Vec3,
+    order: ?Order,
     turn_until: u32,
     next_burst: u32,
 };
@@ -101,6 +119,7 @@ pub const Squad = struct {
             member.alive = false;
             member.hp = 0;
             member.position = math.Vec3.zero;
+            member.order = null;
             member.turn_until = 0;
             member.next_burst = 0;
         }
@@ -141,6 +160,62 @@ pub const Squad = struct {
     pub fn botHealth(self: *const Squad, index: u32) u16 {
         assert(index < self.count);
         return self.health.hp[self.first_slot + index];
+    }
+
+    /// Give a bot an order. It drops what it was doing unless it is hurt.
+    pub fn command(self: *Squad, index: u32, order: Order) void {
+        assert(index < self.count);
+        assert(order.lane < self.ground.lane_count);
+        assert(order.foe < MAX_FIGHTERS);
+        const member = &self.members[index];
+        member.order = order;
+        if (!member.alive) return; // It starts its next life with it.
+        const mind = &member.mind;
+        mind.style = order.style;
+        mind.lane = order.lane;
+        mind.spot = order.spot;
+        mind.in_lane = false;
+        mind.hold_until = 0;
+        face(member, order.foe);
+        if (!mind.hiding) mind.walker.goal = null;
+    }
+
+    /// A post for a bot with a clear shot at `target` and a good view, or
+    /// null.
+    pub fn pinSpot(self: *Squad, index: u32, target: *const pawn.Player) ?u32 {
+        assert(index < self.count);
+        const ground = self.ground;
+        const chest = pawn.bodyCenterPosition(target);
+        assert(chest.isFinite());
+        var best: ?u32 = null;
+        for (0..PIN_CHOICES) |_| {
+            const place = rng.next_u32_below(&self.members[index].mind.random, ground.routes.count);
+            const eye = ground.routes.positions[place].add(math.Vec3.init(0, 0, pawn.EYE_HEIGHT_FROM_CENTER));
+            const distance = eye.sub(chest).length();
+            if (distance < PIN_NEAR_M or distance > PIN_FAR_M) continue;
+            if (best) |known| if (ground.views[place] <= ground.views[known]) continue;
+            if (tactics.clearBetween(ground.bvh, eye, chest)) best = place;
+        }
+        return best;
+    }
+
+    /// The map changed shape: `ground` is what the bots know from now on.
+    pub fn moveTo(self: *Squad, ground: *const tactics.Ground) void {
+        assert(ground.lane_count == self.ground.lane_count);
+        assert(ground.map == self.ground.map);
+        if (ground == self.ground) return;
+        self.ground = ground;
+        for (self.members[0..self.count]) |*member| {
+            // Places are numbered per ground, so old ones mean nothing.
+            if (!member.alive) continue;
+            member.mind.walker.initInPlace();
+            member.mind.hiding = false;
+            member.mind.spot = null;
+            member.mind.cover_after = 0;
+        }
+        for (self.members[0..self.count]) |*member| if (member.order) |*order| {
+            order.spot = null;
+        };
     }
 };
 
@@ -203,8 +278,11 @@ fn notice(self: *Squad, index: u32, me: *const pawn.Player, hp: u16, t: u32) voi
     if (!member.alive or moved) {
         enter(self, index, me, t);
     } else if (hp < member.hp) feelShot(self, index, me, t);
-    // Head for wherever anyone was last seen.
-    member.mind.spot = if (member.mind.style == .holder) null else lastSeen(self, t);
+    if (member.order) |order| if (t >= order.until) {
+        member.order = null;
+    };
+    // Its own idea of where to end up: wherever anyone was last seen.
+    if (member.order == null) member.mind.spot = if (member.mind.style == .holder) null else lastSeen(self, t);
 }
 
 /// Turn to whoever shot. Damage does not say who that was, so an unseen
@@ -230,12 +308,14 @@ fn feelShot(self: *Squad, index: u32, me: *const pawn.Player, t: u32) void {
 }
 
 /// A bot checks for one enemy at a time. While it sees nobody it goes
-/// round all of them, unless it was just shot at.
+/// round all of them, unless it was ordered after someone or just shot
+/// at.
 fn lookForSomeone(self: *Squad, index: u32, t: u32) void {
     const member = &self.members[index];
     assert(member.alive);
     assert(member.foe < MAX_FIGHTERS);
     const alive = self.hunts(index, member.foe);
+    if (member.order) |order| if (self.hunts(index, order.foe)) return face(member, order.foe);
     if (alive and (member.mind.seen_since != null or t < member.mind.alert_until)) return;
     for (1..MAX_FIGHTERS + 1) |step| {
         const who: u32 = @intCast((member.foe + step) % MAX_FIGHTERS);
@@ -256,11 +336,13 @@ fn enter(self: *Squad, index: u32, me: *const pawn.Player, t: u32) void {
     const member = &self.members[index];
     assert(self.ground.lane_count > 0);
     const random = &member.mind.random;
+    const order = member.order;
     member.mind.enter(me.position, .{
-        .style = @fromBackingInt(@intCast(rng.next_u32_below(random, tactics.STYLE_COUNT))),
-        .lane = rng.next_u32_below(random, self.ground.lane_count),
+        .style = if (order) |o| o.style else @fromBackingInt(@intCast(rng.next_u32_below(random, tactics.STYLE_COUNT))),
+        .lane = if (order) |o| o.lane else rng.next_u32_below(random, self.ground.lane_count),
         .side = 1, // The far end from the host.
     }, t);
+    if (order) |o| member.mind.spot = o.spot;
     member.turn_until = 0;
     assert(member.mind.lane < self.ground.lane_count);
 }
@@ -386,6 +468,22 @@ test "squad: bots find a player who stands still, and take turns shooting" {
     // Two shooters with a pause of 0.9 s can fire at most 90 bursts.
     try testing.expect(shots > 15);
     try testing.expect(shots <= 90);
+}
+
+test "squad: an ordered bot climbs to its post and an order runs out" {
+    const skyline = @import("../maps/skyline.zig");
+    const drill = try Drill.init(&skyline.desc, 1);
+    defer drill.deinit();
+    const map = drill.ground.map;
+    var bridge: u32 = 0;
+    while (!std.mem.eql(u8, map.zones[drill.ground.lanes[bridge]].name, "bridge")) bridge += 1;
+    const zone = drill.ground.lanes[bridge];
+    _ = drill.step();
+    drill.squad.command(0, .{ .style = .holder, .lane = bridge, .foe = vitals.HOST_INDEX, .spot = pathing.pickPlace(drill.ground.routes, map, zone, &drill.squad.members[0].mind.random), .until = 12 * HZ });
+    for (0..12 * HZ) |_| _ = drill.step();
+    try testing.expect(pathing.zonesAt(map, drill.peer_players.players[0].position) & (@as(u64, 1) << @intCast(zone)) != 0);
+    for (0..HZ) |_| _ = drill.step();
+    try testing.expectEqual(null, drill.squad.members[0].order);
 }
 
 test "squad: on a server, bots share the shooting and let go of someone who leaves" {

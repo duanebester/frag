@@ -28,6 +28,7 @@ const assert = std.debug.assert;
 
 const maps = @import("../maps/maps.zig");
 const clock = @import("../platform/clock.zig");
+const directors = @import("../ai/director.zig");
 const cocoa = @import("../platform/cocoa.zig");
 const frame_stats = @import("../telemetry/frame_stats.zig");
 const gpu_stats = @import("../telemetry/gpu_stats.zig");
@@ -276,6 +277,9 @@ fn runTicks(self: *Engine, now_ns: u64, frame_cmd: *const commands.FrameCommand)
     const ticks_planned = tick.tickPlan(&self.sim, now_ns, frame_cmd, &per_tick_cmd);
     var ticks_run: u32 = 0;
     while (ticks_run < ticks_planned) : (ticks_run += 1) {
+        if (self.sim.tick_index % directors.THINK_TICKS == 0) if (self.dispatch) |dispatch| {
+            if (dispatch.exchange(@intCast(self.sim.tick_index))) |action| diagnostics.logDirector(self, action);
+        };
         tick.tickRunOne(&self.sim, &per_tick_cmd);
         const ns = self.net orelse continue;
         if (ns.mode != .server) continue;
@@ -684,6 +688,7 @@ fn runRenderPhase(
         .pso = &self.opaque_pso,
         .uniforms = &uniforms,
         .sun = if (self.sun) |*sun| sun else null,
+        .phase = if (self.stage) |stage| std.math.lerp(stage.phase_before, stage.phase, renderInterpAlpha(self, now_ns)) else 0,
     };
 
     // 6a. Pass 7.4 — produce the per-frame FX instance list from

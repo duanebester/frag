@@ -1,8 +1,8 @@
 
 // Skyline: one draw for the rooftop, the city and the sky. Sky light and
 // bounced sunlight are baked per vertex. Sun shadows and the sky come from
-// two images drawn once at startup (`sun_map.zig`), because neither ever
-// changes. Colour is `half`: Apple GPUs run it faster than `float`, and it
+// two images drawn once at startup (`sun_map.zig`), because neither
+// changes unless part of the map slides. Colour is `half`: Apple GPUs run it faster than `float`, and it
 // is still far finer than the 8-bit display.
 
 // Paired with SUN, SKY and ALBEDO in `geom/canvas.zig`.
@@ -37,9 +37,9 @@ static float3 camera_position(float4x4 m) {
 
 // Only the rooftop casts baked shadows; scenery is pushed out of view.
 vertex float4 sun_vertex(uint id [[vertex_id]], device const Vertex* vertices [[buffer(0)]],
-    constant float4x4& sun_matrix [[buffer(3)]]) {
+    constant float4x4& sun_matrix [[buffer(3)]], constant float4& motion [[buffer(5)]]) {
     if (vertices[id].normal.w >= 5.0) return float4(2, 2, 2, 1);
-    return sun_matrix * float4(vertices[id].position.xyz, 1);
+    return sun_matrix * float4(vertices[id].position.xyz + motion.xyz, 1);
 }
 
 static float hash(float2 p) {
@@ -141,26 +141,43 @@ static half4 veil(SkylineOut out, float3 normal, float open, float3 eye, float3 
     return half4(mirror * (gloss * clear) + air * (1.0h - clear), (1.0h - gloss) * clear);
 }
 
+static half3 bounce(float packed) {
+    uint bits = uint(packed);
+    float3 root = float3(bits & 255, (bits >> 8) & 255, (bits >> 16) & 255) / 255.0;
+    return half3(2.0 * root * root);
+}
+
+// `motion` slides the piece being drawn by xyz. Its w says how far out the
+// pieces are, which blends the light baked at either end.
 vertex SkylineOut opaque_vertex(uint id [[vertex_id]],
     device const Vertex* vertices [[buffer(0)]], device const float* light [[buffer(1)]],
     constant FrameUniforms& U [[buffer(2)]], constant float4x4& sun_matrix [[buffer(3)]],
+    device const packed_float2* moved [[buffer(4)]], constant float4& motion [[buffer(5)]],
     texture2d<half> sky_image [[texture(1)]]) {
     SkylineOut out;
     float4 packed = vertices[id].position;
-    out.world = packed.xyz;
+    out.world = packed.xyz + motion.xyz;
     float3 normal = vertices[id].normal.xyz;
     out.normal = half3(normal);
     out.material = uint(vertices[id].normal.w);
     out.seed = packed.w;
-    uint bits = uint(packed.w);
-    float3 root = float3(bits & 255, (bits >> 8) & 255, (bits >> 16) & 255) / 255.0;
-    out.ambient = SKY * half(light[id]) + half3(2.0 * root * root);
+    float open = light[id];
+    half3 bounced = bounce(packed.w);
+    if (motion.w > 0) {
+        // A face buried at one end has no light there. It only shows once it
+        // is out, so it takes the light of the other end all the way.
+        float2 there = moved[id];
+        float along = open + packed.w == 0 ? 1 : there.x + there.y == 0 ? 0 : motion.w;
+        open = mix(open, there.x, along);
+        bounced = mix(bounced, bounce(there.y), half(along));
+    }
+    out.ambient = SKY * half(open) + bounced;
     out.direct = half(dot(normal, -U.sun_dir.xyz));
     // Step off the surface by more than the shadow filter's radius, or
     // slanted walls shadow themselves in stripes.
     float4 lit = sun_matrix * float4(out.world + normal * 0.06, 1);
     out.sun_uvz = float3(lit.xy * float2(0.5, -0.5) + 0.5, lit.z);
-    out.veil = veil(out, normal, light[id], camera_position(U.view_proj), -U.sun_dir.xyz, sky_image);
+    out.veil = veil(out, normal, open, camera_position(U.view_proj), -U.sun_dir.xyz, sky_image);
     // Remove camera translation for the sky and pin it behind every building.
     bool sky = out.material == SKYBOX;
     out.position = U.view_proj * float4(out.world, sky ? 0.0 : 1.0);

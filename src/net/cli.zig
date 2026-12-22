@@ -118,6 +118,8 @@ pub const Config = struct {
     map: ?[]const u8 = null,
     /// `--windowed`. Never enter native fullscreen.
     windowed: bool = false,
+    /// `--director`: something runs the bots, and the map if it can move.
+    director: bool = false,
 };
 
 /// A snapshot carries `MAX_PLAYERS` players. The host is one, and a server
@@ -326,6 +328,10 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
             cfg.windowed = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--director")) {
+            cfg.director = true;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--skyline")) {
             cfg.map = "skyline";
             continue;
@@ -350,8 +356,8 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
         return ParseError.UnknownFlag;
     }
     // Checked after the loop so that flags work in any order. The server
-    // runs the bots; a client stays slim.
-    if (cfg.mode == .client and cfg.bot_count > 0) return ParseError.ConflictingModes;
+    // runs the bots and their director; a client stays slim.
+    if (cfg.mode == .client and (cfg.bot_count > 0 or cfg.director)) return ParseError.ConflictingModes;
     if (cfg.mode == .server and cfg.bot_count > MAX_SERVER_BOTS) return ParseError.BadBotCount;
     // Until the handshake includes map identity, peers must use the arena.
     if (cfg.map != null and cfg.mode != .offline) return ParseError.ConflictingModes;
@@ -655,12 +661,14 @@ test "parseArgs: --bots above MAX_NET_PLAYERS → BadBotCount" {
     );
 }
 
-test "parseArgs: a server takes bots, and keeps room for people" {
-    const cfg = try parseArgs(&.{ "frag", "--bots", "4", "--server" });
+test "parseArgs: a server takes bots and a director, and keeps room for people" {
+    const cfg = try parseArgs(&.{ "frag", "--bots", "4", "--director", "--server" });
     try testing.expectEqual(Mode.server, cfg.mode);
+    try testing.expect(cfg.director);
     // Host, 27 clients and 4 bots fill the 32 players of a snapshot.
     try testing.expectEqual(27, firstBotSlot(&cfg));
     try testing.expectError(ParseError.BadBotCount, parseArgs(&.{ "frag", "--server", "--bots", "31" }));
+    try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--client", "127.0.0.1:24816", "--director" }));
 }
 
 test "parseArgs: --bots with --client → ConflictingModes" {

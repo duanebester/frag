@@ -42,6 +42,7 @@ pub const default_desc: *const map_bake.MapDesc = &arena.desc;
 pub const named = [_]struct { name: []const u8, desc: *const map_bake.MapDesc }{
     .{ .name = "arena", .desc = default_desc },
     .{ .name = "skyline", .desc = &skyline.desc },
+    .{ .name = "skyline_shifting", .desc = &skyline.shifting },
 };
 
 /// The built-in map called `name`.

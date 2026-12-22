@@ -1,6 +1,6 @@
-//! Sun shadow map and sky image, both drawn once at startup.
+//! Sun shadow map and sky image, both drawn at startup.
 //!
-//! The sun and the map never move, so one depth image seen from the sun
+//! The sun never moves and the map rarely does, so one depth image seen from the sun
 //! gives crisp shadows on every surface for the price of a few texture
 //! reads. The sky and its clouds are fixed for the same reason, and
 //! reading them back is far cheaper than redoing the noise per pixel.
@@ -22,6 +22,11 @@ pub const SunMap = struct {
     texture: objc.Id,
     /// Texture 1 on both stages: sky colour, with cloud cover in alpha.
     sky: objc.Id,
+    /// Draws the shadows again while pieces of the map slide.
+    pipeline: objc.Id,
+    depth_stencil: objc.Id,
+    /// Where the pieces were when the shadows were last drawn.
+    phase: f32,
 };
 
 pub const Options = struct {
@@ -43,9 +48,30 @@ pub noinline fn initInPlace(self: *SunMap, options: *const Options) error{SunMap
     self.matrix = fit(options.bounds_min, options.bounds_max, options.sun_dir);
     self.texture = try makeTexture(options.device, .depth16unorm, limits.SUN_MAP_SIZE);
     self.sky = try makeTexture(options.device, .rgba16float, limits.SKY_IMAGE_SIZE);
-    const pipeline = try makePipeline(options.device, options.pso.library, .{ .vertex = "sun_vertex", .fragment = null });
-    defer objc.msg0(void, pipeline, objc.sel("release"));
+    self.pipeline = try makePipeline(options.device, options.pso.library, .{ .vertex = "sun_vertex", .fragment = null });
+    self.depth_stencil = options.pso.depth_stencil;
 
+    const command = objc.msg0(objc.Id, options.queue, objc.sel("commandBuffer")) orelse return error.SunMapFailed;
+    try drawShadows(self, command, options.mesh, 0);
+    try drawSky(self, command, options);
+    objc.msg0(void, command, objc.sel("commit"));
+    objc.msg0(void, command, objc.sel("waitUntilCompleted"));
+    if (objc.msg0(objc.Id, command, objc.sel("error")) != null) return error.SunMapFailed;
+}
+
+/// Redraw the shadows if the pieces moved since last time. Metal runs
+/// this before any later pass in the same command buffer reads them.
+pub fn refresh(self: *SunMap, command: objc.Id, mesh: *const buffers.StaticMesh, phase: f32) void {
+    assert(command != null);
+    assert(phase >= 0 and phase <= 1);
+    if (phase == self.phase) return;
+    // A frame with stale shadows beats a dropped one; the next one retries.
+    drawShadows(self, command, mesh, phase) catch return;
+}
+
+fn drawShadows(self: *SunMap, command: objc.Id, mesh: *const buffers.StaticMesh, phase: f32) error{SunMapFailed}!void {
+    assert(command != null);
+    assert(self.pipeline != null);
     const pass = objc.msg0(objc.Id, objc.cls("MTLRenderPassDescriptor"), objc.sel("renderPassDescriptor"));
     const depth = objc.msg0(objc.Id, pass, objc.sel("depthAttachment"));
     objc.msg(void, depth, objc.sel("setTexture:"), .{self.texture});
@@ -53,26 +79,16 @@ pub noinline fn initInPlace(self: *SunMap, options: *const Options) error{SunMap
     objc.msg(void, depth, objc.sel("setStoreAction:"), .{@as(c_ulong, @backingInt(metal_api.MTLStoreAction.store))});
     objc.msg(void, depth, objc.sel("setClearDepth:"), .{@as(f64, 1)});
 
-    const command = objc.msg0(objc.Id, options.queue, objc.sel("commandBuffer")) orelse return error.SunMapFailed;
     const encoder = objc.msg(objc.Id, command, objc.sel("renderCommandEncoderWithDescriptor:"), .{pass}) orelse return error.SunMapFailed;
-    objc.msg(void, encoder, objc.sel("setRenderPipelineState:"), .{pipeline});
-    objc.msg(void, encoder, objc.sel("setDepthStencilState:"), .{options.pso.depth_stencil});
+    objc.msg(void, encoder, objc.sel("setRenderPipelineState:"), .{self.pipeline});
+    objc.msg(void, encoder, objc.sel("setDepthStencilState:"), .{self.depth_stencil});
     // Both sides cast shadows, so an open edge can never leak light.
     objc.msg(void, encoder, objc.sel("setCullMode:"), .{@as(c_ulong, @backingInt(metal_api.MTLCullMode.none))});
-    objc.msg(void, encoder, objc.sel("setVertexBuffer:offset:atIndex:"), .{ options.mesh.vertex_buffer, @as(c_ulong, 0), @as(c_ulong, 0) });
+    objc.msg(void, encoder, objc.sel("setVertexBuffer:offset:atIndex:"), .{ mesh.vertex_buffer, @as(c_ulong, 0), @as(c_ulong, 0) });
     objc.msg(void, encoder, objc.sel("setVertexBytes:length:atIndex:"), .{ @as(?*const anyopaque, @ptrCast(&self.matrix)), @as(c_ulong, @sizeOf(math.Mat4)), @as(c_ulong, 3) });
-    objc.msg(void, encoder, objc.sel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"), .{
-        @as(c_ulong, @backingInt(metal_api.MTLPrimitiveType.triangle)),
-        @as(c_ulong, options.mesh.index_count),
-        @as(c_ulong, @backingInt(metal_api.MTLIndexType.uint32)),
-        options.mesh.index_buffer,
-        @as(c_ulong, 0),
-    });
+    buffers.drawPieces(mesh, encoder, phase);
     objc.msg0(void, encoder, objc.sel("endEncoding"));
-    try drawSky(self, command, options);
-    objc.msg0(void, command, objc.sel("commit"));
-    objc.msg0(void, command, objc.sel("waitUntilCompleted"));
-    if (objc.msg0(objc.Id, command, objc.sel("error")) != null) return error.SunMapFailed;
+    self.phase = phase;
 }
 
 fn drawSky(self: *const SunMap, command: objc.Id, options: *const Options) error{SunMapFailed}!void {

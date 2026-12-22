@@ -65,6 +65,7 @@ const audio_event_ring = @import("../audio/event_ring.zig");
 const accel = @import("../core/bvh.zig");
 const components = @import("components.zig");
 const decal = @import("decal_ring.zig");
+const stages = @import("stage.zig");
 const hit_spark = @import("hit_spark_ring.zig");
 const vitals = @import("health.zig");
 const input_log = @import("input_history.zig");
@@ -218,6 +219,9 @@ pub const SimState = struct {
     /// by `damage.applyDamageFromCapsuleHit`, the one place every
     /// host, peer, and bot hit passes through.
     hit_log: ?*damage.HitLog,
+
+    /// Moves the map's sliding pieces. Null on maps that stay still.
+    stage: ?*stages.Stage,
 
     /// Lock-free SPSC ring of audio events (Pass 7.5.1). Borrowed
     /// pointer; the engine heap-allocates the 12 KiB ring once at
@@ -463,6 +467,7 @@ pub fn simInitInPlace(
     // and `writeSnapshot` writes `hit_spark_count = 0`.
     self.hit_spark_ring = null;
     self.hit_log = null;
+    self.stage = null;
     // Hit-feedback #1 — local-player connect counter starts at 0 so
     // the render watcher's first observation is a clean baseline,
     // and stays 0 across every headless run (no `.capsule` hit ever
@@ -674,6 +679,16 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // `REGEN_DELAY_TICKS`. Before this tick's fire, so a hit landing
     // this tick resets the clock from the regenerated value.
     vitals.regenerate(&self.health, @intCast(self.tick_index & 0xFFFF_FFFF));
+
+    // The map moves before anyone does, so this tick's steps and shots all
+    // meet the same shape.
+    if (self.stage) |stage| {
+        if (stage.step(&.{ .host = &self.player, .peer_players = self.peer_players, .decals = self.decal_ring })) |event| {
+            var stamped = event;
+            stamped.tick_emitted = @truncate(self.tick_index);
+            _ = audio_event_ring.push(self.audio_events, stamped);
+        }
+    }
 
     // Pass 7.7 follow-up (death freeze) — resolve the host's
     // liveness once, up front, and gate this tick's local input on
