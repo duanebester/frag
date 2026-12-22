@@ -47,8 +47,7 @@
 //! consumes this field to know which tick of its capsule history
 //! ring to replay the firer's hitscan against. The wire byte
 //! count stays at 32; only the type at offset 24 changes (f32 →
-//! u32). The single remaining `_pad1` keeps the size pin alive
-//! and guards a future field add against a silent size bump.
+//! u32). `melee` took the last pad slot, at offset 28.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -73,6 +72,7 @@ comptime {
 const KEY_A: u16 = 0x00;
 const KEY_S: u16 = 0x01;
 const KEY_D: u16 = 0x02;
+const KEY_F: u16 = 0x03;
 const KEY_W: u16 = 0x0D;
 const KEY_SPACE: u16 = 0x31;
 const KEY_ESC: u16 = 0x35;
@@ -92,6 +92,10 @@ pub const InputState = struct {
     held_s: bool,
     held_d: bool,
     held_space: bool,
+    held_melee: bool,
+    /// Pressed since the last `takeFrame`. A quick tap can go down and up
+    /// between two frames, which `held_melee` alone would miss.
+    melee_tapped: bool,
 
     // Mouse buttons. `held_mouse_left` drives the fire input:
     // `takeFrame` maps it onto `FrameCommand.fire`, which the weapon
@@ -135,6 +139,8 @@ pub fn initInPlace(self: *InputState) void {
     self.held_s = false;
     self.held_d = false;
     self.held_space = false;
+    self.held_melee = false;
+    self.melee_tapped = false;
     self.held_mouse_left = false;
     self.mouse_delta_x = 0;
     self.mouse_delta_y = 0;
@@ -225,6 +231,10 @@ fn applyKeyDown(self: *InputState, ke: input.KeyEvent) void {
         KEY_S => self.held_s = true,
         KEY_D => self.held_d = true,
         KEY_SPACE => self.held_space = true,
+        KEY_F => {
+            self.held_melee = true;
+            self.melee_tapped = true;
+        },
         KEY_ESC => applyEscape(self),
         else => {},
     }
@@ -257,6 +267,7 @@ fn applyKeyUp(self: *InputState, ke: input.KeyEvent) void {
         KEY_S => self.held_s = false,
         KEY_D => self.held_d = false,
         KEY_SPACE => self.held_space = false,
+        KEY_F => self.held_melee = false,
         else => {},
     }
     // A recognised movement key must now read as released.
@@ -275,7 +286,7 @@ fn applyKeyUp(self: *InputState, ke: input.KeyEvent) void {
 /// it ends up running.
 ///
 /// `extern struct` with explicit `_pad`: pinned for Phase 8's wire
-/// format. Total 32 B = 6 × f32 + 1 × u32 + 1 × f32 pad. The
+/// format. Total 32 B = 6 × f32 + 2 × u32. The
 /// alignment is 4 (every field is 4-aligned); a future SIMD
 /// broadcast that wanted to consume `move_*` and `mouse_*` as
 /// two `@Vector(4, f32)` lanes still works because the first 24
@@ -314,16 +325,11 @@ pub const FrameCommand = extern struct {
     /// `u32` (not `f32`) so `0` is the sentinel without
     /// risking a `-0.0` collision and so the field admits no
     /// non-finite values. The wire codec writes it as little-
-    /// endian u32 at offset 24; `_pad1` follows at offset 28.
+    /// endian u32 at offset 24; `melee` follows at offset 28.
     view_tick: u32 = 0,
 
-    /// Trailing pad. Explicit per CLAUDE rule 21 (buffer bleeds);
-    /// keeps `@sizeOf(FrameCommand) == 32` even if a future field
-    /// gets added before this line. Encoded as a zero u32 on the
-    /// wire (Pass 8.7.7 — type changed from f32 to u32 alongside
-    /// `view_tick` so the trailing 8 bytes are uniformly
-    /// integer-typed).
-    _pad1: u32 = 0,
+    /// Melee button: 0 or 1. `game/player.zig` starts a swing with it.
+    melee: u32 = 0,
 };
 
 comptime {
@@ -334,12 +340,12 @@ comptime {
     // before the codec's offset arithmetic silently scrambles
     // the byte stream.
     assert(@offsetOf(FrameCommand, "view_tick") == 24);
-    assert(@offsetOf(FrameCommand, "_pad1") == 28);
+    assert(@offsetOf(FrameCommand, "melee") == 28);
 }
 
 /// All-zero frame command. Used by tests + the replay determinism
 /// harness, which drives sim with no player input. `view_tick`
-/// and `_pad1` default to 0 via the struct field defaults — the
+/// and `melee` default to 0 via the struct field defaults — the
 /// "no snapshot decoded yet" sentinel for `view_tick` is exactly
 /// what every offline / pre-connection / replay caller wants.
 pub const zero_command: FrameCommand = .{
@@ -369,7 +375,9 @@ pub fn takeFrame(self: *InputState) FrameCommand {
         .fire = oneIfHeld(self.held_mouse_left),
         .mouse_delta_x = self.mouse_delta_x,
         .mouse_delta_y = self.mouse_delta_y,
+        .melee = @intFromBool(self.held_melee or self.melee_tapped),
     };
+    self.melee_tapped = false;
     self.mouse_delta_x = 0;
     self.mouse_delta_y = 0;
     assert(cmd.move_forward >= -1.0);
@@ -602,6 +610,15 @@ test "left mouse button down/up flips held_mouse_left" {
     try testing.expectEqual(@as(f32, 0.0), cmd_b.fire);
 }
 
+test "a melee tap between two frames is sent once" {
+    var s: InputState = undefined;
+    initInPlace(&s);
+    applyEvent(&s, keyDown(KEY_F));
+    applyEvent(&s, keyUp(KEY_F));
+    try testing.expectEqual(1, takeFrame(&s).melee);
+    try testing.expectEqual(0, takeFrame(&s).melee);
+}
+
 test "FrameCommand size and alignment are wire-format-stable" {
     try testing.expectEqual(@as(usize, 32), @sizeOf(FrameCommand));
     // 4-byte alignment is enough — every field is 4-aligned
@@ -610,7 +627,7 @@ test "FrameCommand size and alignment are wire-format-stable" {
 }
 
 test "zero_command equals an explicitly-zeroed FrameCommand" {
-    // `view_tick` and `_pad1` default to 0 via the struct
+    // `view_tick` and `melee` default to 0 via the struct
     // field defaults; omitting them here exercises the
     // "defaults match the sentinel" contract that the codec
     // and lag-comp rewind rely on. CLAUDE rule 11 (positive
@@ -634,12 +651,12 @@ test "FrameCommand: view_tick offset and default value (Pass 8.7.7)" {
     // the struct definition is the primary gate; this test
     // is the runtime witness.
     try testing.expectEqual(@as(usize, 24), @offsetOf(FrameCommand, "view_tick"));
-    try testing.expectEqual(@as(usize, 28), @offsetOf(FrameCommand, "_pad1"));
+    try testing.expectEqual(@as(usize, 28), @offsetOf(FrameCommand, "melee"));
     // The default value of `view_tick` is the sentinel `0`,
     // matching `zero_command.view_tick`. The lag-comp rewind
     // path treats 0 as "no rewind requested".
     try testing.expectEqual(@as(u32, 0), zero_command.view_tick);
-    try testing.expectEqual(@as(u32, 0), zero_command._pad1);
+    try testing.expectEqual(@as(u32, 0), zero_command.melee);
 }
 
 test "takeFrame: view_tick defaults to 0 (engine stamps client-side later)" {
@@ -654,7 +671,7 @@ test "takeFrame: view_tick defaults to 0 (engine stamps client-side later)" {
     initInPlace(&s);
     const cmd = takeFrame(&s);
     try testing.expectEqual(@as(u32, 0), cmd.view_tick);
-    try testing.expectEqual(@as(u32, 0), cmd._pad1);
+    try testing.expectEqual(@as(u32, 0), cmd.melee);
 }
 
 test "FrameCommand: view_tick survives a struct copy bit-for-bit" {
@@ -671,7 +688,7 @@ test "FrameCommand: view_tick survives a struct copy bit-for-bit" {
         .mouse_delta_x = 4.0,
         .mouse_delta_y = -2.0,
         .view_tick = 1234567,
-        ._pad1 = 0,
+        .melee = 0,
     };
     var copy = original;
     try testing.expectEqual(original.view_tick, copy.view_tick);

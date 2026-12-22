@@ -33,7 +33,7 @@ pub const MAX_MEMBERS: u32 = limits.MAX_NET_PLAYERS;
 /// Fighters are numbered like the health table: bots and clients by slot,
 /// and the player at this machine as `vitals.HOST_INDEX`.
 pub const MAX_FIGHTERS: u32 = vitals.HEALTH_TABLE_SIZE;
-/// Bots that may shoot at one fighter at once, and how long each keeps its turn.
+/// Bots that may attack one fighter at once, and how long each keeps its turn.
 const SHOOTERS_MAX: u32 = 2;
 const TURN_TICKS: u32 = 2 * HZ;
 /// Between a bot seeing the player and its first shot.
@@ -276,13 +276,18 @@ pub fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.Fram
     });
     if (member.mind.seen_since) |since| {
         self.sightings[@backingInt(self.sideOf(index))] = .{ .at = foe.position, .tick = t };
-        if (t - since < WARNING_TICKS) command.fire = 0;
+        if (t - since < WARNING_TICKS) {
+            command.fire = 0;
+            command.melee = 0;
+        }
     }
     if (command.fire > 0.5) {
         if (t < member.turn_until and t >= member.next_burst) {
             member.next_burst = t + BURST_PAUSE_TICKS;
         } else command.fire = 0;
     }
+    // Only whoever has a turn may attack at all.
+    if (t >= member.turn_until) command.melee = 0;
     // A server checks each shot against the tick its shooter was looking
     // at, and one that names no tick hits nobody. Bots see the present.
     command.view_tick = t;

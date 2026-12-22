@@ -5,7 +5,8 @@
 //! deduction on the target's health-table slot. Called from both
 //! fire paths — `tickOnce` (host fire) and
 //! `peer_input.applyOnePeerInput` (peer fire) — with the firer's
-//! stable wire id so the self-hit assertion can fire.
+//! stable wire id so the self-hit assertion can fire. Melee joins at
+//! `strike`, below the part that is about bullets.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -86,21 +87,21 @@ pub fn applyDamageFromCapsuleHit(
         .body => vitals.DAMAGE_PER_HIT,
     };
 
-    strike(self, firer_id, target_id, damage, if (weapon_out.last_shot_region == .head) .head else .body);
+    _ = strike(self, firer_id, target_id, damage, if (weapon_out.last_shot_region == .head) .head else .body);
 }
 
 /// Hurt `target_id`, tell the combat log, and score a kill. Every hit in
-/// the game ends here.
+/// the game ends here, by bullet or by melee.
 ///
 /// Scoring is frozen in warmup and after the victory (`phase != .live`): a
 /// kill then still takes the target down, but moves no score.
-pub fn strike(self: *SimState, attacker_id: u8, target_id: u8, damage: u16, kind: combat_log.Kind) void {
+pub fn strike(self: *SimState, attacker_id: u8, target_id: u8, damage: u16, kind: combat_log.Kind) vitals.DamageOutcome {
     assert(attacker_id != target_id);
     const attacker_slot = vitals.healthIndexForId(attacker_id);
     const target_slot = vitals.healthIndexForId(target_id);
     assert(!teams.allied(self.teams, attacker_slot, target_slot));
     const outcome = vitals.applyDamage(&self.health, target_id, damage, @truncate(self.tick_index));
-    if (outcome == .already_dead) return;
+    if (outcome == .already_dead) return outcome;
     self.combat.push(.{
         .from = playerOf(self, attacker_id).position,
         .attacker = @intCast(attacker_slot),
@@ -109,9 +110,10 @@ pub fn strike(self: *SimState, attacker_id: u8, target_id: u8, damage: u16, kind
         .killed = outcome == .killed,
     });
     if (outcome == .killed and self.match.phase == .live) self.match.recordFrag(attacker_slot, target_slot);
+    return outcome;
 }
 
-fn playerOf(self: *SimState, id: u8) *pawn.Player {
+pub fn playerOf(self: *SimState, id: u8) *pawn.Player {
     if (id == snapshot.PLAYER_ID_HOST) return &self.player;
     assert(self.peer_players.?.state[id] == .active);
     return &self.peer_players.?.players[id];

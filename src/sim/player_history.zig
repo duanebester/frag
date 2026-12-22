@@ -460,7 +460,8 @@ fn playerFromSnapshot(
     // `Player` carries trailing padding to round its size to 64;
     // those bytes must be deterministic for the future lag-comp
     // rewind's bit-identical replay path.
-    out._pad0 = 0;
+    out.melee_ticks = 0;
+    out.melee_spent = false;
     out._pad1 = 0;
     out._pad2 = 0;
     out._pad3 = 0;

@@ -12,7 +12,7 @@ const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const vitals = @import("health.zig");
 
-pub const Kind = enum(u8) { body, head };
+pub const Kind = enum(u8) { body, head, melee };
 
 pub const Hit = struct {
     /// Where the attacker stood when it landed. They may be dead, or

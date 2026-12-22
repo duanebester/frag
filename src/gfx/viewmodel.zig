@@ -63,6 +63,15 @@ const BOB_DROP_M: f32 = 0.005;
 const FLOAT_PER_MPS: f32 = 0.004;
 const FLOAT_MAX_M: f32 = 0.030;
 
+/// A melee swing drives the rifle across the view, barrel to the left. It
+/// is out when the simulation's hits land and back when it can fire.
+const SWING_OUT_S: f32 = 0.07;
+const SWING_BACK_FROM_S: f32 = 0.17;
+const SWING_BACK_BY_S: f32 = 0.42;
+const SWING_MOVE_M: math.Vec3 = math.Vec3.init(0.10, 0.20, 0.05);
+const SWING_TURN_RAD: f32 = 1.05;
+const SWING_ROLL_RAD: f32 = -0.65;
+
 /// Lowered pose the rifle comes up from at spawn.
 const LOWER_M: f32 = 0.22;
 const LOWER_RAD: f32 = 0.7;
@@ -83,6 +92,8 @@ pub const Viewmodel = struct {
     float_m: f32,
     /// 0 lowered out of sight, 1 held ready.
     raised: f32,
+    /// 0 held ready, 1 fully across the view.
+    swing: f32,
 };
 
 pub fn initInPlace(self: *Viewmodel) void {
@@ -110,6 +121,8 @@ pub const UpdateInputs = struct {
     velocity: math.Vec3,
     on_ground: bool,
     dead: bool,
+    /// Seconds into a melee swing, null without one.
+    swing_s: ?f32,
 };
 
 /// Step the motion by one rendered frame.
@@ -143,6 +156,11 @@ pub fn update(self: *Viewmodel, inputs: UpdateInputs) void {
     const rise = if (inputs.on_ground) 0.0 else velocity.z();
     const float_target = std.math.clamp(-rise * FLOAT_PER_MPS, -FLOAT_MAX_M, FLOAT_MAX_M);
     self.float_m += (float_target - self.float_m) * settled(12.0, step_s);
+
+    self.swing = if (inputs.swing_s) |age_s|
+        ramp(age_s / SWING_OUT_S) * (1.0 - ramp((age_s - SWING_BACK_FROM_S) / (SWING_BACK_BY_S - SWING_BACK_FROM_S)))
+    else
+        0;
 
     // Dropped at once on death, so a respawn always raises it again.
     self.raised = if (inputs.dead) 0.0 else self.raised + (1.0 - self.raised) * settled(RAISE_SETTLE, step_s);
@@ -204,6 +222,13 @@ fn settled(rate: f32, step_s: f32) f32 {
     return 1.0 - @exp(-rate * step_s);
 }
 
+/// 0 to 1 with no jolt at either end.
+fn ramp(share: f32) f32 {
+    assert(std.math.isFinite(share));
+    const t = std.math.clamp(share, 0, 1);
+    return t * t * (3 - 2 * t);
+}
+
 /// Critically damped return to rest, solved exactly for the step.
 fn settleKick(self: *Viewmodel, step_s: f32) void {
     assert(step_s >= 0);
@@ -233,13 +258,13 @@ fn currentPose(self: *const Viewmodel) Pose {
         -self.kick * KICK_BACK_M,
         bob_side,
         bob_drop + self.float_m - lowered * LOWER_M,
-    ));
+    )).add(SWING_MOVE_M.scale(self.swing));
     // Turning about +Y by a positive angle points the barrel down.
     const climb = self.kick * KICK_CLIMB_RAD + self.sway_pitch - lowered * LOWER_RAD;
     // Rolls to alternate sides, so a burst rattles instead of leaning.
     const side: f32 = if (self.shots % 2 == 0) 1.0 else -1.0;
-    const roll = self.kick * KICK_ROLL_RAD * side + self.sway_yaw * 0.8;
-    const turn = math.Quat.fromAxisAngle(math.Vec3.z_axis, self.sway_yaw)
+    const roll = self.kick * KICK_ROLL_RAD * side + self.sway_yaw * 0.8 + self.swing * SWING_ROLL_RAD;
+    const turn = math.Quat.fromAxisAngle(math.Vec3.z_axis, self.sway_yaw + self.swing * SWING_TURN_RAD)
         .mul(math.Quat.fromAxisAngle(math.Vec3.y_axis, -climb))
         .mul(math.Quat.fromAxisAngle(math.Vec3.x_axis, roll));
     return .{ .offset = offset, .turn = turn };
@@ -260,6 +285,7 @@ fn testInputs(now_ms: u64) UpdateInputs {
         .velocity = math.Vec3.zero,
         .on_ground = true,
         .dead = false,
+        .swing_s = null,
     };
 }
 

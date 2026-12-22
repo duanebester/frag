@@ -251,7 +251,7 @@ pub fn reconcile(
         // state but possible for the first snapshot post-handshake
         // when the client hasn't ticked past the server's start).
         // Just snap; no replay needed.
-        snapPlayerFromSnapshot(player, authoritative);
+        snapPlayerFromSnapshot(player, authoritative, &predicted.player);
         counters.snapped_total += 1;
         return Outcome.snapped_and_replayed;
     }
@@ -262,7 +262,7 @@ pub fn reconcile(
         return Outcome.replay_too_long;
     }
 
-    snapPlayerFromSnapshot(player, authoritative);
+    snapPlayerFromSnapshot(player, authoritative, &predicted.player);
     replayCommands(player, history, snap_tick, last_predicted_tick, bvh);
 
     counters.snapped_total += 1;
@@ -295,7 +295,11 @@ pub fn reconcile(
 fn snapPlayerFromSnapshot(
     player: *pawn.Player,
     src: *const snapshot.PlayerSnapshot,
+    predicted: *const pawn.Player,
 ) void {
+    // Snapshots leave the swing out. The server ran it from these same
+    // commands, so what this client had at that tick is what to resume.
+    player.melee_ticks = predicted.melee_ticks;
     player.position = src.transform.position;
     player.velocity = src.velocity.linear;
     player.yaw = src.look_yaw;
@@ -607,4 +611,37 @@ test "MAX_REPLAY_TICKS is bounded by the history ring window" {
 
 test "Outcome enum size is u8 — fits the diagnostic counter shape" {
     try testing.expectEqual(@as(usize, 1), @sizeOf(Outcome));
+}
+
+test "a correction in the middle of a swing plays out the rest of the swing" {
+    // The server and the client run the same commands, but the client
+    // starts 0.5 m off. After the correction it must be where the server
+    // is. Replaying with the timer the client has by now, instead of the one
+    // it had back then, plays the wrong part of the swing.
+    const gpa = testing.allocator;
+    const bvh = try makeBvh(gpa);
+    defer gpa.destroy(bvh);
+    const h = try makeHistory(gpa);
+    defer gpa.destroy(h);
+    const snap = try makeSnapshot(gpa);
+    defer gpa.destroy(snap);
+
+    var server = makePlayerAt(0);
+    var client = makePlayerAt(0.5);
+    var cmd = zeroCmd();
+    cmd.melee = 1;
+    const corrected_at: u32 = 6;
+    const last: u32 = 25;
+    for (1..last + 1) |t| {
+        pawn.update(&server, &cmd, simtick.TICK_PERIOD_S, bvh);
+        pawn.update(&client, &cmd, simtick.TICK_PERIOD_S, bvh);
+        _ = input_history.inputHistoryRecord(h, @intCast(t), cmd, &client);
+        if (t != corrected_at) continue;
+        populateSnapshotPlayer(snap, corrected_at, 1, server.position);
+        snap.players[1].velocity.linear = server.velocity;
+    }
+    var counters = Counters{};
+    try testing.expectEqual(Outcome.snapped_and_replayed, reconcile(h, snap, 1, &client, last + 1, bvh, &counters));
+    try testing.expectApproxEqAbs(server.position.x(), client.position.x(), 1e-3);
+    try testing.expectEqual(server.melee_ticks, client.melee_ticks);
 }

@@ -1058,7 +1058,7 @@ fn pushHitSpark(sparks: *hit_spark.HitSparkRing, shot: ShotHit, tick_u32: u32) v
 /// Quantisation (i16 fixed-point at 1/1024 m) saturates at ±32 m,
 /// which is exactly the arena half-size — a shot at the far corner
 /// rounds to the boundary, which is good enough for spatial cues.
-fn makeAudioEvent(
+pub fn makeAudioEvent(
     sound_id: u8,
     voice_priority: u8,
     pos: math.Vec3,
@@ -1072,6 +1072,16 @@ fn makeAudioEvent(
         .position_z_q15 = snapshot.quantizePos(pos.z()),
         .tick_emitted = @intCast(tick_index & 0xFFFF_FFFF),
     };
+}
+
+/// Take the trigger away while the rifle is being swung. A burst does not
+/// resume after the swing.
+pub fn holsterForSwing(weapon: *Weapon, cmd: *input_state.FrameCommand, player: *const pawn.Player) void {
+    assert(weapon.burst_remaining < BURST_ROUNDS);
+    if (!pawn.swingBlocksFire(player)) return;
+    cmd.fire = 0;
+    weapon.burst_remaining = 0;
+    assert(!willFire(weapon, cmd.fire));
 }
 
 /// Hit-feedback #2 (hitsound) — retarget the local player's own

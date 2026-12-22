@@ -112,6 +112,7 @@ A bad flag prints a usage hint and exits before touching Metal or AppKit.
 | Mouse            | Look (yaw / pitch)              |
 | Space            | Jump                            |
 | Left mouse       | Fire (hitscan)                  |
+| `F`              | Melee, with a short lunge       |
 | `Esc` / `Cmd+Q`  | Quit                            |
 
 Key codes are keyed to physical key position (`[NSEvent keyCode]`), so they

@@ -126,9 +126,11 @@ fn applyOnePeerInput(
     var cmd = pp.last_input_cmd[slot];
     if (!peer_alive) {
         cmd.fire = 0;
+        cmd.melee = 0;
         pp.weapons[slot].burst_remaining = 0;
     }
     pawn.update(&pp.players[slot], &cmd, dt_seconds, self.bvh);
+    weapons.holsterForSwing(&pp.weapons[slot], &cmd, &pp.players[slot]);
 
     // Fire pipeline, split into leaves so this parent stays a flat
     // per-slot dispatch (CLAUDE rule 5 / rule 6 — push ifs up, fors

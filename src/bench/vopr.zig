@@ -30,6 +30,7 @@ const assert = std.debug.assert;
 
 const accel = @import("../core/bvh.zig");
 const ai_bot = @import("../ai/bot.zig");
+const combat_log = @import("../sim/combat_log.zig");
 const damage = @import("../sim/systems/damage.zig");
 const geom = @import("../geom/comptime.zig");
 const input_log = @import("../sim/input_history.zig");
@@ -38,6 +39,7 @@ const limits = @import("../limits.zig");
 const map_bake = @import("../geom/bake.zig");
 const maps = @import("../maps/maps.zig");
 const math = @import("../core/math.zig");
+const melee = @import("../sim/systems/melee.zig");
 const network = @import("../net/net.zig");
 const pathing = @import("../ai/routes.zig");
 const pawn = @import("../game/player.zig");
@@ -182,7 +184,7 @@ pub const Outcome = struct {
     step_unfinished: ?u32,
 };
 
-const HitTally = struct { checked: u64, invalid: u64 };
+const HitTally = struct { checked: u64, invalid: u64, swings: u64 };
 const PlaceTally = struct { off_map: u64, in_wall: u64, first: ?math.Vec3 };
 
 /// What each player is doing. Seat 0 is the host, seat i + 1 client i.
@@ -297,7 +299,8 @@ fn play(
     var hit_log: damage.HitLog = undefined;
     hit_log.count = 0;
     tick.simAttachHitLog(&server.sim, &hit_log);
-    var hits: HitTally = .{ .checked = 0, .invalid = 0 };
+    var hits: HitTally = .{ .checked = 0, .invalid = 0, .swings = 0 };
+    var combat_seen: u64 = 0;
     var places: PlaceTally = .{ .off_map = 0, .in_wall = 0, .first = null };
     var zones_visited: u64 = 0;
     var director: Director = .{ .steps = scenario.steps, .index = 0, .step_ticks = 0, .arrived = 0, .failed = null };
@@ -316,6 +319,11 @@ fn play(
         hits.checked += hit_log.count;
         hits.invalid += countInvalidHits(server, &hit_log);
         hit_log.count = 0;
+        while (server.sim.combat.next(&combat_seen)) |hit| {
+            if (hit.kind != .melee) continue;
+            hits.swings += 1;
+            hits.invalid += @intFromBool(!swingCouldLand(server, &hit));
+        }
         const seen = checkPlaces(course, cast, server, &places);
         zones_visited |= seen.zones;
         if (playing) advance(course, cast, &director, seen.seats_by_zone[0..], @intCast(clients.len + 1));
@@ -513,6 +521,9 @@ fn commandFor(course: *const Course, cast: *Cast, seat: u32, director: ?*const D
         command.mouse_delta_x = aim.dx;
         command.mouse_delta_y = aim.dy;
         command.fire = aim.fire;
+        // From where a swing's dash just about reaches.
+        const way = point.sub(view.me.position);
+        if (way.x() * way.x() + way.y() * way.y() < 2.5 * 2.5) command.melee = 1;
     }
     pathing.steerCommand(&command, view.me, push);
     assert(command.fire == 0.0 or command.fire == 1.0);
@@ -591,7 +602,7 @@ fn outcomeOf(
         .dropped = sim_net.counters.dropped_total,
         .prediction_error_m_max = 0,
         .clients_unseen = 0,
-        .hits = .{ .checked = 0, .invalid = 0 },
+        .hits = .{ .checked = 0, .invalid = 0, .swings = 0 },
         .places = .{ .off_map = 0, .in_wall = 0, .first = null },
         .zones_visited = 0,
         .step_unfinished = null,
@@ -664,6 +675,20 @@ fn countInvalidHits(server: *const soak_peer.SoakPeer, log: *const damage.HitLog
         }
     }
     return invalid;
+}
+
+/// Whether a melee hit from the tick just run was close enough, with no
+/// wall between. Nobody has moved since, not even the dead.
+fn swingCouldLand(server: *const soak_peer.SoakPeer, hit: *const combat_log.Hit) bool {
+    assert(hit.kind == .melee);
+    const seat = if (hit.victim == limits.MAX_NET_PLAYERS) 0 else hit.victim + 1;
+    const victim = seatPlayer(server, seat) orelse return false;
+    const way = victim.position.sub(hit.from);
+    const distance = way.length();
+    assert(std.math.isFinite(distance));
+    if (@sqrt(way.x() * way.x() + way.y() * way.y()) > melee.REACH_M + HIT_TOLERANCE_M) return false;
+    if (distance < 0.1) return true;
+    return !accel.traceRay(server.bvh, math.Ray.init(hit.from, way.scale(1 / distance)), distance).hit;
 }
 
 /// Whether `distance_m` is where `ray` enters the target's `region`

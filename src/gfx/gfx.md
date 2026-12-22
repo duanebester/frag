@@ -38,7 +38,7 @@ below is **CLEANED** (audited, with actions done or deliberately triaged).
 ## `gfx/glyphs.zig` (rank 3)
 
 - **Does:** A 5×7 font. Each letter is 35 bits inside its HUD instance, which the fragment shader reads, so text needs no texture and one quad per letter.
-- **Interface:** `bits`, `widthOf`, `HEADSHOT`.
+- **Interface:** `bits`, `widthOf`, `HEADSHOT`, `FIST`.
 - **Used by:** `gfx/hud.zig` and `gfx/combat_hud.zig`.
 
 ## `gfx/pipelines.zig` (801 lines, rank 3)

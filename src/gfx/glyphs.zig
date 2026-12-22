@@ -12,9 +12,10 @@ pub const HEIGHT: u32 = 7;
 /// Dots from the start of one letter to the start of the next.
 pub const ADVANCE: u32 = WIDTH + 1;
 
-/// The kill feed draws this between the names. It sits on a character no
-/// message uses.
+/// Two symbols the kill feed draws between the names. They sit on
+/// characters no message uses.
 pub const HEADSHOT = '*';
+pub const FIST = '#';
 
 /// Bit `row * WIDTH + column`, counted from the top left. The shader reads
 /// it in the same order.
@@ -35,7 +36,7 @@ pub fn widthOf(text: []const u8) u32 {
     return @as(u32, @intCast(text.len)) * ADVANCE - 1;
 }
 
-const order = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789->" ++ [_]u8{HEADSHOT};
+const order = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789->" ++ [_]u8{ HEADSHOT, FIST };
 
 const font = blk: {
     @setEvalBranchQuota(20_000);
@@ -80,6 +81,8 @@ const font = blk: {
         "#.... .#... ..#.. ...#. ..#.. .#... #....",
         // Headshot: a crosshair.
         "..#.. ..#.. .###. ##.## .###. ..#.. ..#..",
+        // Fist, knuckles up.
+        "..... .#.#. ##### ##### ##### .###. .###.",
     };
     assert(rows.len == order.len);
     var masks: [rows.len]u35 = undefined;

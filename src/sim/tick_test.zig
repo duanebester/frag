@@ -2748,3 +2748,75 @@ test "teams: shots pass through a teammate into the enemy behind, and a kill sen
     try testing.expectApproxEqAbs(-9, pp.players[friend].position.x(), 0.1);
     try testing.expectApproxEqAbs(-9, rig.sim.player.position.x(), 0.1);
 }
+
+/// The host and a peer in slot 3 facing each other `gap_m` apart, both
+/// holding the melee button. Nobody shoots.
+fn swingAtEachOther(rig: *TestRig, pp: *peers.PeerPlayers, stub: *FireWithViewTickStub, gap_m: f32) void {
+    peers.peerActivate(pp, 3, math.Vec3.init(gap_m, 0, 1), std.math.pi);
+    stub.* = .{ .target_slot = 999, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
+    simAttachPeerPlayers(&rig.sim, pp, @ptrCast(stub), fireWithViewTickLookupFn);
+    var cmd = input_state.zero_command;
+    cmd.melee = 1;
+    pp.last_input_cmd[3] = cmd;
+    for (0..60) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+}
+
+test "melee: strips a shield, then kills, and both sides of a trade land" {
+    // The first swings start together and must both strip exactly the
+    // shield. Only the host then swings again, so the peer dies.
+    var rig = try TestRig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    const pp = try allocPeerPlayers(testing.allocator);
+    defer testing.allocator.destroy(pp);
+    var stub: FireWithViewTickStub = undefined;
+    swingAtEachOther(&rig, pp, &stub, 2.4);
+    try testing.expectEqual(vitals.BODY_HP, rig.sim.health.hp[3]);
+    try testing.expectEqual(vitals.BODY_HP, rig.sim.health.hp[vitals.HOST_INDEX]);
+    try testing.expectEqual(1, rig.sim.host_capsule_hits_landed);
+
+    pp.last_input_cmd[3] = input_state.zero_command;
+    // Put them back: the dash carried each past the other.
+    pawn.initInPlace(&rig.sim.player, math.Vec3.zero, 0);
+    pp.players[3].position = math.Vec3.init(1.2, 0, pawn.PLAYER_HEIGHT * 0.5);
+    var cmd = input_state.zero_command;
+    cmd.melee = 1;
+    for (0..30) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+    try testing.expectEqual(0, rig.sim.health.hp[3]);
+    try testing.expect(rig.sim.host_last_hit_killed);
+    var seen: u64 = 0;
+    var last: ?@import("combat_log.zig").Hit = null;
+    while (rig.sim.combat.next(&seen)) |hit| last = hit;
+    try testing.expectEqual(3, seen);
+    try testing.expectEqual(vitals.HOST_INDEX, last.?.attacker);
+    try testing.expectEqual(3, last.?.victim);
+    try testing.expect(last.?.killed);
+}
+
+test "melee: misses out of reach, behind, a teammate, and from the dead" {
+    const Case = struct { peer_x: f32, allies: bool, dead: bool };
+    for ([_]Case{
+        .{ .peer_x = 4.5, .allies = false, .dead = false },
+        .{ .peer_x = -1.2, .allies = false, .dead = false },
+        .{ .peer_x = 1.2, .allies = true, .dead = false },
+        .{ .peer_x = 1.2, .allies = false, .dead = true },
+    }) |case| {
+        var rig = try TestRig.init(testing.allocator);
+        defer rig.deinit(testing.allocator);
+        const pp = try allocPeerPlayers(testing.allocator);
+        defer testing.allocator.destroy(pp);
+        peers.peerActivate(pp, 3, math.Vec3.init(case.peer_x, 0, 1), 0);
+        var stub: FireWithViewTickStub = .{ .target_slot = 999, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
+        simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), fireWithViewTickLookupFn);
+        var sides: @import("teams.zig").Teams = undefined;
+        sides.initInPlace(0, 4);
+        if (case.allies) rig.sim.teams = &sides;
+        if (case.dead) {
+            rig.sim.health.hp[vitals.HOST_INDEX] = 0;
+            rig.sim.health.death_tick[vitals.HOST_INDEX] = 1;
+        }
+        var cmd = input_state.zero_command;
+        cmd.melee = 1;
+        for (0..60) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+        try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[3]);
+    }
+}

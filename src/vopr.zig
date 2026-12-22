@@ -264,8 +264,8 @@ fn runAndCheck(gpa: std.mem.Allocator, course: *vopr.Course, scenario: *const sc
         return false;
     }
     std.debug.print(
-        "ok  delivered={d} dropped={d} hits={d} deaths={d} prediction_error={d:.4}m\n",
-        .{ first.delivered, first.dropped, first.hits.checked, first.deaths_total, first.prediction_error_m_max },
+        "ok  delivered={d} dropped={d} hits={d} swings={d} deaths={d} prediction_error={d:.4}m\n",
+        .{ first.delivered, first.dropped, first.hits.checked, first.hits.swings, first.deaths_total, first.prediction_error_m_max },
     );
     return true;
 }

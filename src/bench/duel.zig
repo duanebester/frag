@@ -23,6 +23,7 @@ const decal = @import("../sim/decal_ring.zig");
 const geom = @import("../geom/comptime.zig");
 const input_state = @import("../game/input_state.zig");
 const lagcomp = @import("../sim/systems/lagcomp.zig");
+const melee = @import("../sim/systems/melee.zig");
 const limits = @import("../limits.zig");
 const map_bake = @import("../geom/bake.zig");
 const math = @import("../core/math.zig");
@@ -103,7 +104,7 @@ pub const Outcome = struct {
     met: u32 = 0,
     met_late: u32 = 0,
     quick_deaths: u32 = 0,
-    /// Times someone fell to half health, and times they healed fully.
+    /// Times someone lost their whole shield, and times they healed fully.
     hurt: u32 = 0,
     recovered: u32 = 0,
 };
@@ -225,14 +226,29 @@ fn step(space: *Workspace, ground: *const tactics.Ground, t: u32) void {
     }
     for (fighters, &commands, alive) |*fighter, *command, living| {
         if (living) pawn.update(&fighter.player, command, DT, ground.bvh);
+        weapons.holsterForSwing(&fighter.weapon, command, &fighter.player);
         fighter.trail[t % tactics.AIM_LAG_TICKS] = fighter.player.position;
     }
     var shots: [2]weapons.UpdateOutputs = undefined;
     for (&shots, 0..) |*shot, side| {
         if (alive[side]) shoot(space, ground, side, alive[1 - side], &commands[side], t, shot) else shot.last_shot_kind = .miss;
     }
-    for (&shots, 0..) |*shot, side| {
-        if (shot.last_shot_kind == .capsule) land(space, @intCast(side), shot.last_shot_region, t);
+    // Judged before anything lands, so neither seat swings first.
+    var swings: [2]bool = undefined;
+    for (&swings, 0..) |*swing, side| {
+        swing.* = alive[0] and alive[1] and melee.reaches(&fighters[side].player, &fighters[1 - side].player, ground.bvh) != null;
+    }
+    for (&shots, swings, 0..) |*shot, swing, index| {
+        const side: u8 = @intCast(index);
+        const hp = space.health.hp[1 - side];
+        if (hp == 0) continue;
+        if (swing) {
+            fighters[side].player.melee_spent = true;
+            land(space, side, melee.damageTo(hp), t);
+        } else if (shot.last_shot_kind == .capsule) land(space, side, switch (shot.last_shot_region) {
+            .head => vitals.headshotDamage(&space.health, 1 - side),
+            .body => vitals.DAMAGE_PER_HIT,
+        }, t);
     }
 }
 
@@ -252,14 +268,10 @@ fn shoot(space: *Workspace, ground: *const tactics.Ground, side: usize, foe_aliv
 }
 
 /// Apply one hit by `side` and keep the books.
-fn land(space: *Workspace, side: u8, region: weapons.HitRegion, t: u32) void {
+fn land(space: *Workspace, side: u8, damage: u16, t: u32) void {
     assert(side < 2);
     assert(t > 0);
     const target = 1 - side;
-    const damage = switch (region) {
-        .head => vitals.headshotDamage(&space.health, target),
-        .body => vitals.DAMAGE_PER_HIT,
-    };
     const victim = &space.fighters[target];
     victim.mind.feel(pawn.eyePosition(&space.fighters[side].player), t);
     meet(&space.outcome, victim, t);

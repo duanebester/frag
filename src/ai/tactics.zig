@@ -15,6 +15,7 @@ const ai_bot = @import("bot.zig");
 const geom = @import("../geom/comptime.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
+const melee = @import("../sim/systems/melee.zig");
 const math = @import("../core/math.zig");
 const pathing = @import("routes.zig");
 const pawn = @import("../game/player.zig");
@@ -42,6 +43,10 @@ const AIM_DRIFT_TICKS: u32 = HZ / 4;
 const ALERT_TICKS: u32 = HZ;
 const CHASE_REPLAN_TICKS: u32 = HZ / 2;
 const STRAFE_DISTANCE_M: f32 = 6;
+/// A rusher this close goes in for a melee instead of moving sideways.
+const CHARGE_DISTANCE_M: f32 = 4.5;
+/// Swinging pays off from here: most of the dash, then the reach.
+const SWING_DISTANCE_M: f32 = melee.REACH_M + 0.8;
 const HOLD_TICKS: u32 = 15 * HZ;
 /// A hurt player looks for cover this far away, and looks again this often
 /// while the other can still see it.
@@ -223,7 +228,7 @@ pub const Mind = struct {
     /// 1 or -1: which way it turns and strafes first this life. A fixed
     /// way would suit one side of a mirrored map and hurt the other.
     handed: f32,
-    /// Fell to half health and has not healed since.
+    /// Lost its whole shield and has not healed since.
     hurt: bool,
     /// Has somewhere to hide and is going there or waiting there.
     hiding: bool,
@@ -282,7 +287,10 @@ pub const Mind = struct {
             const aim = ai_bot.aimAt(scene.me, aimPoint(self, scene));
             command.mouse_delta_x = aim.dx;
             command.mouse_delta_y = aim.dy;
-            if (scene.t - since >= REACTION_TICKS) command.fire = aim.fire;
+            if (scene.t - since >= REACTION_TICKS) {
+                command.fire = aim.fire;
+                command.melee = @intFromBool(inSwingReach(scene));
+            }
         } else {
             const aim = ai_bot.aimAt(scene.me, pawn.eyePosition(scene.me).add(watch(self, scene, push)));
             // Turn at a third of the speed of a snap onto a target.
@@ -335,6 +343,16 @@ fn watch(self: *const Mind, scene: *const Scene, push: pathing.Steer) math.Vec3 
     return math.Vec3.init(@cos(centre + sweep) * 10, @sin(centre + sweep) * 10, -0.05 * @max(scene.me.position.z() - 1, 0) * 10);
 }
 
+/// Whether a swing started now would reach the other player.
+fn inSwingReach(scene: *const Scene) bool {
+    const way = scene.foe.position.sub(scene.me.position);
+    const flat = @sqrt(way.x() * way.x() + way.y() * way.y());
+    assert(std.math.isFinite(flat));
+    assert(SWING_DISTANCE_M < STRAFE_DISTANCE_M);
+    if (flat > SWING_DISTANCE_M or @abs(way.z()) > 1) return false;
+    return way.x() * @cos(scene.me.yaw) + way.y() * @sin(scene.me.yaw) > 0.9 * flat;
+}
+
 fn aimPoint(self: *Mind, scene: *const Scene) math.Vec3 {
     if (scene.t % AIM_DRIFT_TICKS == 0) {
         // Two uniform draws make a triangular spread, close to a normal one.
@@ -358,7 +376,8 @@ fn checkHealth(self: *Mind, scene: *const Scene) void {
     assert(scene.hp > 0);
     assert(scene.hp <= vitals.MAX_HP);
     if (!self.hurt) {
-        if (scene.hp > vitals.MAX_HP / 2) return;
+        // With any shield left it stays in the fight.
+        if (scene.hp > vitals.BODY_HP) return;
         self.hurt = true;
         return;
     }
@@ -420,13 +439,16 @@ fn hiddenFrom(bvh: *const accel.Bvh, eye: math.Vec3, position: math.Vec3) bool {
     return !clearBetween(bvh, eye, position.add(shoulder)) and !clearBetween(bvh, eye, position.sub(shoulder));
 }
 
-/// Close up, everyone moves sideways to be harder to hit.
+/// Close up, everyone moves sideways to be harder to hit, except that a
+/// rusher charges the last stretch.
 fn sidestep(self: *const Mind, scene: *const Scene) ?pathing.Steer {
     assert(self.seen_since != null);
     const way = scene.foe.position.sub(scene.me.position);
     const flat = @sqrt(way.x() * way.x() + way.y() * way.y());
     assert(std.math.isFinite(flat));
     if (flat >= STRAFE_DISTANCE_M or flat <= 0.5) return null;
+    const charging = self.style == .rusher and flat < CHARGE_DISTANCE_M and !self.head_only and @abs(way.z()) < 0.6;
+    if (charging) return .{ .x = way.x() / flat, .y = way.y() / flat, .jump = false, .arrived = false };
     const turn: f32 = if ((scene.t / (HZ / 2)) % 2 == 0) self.handed else -self.handed;
     return .{ .x = -way.y() / flat * turn, .y = way.x() / flat * turn, .jump = false, .arrived = false };
 }

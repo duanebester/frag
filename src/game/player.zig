@@ -104,6 +104,19 @@ const JUMP_SPEED_M_S: f32 = 5.8;
 /// long enough to aim mid-air, the Halo arc. Tunable.
 const GRAVITY_M_S2: f32 = 12.0;
 
+/// A melee swing, start to finish: 0.7 s, which is also the shortest time
+/// between two.
+pub const MELEE_TICKS: u8 = 90;
+/// It opens with a dash along the view, about 1.2 m. The dash carries no
+/// speed out of it and is followed by a slow stretch, so that crossing a
+/// map by swinging is no faster than running.
+const LUNGE_TICKS: u8 = 14;
+const LUNGE_SPEED_M_S: f32 = 11.0;
+const SLOW_TICKS: u8 = 50;
+const SLOW_SHARE: f32 = 0.5;
+/// The rifle is the weapon being swung, so it cannot fire until 0.35 s in.
+const NO_FIRE_TICKS: u8 = 45;
+
 /// Maximum pitch in radians. Just under 90° so the camera's `up`
 /// vector never collapses against the look direction (which would
 /// make `lookAtRH`'s cross-product degenerate).
@@ -150,11 +163,17 @@ pub const Player = extern struct {
     /// jump-suppression).
     on_ground: bool,
 
-    /// 23 bytes of pad. Vec3's 16-byte natural alignment forces the
+    /// Ticks left of a melee swing, 0 when none is under way. Snapshots do
+    /// not carry it: a client restores its own record (`net/reconcile.zig`).
+    melee_ticks: u8 = 0,
+    /// This swing has hit somebody. Set by the simulation that decides hits
+    /// and never read by movement, so clients need not know it.
+    melee_spent: bool = false,
+
+    /// 21 bytes of pad. Vec3's 16-byte natural alignment forces the
     /// struct to a 64-byte total; spelling out every byte (one
     /// `_pad*` field per power-of-two boundary) per CLAUDE rule 21.
-    _pad0: u8 = 0,
-    _pad1: u16 = 0,
+    _pad1: u8 = 0,
     _pad2: u32 = 0,
     _pad3: u64 = 0,
     _pad4: u64 = 0,
@@ -162,7 +181,7 @@ pub const Player = extern struct {
 
 comptime {
     // 16 (position) + 16 (velocity) + 4 (yaw) + 4 (pitch) + 1
-    // (on_ground) + 1 + 2 + 4 + 8 + 8 (pads) = 64. The trailing 8
+    // (on_ground) + 1 + 1 (melee) + 1 + 4 + 8 + 8 (pads) = 64. The trailing 8
     // bytes (pad4) are mandatory — Vec3 is 16-aligned which forces
     // the struct's size to a multiple of 16. Pinning so a future
     // field add is a code-review event.
@@ -192,7 +211,8 @@ pub fn initInPlace(self: *Player, spawn_xy: math.Vec3, yaw: f32) void {
     self.yaw = yaw;
     self.pitch = 0;
     self.on_ground = true;
-    self._pad0 = 0;
+    self.melee_ticks = 0;
+    self.melee_spent = false;
     self._pad1 = 0;
     self._pad2 = 0;
     self._pad3 = 0;
@@ -210,7 +230,8 @@ pub fn initInPlace(self: *Player, spawn_xy: math.Vec3, yaw: f32) void {
 ///
 ///   1. Integrate look (yaw + pitch from mouse delta).
 ///   2. Compute movement basis (forward/right) from yaw.
-///   3. Build target horizontal velocity from `cmd.move_*`.
+///   3. Build target horizontal velocity from `cmd.move_*`, or dash
+///      while a melee swing opens.
 ///   4. Apply jump impulse if on_ground & jump.
 ///   5. Apply gravity if !on_ground.
 ///   6. Compute motion vector and pass to `capsule.moveAndSlide`,
@@ -250,7 +271,8 @@ pub fn update(
     // 3. Steer the carried horizontal velocity toward the wish
     // velocity (diagonals normalised, so W+D is not 41% faster).
     const wish = horizontalVelocity(forward, right, cmd.move_forward, cmd.move_right);
-    const horizontal = steerHorizontal(self.velocity, wish, self.on_ground, dt_seconds);
+    advanceSwing(self, cmd.melee != 0);
+    const horizontal = swingHorizontal(self, forward, wish, dt_seconds);
 
     // 4. Vertical: jump impulse on rising edge of (on_ground & jump).
     var vz = self.velocity.z();
@@ -289,6 +311,20 @@ pub fn update(
     if (sweep.on_ground and self.velocity.z() < 0) {
         self.velocity = math.Vec3.init(self.velocity.x(), self.velocity.y(), 0);
     }
+}
+
+/// Ticks since the current swing began, or null without one.
+pub fn swingAge(self: *const Player) ?u8 {
+    assert(self.melee_ticks <= MELEE_TICKS);
+    if (self.melee_ticks == 0) return null;
+    return MELEE_TICKS - self.melee_ticks;
+}
+
+/// Whether a swing keeps the rifle from firing.
+pub fn swingBlocksFire(self: *const Player) bool {
+    comptime assert(NO_FIRE_TICKS < MELEE_TICKS);
+    const age = swingAge(self) orelse return false;
+    return age < NO_FIRE_TICKS;
 }
 
 // =============================================================================
@@ -400,6 +436,33 @@ fn wrapYaw(yaw: *f32) void {
     // range. Bounds are inclusive because -3π wraps onto exactly -π.
     assert(yaw.* >= -std.math.pi);
     assert(yaw.* <= std.math.pi);
+}
+
+/// Count the swing down, or start one. A held button swings again as soon
+/// as the last swing ends.
+fn advanceSwing(self: *Player, pressed: bool) void {
+    assert(self.melee_ticks <= MELEE_TICKS);
+    if (self.melee_ticks > 0) {
+        self.melee_ticks -= 1;
+    } else if (pressed) {
+        self.melee_ticks = MELEE_TICKS;
+        self.melee_spent = false;
+    }
+    assert(self.melee_ticks <= MELEE_TICKS);
+}
+
+/// The horizontal velocity, with what a swing does to it.
+fn swingHorizontal(self: *const Player, forward: math.Vec3, wish: math.Vec3, dt_seconds: f32) math.Vec3 {
+    assert(@abs(forward.lengthSquared() - 1.0) < 1e-3);
+    comptime assert(LUNGE_TICKS < SLOW_TICKS);
+    const age = swingAge(self) orelse return steerHorizontal(self.velocity, wish, self.on_ground, dt_seconds);
+    if (age < LUNGE_TICKS) return forward.scale(LUNGE_SPEED_M_S);
+    // Cut the dash off, or a jump would carry its speed across the map.
+    const start = if (age == LUNGE_TICKS) forward.scale(WALK_SPEED_M_S) else self.velocity;
+    const share: f32 = if (age < SLOW_TICKS) SLOW_SHARE else 1;
+    const result = steerHorizontal(start, wish.scale(share), self.on_ground, dt_seconds);
+    assert(result.length() < LUNGE_SPEED_M_S);
+    return result;
 }
 
 /// Build the target horizontal velocity from the basis + axis
@@ -773,4 +836,49 @@ test "integrateLook agrees with update step 1 for the same delta" {
     integrateLook(&yaw, &pitch, 73, -21);
     try testing.expectApproxEqAbs(p.yaw, yaw, 1e-6);
     try testing.expectApproxEqAbs(p.pitch, pitch, 1e-6);
+}
+
+/// Metres covered in `seconds` of holding W, with or without melee held.
+fn runDistance(bvh: *const accel.Bvh, seconds: u32, melee: u32) f32 {
+    var p: Player = undefined;
+    initInPlace(&p, math.Vec3.init(-14, 0, 0), 0);
+    var cmd = input_state.zero_command;
+    cmd.move_forward = 1;
+    cmd.melee = melee;
+    for (0..seconds * 128) |_| update(&p, &cmd, 1.0 / 128.0, bvh);
+    return p.position.x() + 14;
+}
+
+test "a melee dashes at once, and swinging never outruns running" {
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+    var p: Player = undefined;
+    initInPlace(&p, math.Vec3.zero, std.math.pi / 2.0);
+    var cmd = input_state.zero_command;
+    cmd.melee = 1;
+    for (0..LUNGE_TICKS) |_| update(&p, &cmd, 1.0 / 128.0, bvh);
+    // Along the view, which is +Y here.
+    try testing.expectApproxEqAbs(@as(f32, 0), p.position.x(), 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 1.2), p.position.y(), 0.05);
+    try testing.expect(swingBlocksFire(&p));
+
+    // The empty BVH has no floor, so this falls: the air is the case where
+    // speed lasts longest.
+    try testing.expect(runDistance(bvh, 4, 1) <= runDistance(bvh, 4, 0));
+}
+
+test "a held melee button swings again only when the swing is over" {
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+    var p: Player = undefined;
+    initInPlace(&p, math.Vec3.zero, 0);
+    var cmd = input_state.zero_command;
+    cmd.melee = 1;
+    var starts: u32 = 0;
+    for (0..2 * @as(u32, MELEE_TICKS) + 2) |_| {
+        update(&p, &cmd, 1.0 / 128.0, bvh);
+        starts += @intFromBool(swingAge(&p) == 0);
+        if (swingAge(&p) == 0) p.melee_spent = true;
+    }
+    try testing.expectEqual(2, starts);
 }

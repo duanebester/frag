@@ -34,11 +34,11 @@
 //!     view_tick      : u32   (Pass 8.7.7 — most recent server snapshot tick
 //!                              the client had decoded when the input was
 //!                              produced; 0 → "no rewind requested")
-//!     _pad1          : u32   (always 0; bleed-guard per CLAUDE rule 21)
+//!     melee          : u32   (0 or 1)
 //! ```
 //!
 //! Pass 8.7.7 changed the byte at offset 24 from a `f32` slot
-//! (`_pad0`) to a `u32` slot (`view_tick`). The trailing `_pad1`
+//! (`_pad0`) to a `u32` slot (`view_tick`). The trailing pad, now `melee`,
 //! likewise switched from `f32` to `u32` so the trailing 8 bytes
 //! are uniformly integer-typed and the decoder doesn't need to
 //! finite-check them. Total payload size is unchanged at 32 B,
@@ -154,7 +154,7 @@ pub const EncodeInputError = error{
 /// delta encoder (`snapshot_delta.encodeDelta` does the same).
 ///
 /// Field order is locked: forward, right, jump, fire, mouse_x,
-/// mouse_y, view_tick, _pad1. Changing the order would silently
+/// mouse_y, view_tick, melee. Changing the order would silently
 /// break every deployed client — pinned by the test
 /// `encode/decode round-trip` below plus the offset assertions
 /// inside `writeFloat32`.
@@ -176,11 +176,8 @@ pub fn encodeInput(cmd: input_state.FrameCommand, out: []u8) EncodeInputError!u3
     // snapshot writes 0 here, which the server interprets as
     // "no rewind requested."
     writeU32(out, 24, cmd.view_tick);
-    // Trailing pad — always zero on the wire so a peer that later
-    // grows the FrameCommand without bumping the version sees a
-    // deterministic zero in those bytes, independent of how the
-    // caller initialised `cmd._pad1` (CLAUDE rule 21).
-    writeU32(out, 28, 0);
+    assert(cmd.melee <= 1);
+    writeU32(out, 28, cmd.melee);
 
     return INPUT_PAYLOAD_BYTES;
 }
@@ -218,8 +215,8 @@ pub fn decodeInput(payload: []const u8) DecodeInputError!input_state.FrameComman
         // values); the rewind path's window-clamp logic in Pass
         // 8.7.8 handles every legal value including 0.
         .view_tick = readU32(payload, 24),
-        // Trailing u32 pad. No finite-check; encoder writes 0.
-        ._pad1 = readU32(payload, 28),
+        // Any other value means pressed, so nothing here can be malformed.
+        .melee = @intFromBool(readU32(payload, 28) != 0),
     };
 
     // Validate every f32 field is finite. NaN propagation through
@@ -227,7 +224,7 @@ pub fn decodeInput(payload: []const u8) DecodeInputError!input_state.FrameComman
     // catching it here is cheap. CLAUDE rule 11: split into
     // six checks so the failing field is identifiable by which
     // assertion fires under a debug build. `view_tick` and
-    // `_pad1` are u32 — finiteness is structural, not runtime.
+    // `melee` are integers, so finiteness is structural, not runtime.
     if (!std.math.isFinite(cmd.move_forward)) return DecodeInputError.NonFiniteField;
     if (!std.math.isFinite(cmd.move_right)) return DecodeInputError.NonFiniteField;
     if (!std.math.isFinite(cmd.jump)) return DecodeInputError.NonFiniteField;
@@ -304,7 +301,7 @@ test "encode/decode round-trip preserves every field bit-exactly" {
         .mouse_delta_x = 12.5,
         .mouse_delta_y = -3.25,
         .view_tick = 4242,
-        ._pad1 = 0,
+        .melee = 1,
     };
 
     var buf: [INPUT_PAYLOAD_BYTES]u8 = undefined;
@@ -319,7 +316,7 @@ test "encode/decode round-trip preserves every field bit-exactly" {
     try testing.expectEqual(original.mouse_delta_x, decoded.mouse_delta_x);
     try testing.expectEqual(original.mouse_delta_y, decoded.mouse_delta_y);
     try testing.expectEqual(original.view_tick, decoded.view_tick);
-    try testing.expectEqual(original._pad1, decoded._pad1);
+    try testing.expectEqual(original.melee, decoded.melee);
 }
 
 test "encode writes exactly INPUT_PAYLOAD_BYTES into a larger buffer" {
@@ -371,7 +368,7 @@ test "decode rejects NaN in any f32 field" {
     // Inject NaN into each f32 field slot in turn; decode must
     // reject every variant. This is what protects sim's
     // integrators from a malicious / corrupt client. Pass 8.7.7:
-    // the `view_tick` (offset 24) and `_pad1` (offset 28) slots
+    // the `view_tick` (offset 24) and `melee` (offset 28) slots
     // are now u32, and a `0x7FC00000` bit pattern in either
     // decodes to a finite integer (2_143_289_344) — not a
     // NaN — so they are deliberately excluded from this scan.
@@ -389,7 +386,7 @@ test "decode rejects +infinity in any f32 field" {
     // Same as NaN but with +inf. Sim's `velocity += inf * dt`
     // would saturate the integrator on the first frame and
     // teleport the player to the map's far corner. Same
-    // exclusion as the NaN test: u32 fields (view_tick, _pad1)
+    // exclusion as the NaN test: u32 fields (view_tick, melee)
     // can't be non-finite by construction.
     const fields: [6]u32 = .{ 0, 4, 8, 12, 16, 20 };
     for (fields) |field_offset| {
@@ -420,7 +417,7 @@ test "decode accepts arbitrary u32 patterns in view_tick (Pass 8.7.7)" {
             .mouse_delta_x = 0,
             .mouse_delta_y = 0,
             .view_tick = view_tick,
-            ._pad1 = 0,
+            .melee = 0,
         };
         var buf: [INPUT_PAYLOAD_BYTES]u8 = undefined;
         _ = try encodeInput(cmd, &buf);
@@ -442,7 +439,7 @@ test "view_tick wire bytes are little-endian (Pass 8.7.7)" {
         .mouse_delta_x = 0,
         .mouse_delta_y = 0,
         .view_tick = 0x1234_5678,
-        ._pad1 = 0,
+        .melee = 0,
     };
     var buf: [INPUT_PAYLOAD_BYTES]u8 = undefined;
     _ = try encodeInput(cmd, &buf);
@@ -450,7 +447,7 @@ test "view_tick wire bytes are little-endian (Pass 8.7.7)" {
     try testing.expectEqual(@as(u8, 0x56), buf[25]);
     try testing.expectEqual(@as(u8, 0x34), buf[26]);
     try testing.expectEqual(@as(u8, 0x12), buf[27]);
-    // `_pad1` (offset 28) must remain zero.
+    // `melee` (offset 28) is not pressed.
     try testing.expectEqual(@as(u8, 0x00), buf[28]);
     try testing.expectEqual(@as(u8, 0x00), buf[29]);
     try testing.expectEqual(@as(u8, 0x00), buf[30]);
@@ -479,7 +476,7 @@ test "wire bytes are little-endian (move_forward = 1.0 → 0x3F800000)" {
         .mouse_delta_x = 0,
         .mouse_delta_y = 0,
         .view_tick = 0,
-        ._pad1 = 0,
+        .melee = 0,
     };
     var buf: [INPUT_PAYLOAD_BYTES]u8 = undefined;
     _ = try encodeInput(cmd, &buf);

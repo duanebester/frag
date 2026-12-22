@@ -290,6 +290,7 @@ fn appendFeed(self: *const CombatHud, canvas: *const Canvas, view: *const View) 
         const symbol: []const u8 = switch (kill.kind) {
             .body => ">",
             .head => &.{glyphs.HEADSHOT},
+            .melee => &.{glyphs.FIST},
         };
         const pad = dot * 5;
         const width = widthPx(attacker, dot) + widthPx(symbol, dot) + widthPx(victim, dot) + pad * 4;

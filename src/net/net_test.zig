@@ -582,7 +582,7 @@ fn makeInput(forward: f32, fire: f32, mouse_x: f32) input_state.FrameCommand {
         .mouse_delta_x = mouse_x,
         .mouse_delta_y = 0,
         .view_tick = 0,
-        ._pad1 = 0,
+        .melee = 0,
     };
 }
 

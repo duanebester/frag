@@ -212,6 +212,12 @@ module below is **CLEANED** (audited, with actions done or deliberately triaged)
   - Strengths: walks the `HEALTH_TABLE_SIZE`-capped table; gated on `isRespawnReady`; deterministic round-robin spawn picker keyed by `respawn_count[slot]` (rule 11 positive ordering); well-asserted for its size (5 / 3 clears the 2/fn bar).
 - **Status:** CLEANED
 
+## `sim/systems/melee.zig` (rank 3)
+
+- **Does:** Decides who a melee swing hits. A hit strips a whole shield, or kills if none is left. The swing and its dash live in `game/player.zig`, because clients predict them.
+- **Interface:** `resolve`, `reaches`, `damageTo`, `REACH_M`.
+- **Used by:** `sim/tick.zig`; the duels and bots use `reaches`, `damageTo` and `REACH_M`.
+
 ## `sim/combat_log.zig` (rank 3)
 
 - **Does:** Keeps the last 256 hits for the HUD. Nothing in the simulation reads it.
@@ -220,8 +226,8 @@ module below is **CLEANED** (audited, with actions done or deliberately triaged)
 
 ## `sim/systems/damage.zig` (rank 3)
 
-- **Does:** Every hit ends in `strike`: it applies damage, records the hit and scores a kill in the live phase. `applyDamageFromCapsuleHit` turns a resolved `.capsule` shot into an HP deduction — `.head` → `headshotDamage` (lethal once shields are down), `.body` → `DAMAGE_PER_HIT` — on the target's health-table slot. Called from both the host (`tickOnce`) and peer (`peer_input`) fire paths.
-- **Interface:** `applyDamageFromCapsuleHit`, `strike`.
+- **Does:** Every hit ends in `strike`, bullet or melee: it applies damage, records the hit and scores a kill in the live phase. `applyDamageFromCapsuleHit` turns a resolved `.capsule` shot into an HP deduction — `.head` → `headshotDamage` (lethal once shields are down), `.body` → `DAMAGE_PER_HIT` — on the target's health-table slot. Called from both the host (`tickOnce`) and peer (`peer_input`) fire paths.
+- **Interface:** `applyDamageFromCapsuleHit`, `strike`, `playerOf`.
 - **Used by:** `sim/tick.zig` (host fire) and `sim/systems/peer_input.zig` (peer fire).
 - **Cleanup:**
   - [x] (rule 16, S) "Architecture Cleanup item 3" doc-drift (shared, all six systems headers). Done: the dead (Architecture Cleanup item N) tag was stripped from this header. Closed under cross-cutting finding 6.

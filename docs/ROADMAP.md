@@ -21,7 +21,7 @@ These rules hold the vision together:
 
 Players can fight bots offline on the default arena and on Skyline, a rooftop with an exposed bridge, an underpass and a service block with a vaulted tunnel carved through it. The rifle, the bots and their hit effects are all generated shapes. VOPR explores each map, then plays seeded online matches along every kind of route on it.
 
-Skyline is four against four: you and three orange bots start in the west, four blue bots in the east. Bots fight as a squad: at most two shoot at the same player, and they tell their own side where an enemy was. The screen shows the score, who killed whom, your shield and body, and where each hit came from.
+Skyline is four against four: you and three orange bots start in the west, four blue bots in the east. Bots fight as a squad: at most two shoot at the same player, and they tell their own side where an enemy was. The screen shows the score, who killed whom, your shield and body, and where each hit came from. `F` lunges and strikes: it breaks a full shield, or kills if none is left.
 
 With `--director`, something watches how you play. Settle in one place and it pins you and sends a flanker; stay on the bridge and the bridge splits.
 
@@ -149,7 +149,7 @@ Next to try: a different arena each round, and prepared walls that break. Ranked
 - [ ] Send the sides to clients, so a server can host teams.
 - [ ] Add a duel mode with sides, so a match can show whether one side of a map wins more.
 - [x] Build the scoring and a test for it. `zig build map-score -Doptimize=ReleaseFast` plays duels between every pairing of styles on the arena, Skyline and 14 deliberately broken copies. The broken maps must rank last, or the search would optimize for the wrong thing.
-- [x] Teach the duel bots to use cover. At half health they run to the nearest place the other player cannot see, heal there, then come back. Every style sidesteps in close fights; when only rushers did, holders lost two fights in three on Skyline.
+- [x] Teach the duel bots to use cover. Once their shield is gone they run to the nearest place the other player cannot see, heal there, then come back. Every style sidesteps in close fights; when only rushers did, holders lost two fights in three on Skyline.
 - [ ] Pass that test. A broken map is caught when it ranks below both built-in maps, overall and for its own fault. Nine of 14 are caught:
 
 | Fault | Caught | Missed |
@@ -160,6 +160,8 @@ Next to try: a different arena each round, and prepared walls that break. Ranked
 | A perch over a lane or a door | | All three |
 
 Six of the 14 were built before the bots learned cover and scored once, after bots and limits were final; four of those were caught. Two harmless changes were not marked down. Skyline itself scored 0.62 and 0.76 on two seeds, so a gap smaller than about 0.15 means nothing.
+
+That table is from before melee. With melee, and bots that stay in a fight until their shield is gone, 12 of 14 are caught on one seed; the older bots catch 11 on the same seed. The misses move to the camped arena and its dead end. All three perches are caught, but by less than 0.15, so do not count on it. Pacing fell on every sound map, from 0.73 to 0.43 on the arena, because fewer hurt bots get away: 61% against 68%. The healing limits were chosen for the older bots and need a fresh look, with new broken maps.
 
 Use the score to reject maps with no cover or a useless lane. It cannot yet judge high ground: bots gain little from a perch, and nobody has checked whether people would gain more. Playtest the three perch maps before changing the bots or the limits for them. All 14 maps have now been seen, so new limits need new broken maps.
 

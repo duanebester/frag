@@ -98,6 +98,7 @@ const peer_input = @import("systems/peer_input.zig");
 const lagcomp = @import("systems/lagcomp.zig");
 const combat_log = @import("combat_log.zig");
 const damage = @import("systems/damage.zig");
+const melee = @import("systems/melee.zig");
 const respawn = @import("systems/respawn.zig");
 // Milestone 1 — the match "referee": the `SimState`-aware driver that
 // advances the phase clock, stamps the winner, and runs the round
@@ -631,6 +632,7 @@ pub fn hostCommandForLiveness(
     out.move_right = 0;
     out.jump = 0;
     out.fire = 0;
+    out.melee = 0;
     out.mouse_delta_x = 0;
     out.mouse_delta_y = 0;
     // Negative space (CLAUDE rule 11): the carry-along fields are
@@ -769,6 +771,7 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
         host_cmd.fire = 0;
         self.weapon.burst_remaining = 0;
     }
+    weapons.holsterForSwing(&self.weapon, &host_cmd, &self.player);
     var host_capsules: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
     const host_capsule_count = packHostFireCapsules(self, &host_cmd, &host_capsules);
 
@@ -838,6 +841,8 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
         // the connect.
         weapons.retargetHostHitConfirm(&weapon_out, self.player.position, self.host_last_hit_killed);
     }
+
+    melee.resolve(self);
 
     // Milestone 1 — advance the match phase clock now that *every*
     // kill this tick has been attributed (peer/bot fire resolved in
