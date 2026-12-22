@@ -134,7 +134,8 @@ Reject openings that change who can see or shoot whom. Compare GPU splats with i
 - [ ] Move the map on a server. Clients need the pieces' position in each snapshot to predict against them, and the handshake must first agree on the map (stage 3).
 - [ ] Add push and regroup orders.
 - [x] Move the map during play. On `skyline_shifting` the bridge splits and cover rises in the plaza. An alarm warns for 1.5 seconds, then the pieces slide for 2.5. People and bullet holes ride along, and a move waits rather than crush anyone. The light is baked for both ends at startup.
-- [ ] Optionally accept external proposals through a bounded queue. Validate zone, slot and expiry. Apply accepted orders on tick boundaries, record them for replay and continue locally if a response never arrives.
+- [x] Accept advice from a language model on this machine (`--adviser HOST:PORT`). Its lane, age and timing are checked, and the director carries on alone if no answer comes.
+- [ ] Record accepted advice, so a match with an adviser can be replayed.
 - [ ] Have people play it and tune it. The five seconds before a flank, the nine before the map moves and the alarm's volume are guesses.
 
 Next to try: a different arena each round, and prepared walls that break. Ranked maps stay still.

@@ -136,6 +136,7 @@ fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
     const program = if (args.len > 0) args[0] else "frag";
     std.debug.print(
         "error: {s}\nusage: {s} [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--map NAME | --skyline] [--director]\n" ++
+            "  --adviser HOST:PORT       --director, with a local language model's advice (llama-server)\n" ++
             "  --director                offline or server: bots are led; offline, Skyline splits its bridge\n" ++
             "  --map NAME                play another map offline; a wrong name lists them all\n" ++
             "  --skyline                 the same as --map skyline\n" ++
@@ -448,6 +449,7 @@ comptime {
     // apply path in `--offline --bots N` mode; the soak harness drives
     // its peers off the same `BotDriver`.
     _ = @import("ai/bot.zig");
+    _ = @import("ai/adviser.zig");
     _ = @import("ai/director.zig");
     _ = @import("ai/dispatch.zig");
     _ = @import("ai/squad.zig");

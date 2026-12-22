@@ -35,10 +35,15 @@ pub const THINK_TICKS: u32 = HZ / 2;
 /// director acts: 5 s for the squad and 9 s for the map.
 const SQUEEZE_PRESSURE: u32 = 10;
 const SHIFT_PRESSURE: u32 = 18;
+/// Good advice may bring the shift forward, but only this far.
+const ADVISED_PRESSURE: u32 = 12;
+/// Ask for advice this early, since an answer takes a second or two.
+const ADVICE_PRESSURE: u32 = 5;
 /// How long an order lasts, and the calm after each kind of move.
 pub const ORDER_TICKS: u32 = 12 * HZ;
 const SQUEEZE_REST_TICKS: u32 = 14 * HZ;
 const SHIFT_REST_TICKS: u32 = 16 * HZ;
+const ADVICE_TICKS: u32 = 15 * HZ;
 
 pub const Fighter = struct {
     position: math.Vec3,
@@ -67,6 +72,14 @@ pub const Action = union(enum) {
     shift: struct { out: bool },
 };
 
+/// Outside help, such as a language model. Indexes are the ground's lanes.
+pub const Advice = struct {
+    flank_lane: u32,
+    shift: bool,
+    /// Advice is about a moment, so it goes stale.
+    made: u32,
+};
+
 pub const Director = struct {
     /// Never written during a match, so any thread may read it. Lanes and
     /// zones are the same wherever the pieces are.
@@ -78,8 +91,16 @@ pub const Director = struct {
     pressure: [squads.MAX_FIGHTERS][limits.MAX_MAP_ZONES]u32,
     /// Lanes by how little of the map looks into them, best first.
     sheltered: [tactics.MAX_LANES]u32,
+    advice: ?Advice,
+    /// The lane the last flank took, so an adviser can vary it.
+    last_flank: ?u32,
     squeeze_after: u32,
     shift_after: u32,
+    /// How the match is going, for an adviser.
+    bot_deaths: u32,
+    people_deaths: u32,
+    bots_alive: [squads.MAX_MEMBERS]bool,
+    people_alive: [squads.MAX_FIGHTERS]bool,
 
     pub fn initInPlace(self: *Director, ground: *const tactics.Ground, map_shift: ?map_bake.Shift) void {
         assert(ground.lane_count > 0);
@@ -87,9 +108,62 @@ pub const Director = struct {
         self.ground = ground;
         self.triggers = if (map_shift) |names| .{ zoneNamed(ground.map, names.out_from), zoneNamed(ground.map, names.back_from) } else null;
         self.pressure = @splat(@splat(0));
+        self.advice = null;
+        self.last_flank = null;
         self.squeeze_after = 0;
         self.shift_after = 0;
+        self.bot_deaths = 0;
+        self.people_deaths = 0;
+        self.bots_alive = @splat(false);
+        self.people_alive = @splat(false);
         rankShelter(self);
+    }
+
+    /// Offer advice. False when it makes no sense, and nothing changes.
+    pub fn advise(self: *Director, advice: Advice, t: u32) bool {
+        assert(self.ground.lane_count > 0);
+        if (advice.flank_lane >= self.ground.lane_count) return false;
+        if (advice.made > t or t - advice.made > ADVICE_TICKS) return false;
+        self.advice = advice;
+        return true;
+    }
+
+    /// Describe the moment to an adviser. False while nothing is brewing:
+    /// the player is dead, on the move, or already being dealt with.
+    pub fn describe(self: *const Director, state: *const State, writer: *std.Io.Writer) error{WriteFailed}!bool {
+        const ground = self.ground;
+        const zones = ground.map.zones;
+        assert(zones.len > 0);
+        const hot = self.hottest();
+        const pressure = self.pressure[hot.person][hot.zone];
+        if (pressure < ADVICE_PRESSURE or self.advice != null) return false;
+        if (state.tick + ADVICE_TICKS / 2 < self.squeeze_after) return false;
+        try writer.print("The player has held {s} for {d} seconds.\nLanes:", .{ zones[hot.zone].name, pressure * THINK_TICKS / HZ });
+        for (ground.lanes[0..ground.lane_count]) |zone| try writer.print(" {s}", .{zones[zone].name});
+        if (self.last_flank) |lane| try writer.print(".\nThe last flank came by {s}", .{zones[ground.lanes[lane]].name});
+        var others: u32 = 0;
+        for (&state.people, 0..) |*person, index| others += @intFromBool(person.here and index != hot.person);
+        try writer.print(".\nThe player has {d}% health and {d} teammates. People have died {d} times and bots {d} times.\nBots:", .{
+            percent(state.people[hot.person].hp), others, self.people_deaths, self.bot_deaths,
+        });
+        for (state.bots[0..state.bot_count], 0..) |*bot, slot| {
+            const here = pathing.zonesAt(ground.map, bot.position);
+            const name = if (here == 0) "the open" else zones[@ctz(here)].name;
+            if (bot.hp == 0) try writer.print(" {d} dead;", .{slot}) else try writer.print(" {d} in {s} at {d}% health;", .{ slot, name, percent(bot.hp) });
+        }
+        if (self.triggers != null) try writer.print("\nThe map is {s}.", .{if (state.out) "split open: the bridge has a gap and the plaza has cover" else "closed: the bridge is whole and the plaza is bare"});
+        return true;
+    }
+
+    /// The lane called `name`, for advice that comes in words.
+    pub fn laneNamed(self: *const Director, name: []const u8) ?u32 {
+        const ground = self.ground;
+        assert(ground.lane_count > 0);
+        for (ground.lanes[0..ground.lane_count], 0..) |zone, lane| {
+            assert(zone < ground.map.zones.len);
+            if (std.mem.eql(u8, ground.map.zones[zone].name, name)) return @intCast(lane);
+        }
+        return null;
     }
 
     /// Look at the match and decide what to do about it, if anything. Call
@@ -97,11 +171,30 @@ pub const Director = struct {
     pub fn think(self: *Director, state: *const State) ?Action {
         assert(state.bot_count > 0);
         assert(state.bot_count <= squads.MAX_MEMBERS);
+        self.countDeaths(state);
+        const t = state.tick;
+        if (self.advice) |advice| if (t - advice.made > ADVICE_TICKS) {
+            self.advice = null;
+        };
         self.feelPressure(state);
         if (self.shift(state)) |action| return action;
         const hot = self.hottest();
-        if (self.pressure[hot.person][hot.zone] < SQUEEZE_PRESSURE or state.tick < self.squeeze_after) return null;
+        if (self.pressure[hot.person][hot.zone] < SQUEEZE_PRESSURE or t < self.squeeze_after) return null;
         return self.squeeze(hot, state);
+    }
+
+    /// Respawning takes seconds, so looking twice a second misses nobody.
+    fn countDeaths(self: *Director, state: *const State) void {
+        comptime assert(THINK_TICKS < vitals.BOT_RESPAWN_DELAY_TICKS);
+        assert(state.bot_count <= self.bots_alive.len);
+        for (&state.people, &self.people_alive) |*person, *alive| {
+            if (alive.* and person.here and person.hp == 0) self.people_deaths += 1;
+            alive.* = person.here and person.hp > 0;
+        }
+        for (state.bots[0..state.bot_count], self.bots_alive[0..state.bot_count]) |*bot, *alive| {
+            if (alive.* and bot.hp == 0) self.bot_deaths += 1;
+            alive.* = bot.hp > 0;
+        }
     }
 
     /// Note where everyone is. The dead and the gone start over.
@@ -139,13 +232,16 @@ pub const Director = struct {
     fn shift(self: *Director, state: *const State) ?Action {
         const triggers = self.triggers orelse return null;
         if (state.moving or state.tick < self.shift_after) return null;
+        const advised = if (self.advice) |advice| advice.shift else false;
+        const needed: u32 = if (advised) ADVISED_PRESSURE else SHIFT_PRESSURE;
         const trigger = triggers[@intFromBool(state.out)];
         assert(trigger < self.ground.map.zones.len);
         var longest: u32 = 0;
         for (&self.pressure) |*pressure| longest = @max(longest, pressure[trigger]);
-        if (longest < SHIFT_PRESSURE) return null;
+        if (longest < needed) return null;
         self.shift_after = state.tick + stages.MOVE_TICKS + SHIFT_REST_TICKS;
         for (&self.pressure) |*pressure| pressure[trigger] = 0;
+        self.advice = null;
         assert(self.shift_after > state.tick);
         return .{ .shift = .{ .out = !state.out } };
     }
@@ -157,15 +253,18 @@ pub const Director = struct {
         const pin = pickBot(state, target, flank, .nearest);
         const lane = self.flankLane(hot.zone);
         assert(lane < self.ground.lane_count);
+        self.last_flank = lane;
         self.squeeze_after = state.tick + SQUEEZE_REST_TICKS;
         assert(pin != flank);
         return .{ .squeeze = .{ .person = hot.person, .zone = hot.zone, .pin = pin, .flank = flank, .by_lane = lane } };
     }
 
-    /// The most sheltered lane that is not where the player already looks.
+    /// The advised lane, or the most sheltered one that is not where the
+    /// player already looks.
     fn flankLane(self: *const Director, zone: u32) u32 {
         const ground = self.ground;
         assert(ground.lane_count > 0);
+        if (self.advice) |advice| if (ground.lanes[advice.flank_lane] != zone) return advice.flank_lane;
         for (self.sheltered[0..ground.lane_count]) |lane| {
             if (ground.lanes[lane] != zone) return lane;
         }
@@ -188,6 +287,12 @@ fn pickBot(state: *const State, target: math.Vec3, except: ?u32, want: enum { ne
         best_distance = distance;
     }
     return best;
+}
+
+fn percent(hp: u16) u32 {
+    assert(hp <= vitals.MAX_HP);
+    comptime assert(vitals.MAX_HP > 0);
+    return @as(u32, hp) * 100 / vitals.MAX_HP;
 }
 
 fn zoneNamed(map: *const geom.BakedMap, name: []const u8) u32 {
@@ -270,6 +375,7 @@ const Rehearsal = struct {
             .stage = &self.stage,
             .grounds = .{ &self.grounds[0], &self.grounds[1] },
             .shift = skyline.shifting.shift,
+            .adviser = null,
         });
         self.tick = 0;
         return self;
@@ -297,7 +403,7 @@ const Rehearsal = struct {
     }
 };
 
-test "director: camping the bridge brings a squeeze, then the bridge splits; camping the plaza closes it" {
+test "director: camping the bridge brings a squeeze, then the bridge splits; camping the plaza closes it; advice is checked" {
     const show = try Rehearsal.init();
     defer show.deinit();
     const map = show.grounds[0].map;
@@ -337,6 +443,7 @@ test "director: camping the bridge brings a squeeze, then the bridge splits; cam
     try testing.expectEqual(@as(f32, 0), show.stage.phase);
     for (0..THINK_TICKS) |_| _ = show.step();
     try testing.expectEqual(&show.grounds[0], show.squad.ground);
+    try expectCheckedAdvice(show);
     try expectClientSqueezed(show);
     try expectThreadAnswers(show);
 }
@@ -378,4 +485,23 @@ fn expectThreadAnswers(show: *Rehearsal) !void {
     }
     try testing.expectEqual(.game, dispatch.turn.load(.acquire));
     try testing.expectEqual(show.tick, dispatch.orders.made);
+}
+
+/// Senseless or stale advice is refused and good advice picks the lane.
+/// It shares the rehearsal above because exploring the map takes most of
+/// the time.
+fn expectCheckedAdvice(show: *Rehearsal) !void {
+    const director = &show.dispatch.director;
+    assert(director.advice == null);
+    assert(show.squad.ground == &show.grounds[0]);
+    try testing.expect(!director.advise(.{ .flank_lane = 99, .shift = true, .made = 0 }, 0));
+    try testing.expect(!director.advise(.{ .flank_lane = 0, .shift = true, .made = 0 }, ADVICE_TICKS + 1));
+    try testing.expect(!director.advise(.{ .flank_lane = 0, .shift = true, .made = 9 }, 8));
+    try testing.expectEqual(null, director.advice);
+    // The least sheltered lane is one the director would not pick itself.
+    const lanes = show.grounds[0].lane_count;
+    const lane = director.sheltered[lanes - 1];
+    const elsewhere = show.grounds[0].lanes[director.sheltered[0]];
+    try testing.expect(director.advise(.{ .flank_lane = lane, .shift = false, .made = 0 }, 0));
+    try testing.expectEqual(lane, director.flankLane(elsewhere));
 }

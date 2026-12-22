@@ -10,11 +10,12 @@
 //!
 //! Orders always land on a beat, never the moment they are ready. The same
 //! match therefore gets them on the same ticks every time, as long as the
-//! director keeps up.
+//! director keeps up and no language model is involved.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
+const advisers = @import("adviser.zig");
 const directors = @import("director.zig");
 const map_bake = @import("../geom/bake.zig");
 const limits = @import("../limits.zig");
@@ -25,10 +26,13 @@ const stages = @import("../sim/stage.zig");
 const tactics = @import("tactics.zig");
 const vitals = @import("../sim/health.zig");
 
+pub const nap = advisers.nap;
 /// How often the thread looks for a new state, in milliseconds.
 const POLL_MS: u32 = 10;
 /// Orders older than this describe a fight that has moved on.
 const STALE_TICKS: u32 = 2 * limits.SIM_HZ;
+/// Between two questions to the adviser.
+const QUESTION_TICKS: u32 = 4 * limits.SIM_HZ;
 
 /// Who may touch `state` and `orders`.
 const Turn = enum(u8) { game, director };
@@ -47,6 +51,8 @@ pub const Dispatch = struct {
 
     // The thread's.
     director: directors.Director,
+    adviser: ?*advisers.Adviser,
+    next_question: u32,
     stopping: std.atomic.Value(bool),
     thread: ?std.Thread,
 
@@ -65,6 +71,7 @@ pub const Dispatch = struct {
         grounds: [2]*const tactics.Ground,
         /// Null without a stage.
         shift: ?map_bake.Shift,
+        adviser: ?*advisers.Adviser,
     };
 
     pub fn initInPlace(self: *Dispatch, options: *const Options) void {
@@ -74,6 +81,8 @@ pub const Dispatch = struct {
         self.turn = .init(.game);
         self.orders = .{ .action = null, .made = 0 };
         self.director.initInPlace(options.grounds[0], options.shift);
+        self.adviser = options.adviser;
+        self.next_question = 0;
         self.stopping = .init(false);
         self.thread = null;
         self.squad = options.squad;
@@ -172,8 +181,32 @@ pub const Dispatch = struct {
     pub fn work(self: *Dispatch) void {
         assert(self.turn.load(.acquire) == .director);
         assert(self.state.bot_count > 0);
+        self.consultAdviser();
         self.orders = .{ .action = self.director.think(&self.state), .made = self.state.tick };
         self.turn.store(.game, .release);
+    }
+
+    /// Pass finished advice to the director and ask for more. It never
+    /// waits for an answer.
+    fn consultAdviser(self: *Dispatch) void {
+        const adviser = self.adviser orelse return;
+        const t = self.state.tick;
+        assert(self.stopping.raw or self.thread != null);
+        if (adviser.take()) |finished| {
+            if (finished) |*answer| {
+                const lane = self.director.laneNamed(answer.flank());
+                const taken = if (lane) |index| self.director.advise(.{ .flank_lane = index, .shift = answer.shift, .made = answer.asked }, t) else false;
+                logAdvice(answer, taken, t);
+            }
+        } else |_| std.debug.print("[adviser] no answer; the director carries on alone\n", .{});
+        if (t < self.next_question or !adviser.ready()) return;
+        var text: [advisers.MAX_QUESTION_BYTES]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&text);
+        // A question too long to fit is one not worth asking.
+        if (!(self.director.describe(&self.state, &writer) catch false)) return;
+        adviser.ask(writer.buffered(), t);
+        self.next_question = t + QUESTION_TICKS;
+        assert(!adviser.ready());
     }
 };
 
@@ -186,9 +219,14 @@ fn run(self: *Dispatch) void {
     }
 }
 
-pub fn nap(milliseconds: u32) void {
-    assert(milliseconds > 0);
-    assert(milliseconds < 1000);
-    const request: std.c.timespec = .{ .sec = 0, .nsec = @as(isize, milliseconds) * std.time.ns_per_ms };
-    _ = std.c.nanosleep(&request, null); // Waking early only means looking sooner.
+fn logAdvice(answer: *const advisers.Answer, taken: bool, t: u32) void {
+    assert(t >= answer.asked);
+    assert(limits.SIM_HZ > 0);
+    std.debug.print("[adviser] {s} after {d:.1} s: flank by {s}{s} ({s})\n", .{
+        if (taken) "taken" else "refused",
+        @as(f32, @floatFromInt(t - answer.asked)) / limits.SIM_HZ,
+        answer.flank(),
+        if (answer.shift) ", move the map" else "",
+        answer.why(),
+    });
 }

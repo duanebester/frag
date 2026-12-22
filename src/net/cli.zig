@@ -120,6 +120,8 @@ pub const Config = struct {
     windowed: bool = false,
     /// `--director`: something runs the bots, and the map if it can move.
     director: bool = false,
+    /// `--adviser HOST:PORT`: a language model the director may listen to.
+    adviser: ?socket.Endpoint = null,
 };
 
 /// A snapshot carries `MAX_PLAYERS` players. The host is one, and a server
@@ -330,6 +332,13 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
         }
         if (std.mem.eql(u8, arg, "--director")) {
             cfg.director = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--adviser")) {
+            if (i + 1 >= args.len) return ParseError.MissingArgument;
+            cfg.adviser = try parseEndpoint(args[i + 1]);
+            cfg.director = true;
+            i += 1;
             continue;
         }
         if (std.mem.eql(u8, arg, "--skyline")) {

@@ -40,6 +40,7 @@ const assert = std.debug.assert;
 const builtin = @import("builtin");
 
 const ai_bot = @import("ai/bot.zig");
+const advisers = @import("ai/adviser.zig");
 const dispatches = @import("ai/dispatch.zig");
 const squads = @import("ai/squad.zig");
 const tactics = @import("ai/tactics.zig");
@@ -509,6 +510,8 @@ pub const Engine = struct {
     ground_out: ?tactics.Ground,
     /// Runs the director on its own thread.
     dispatch: ?*dispatches.Dispatch,
+    /// `--adviser` only.
+    adviser: ?*advisers.Adviser,
 
     /// Pass 7.6 — active bot count, mirroring
     /// `net_config.bot_count` but kept inline so the runtime
@@ -805,6 +808,7 @@ pub noinline fn initInPlace(
     self.explore_ns = 0;
     self.ground_out = null;
     self.dispatch = null;
+    self.adviser = null;
 
     // 8.4e. Pass 8.7.3 — client-side input history ring. Conditional
     // on client mode because the ring is only meaningful when there's
@@ -1269,10 +1273,15 @@ pub fn deinit(self: *Engine) void {
     // failed during init) still cleans up safely.
     mouse.release(&self.mouse_capture);
 
-    // The director's thread reads the ground, so it ends first.
+    // The director's thread asks the adviser and reads the ground, so it
+    // ends first.
     if (self.dispatch) |dispatch| {
         dispatch.stop();
         self.gpa.destroy(dispatch);
+    }
+    if (self.adviser) |adviser| {
+        adviser.stop();
+        self.gpa.destroy(adviser);
     }
     if (self.squad) |squad| self.gpa.destroy(squad);
     if (self.ground_out) |*ground| ground.deinit(self.gpa);
@@ -1344,6 +1353,12 @@ fn initDirectorInPlace(self: *Engine, gpa: std.mem.Allocator, shift: ?map_bake.S
         };
         self.explore_ns += clock.nowNanoseconds() - started;
     }
+    if (self.net_config.adviser) |endpoint| {
+        const adviser = try gpa.create(advisers.Adviser);
+        errdefer gpa.destroy(adviser);
+        try adviser.start(endpoint);
+        self.adviser = adviser;
+    }
     const dispatch = try gpa.create(dispatches.Dispatch);
     errdefer gpa.destroy(dispatch);
     dispatch.initInPlace(&.{
@@ -1351,6 +1366,7 @@ fn initDirectorInPlace(self: *Engine, gpa: std.mem.Allocator, shift: ?map_bake.S
         .stage = stage,
         .grounds = .{ &self.ground.?, if (self.ground_out) |*ground| ground else &self.ground.? },
         .shift = shift,
+        .adviser = self.adviser,
     });
     try dispatch.start();
     self.dispatch = dispatch;

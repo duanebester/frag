@@ -56,6 +56,8 @@ dependent rename deferred).
 >   flanks and when the map moves. It touches nothing the game owns.
 > - `dispatch.zig`: runs the director on its own thread. Twice a second it
 >   carries out the last orders and hands over a new copy of the match.
+> - `adviser.zig`: asks a local language model for advice on a third thread.
+>   The director only sees finished, checked answers.
 
 ---
 

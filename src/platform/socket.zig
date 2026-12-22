@@ -164,7 +164,7 @@ comptime {
 
 /// Build a `SockaddrIn` from an `Endpoint`. The two-byte port and
 /// four-byte address are converted to network byte order here.
-fn sockaddrFromEndpoint(ep: Endpoint) SockaddrIn {
+pub fn sockaddrFromEndpoint(ep: Endpoint) SockaddrIn {
     // The address must be valid unicast (we never bind to broadcast in
     // v1). Port 0 is legitimate: `bindAny` passes it to ask the kernel
     // for an ephemeral port.

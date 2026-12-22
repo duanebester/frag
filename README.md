@@ -61,7 +61,7 @@ by `zig build run`):
 ```
 frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N]
      [--map NAME | --skyline]
-     [--director] [--windowed]
+     [--director] [--adviser HOST:PORT] [--windowed]
 
   --map NAME           play another map (offline only): arena, skyline, or a
                        map from the scoring test, such as sniper_perch,
@@ -71,6 +71,10 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
                        server. It thinks on its own thread. Offline it plays
                        skyline_shifting, whose bridge it can split, unless
                        --map says otherwise
+  --adviser HOST:PORT  let a local language model advise the director, over
+                       the chat protocol llama-server speaks. Turns the
+                       director on; it carries on alone if the model is slow
+                       or missing
   --windowed           stay in a window instead of going fullscreen
   --offline            single-player (default)
   --server [PORT]      listen on UDP/IPv4 (default port)
@@ -123,7 +127,7 @@ A walk through the source tree (`src/`, ~105 files, ~63k lines of Zig):
 | **Graphics**  | `src/gfx/`       | tiny render graph, pipelines, camera, HUD (5×7 bitmap font), FX, peer proxies, GPU timers |
 | **Audio**     | `src/audio/`     | comptime synth, mixer, SPSC event ring, sound table                              |
 | **Net**       | `src/net/`       | UDP transport, connection table, handshake, snapshot delta encode/decode, baseline + history rings, client prediction, reconciliation, quantisation |
-| **AI**        | `src/ai/`        | bots and their squad, the director on its own thread |
+| **AI**        | `src/ai/`        | bots and their squad, the director on its own thread, its language model adviser |
 | **Telemetry** | `src/telemetry/` | frame/GPU/pass stats, hitch counter, latency stats                               |
 | **Engine**    | `src/engine/`    | frame loop + diagnostics; `src/engine.zig` ties everything together              |
 | **Benches**   | `src/bench/`     | the headless soak/stress harnesses (see below)                                   |
