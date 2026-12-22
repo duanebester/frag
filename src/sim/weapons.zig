@@ -51,6 +51,7 @@ const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const pawn = @import("../game/player.zig");
+const rifle = @import("../geom/rifle.zig");
 const snapshot = @import("../core/snapshot.zig");
 const tracer = @import("tracer_ring.zig");
 
@@ -153,21 +154,6 @@ pub const HIT_SPARK_HEAD_COLOR_RGBA: u32 = 0xFF4444_FF;
 /// camera-facing so this only needs to clear the surface, not look
 /// like a floating sticker.
 pub const HIT_SPARK_NORMAL_BIAS_M: f32 = 0.02;
-
-/// Visual gun-muzzle offset from the camera eye, in metres, used as
-/// the tracer streak's origin. The hitscan ray still fires from the
-/// eye (see `tryFireShot`); only the *rendered* streak starts here.
-/// Without a lateral offset the tracer runs straight down the view
-/// axis and projects to a single point at screen centre — invisible.
-/// These values place the muzzle a hair forward, to the right, and
-/// below the eye (a hip/gun-port position), giving the streak a
-/// component perpendicular to the view so it reads as a line from the
-/// lower-right toward the target — the classic FPS tracer look.
-/// Tuned for the default FOV; larger right/down values read as the
-/// gun being held further out.
-pub const MUZZLE_FORWARD_M: f32 = 0.25;
-pub const MUZZLE_RIGHT_M: f32 = 0.15;
-pub const MUZZLE_DOWN_M: f32 = 0.12;
 
 /// Sound IDs. Pinned here (the source of truth) so the snapshot
 /// writer, the sim's connect site, and the audio mixer's table in
@@ -708,18 +694,18 @@ fn cylinderHitNormal(
 /// `tryFireShot`). `dir` is the full look direction (yaw + pitch), so
 /// the forward offset tracks aim; the right axis is the horizontal
 /// `(sin yaw, -cos yaw, 0)` (matching `player.zig`'s movement basis)
-/// and "down" is world -Z — v1 has no weapon roll. Pure function of
-/// primitives (CLAUDE rule 20); deterministic (PLAN decision 11).
-fn muzzlePosition(yaw: f32, eye: math.Vec3, dir: math.Vec3) math.Vec3 {
+/// and "down" is the view's own, so it tilts with pitch. Pure function
+/// of primitives (CLAUDE rule 20); deterministic (PLAN decision 11).
+pub fn muzzlePosition(yaw: f32, eye: math.Vec3, dir: math.Vec3) math.Vec3 {
     assert(std.math.isFinite(yaw));
     assert(std.math.isFinite(eye.x()));
     const sin_y = std.math.sin(yaw);
     const cos_y = std.math.cos(yaw);
     const right = math.Vec3.init(sin_y, -cos_y, 0);
     const muzzle = eye
-        .add(dir.scale(MUZZLE_FORWARD_M))
-        .add(right.scale(MUZZLE_RIGHT_M))
-        .add(math.Vec3.init(0, 0, -MUZZLE_DOWN_M));
+        .add(dir.scale(rifle.MUZZLE_FORWARD_M))
+        .add(right.scale(rifle.MUZZLE_RIGHT_M))
+        .sub(right.cross(dir).scale(rifle.MUZZLE_DOWN_M));
     assert(std.math.isFinite(muzzle.x()));
     assert(std.math.isFinite(muzzle.z()));
     return muzzle;
@@ -937,8 +923,8 @@ fn tryFireShot(
 /// streak originates at the muzzle, NOT the eye — an eye-collinear
 /// tracer collapses to a point at screen centre. Gameplay is
 /// unaffected: only the rendered start moves; `shot.position` (the
-/// hit) is the same. See `muzzlePosition` + the `MUZZLE_*_M`
-/// constants. CLAUDE rule 20: primitive args, the ring is the only
+/// hit) is the same. See `muzzlePosition` and the `MUZZLE_*_M`
+/// constants in `geom/rifle.zig`. CLAUDE rule 20: primitive args, the ring is the only
 /// pointer.
 fn emitShotTracer(
     tracers: *tracer.TracerRing,
@@ -1358,8 +1344,8 @@ test "update with cmd.fire=1 on box-map BVH hits + pushes a decal + tracer + emi
     // the right axis is -Y, and "down" is -Z, so the muzzle lands at
     // (FORWARD, -RIGHT, eye_z - DOWN). The hit point is still on the
     // far +X wall near x ≈ 32.
-    try testing.expectApproxEqAbs(MUZZLE_FORWARD_M, t_ring.tracers[0].origin.x(), 1e-3);
-    try testing.expectApproxEqAbs(-MUZZLE_RIGHT_M, t_ring.tracers[0].origin.y(), 1e-3);
+    try testing.expectApproxEqAbs(rifle.MUZZLE_FORWARD_M, t_ring.tracers[0].origin.x(), 1e-3);
+    try testing.expectApproxEqAbs(-rifle.MUZZLE_RIGHT_M, t_ring.tracers[0].origin.y(), 1e-3);
     try testing.expect(t_ring.tracers[0].end.x() > 30.0);
 }
 

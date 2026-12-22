@@ -79,6 +79,7 @@ const gfx_gpu_timer = @import("gfx/gpu_timer.zig");
 const gfx_present_timer = @import("gfx/present_timer.zig");
 const gfx_fx = @import("gfx/fx.zig");
 const gfx_peers = @import("gfx/peers.zig");
+const gfx_viewmodel = @import("gfx/viewmodel.zig");
 const gfx_hud = @import("gfx/hud.zig");
 const gfx_pipelines = @import("gfx/pipelines.zig");
 const gfx_rg = @import("gfx/rg.zig");
@@ -350,7 +351,7 @@ pub const Engine = struct {
     /// `peer_frame` is the CPU-side staging for the current frame's
     /// instance list — populated from the published snapshot by
     /// `produceFxFrame`'s sibling helper `producePeerFrame`.
-    peer_pso: gfx_pipelines.PeerPso,
+    peer_pso: gfx_pipelines.SolidPso,
     peer_buffers: gfx_peers.PeerBuffers,
     peer_frame: gfx_peers.PeerFrame,
 
@@ -358,6 +359,12 @@ pub const Engine = struct {
     /// Reported in the startup banner alongside the other PSO
     /// timings so a regression in any of them surfaces in stderr.
     peer_pso_build_ns: u64,
+
+    /// The local player's rifle: its mesh, and the render-only recoil
+    /// and sway that move it (`gfx/viewmodel.zig`).
+    viewmodel_pso: gfx_pipelines.SolidPso,
+    viewmodel_mesh: gfx_buffers.StaticMesh,
+    viewmodel: gfx_viewmodel.Viewmodel,
 
     /// Pass 7.5 — audio. The mixer is heap-allocated alongside the
     /// snapshot ring so its 64-aligned voice pool doesn't bloat
@@ -1004,9 +1011,14 @@ pub noinline fn initInPlace(
     // slot. Ordered after FX so a failure in either PSO build
     // surfaces at the same point in init for diagnostic ease.
     const t_peer_pso_start = clock.nowNanoseconds();
-    try gfx_pipelines.peerInitInPlace(
+    try gfx_pipelines.solidInitInPlace(
         &self.peer_pso,
         self.renderer.device,
+        .{
+            .msl = gfx_shaders.peer_msl,
+            .vertex = gfx_shaders.peer_vertex_fn_name,
+            .fragment = gfx_shaders.peer_fragment_fn_name,
+        },
         self.renderer.color_format,
         self.renderer.depth_format,
         self.renderer.surface_format,
@@ -1017,6 +1029,23 @@ pub noinline fn initInPlace(
 
     gfx_peers.peerBuffersInitInPlace(&self.peer_buffers, self.renderer.device);
     gfx_peers.peerFrameInitInPlace(&self.peer_frame);
+
+    // 8d.2 The first-person rifle, drawn with the same kind of pipeline.
+    try gfx_pipelines.solidInitInPlace(
+        &self.viewmodel_pso,
+        self.renderer.device,
+        .{
+            .msl = gfx_shaders.viewmodel_msl,
+            .vertex = gfx_shaders.viewmodel_vertex_fn_name,
+            .fragment = gfx_shaders.viewmodel_fragment_fn_name,
+        },
+        self.renderer.color_format,
+        self.renderer.depth_format,
+        self.renderer.surface_format,
+        1, // sample_count -- no MSAA
+    );
+    gfx_viewmodel.meshInitInPlace(&self.viewmodel_mesh, self.renderer.device);
+    gfx_viewmodel.initInPlace(&self.viewmodel);
 
     // 8e. Phase 7 Pass 7.5 — audio. The mixer is heap-allocated
     // (~1 KiB voice pool + small counters); the CoreAudio backend

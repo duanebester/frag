@@ -21,7 +21,7 @@ research that informed it.
 | 4   | **Geometry only — no textures, no materials, no GLTF/OBJ**   | Solid color per surface. Fits in tile memory. Sub-millisecond GPU frames.                                                                                                                                                                                                                 |
 | 5   | **Comptime-triangulated maps; BVH + AO baked at init**       | Brush enumeration + triangulation runs at comptime (vertex/index blobs in `.rodata`). The BVH and per-vertex AO are built once at init from those blobs into fixed pools. Comptime ray-counts blow Zig's eval-quota; init-time bake stays under 50 ms. Zero runtime _parsing_ either way. |
 | 6   | **Comptime-generated audio**                                 | Square waves + noise envelopes embedded as `const [N]i16`. Pure Quake-1 spirit.                                                                                                                                                                                                           |
-| 7   | **Fixed first-person weapon transform** for v1               | Procedural sway/recoil/reload come later.                                                                                                                                                                                                                                                 |
+| 7   | **Render-only first-person weapon motion**                   | Recoil, sway and bob never move the aim. Reload comes later.                                                                                                                                                                                                                                                 |
 | 8   | **Deathmatch sandbox first, bots before networking**         | Networking has nothing to test against without gameplay.                                                                                                                                                                                                                                  |
 | 9   | **MSL shaders authored inline as Zig `const` strings**       | Compiled at init via `newLibraryWithSource:`. No runtime shader compiler.                                                                                                                                                                                                                 |
 | 10  | **Static allocation only after init**                        | Asserted by sentinel allocator. CLAUDE.md rules 2, 4.                                                                                                                                                                                                                                     |
@@ -254,8 +254,9 @@ frag/
     ├── geom/
     │   ├── comptime.zig             comptime geometry generators + map bake
     │   ├── ao.zig                   per-vertex AO baker (raycasts vs BVH)
-    │   ├── plates.zig               tapered-box baker for flat-shaded models
-    │   └── bot_proxy.zig            plate-figure body, inside the hit cylinders
+    │   ├── plates.zig               tapered-box baker for the two models below
+    │   ├── bot_proxy.zig            plate-figure body, inside the hit cylinders
+    │   └── rifle.zig                first-person rifle, hands and muzzle flash
     │
     ├── audio/
     │   ├── synth.zig                comptime PCM synth primitives
@@ -263,7 +264,7 @@ frag/
     │   ├── mixer.zig                positional real-time mixer
     │   └── event_ring.zig           lock-free SPSC sim → audio ring
     │
-    ├── gfx/                         (Metal render path — 12 files)
+    ├── gfx/                         (Metal render path — 13 files)
     │   ├── rg.zig                   tiny render graph (~10 passes)
     │   ├── pipelines.zig            pipeline state objects
     │   ├── shaders.zig              MSL strings + Zig uniform ABI
@@ -273,6 +274,7 @@ frag/
     │   ├── fx.zig                   FX pass producer + buffers
     │   ├── hud.zig                  HUD pass producer
     │   ├── peers.zig                peer-capsule pass + GPU buffer ring
+    │   ├── viewmodel.zig            first-person rifle: recoil, sway, bob
     │   ├── gpu_timer.zig            whole-frame GPU timer (addCompletedHandler)
     │   ├── gpu_counters.zig         per-pass GPU counter sample buffer
     │   └── present_timer.zig        click-to-photon present timer (addPresentedHandler)
@@ -839,7 +841,7 @@ dependencies — they are the _source of insights_.
 
 ## 10. Open items / future work (NOT in v1)
 
-- Animated first-person weapons (procedural sway, recoil, reload)
+- First-person reload animation
 - Player models beyond capsules + cones
 - Round structure, buy menu, economy, bomb plant/defuse
 - Voice comms

@@ -6,7 +6,7 @@
 //! render passes, executes the graph against a single command buffer,
 //! then presents and commits. The frame loop calls them with input +
 //! sim work in between, so the just-in-time late-latch can sample the
-//! freshest input after the wait. `encodeAndPresent` runs four passes,
+//! freshest input after the wait. `encodeAndPresent` runs five passes,
 //! which `rg.zig` draws in one encoder so the image never leaves tile
 //! memory between them:
 //!
@@ -14,17 +14,19 @@
 //!      with the `OpaquePso`. CCW back-face culling, depth on +
 //!      write on. Stores depth so the peer + FX passes can read it.
 //!   2. **peers**  -- loads color + depth, draws one capsule per
-//!      remote player / bot with the `PeerPso`. CCW back-face
+//!      remote player / bot with a `SolidPso`. CCW back-face
 //!      culling (the capsule mesh is closed). Writes color *and*
 //!      depth so the FX pass that follows can occlude tracers
 //!      behind peer capsules. Skipped entirely when no peers are
 //!      visible (`PeerFrame.instance_count == 0`). (Pass 7.7)
-//!   3. **fx**     -- loads color + depth (no clear), draws decals,
-//!      tracers, and the muzzle flash with the `FxPso`. Source-
+//!   3. **viewmodel** -- draws the player's own rifle, unless they are
+//!      dead. Its depth is squeezed in front of the world's.
+//!   4. **fx**     -- loads color + depth (no clear), draws decals,
+//!      tracers, and sparks with the `FxPso`. Source-
 //!      over premultiplied alpha, depth read-only (test on, write
 //!      off), no cull (so wall decals work from either side).
 //!      Skipped entirely when `FxFrame.instance_count == 0`.
-//!   4. **hud**    -- loads the FX output (no clear), draws the
+//!   5. **hud**    -- loads the FX output (no clear), draws the
 //!      frame-time histogram + crosshair with the `HudPso`. Source-
 //!      over premultiplied alpha, depth ignored, no cull.
 //!
@@ -97,13 +99,22 @@ pub const HudContext = struct {
 /// the opaque pass via `load = .load`; the encode callback never
 /// sees the depth texture directly.
 pub const PeerContext = struct {
-    pso: *const pipelines.PeerPso,
+    pso: *const pipelines.SolidPso,
     vertex_buffer: objc.Id,
     index_buffer: objc.Id,
     instance_buffer: objc.Id,
     index_count: u32,
     instance_count: u32,
     uniforms: *const shaders.PeerUniforms,
+};
+
+/// Inputs to the viewmodel pass: the rifle and where it is this frame.
+pub const ViewmodelContext = struct {
+    pso: *const pipelines.SolidPso,
+    mesh: *const buffers.StaticMesh,
+    uniforms: *const shaders.ViewmodelUniforms,
+    /// False while the player is dead.
+    visible: bool,
 };
 
 /// Inputs to the FX pass's encode callback. `pso` is the static FX
@@ -225,6 +236,7 @@ pub noinline fn encodeAndPresent(
     graph: *rg.Graph,
     opaque_ctx: *const OpaqueContext,
     peer_ctx: *const PeerContext,
+    viewmodel_ctx: *const ViewmodelContext,
     fx_ctx: *const FxContext,
     hud_ctx: *const HudContext,
     drawable: objc.Id,
@@ -272,6 +284,7 @@ pub noinline fn encodeAndPresent(
     };
     addOpaquePass(graph, opaque_ctx, &targets);
     if (peer_ctx.instance_count > 0) addPeerPass(graph, peer_ctx, &targets);
+    if (viewmodel_ctx.visible) addViewmodelPass(graph, viewmodel_ctx, &targets);
     if (fx_ctx.instance_count > 0) addFxPass(graph, fx_ctx, &targets);
     addHudPass(graph, hud_ctx, &targets);
 
@@ -377,6 +390,36 @@ fn addPeerPass(graph: *rg.Graph, ctx: *const PeerContext, targets: *const FrameT
         .front_facing = metal_api.MTLWinding.counter_clockwise,
         .timing_id = pass_stats.PASS_PEERS,
         .encode = encodePeers,
+        .ctx = @ptrCast(ctx),
+    });
+}
+
+/// Append the viewmodel pass. Same attachments and culling as the peers,
+/// so the encoder carries straight on.
+fn addViewmodelPass(graph: *rg.Graph, ctx: *const ViewmodelContext, targets: *const FrameTargets) void {
+    assert(targets.color_texture != null);
+    assert(ctx.visible);
+    rg.addPass(graph, .{
+        .name = "viewmodel",
+        .color = .{
+            .texture = targets.color_texture,
+            .load = metal_api.MTLLoadAction.load,
+            .store = metal_api.MTLStoreAction.store,
+            .clear = targets.clear_color,
+        },
+        .depth = .{
+            .texture = targets.depth_texture,
+            .load = metal_api.MTLLoadAction.load,
+            // store: the FX pass that follows reads depth.
+            .store = metal_api.MTLStoreAction.store,
+            .clear_value = 1.0,
+            .surface = targets.surface_texture,
+        },
+        .viewport = targets.viewport,
+        .cull_mode = metal_api.MTLCullMode.back,
+        .front_facing = metal_api.MTLWinding.counter_clockwise,
+        .timing_id = pass_stats.PASS_VIEWMODEL,
+        .encode = encodeViewmodel,
         .ctx = @ptrCast(ctx),
     });
 }
@@ -608,18 +651,43 @@ fn encodeOpaque(encoder: objc.Id, ctx: ?*const anyopaque) void {
         .uniforms_len = @sizeOf(shaders.FrameUniforms),
     });
     if (op.sun) |sun| sun_map.bind(sun, encoder);
+    drawStaticMesh(encoder, op.mesh);
+}
 
-    // The actual draw (non-instanced indexed).
+/// One non-instanced indexed draw of a whole mesh.
+fn drawStaticMesh(encoder: objc.Id, mesh: *const buffers.StaticMesh) void {
+    assert(mesh.index_buffer != null);
+    assert(mesh.index_count > 0);
     const draw_indexed = objc.sel(
         "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
     );
     objc.msg(void, encoder, draw_indexed, .{
         @as(c_ulong, @backingInt(metal_api.MTLPrimitiveType.triangle)),
-        @as(c_ulong, op.mesh.index_count),
+        @as(c_ulong, mesh.index_count),
         @as(c_ulong, @backingInt(metal_api.MTLIndexType.uint32)),
-        op.mesh.index_buffer,
+        mesh.index_buffer,
         @as(c_ulong, 0),
     });
+}
+
+// =============================================================================
+// Pass encoding -- viewmodel
+// =============================================================================
+
+/// `EncodeFn` for the viewmodel pass: one draw of the rifle.
+fn encodeViewmodel(encoder: objc.Id, ctx: ?*const anyopaque) void {
+    assert(encoder != null);
+    assert(ctx != null);
+    const vc: *const ViewmodelContext = @ptrCast(@alignCast(ctx.?));
+    bindMeshStage(encoder, .{
+        .pso_state = vc.pso.pipeline_state,
+        .depth_stencil = vc.pso.depth_stencil,
+        .buffer_slot0 = vc.mesh.vertex_buffer,
+        .buffer_slot1 = vc.mesh.ao_buffer,
+        .uniforms = @ptrCast(vc.uniforms),
+        .uniforms_len = @sizeOf(shaders.ViewmodelUniforms),
+    });
+    drawStaticMesh(encoder, vc.mesh);
 }
 
 // =============================================================================

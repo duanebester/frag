@@ -32,7 +32,7 @@ below is **CLEANED** (audited, with actions done or deliberately triaged).
 ## `gfx/pipelines.zig` (801 lines, rank 3)
 
 - **Does:** Builds and holds the four runtime PSO bundles for the render passes (opaque / HUD / FX / peer): each wraps a compiled `MTLLibrary`, an `MTLRenderPipelineState`, and (where depth is used) an `MTLDepthStencilState`. Every Metal descriptor field is spelled out so an SDK default can't silently change the render path.
-- **Interface:** `OpaquePso`, `HudPso`, `PeerPso`, `FxPso` (bundles of `objc.Id` handles + `build_ns`); `PsoError`; `pub noinline fn` `initInPlace`/`hudInitInPlace`/`peerInitInPlace`/`fxInitInPlace` (out-pointer, `PsoError!void`, rules 13/14). Private builders `compileLibrary`/`newFunction`/`buildPipelineState`/`buildHudPipelineState`/`buildFxPipelineState`/`buildDepthStencilState`/`buildFxDepthStencilState` + `release`/`logNsError`. `buildPipelineState` (L432–534, ≈102), `buildHudPipelineState` (≈90), and `buildFxPipelineState` (≈82) exceed the 70-line limit.
+- **Interface:** `OpaquePso`, `HudPso`, `SolidPso`, `FxPso` (bundles of `objc.Id` handles + `build_ns`); `PsoError`; `pub noinline fn` `initInPlace`/`hudInitInPlace`/`solidInitInPlace`/`fxInitInPlace` (out-pointer, `PsoError!void`, rules 13/14). Private builders `compileLibrary`/`newFunction`/`buildPipelineState`/`buildHudPipelineState`/`buildFxPipelineState`/`buildDepthStencilState`/`buildFxDepthStencilState` + `release`/`logNsError`. `buildPipelineState` (L432–534, ≈102), `buildHudPipelineState` (≈90), and `buildFxPipelineState` (≈82) exceed the 70-line limit.
 - **Used by:** Imported as `gfx_pipelines` by `engine.zig` (holds all four PSOs as fields and calls all four init fns) and as `pipelines` by `stress_bench.zig`. The four PSO types are consumed by `gfx/frame.zig`'s pass contexts. All four pub fns and four types are live.
 - **Cleanup:**
   - [x] (rule 5, M) Three descriptor builders exceed 70 lines (`buildPipelineState` ≈102, `buildHudPipelineState` ≈90, `buildFxPipelineState` ≈82). Rule 19 forbids collapsing the explicit state, but the colour-attachment block (pixel format + four blend factors + write mask) is near-identical across all three and could become a `configureColorAttachment(attach0, …)` leaf to bring each builder under the limit. — Done: extracted a `configureColorAttachment(desc, ColorAttachmentConfig)` leaf (an options struct so the four blend factors can't transpose) that still sets every field explicitly; all three builders are now ≤60 lines (the opaque builder also had its verbose selector-locals collapsed to match the HUD/FX style).
@@ -77,7 +77,7 @@ below is **CLEANED** (audited, with actions done or deliberately triaged).
 
 ## `gfx/frame.zig` (709 lines, rank 3)
 
-- **Does:** Per-frame render encoding. `acquireDrawable` blocks on `nextDrawable` (measuring the vsync wait into an out-param); `encodeAndPresent` builds an `rg.Graph` of up to four passes (opaque → peers → fx → hud), executes it against one command buffer, attaches the GPU/per-pass/present timers, then presents-at-time and commits.
+- **Does:** Per-frame render encoding. `acquireDrawable` blocks on `nextDrawable` (measuring the vsync wait into an out-param); `encodeAndPresent` builds an `rg.Graph` of up to five passes (opaque → peers → viewmodel → fx → hud), executes it against one command buffer, attaches the GPU/per-pass/present timers, then presents-at-time and commits.
 - **Interface:** Pass-context structs `OpaqueContext`/`HudContext`/`PeerContext`/`FxContext`; `acquireDrawable` (returns the `objc.Id` drawable, nullable on a dropped frame), `encodeAndPresent` (noinline; returns `bool`, false only on a graph-compile failure). Private `EncodeFn` callbacks `encodeOpaque`/`encodePeers`/`encodeFx`/`encodeHud`. `encodeAndPresent` (L192–433, ≈242 lines) is the largest function in the subsystem.
 - **Used by:** Imported as `gfx_frame` by `engine/frame_loop.zig` (`acquireDrawable`, `encodeAndPresent`) and `engine.zig` (the four `*Context` types). The contexts are filled by the frame loop each frame.
 - **Cleanup:**
@@ -99,6 +99,12 @@ below is **CLEANED** (audited, with actions done or deliberately triaged).
   - [x] (rule 10/24, S) `emptySnapshot` is a test fixture sitting in production scope just above the L347 test divider; move it below. — Done: verified `emptySnapshot` already sits below the `// Tests` divider banner; grep-confirmed every caller is a `test`, so no relocation was needed (same finding as `fx.zig`).
   - Clean on the gfx-critical lenses: rule 21 — `appendPeer` writes an **explicit zero** into the unused `.centre.w` lane (cited in-code as rule 21); rule 3 (`produce` asserts `player_count ≤ MAX_PLAYERS`, `appendPeer` asserts `count < cap`, upload asserts `bytes_to_copy ≤ capacity_bytes`); rule 2 (inline frame array + init-time buffers, zero per-frame alloc); rule 11 (renders the alive set positively, with a defensive `PLAYER_ID_NONE` guard); no buffer bleed (copies `[0..count]`, draw binds `instance_count`).
 - **Status:** CLEANED
+
+## `gfx/viewmodel.zig` (rank 3)
+
+- **Does:** Moves the local player's rifle (`geom/rifle.zig`): kick, sway, bob, float and raise, all render-only. `uniforms` turns that pose into one matrix whose depth is squeezed toward the near plane, so the rifle never cuts into walls and needs no depth clear.
+- **Interface:** `Viewmodel`, `initInPlace`, `meshInitInPlace`, `update(UpdateInputs)`, `uniforms`.
+- **Used by:** `engine.zig` and `engine/frame_loop.zig`. The shader is `viewmodel.metal`.
 
 ## `gfx/rg.zig` (491 lines, rank 3)
 

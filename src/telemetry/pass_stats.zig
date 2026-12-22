@@ -28,7 +28,7 @@
 //!
 //! Pass identity
 //! -------------
-//! Pass ids are a small dense `u32` space (`PASS_OPAQUE` … `PASS_HUD`)
+//! Pass ids are a small dense `u32` space (`PASS_OPAQUE` … `PASS_VIEWMODEL`)
 //! owned here because this module owns the report. `gfx/frame.zig`
 //! stamps each render-graph pass with one of these ids
 //! (`rg.PassDesc.timing_id`); `gfx/gpu_counters.zig` echoes the id back
@@ -59,6 +59,7 @@ pub const PASS_OPAQUE: u32 = 0;
 pub const PASS_PEERS: u32 = 1;
 pub const PASS_FX: u32 = 2;
 pub const PASS_HUD: u32 = 3;
+pub const PASS_VIEWMODEL: u32 = 4;
 
 /// id → label for the `[pass]` line. Length is the timing-slot cap so
 /// the array and the window arrays share one bound; entries past the
@@ -73,6 +74,7 @@ const PASS_NAMES: [limits.MAX_TIMED_PASSES]?[:0]const u8 = blk: {
     names[PASS_PEERS] = "peers";
     names[PASS_FX] = "fx";
     names[PASS_HUD] = "hud";
+    names[PASS_VIEWMODEL] = "viewmodel";
     break :blk names;
 };
 
@@ -85,6 +87,7 @@ comptime {
     assert(PASS_PEERS < limits.MAX_TIMED_PASSES);
     assert(PASS_FX < limits.MAX_TIMED_PASSES);
     assert(PASS_HUD < limits.MAX_TIMED_PASSES);
+    assert(PASS_VIEWMODEL < limits.MAX_TIMED_PASSES);
 }
 
 // =============================================================================

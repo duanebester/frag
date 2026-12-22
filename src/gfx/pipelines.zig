@@ -94,10 +94,11 @@ pub const HudPso = struct {
 };
 
 // =============================================================================
-// PeerPso (Phase 7 Pass 7.7)
+// SolidPso
 // =============================================================================
 
-/// Compiled pipeline state for the peer-capsule pass (Pass 7.7).
+/// Compiled pipeline state for solid models drawn over the level: the
+/// players and bots, and the first-person rifle.
 /// Same configuration as `OpaquePso` (depth on, depth-write on,
 /// no blending, back-face cull on the encoder, CCW winding) but
 /// shares the FX pass's color attachment via load=.load so the
@@ -106,11 +107,11 @@ pub const HudPso = struct {
 /// pass that follows can occlude tracers behind peer capsules.
 ///
 /// Why a separate PSO from `OpaquePso`: the shader code is
-/// different (instanced + per-instance yaw rotation + tint),
+/// different (posed models with their own materials),
 /// which means a different MSL library + different vertex/fragment
 /// function names. The depth-stencil state is identical, but the
 /// MSL library binding is what forces the split.
-pub const PeerPso = struct {
+pub const SolidPso = struct {
     library: objc.Id,
     pipeline_state: objc.Id,
     /// Same `less + write on` state as the opaque pass; held
@@ -304,18 +305,25 @@ pub noinline fn hudInitInPlace(
     self.build_ns = 0;
 }
 
-/// Compile MSL, build the peer-capsule pipeline state + depth-stencil
-/// state, and write the result into `self`. Mirrors
-/// `OpaquePso.initInPlace` but uses `shaders.peer_msl`; the peer PSO
-/// keeps depth-write **on** and blending **off** (it draws solid
-/// capsules), reusing the opaque builder. See `PeerPso` for why the
-/// split exists despite the identical depth/blend state.
+/// MSL source and its two entry points.
+pub const Program = struct {
+    msl: [:0]const u8,
+    vertex: [:0]const u8,
+    fragment: [:0]const u8,
+};
+
+/// Compile `program`, build its pipeline state + depth-stencil state,
+/// and write the result into `self`. Mirrors `OpaquePso.initInPlace`:
+/// depth-write **on** and blending **off**, reusing the opaque builder.
+/// See `SolidPso` for why the split exists despite the identical
+/// depth/blend state.
 ///
-/// `color_format` and `depth_format` match the opaque pass; the peer
-/// pass shares both attachments with opaque (loads, doesn't clear).
-pub noinline fn peerInitInPlace(
-    self: *PeerPso,
+/// `color_format` and `depth_format` match the opaque pass; solid
+/// passes share both attachments with it (load, don't clear).
+pub noinline fn solidInitInPlace(
+    self: *SolidPso,
     device: objc.Id,
+    program: Program,
     color_format: metal_api.MTLPixelFormat,
     depth_format: metal_api.MTLPixelFormat,
     surface_format: metal_api.MTLPixelFormat,
@@ -327,18 +335,18 @@ pub noinline fn peerInitInPlace(
     const pool = cocoa.pushAutoreleasePool();
     defer cocoa.popAutoreleasePool(pool);
 
-    self.library = try compileLibrary(device, shaders.peer_msl);
+    self.library = try compileLibrary(device, program.msl);
     errdefer release(self.library);
 
-    const vertex_fn = try newFunction(self.library, shaders.peer_vertex_fn_name);
+    const vertex_fn = try newFunction(self.library, program.vertex);
     defer release(vertex_fn);
 
-    const fragment_fn = try newFunction(self.library, shaders.peer_fragment_fn_name);
+    const fragment_fn = try newFunction(self.library, program.fragment);
     defer release(fragment_fn);
 
     // Reuses `buildPipelineState` (the opaque builder): same
     // blending-off, depth-write-on, all-channels-write
-    // configuration. The peer pass's encoder configures cull mode
+    // configuration. The pass's encoder configures cull mode
     // + winding at draw time, identical to how the opaque pass
     // works. CLAUDE rule 10 — don't duplicate the descriptor build.
     self.pipeline_state = try buildPipelineState(
@@ -353,7 +361,7 @@ pub noinline fn peerInitInPlace(
     errdefer release(self.pipeline_state);
 
     // Same `less + write-on` state the opaque pass uses. We build
-    // it twice (once for opaque, once for peer) rather than
+    // it once per program rather than
     // sharing a handle so a future blend/depth-mode delta on
     // either pass doesn't accidentally affect the other. CLAUDE
     // rule 22 — paired allocation.

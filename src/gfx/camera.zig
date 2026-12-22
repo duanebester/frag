@@ -103,7 +103,7 @@ pub const Camera = extern struct {
     /// walls + ceiling + floor in one shot. The engine renders this
     /// only until sim publishes its first snapshot, after which the
     /// snapshot-interp constructors take over (see `engine.zig`'s
-    /// `composeViewProj`).
+    /// `frameCamera`).
     ///
     /// `spawn_a`/`spawn_b` are floor-plane spawn points (z = floor +
     /// some small offset; the active map's spawns sit at z = 1 m).
@@ -132,8 +132,14 @@ pub const Camera = extern struct {
     pub fn viewProj(self: *const Camera, aspect: f32) math.Mat4 {
         assert(aspect > 0.0);
         const view = math.Mat4.lookAtRH(self.eye, self.target, self.up);
-        const proj = math.Mat4.perspectiveRH_ZO(self.fov_y_rad, aspect, self.near, self.far);
-        return proj.mul(view);
+        return self.projection(aspect).mul(view);
+    }
+
+    /// The lens alone, for things placed relative to the camera.
+    pub fn projection(self: *const Camera, aspect: f32) math.Mat4 {
+        assert(aspect > 0.0);
+        assert(self.near > 0.0);
+        return math.Mat4.perspectiveRH_ZO(self.fov_y_rad, aspect, self.near, self.far);
     }
 };
 

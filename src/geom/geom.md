@@ -158,6 +158,14 @@ module below is **CLEANED** (audited, with actions done or deliberately triaged)
     334 lines — under the rule-24 threshold.
 - **Status:** CLEANED
 
+## `geom/plates.zig` and `geom/rifle.zig` (rank 1)
+
+- **Does:** `plates.zig` bakes lists of tapered boxes into flat-shaded meshes,
+  24 vertices per box. `bot_proxy.zig` and `rifle.zig` are its two users.
+  `rifle.zig` holds the first-person rifle, its hands and its muzzle flash.
+- **Interface:** `plates.Piece`, `plates.bake`; `rifle.bake`, `MUZZLE_X`, and
+  the `MUZZLE_*_M` offsets that `sim/weapons.zig` starts tracers from.
+
 ## `geom/figure.zig` (149 lines, rank 1)
 
 - **Does:** The one geometric source of truth for humanoid dimensions (capsule

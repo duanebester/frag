@@ -1,7 +1,7 @@
 //! Bakes flat-plate models: lists of tapered boxes turned into triangles.
 //!
-//! The runner (`bot_proxy.zig`) is built this way. Every box has its own
-//! 24 vertices. Unshared corners give each
+//! The runner (`bot_proxy.zig`) and the rifle (`rifle.zig`) are both built
+//! this way. Every box has its own 24 vertices. Unshared corners give each
 //! face one normal, which is the flat-plate look, and a shader can find a
 //! vertex's box from its index alone.
 //!

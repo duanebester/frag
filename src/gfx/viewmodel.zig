@@ -1,0 +1,380 @@
+//! The first-person rifle's motion: recoil, sway, bob, and raise.
+//!
+//! Everything here is for show. Shots leave the eye along the crosshair in
+//! `sim/weapons.zig` and never read this state, so the kick you see cannot
+//! change where a bullet lands, and two machines cannot disagree about it.
+//!
+//! The rifle is placed relative to the camera, not in the world. Its depth
+//! is squeezed toward the near plane, so it never cuts into a wall the
+//! player stands against, and it needs no depth clear, which would end the
+//! encoder all passes share.
+//!
+//! Rifle space: +X forward, +Y left, +Z up, as in `geom/rifle.zig`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const buffers = @import("buffers.zig");
+const gfx_camera = @import("camera.zig");
+const math = @import("../core/math.zig");
+const objc = @import("../platform/objc.zig");
+const rifle = @import("../geom/rifle.zig");
+const shaders = @import("shaders.zig");
+
+/// Where the resting rifle's origin sits from the eye. Derived from the
+/// tracer origin, so shots always leave the visible barrel.
+const HOLD: math.Vec3 = math.Vec3.init(
+    rifle.MUZZLE_FORWARD_M - rifle.MUZZLE_X,
+    -rifle.MUZZLE_RIGHT_M,
+    -rifle.MUZZLE_DOWN_M,
+);
+
+/// Share of the depth range the rifle uses. The world's nearest surface is
+/// a body radius away, which lands far behind this.
+const DEPTH_SHARE: f32 = 0.1;
+
+/// One shot adds this much kick at once, then `KICK_PUSH` more over the
+/// next ~40 ms, so the gun snaps back rather than easing back.
+const KICK_SNAP: f32 = 0.6;
+const KICK_PUSH: f32 = 24.0;
+/// How fast the kick settles, per second. A three-round burst stacks to
+/// about twice one shot; `KICK_MAX` bounds anything faster.
+const KICK_SETTLE: f32 = 22.0;
+const KICK_MAX: f32 = 2.2;
+/// What one unit of kick does to the gun.
+const KICK_BACK_M: f32 = 0.030;
+const KICK_CLIMB_RAD: f32 = 0.030;
+const KICK_ROLL_RAD: f32 = 0.030;
+const BOLT_TRAVEL_M: f32 = 0.045;
+
+const FLASH_SECONDS: f32 = 0.050;
+
+/// The gun trails a turn by this share of it, up to a limit.
+const SWAY_SHARE: f32 = 0.30;
+const SWAY_SETTLE: f32 = 14.0;
+const SWAY_MAX_RAD: f32 = 0.07;
+
+/// Ground covered by one left-right swing, matching the runners' stride.
+const STRIDE_LENGTH_M: f32 = 2.6;
+const FULL_BOB_MPS: f32 = 6.0;
+const BOB_SIDE_M: f32 = 0.007;
+const BOB_DROP_M: f32 = 0.005;
+/// Falling floats the gun up, and rising presses it down.
+const FLOAT_PER_MPS: f32 = 0.004;
+const FLOAT_MAX_M: f32 = 0.030;
+
+/// Lowered pose the rifle comes up from at spawn.
+const LOWER_M: f32 = 0.22;
+const LOWER_RAD: f32 = 0.7;
+const RAISE_SETTLE: f32 = 9.0;
+
+pub const Viewmodel = struct {
+    last_ns: u64,
+    seen_fire_ns: u64,
+    shots: u32,
+    kick: f32,
+    kick_speed: f32,
+    yaw: f32,
+    pitch: f32,
+    sway_yaw: f32,
+    sway_pitch: f32,
+    bob_angle: f32,
+    bob_size: f32,
+    float_m: f32,
+    /// 0 lowered out of sight, 1 held ready.
+    raised: f32,
+};
+
+pub fn initInPlace(self: *Viewmodel) void {
+    self.* = std.mem.zeroes(Viewmodel);
+    assert(self.raised == 0);
+    assert(self.kick == 0);
+}
+
+/// Upload the rifle once at startup.
+pub noinline fn meshInitInPlace(self: *buffers.StaticMesh, device: objc.Id) void {
+    assert(device != null);
+    const baked = comptime rifle.bake();
+    // `StaticMesh` carries occlusion for the level. A rifle has none baked.
+    const unoccluded: [rifle.TOTAL_VERTS]f32 = @splat(1.0);
+    assert(baked.vertices.len == unoccluded.len);
+    buffers.initInPlace(self, device, baked.vertices, baked.indices, &unoccluded);
+}
+
+pub const UpdateInputs = struct {
+    now_ns: u64,
+    /// Time of the newest local shot, 0 for never.
+    last_fire_ns: u64,
+    view_yaw: f32,
+    view_pitch: f32,
+    velocity: math.Vec3,
+    on_ground: bool,
+    dead: bool,
+};
+
+/// Step the motion by one rendered frame.
+pub fn update(self: *Viewmodel, inputs: UpdateInputs) void {
+    assert(inputs.velocity.isFinite());
+    assert(inputs.last_fire_ns <= inputs.now_ns);
+    // A stall must not throw the gun, so one frame counts for 0.1 s at most.
+    const step_s = @min(secondsSince(self.last_ns, inputs.now_ns), 0.1);
+    self.last_ns = inputs.now_ns;
+
+    settleKick(self, step_s);
+    if (inputs.last_fire_ns != self.seen_fire_ns) {
+        self.seen_fire_ns = inputs.last_fire_ns;
+        self.shots +%= 1;
+        self.kick = @min(self.kick + KICK_SNAP, KICK_MAX);
+        self.kick_speed += KICK_PUSH;
+    }
+
+    const turn = 2.0 * std.math.pi;
+    const yaw_change = @mod(inputs.view_yaw - self.yaw + std.math.pi, turn) - std.math.pi;
+    self.sway_yaw = trail(self.sway_yaw, yaw_change, step_s);
+    self.sway_pitch = trail(self.sway_pitch, inputs.view_pitch - self.pitch, step_s);
+    self.yaw = inputs.view_yaw;
+    self.pitch = inputs.view_pitch;
+
+    const velocity = inputs.velocity;
+    const speed = @sqrt(velocity.x() * velocity.x() + velocity.y() * velocity.y());
+    self.bob_angle = @mod(self.bob_angle + speed * step_s / STRIDE_LENGTH_M * turn, turn);
+    const bob_target = if (inputs.on_ground) @min(speed / FULL_BOB_MPS, 1.0) else 0.0;
+    self.bob_size += (bob_target - self.bob_size) * settled(10.0, step_s);
+    const rise = if (inputs.on_ground) 0.0 else velocity.z();
+    const float_target = std.math.clamp(-rise * FLOAT_PER_MPS, -FLOAT_MAX_M, FLOAT_MAX_M);
+    self.float_m += (float_target - self.float_m) * settled(12.0, step_s);
+
+    // Dropped at once on death, so a respawn always raises it again.
+    self.raised = if (inputs.dead) 0.0 else self.raised + (1.0 - self.raised) * settled(RAISE_SETTLE, step_s);
+    assert(self.raised >= 0);
+    assert(self.raised <= 1);
+}
+
+/// This frame's shader inputs for the rifle, seen from `camera`.
+/// `sun_dir` points from the sun toward the world.
+pub fn uniforms(self: *const Viewmodel, camera: *const gfx_camera.Camera, aspect: f32, sun_dir: math.Vec3) shaders.ViewmodelUniforms {
+    assert(aspect > 0);
+    assert(@abs(sun_dir.length() - 1.0) < 1e-2);
+    const pose = currentPose(self);
+    const back = pose.turn.conjugate();
+
+    var projection = camera.projection(aspect);
+    for (&projection.cols) |*col| col.v[2] *= DEPTH_SHARE;
+    // Rifle axes to view axes: forward is -Z, left is -X, up is +Y.
+    const view_from_rifle: math.Mat4 = .{ .cols = .{
+        math.Vec4.init(0, 0, -1, 0),
+        math.Vec4.init(-1, 0, 0, 0),
+        math.Vec4.init(0, 1, 0, 0),
+        math.Vec4.init(0, 0, 0, 1),
+    } };
+    const place = math.Mat4.translation(pose.offset).mul(pose.turn.toMat4());
+
+    const forward = camera.target.sub(camera.eye).normalize();
+    const left = camera.up.cross(forward).normalize();
+    const up = forward.cross(left);
+    const sun = math.Vec3.init(sun_dir.dot(forward), sun_dir.dot(left), sun_dir.dot(up));
+    const world_up = math.Vec3.init(forward.z(), left.z(), up.z());
+
+    const flash = if (self.seen_fire_ns == 0) 0.0 else 1.0 - @min(secondsSince(self.seen_fire_ns, self.last_ns) / FLASH_SECONDS, 1.0);
+    return .{
+        .clip = projection.mul(view_from_rifle).mul(place),
+        .sun = math.Vec4.fromVec3(back.rotate(sun), shaders.default_ambient),
+        .up = math.Vec4.fromVec3(back.rotate(world_up), 0),
+        .eye = math.Vec4.fromVec3(back.rotate(pose.offset.neg()), 0),
+        // A new roll each shot, by the golden angle so no two look alike.
+        .state = math.Vec4.init(@sqrt(flash), @as(f32, @floatFromInt(self.shots % 64)) * 2.4, @min(self.kick, 1.0) * BOLT_TRAVEL_M, 0),
+    };
+}
+
+// =============================================================================
+// Internals
+// =============================================================================
+
+fn secondsSince(then_ns: u64, now_ns: u64) f32 {
+    const elapsed: f32 = @floatFromInt(now_ns -| then_ns);
+    assert(elapsed >= 0);
+    return elapsed / std.time.ns_per_s;
+}
+
+/// Share of a gap closed in `step_s` at `rate` per second. Taking the
+/// exponential keeps the motion the same at 60 and 240 Hz.
+fn settled(rate: f32, step_s: f32) f32 {
+    assert(rate > 0);
+    assert(step_s >= 0);
+    return 1.0 - @exp(-rate * step_s);
+}
+
+/// Critically damped return to rest, solved exactly for the step.
+fn settleKick(self: *Viewmodel, step_s: f32) void {
+    assert(step_s >= 0);
+    const pull = self.kick_speed + KICK_SETTLE * self.kick;
+    const fade = @exp(-KICK_SETTLE * step_s);
+    self.kick = std.math.clamp((self.kick + pull * step_s) * fade, 0, KICK_MAX);
+    self.kick_speed = (self.kick_speed - KICK_SETTLE * pull * step_s) * fade;
+    assert(std.math.isFinite(self.kick_speed));
+}
+
+fn trail(sway: f32, change: f32, step_s: f32) f32 {
+    assert(std.math.isFinite(change));
+    const next = (sway - change * SWAY_SHARE) * (1.0 - settled(SWAY_SETTLE, step_s));
+    assert(std.math.isFinite(next));
+    return std.math.clamp(next, -SWAY_MAX_RAD, SWAY_MAX_RAD);
+}
+
+const Pose = struct { offset: math.Vec3, turn: math.Quat };
+
+fn currentPose(self: *const Viewmodel) Pose {
+    assert(self.kick >= 0);
+    assert(self.kick <= KICK_MAX);
+    const lowered = 1.0 - self.raised;
+    const bob_side = @sin(self.bob_angle) * BOB_SIDE_M * self.bob_size;
+    const bob_drop = @cos(2.0 * self.bob_angle) * BOB_DROP_M * self.bob_size;
+    const offset = HOLD.add(math.Vec3.init(
+        -self.kick * KICK_BACK_M,
+        bob_side,
+        bob_drop + self.float_m - lowered * LOWER_M,
+    ));
+    // Turning about +Y by a positive angle points the barrel down.
+    const climb = self.kick * KICK_CLIMB_RAD + self.sway_pitch - lowered * LOWER_RAD;
+    // Rolls to alternate sides, so a burst rattles instead of leaning.
+    const side: f32 = if (self.shots % 2 == 0) 1.0 else -1.0;
+    const roll = self.kick * KICK_ROLL_RAD * side + self.sway_yaw * 0.8;
+    const turn = math.Quat.fromAxisAngle(math.Vec3.z_axis, self.sway_yaw)
+        .mul(math.Quat.fromAxisAngle(math.Vec3.y_axis, -climb))
+        .mul(math.Quat.fromAxisAngle(math.Vec3.x_axis, roll));
+    return .{ .offset = offset, .turn = turn };
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+const testing = std.testing;
+
+fn testInputs(now_ms: u64) UpdateInputs {
+    return .{
+        .now_ns = now_ms * std.time.ns_per_ms,
+        .last_fire_ns = 0,
+        .view_yaw = 0,
+        .view_pitch = 0,
+        .velocity = math.Vec3.zero,
+        .on_ground = true,
+        .dead = false,
+    };
+}
+
+/// A rifle that has been held still for two seconds.
+fn restingViewmodel() Viewmodel {
+    var self: Viewmodel = undefined;
+    initInPlace(&self);
+    var ms: u64 = 0;
+    while (ms <= 2000) : (ms += 10) update(&self, testInputs(ms));
+    return self;
+}
+
+fn testCamera(yaw: f32, pitch: f32) gfx_camera.Camera {
+    const snapshot = @import("../core/snapshot.zig");
+    var player = std.mem.zeroes(snapshot.PlayerSnapshot);
+    player.transform.position = math.Vec3.init(12, -7, 3);
+    return gfx_camera.fromSnapshotEyeWithViewAngles(&player, &player, 1, yaw, pitch);
+}
+
+fn screenPoint(clip: math.Vec4) [2]f32 {
+    assert(clip.w() > 0);
+    return .{ clip.x() / clip.w(), clip.y() / clip.w() };
+}
+
+test "the resting barrel is drawn where the sim starts tracers" {
+    // Projects both ends of the promise with a turned, tilted camera: the
+    // mesh's muzzle through the rifle matrix, and the sim's muzzle through
+    // the world's. A wrong axis or sign in either shows as a gap.
+    const weapons = @import("../sim/weapons.zig");
+    const self = restingViewmodel();
+    const yaw: f32 = 0.7;
+    const pitch: f32 = -0.5;
+    const camera = testCamera(yaw, pitch);
+    const drawn = uniforms(&self, &camera, 1.6, math.Vec3.init(0, 0, -1));
+    const barrel = screenPoint(drawn.clip.mulVec4(math.Vec4.init(rifle.MUZZLE_X, 0, 0, 1)));
+
+    const look = camera.target.sub(camera.eye);
+    const muzzle = weapons.muzzlePosition(yaw, camera.eye, look);
+    const tracer = screenPoint(camera.viewProj(1.6).mulVec4(math.Vec4.fromVec3(muzzle, 1)));
+    try testing.expectApproxEqAbs(tracer[0], barrel[0], 1e-3);
+    try testing.expectApproxEqAbs(tracer[1], barrel[1], 1e-3);
+    // Lower right of the crosshair, and clear of it.
+    try testing.expect(barrel[0] > 0.05);
+    try testing.expect(barrel[1] < -0.10);
+}
+
+test "lights follow the camera into rifle space" {
+    // Looking along +Y with the sun shining along +Y, light comes from
+    // behind the shooter: down the barrel, which is rifle +X.
+    const self = restingViewmodel();
+    const camera = testCamera(std.math.pi / 2.0, 0);
+    const drawn = uniforms(&self, &camera, 1.6, math.Vec3.y_axis);
+    try testing.expectApproxEqAbs(@as(f32, 1), drawn.sun.x(), 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 1), drawn.up.z(), 1e-3);
+}
+
+test "a shot kicks, flashes, and settles the same at any frame rate" {
+    // Two rifles fire at the same moment, one stepped at 250 Hz and one at
+    // 50 Hz, and are compared 100 ms later.
+    var kicks: [2]f32 = undefined;
+    for ([_]u64{ 4, 20 }, &kicks) |step_ms, *kick| {
+        var self = restingViewmodel();
+        var inputs = testInputs(2000);
+        inputs.last_fire_ns = inputs.now_ns;
+        update(&self, inputs);
+        try testing.expect(self.kick >= KICK_SNAP);
+        const camera = testCamera(0, 0);
+        try testing.expectEqual(@as(f32, 1), uniforms(&self, &camera, 1.6, math.Vec3.x_axis).state.x());
+        var elapsed_ms: u64 = 0;
+        while (elapsed_ms < 100) {
+            elapsed_ms += step_ms;
+            inputs.now_ns = (2000 + elapsed_ms) * std.time.ns_per_ms;
+            update(&self, inputs);
+        }
+        kick.* = self.kick;
+        try testing.expectEqual(@as(f32, 0), uniforms(&self, &camera, 1.6, math.Vec3.x_axis).state.x());
+        inputs.now_ns += 90 * std.time.ns_per_ms;
+        for (0..10) |_| {
+            inputs.now_ns += 90 * std.time.ns_per_ms;
+            update(&self, inputs);
+        }
+        try testing.expectApproxEqAbs(@as(f32, 0), self.kick, 1e-3);
+    }
+    try testing.expect(kicks[0] > 0.05);
+    try testing.expectApproxEqRel(kicks[0], kicks[1], 1e-2);
+}
+
+test "turning across the yaw seam does not fling the rifle" {
+    // Yaw wraps from pi to -pi. A 0.02 rad turn over the seam must look
+    // like 0.02 rad, not like a full spin.
+    var self = restingViewmodel();
+    var inputs = testInputs(2010);
+    inputs.view_yaw = std.math.pi - 0.01;
+    update(&self, inputs);
+    for (0..100) |_| {
+        inputs.now_ns += 10 * std.time.ns_per_ms;
+        update(&self, inputs);
+    }
+    inputs.now_ns += 10 * std.time.ns_per_ms;
+    inputs.view_yaw = -std.math.pi + 0.01;
+    update(&self, inputs);
+    try testing.expect(self.sway_yaw < 0); // Turned left, so it trails right.
+    try testing.expect(self.sway_yaw > -0.02);
+}
+
+test "the rifle drops on death and comes back up after it" {
+    var self = restingViewmodel();
+    try testing.expect(self.raised > 0.99);
+    var inputs = testInputs(2010);
+    inputs.dead = true;
+    update(&self, inputs);
+    try testing.expectEqual(@as(f32, 0), self.raised);
+    inputs.dead = false;
+    inputs.now_ns += 10 * std.time.ns_per_ms;
+    update(&self, inputs);
+    try testing.expect(self.raised > 0);
+    try testing.expect(self.raised < 0.5);
+}

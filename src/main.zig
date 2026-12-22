@@ -403,6 +403,10 @@ comptime {
     _ = @import("geom/bot_proxy.zig");
     _ = @import("gfx/peers.zig");
 
+    // The first-person rifle: its mesh, and the recoil and sway that move it.
+    _ = @import("geom/rifle.zig");
+    _ = @import("gfx/viewmodel.zig");
+
     // AI bots for offline play. `ai/bot.zig` owns the `BotDriver`
     // deterministic input generator plus the `Bot` / `BotContext` /
     // `botUpdate` AI surface that the engine wires into sim's per-peer

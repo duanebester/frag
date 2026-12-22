@@ -40,6 +40,7 @@ const gfx_frame = @import("../gfx/frame.zig");
 const gfx_fx = @import("../gfx/fx.zig");
 const gfx_hud = @import("../gfx/hud.zig");
 const gfx_peers = @import("../gfx/peers.zig");
+const gfx_viewmodel = @import("../gfx/viewmodel.zig");
 const gfx_shaders = @import("../gfx/shaders.zig");
 const vitals = @import("../sim/health.zig");
 const input = @import("../platform/input.zig");
@@ -673,7 +674,11 @@ fn runRenderPhase(
     // interp alpha is consistent with the sim's `last_tick_ns`
     // anchor that just got advanced (i.e. alpha=0 right after
     // publish, climbing toward 1 as the next tick approaches).
-    const uniforms = buildFrameUniforms(self, now_ns);
+    const camera = frameCamera(self, now_ns);
+    const aspect: f32 = @floatCast(
+        self.renderer.drawable_pixels.width / self.renderer.drawable_pixels.height,
+    );
+    const uniforms = buildFrameUniforms(camera.viewProj(aspect));
     const opaque_ctx = gfx_frame.OpaqueContext{
         .mesh = &self.mesh,
         .pso = &self.opaque_pso,
@@ -738,6 +743,15 @@ fn runRenderPhase(
         .uniforms = &peer_uniforms,
     };
 
+    updateViewmodel(self, now_ns, host_dead);
+    const viewmodel_uniforms = gfx_viewmodel.uniforms(&self.viewmodel, &camera, aspect, maps.active.sun_dir);
+    const viewmodel_ctx = gfx_frame.ViewmodelContext{
+        .pso = &self.viewmodel_pso,
+        .mesh = &self.viewmodel_mesh,
+        .uniforms = &viewmodel_uniforms,
+        .visible = !host_dead,
+    };
+
     const hud_ctx = gfx_frame.HudContext{
         .pso = &self.hud_pso,
         .frame = &self.hud,
@@ -747,6 +761,7 @@ fn runRenderPhase(
         &self.graph,
         &opaque_ctx,
         &peer_ctx,
+        &viewmodel_ctx,
         &fx_ctx,
         &hud_ctx,
         drawable,
@@ -764,7 +779,7 @@ fn runRenderPhase(
 ///
 /// Pass 7.1: the camera is now derived from the published snapshot
 /// pair, lerped by `alpha = (now - last_tick_ns) / TICK_PERIOD_NS`.
-/// The fixed Phase 6.1 camera (`self.camera.viewProj(aspect)`) is
+/// The fixed Phase 6.1 camera (`self.camera`) is
 /// kept as a fallback for the very first frame, before sim has
 /// published its first non-empty snapshot — without it the renderer
 /// would briefly show a degenerate camera looking from (0,0,0)
@@ -773,13 +788,7 @@ fn runRenderPhase(
 /// `params.x` (ambient) and `params.y` (ao_strength) are pulled from
 /// the `gfx_shaders` defaults; a future debug HUD can override them
 /// without touching this function.
-fn buildFrameUniforms(self: *const Engine, now_ns: u64) gfx_shaders.FrameUniforms {
-    assert(self.renderer.drawable_pixels.width > 0);
-    assert(self.renderer.drawable_pixels.height > 0);
-    const aspect: f32 = @floatCast(
-        self.renderer.drawable_pixels.width / self.renderer.drawable_pixels.height,
-    );
-    const view_proj = composeViewProj(self, now_ns, aspect);
+fn buildFrameUniforms(view_proj: math.Mat4) gfx_shaders.FrameUniforms {
     return .{
         .view_proj = view_proj,
         .sun_dir = math.Vec4.fromVec3(maps.active.sun_dir, 0.0),
@@ -795,7 +804,7 @@ fn buildFrameUniforms(self: *const Engine, now_ns: u64) gfx_shaders.FrameUniform
     };
 }
 
-/// Compose the view-projection matrix for the current frame.
+/// Pick the camera for the current frame.
 ///
 /// Decision tree:
 ///   * Sim hasn't ticked yet (`!initialised`)        → fixed camera
@@ -810,11 +819,11 @@ fn buildFrameUniforms(self: *const Engine, now_ns: u64) gfx_shaders.FrameUniform
 /// not the snapshot, so perceived aim is not
 /// quantized to the 128 Hz tick. See `updateViewAngle` and
 /// `gfx_camera.fromSnapshotEyeWithViewAngles`.
-fn composeViewProj(self: *const Engine, now_ns: u64, aspect: f32) math.Mat4 {
-    if (!self.sim.initialised) return self.camera.viewProj(aspect);
+fn frameCamera(self: *const Engine, now_ns: u64) gfx_camera.Camera {
+    if (!self.sim.initialised) return self.camera;
 
     const view = snapshot.renderClaim(self.snapshots);
-    if (view.latest.player_count == 0) return self.camera.viewProj(aspect);
+    if (view.latest.player_count == 0) return self.camera;
 
     // Position interp alpha: 0 right after publish to 1 just before the
     // next publish. The eye trails sim by <1 tick; the angle does not.
@@ -823,14 +832,32 @@ fn composeViewProj(self: *const Engine, now_ns: u64, aspect: f32) math.Mat4 {
     // `now_ns`, so the FX basis tracks this camera eye bit-for-bit.
     const alpha = renderInterpAlpha(self, now_ns);
 
-    const cam = gfx_camera.fromSnapshotEyeWithViewAngles(
+    return gfx_camera.fromSnapshotEyeWithViewAngles(
         &view.prev.players[0],
         &view.latest.players[0],
         alpha,
         self.view_yaw,
         self.view_pitch,
     );
-    return cam.viewProj(aspect);
+}
+
+/// Feed the rifle this frame's aim, speed and newest shot. `last_fire_ns`
+/// was re-armed earlier this frame if a shot landed in the snapshot.
+fn updateViewmodel(self: *Engine, now_ns: u64, host_dead: bool) void {
+    assert(self.last_fire_ns <= now_ns);
+    const view = snapshot.renderClaim(self.snapshots);
+    const ready = self.sim.initialised and view.latest.player_count > 0;
+    const player = &view.latest.players[0];
+    gfx_viewmodel.update(&self.viewmodel, .{
+        .now_ns = now_ns,
+        .last_fire_ns = self.last_fire_ns,
+        .view_yaw = self.view_yaw,
+        .view_pitch = self.view_pitch,
+        .velocity = if (ready) player.velocity.linear else math.Vec3.zero,
+        .on_ground = !ready or player.flags & snapshot.PLAYER_FLAG_ON_GROUND != 0,
+        .dead = host_dead,
+    });
+    assert(self.viewmodel.last_ns == now_ns);
 }
 
 /// Advance the render-rate view angle (perf lever 4),
@@ -856,13 +883,13 @@ fn composeViewProj(self: *const Engine, now_ns: u64, aspect: f32) math.Mat4 {
 ///     refresh.
 ///
 /// Eye position is untouched here — it stays snapshot-interpolated in
-/// `composeViewProj`. Firing still resolves on the authoritative tick;
+/// `frameCamera`. Firing still resolves on the authoritative tick;
 /// only the *displayed* aim is decoupled. CLAUDE rule 11: the two
 /// branches partition the positive (tick ran) and negative (it didn't)
 /// spaces exhaustively.
 fn updateViewAngle(self: *Engine, frame_cmd: *const commands.FrameCommand, ticks_run: u32) void {
     // Before the first tick the fixed fallback camera is shown
-    // (`composeViewProj`), so there is nothing to track yet; leave the
+    // (`frameCamera`), so there is nothing to track yet; leave the
     // seeded angle alone.
     if (!self.sim.initialised) return;
 
@@ -889,15 +916,14 @@ fn updateViewAngle(self: *Engine, frame_cmd: *const commands.FrameCommand, ticks
 /// after Pass 7.4's muzzle-flash relocation — every
 /// effect faces it, and bullet holes measure from it.
 ///
-/// Why we don't reuse `composeViewProj`'s intermediate `Camera`
+/// Why we don't reuse `frameCamera`'s result
 /// ------------------------------------------------------------
-/// `composeViewProj` already throws away the per-snapshot Camera
-/// it builds. Re-deriving the eye here from the snapshot keeps
+/// Re-deriving the eye here from the snapshot keeps
 /// the data flow clean: render reads the snapshot exactly once per
 /// frame, in `runOneFrame`. The cost is one quaternion-derived
 /// matrix per frame — negligible compared to the FX upload itself
 /// — and we avoid stashing per-frame state on `Engine` that exists
-/// purely to ferry data between `composeViewProj` and `produceFx`.
+/// purely to ferry data between `frameCamera` and `produceFx`.
 fn produceFxFrame(self: *Engine, now_ns: u64) void {
     if (!self.sim.initialised) {
         self.fx_frame.instance_count = 0;
@@ -909,7 +935,7 @@ fn produceFxFrame(self: *Engine, now_ns: u64) void {
         return;
     }
 
-    // Build the same alpha as `composeViewProj` so the FX eye tracks
+    // Build the same alpha as `frameCamera` so the FX eye tracks
     // the rendered camera frame-perfectly. CLAUDE rule 10 — the math
     // lives once in `renderInterpAlpha`, fed the frame's anchored
     // `now_ns` so both eyes measure the same instant (no fresh clock
@@ -960,7 +986,7 @@ fn producePeerFrame(self: *Engine, now_ns: u64) void {
 
 /// Compute the snapshot-interp alpha for the current render frame.
 /// The single source of the cadence-derived alpha (CLAUDE rule 10):
-/// `composeViewProj` (camera eye) and `produceFxFrame` (FX basis)
+/// `frameCamera` (camera eye) and `produceFxFrame` (FX basis)
 /// both call it, so the two eyes track bit-for-bit.
 ///
 /// `now_ns` is the frame's anchored clock — the same value sim ticked
@@ -1020,7 +1046,7 @@ fn readFiringFlag(self: *const Engine) bool {
 /// only need `latest` — the counter is monotonic, so the freshest
 /// snapshot strictly dominates `prev` for change detection.
 /// Reading from `latest.players[0]` touches a cache line
-/// `composeViewProj` will hit two function calls later, so this
+/// `frameCamera` will hit two function calls later, so this
 /// is effectively free.
 ///
 /// Split out so `runOneFrame` stays readable per CLAUDE rule 5.

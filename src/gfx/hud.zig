@@ -305,15 +305,10 @@ pub const HUD_CROSSHAIR_COLOR_FIRING: math.Vec4 = math.Vec4.init(1.0, 0.30, 0.25
 pub const HUD_FLASH_RGB: math.Vec4 = math.Vec4.init(1.0, 0.95, 0.85, 0.0);
 
 /// Peak alpha of the flash on the firing frame, before any decay.
-/// At 0.18 the source-over blend adds a brief, subtle warm-white
-/// pulse without washing the whole frame. The earlier 0.55 tinted
-/// ~55% of the *entire* screen on every shot — it buried the tracer
-/// streak and read as a strobe rather than a muzzle flash. A
-/// fullscreen overlay is a blunt instrument for a muzzle flash; a
-/// future pass may localise it (vignette or a muzzle quad near the
-/// crosshair), but a low-alpha pulse is the cheap fix that stops it
-/// dominating. Tune up toward ~0.30 if you want more punch.
-pub const HUD_FLASH_PEAK_ALPHA: f32 = 0.18;
+/// The flash you look at is on the rifle's barrel (`viewmodel.metal`).
+/// This is only the light it throws over everything else, kept faint so a
+/// burst does not strobe the screen or bury the target.
+pub const HUD_FLASH_PEAK_ALPHA: f32 = 0.05;
 
 /// Total linear decay duration in nanoseconds. 80 ms = ~10 render
 /// frames at 120 Hz, comfortably short of the rifle's 100 ms

@@ -2,7 +2,7 @@
 //!
 //! What's in here
 //! --------------
-//! Four null-terminated MSL sources, each carrying its own vertex +
+//! Five null-terminated MSL sources, each carrying its own vertex +
 //! fragment entry points, and the Zig `extern struct` ABIs that mirror
 //! the MSL structs byte-for-byte (each pinned by a comptime
 //! `@sizeOf`/`@alignOf`/`@offsetOf` block):
@@ -15,6 +15,8 @@
 //!    tracers, hit sparks); ABIs `FxInstance` + `FxUniforms`.
 //! 4. `peer_msl` (`peer_vertex`/`peer_fragment`) -- the player and
 //!    bot pass, in `peers.metal`; ABIs `PeerInstance` + `PeerUniforms`.
+//! 5. `viewmodel_msl` (`viewmodel_vertex`/`viewmodel_fragment`) -- the
+//!    first-person rifle, in `viewmodel.metal`; ABI `ViewmodelUniforms`.
 //!
 //! Each producer fills its uniforms/instances per frame and binds
 //! them at the buffer slots documented next to each MSL source.
@@ -68,6 +70,7 @@ const assert = std.debug.assert;
 
 const bot_proxy = @import("../geom/bot_proxy.zig");
 const math = @import("../core/math.zig");
+const rifle = @import("../geom/rifle.zig");
 
 // =============================================================================
 // FrameUniforms -- Zig side
@@ -587,9 +590,11 @@ pub const fx_msl: [:0]const u8 =
     \\        alpha *= max(hole, dust * dust * 2.0);
     \\    } else if (in.shape == STREAK) {
     \\        // Alpha runs from 1 to 0 over the streak's life. Use it to pull
-    \\        // the tail toward the impact, so the shot reads as moving.
-    \\        float tail = 1.0 - alpha;
-    \\        float reach = saturate((p.x * 0.5 + 0.5 - tail) / max(alpha, 1e-3));
+    \\        // the tail toward the impact, so the shot reads as moving. It
+    \\        // starts slowly, and the taper is steep, because the first few
+    \\        // metres from the barrel fill most of the shooter's screen.
+    \\        float tail = (1.0 - alpha) * (1.0 - alpha);
+    \\        float reach = pow(saturate((p.x * 0.5 + 0.5 - tail) / max(1.0 - tail, 1e-3)), 0.35);
     \\        float across = abs(p.y) / max(reach, 1e-3);
     \\        float core = 1.0 - smoothstep(0.15, 0.45, across);
     \\        float glow = saturate(1.0 - across);
@@ -655,6 +660,39 @@ pub const peer_msl: [:0]const u8 = std.fmt.comptimePrint(
 
 pub const peer_vertex_fn_name: [:0]const u8 = "peer_vertex";
 pub const peer_fragment_fn_name: [:0]const u8 = "peer_fragment";
+
+// =============================================================================
+// Viewmodel pass -- the local player's rifle
+// =============================================================================
+
+/// Everything `viewmodel.metal` needs for the one rifle it draws. The
+/// directions and the eye are in the rifle's own space.
+pub const ViewmodelUniforms = extern struct {
+    /// Rifle space to clip space, recoil and sway included.
+    clip: math.Mat4,
+    /// `xyz` = unit direction from the sun. `.w` = ambient floor in [0,1].
+    sun: math.Vec4,
+    /// `xyz` = world up; `.w` unused.
+    up: math.Vec4,
+    /// `xyz` = camera position; `.w` unused.
+    eye: math.Vec4,
+    /// Flash size in `[0, 1]`, flash roll in radians, bolt travel in
+    /// metres; `.w` unused.
+    state: math.Vec4,
+};
+
+comptime {
+    assert(@sizeOf(ViewmodelUniforms) == 128);
+    assert(@alignOf(ViewmodelUniforms) == 16);
+}
+
+pub const viewmodel_msl: [:0]const u8 = std.fmt.comptimePrint(
+    "constant float MUZZLE_X = {d};\n",
+    .{rifle.MUZZLE_X},
+) ++ @embedFile("viewmodel.metal");
+
+pub const viewmodel_vertex_fn_name: [:0]const u8 = "viewmodel_vertex";
+pub const viewmodel_fragment_fn_name: [:0]const u8 = "viewmodel_fragment";
 
 // =============================================================================
 // Tests
