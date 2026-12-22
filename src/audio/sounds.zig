@@ -8,7 +8,7 @@
 //! Sound ID layout
 //! ---------------
 //!   0 — silence (sentinel; a stray `sound_id == 0` is a no-op).
-//!   1 — `SOUND_ID_FIRE`     (gun shot — short tonal click + noise tail).
+//!   1 — `SOUND_ID_FIRE`     (rifle shot — crack, blast, thump and echoes).
 //!   2 — `SOUND_ID_IMPACT`   (bullet hit on world/wall — softer thunk).
 //!   3 — `SOUND_ID_HIT_BODY` (enemy body-hit confirm — clean high tick).
 //!   4 — `SOUND_ID_HIT_HEAD` (enemy headshot confirm — body tick, up a fifth).
@@ -44,12 +44,12 @@
 //! Sizing budget
 //! -------------
 //! v1 palette:
-//!   * fire:     80 ms = 3840 samples × 2 B = 7.5 KiB
+//!   * fire:    320 ms = 15360 samples × 2 B = 30 KiB
 //!   * impact:   60 ms = 2880 samples × 2 B = 5.6 KiB
 //!   * hit_body: 45 ms = 2160 samples × 2 B = 4.2 KiB
 //!   * hit_head: 35 ms = 1680 samples × 2 B = 3.3 KiB
 //!   * silence:  1 ms  = 48 samples   × 2 B = 96 B
-//! Total: ~21 KiB in `.rodata`. Bumping any sound to 1 s would
+//! Total: ~43 KiB in `.rodata`. Bumping any sound to 1 s would
 //! cost 96 KiB; the `MAX_SOUND_DURATION_SAMPLES` cap is the gate.
 
 const std = @import("std");
@@ -67,23 +67,9 @@ const synth = @import("synth.zig");
 /// sentinel for `sound_id == 0`.
 const silence_pcm: [synth.samplesFor(0.001)]i16 = @splat(0);
 
-/// Gun fire — 80 ms of (1.2 kHz square + noise) shaped with a fast
-/// attack / medium decay. Tweaked to read as a short, punchy "pop"
-/// rather than a sine bleep. The noise layer adds the broadband
-/// texture that makes a square-wave click feel organic; without it
-/// the sound is uncannily clean.
-const fire_pcm: [synth.samplesFor(0.080)]i16 = synth.envelope(
-    synth.mix(
-        synth.square(1200.0, 0.080, 0.5),
-        synth.noise(0xF12E_5EED, 0.080, 0.5),
-    ),
-    .{
-        .attack_ms = 1,
-        .decay_ms = 60,
-        .peak_gain = 1.0,
-        .sustain_gain = 1.0,
-    },
-);
+/// Gun fire. Rounds in a burst are 47 ms apart, so the 320 ms tails
+/// overlap and the three shots roll into one report.
+const fire_pcm: [synth.samplesFor(0.320)]i16 = synth.gunshot(0xF12E_5EED, 0.320);
 
 /// Bullet impact — softer 60 ms thunk at 600 Hz with a noise tail.
 /// The lower fundamental + slightly slower attack reads as "thump
@@ -182,18 +168,16 @@ comptime {
 /// step / jump / death — fill in alongside the AI bots in a future
 /// pass).
 ///
-/// Per-sound `gain`: the hit confirms (3/4) sit a touch hotter than
-/// the world cues (1/2) because they're the player's own feedback and
-/// must cut through a firefight; the headshot is hottest of all so it
-/// reads as the bigger event. All stay under `PER_VOICE_GAIN_CEILING`
-/// (0.9) once the mixer applies it.
+/// Per-sound `gain`: your own gun is the loudest thing you hear, and the
+/// confirms (3/4) stay audible over it because they are tonal. A burst
+/// overlaps three shots and still peaks near 0.85, short of clipping.
 ///
 /// Private: every consumer (the mixer, the diagnostics banner) reaches
 /// the table through `lookup`/`totalBytes`, so the raw rows stay an
 /// implementation detail.
 const sounds: [limits.MAX_SOUND_IDS]Sound = .{
     .{ .pcm_ptr = &silence_pcm, .pcm_len = silence_pcm.len, .gain = 1.0 }, // 0 silence
-    .{ .pcm_ptr = &fire_pcm, .pcm_len = fire_pcm.len, .gain = 0.6 }, // 1 fire
+    .{ .pcm_ptr = &fire_pcm, .pcm_len = fire_pcm.len, .gain = 1.0 }, // 1 fire
     .{ .pcm_ptr = &impact_pcm, .pcm_len = impact_pcm.len, .gain = 0.5 }, // 2 impact (wall)
     .{ .pcm_ptr = &hit_body_pcm, .pcm_len = hit_body_pcm.len, .gain = 0.7 }, // 3 enemy body
     .{ .pcm_ptr = &hit_head_pcm, .pcm_len = hit_head_pcm.len, .gain = 0.8 }, // 4 enemy head

@@ -263,6 +263,71 @@ inline fn envelopeGain(
 }
 
 // =============================================================================
+// Gunshot
+// =============================================================================
+
+/// A rifle shot in four layers, because a real one is not a single tone:
+/// a bright crack, a noise blast that darkens as it fades, a falling
+/// thump you feel more than hear, and echoes off nearby walls.
+pub fn gunshot(comptime seed: u64, comptime duration_s: f32) [samplesFor(duration_s)]i16 {
+    comptime assert(duration_s >= 0.2); // Shorter would cut off the echoes.
+    @setEvalBranchQuota(4_000_000);
+    const n = comptime samplesFor(duration_s);
+    const fs: f32 = @floatFromInt(limits.AUDIO_SAMPLE_RATE);
+    var rng = std.Random.Xoshiro256.init(seed);
+    var wave: [n]f32 = @splat(0);
+    var smooth: f32 = 0;
+    var blast: f32 = 0;
+    var phase: f32 = 0;
+
+    for (&wave, 0..) |*sample, i| {
+        const t: f32 = @as(f32, @floatFromInt(i)) / fs;
+        const high: i32 = @bitCast(@as(u32, @truncate(rng.next() >> 32)));
+        const white: f32 = @as(f32, @floatFromInt(high)) / 2147483648.0;
+        // What a low-pass filter removes is the bright part: the crack.
+        smooth += 0.45 * (white - smooth);
+        const crack = (white - smooth) * @exp(-t / 0.004);
+        blast += (0.07 + 0.40 * @exp(-t / 0.014)) * (white - blast);
+        const body = blast * (@exp(-t / 0.045) + 0.22 * @exp(-t / 0.110));
+        phase += 2.0 * std.math.pi * (62.0 + 170.0 * @exp(-t / 0.025)) / fs;
+        const thump = @sin(phase) * @exp(-t / 0.045);
+        // Drive the sum hard, so the attack is dense instead of spiky.
+        // The blast outweighs the thump because laptop speakers barely
+        // play anything below 200 Hz.
+        const driven = 3.2 * (1.1 * crack + 4.5 * body + 0.45 * thump);
+        sample.* = driven / (1.0 + @abs(driven));
+    }
+    return finishShot(n, wave);
+}
+
+/// Add wall echoes, fade the end to zero so it cannot click, and scale
+/// the loudest sample to just under full range.
+fn finishShot(comptime n: u32, comptime dry: [n]f32) [n]i16 {
+    @setEvalBranchQuota(4_000_000);
+    const echoes = [_]struct { delay: u32, gain: f32 }{
+        .{ .delay = 1490, .gain = 0.20 }, // 31 ms
+        .{ .delay = 3260, .gain = 0.13 }, // 68 ms
+        .{ .delay = 5710, .gain = 0.08 }, // 119 ms
+    };
+    const fade: f32 = 0.25 * @as(f32, @floatFromInt(n));
+    var wet = dry;
+    var peak: f32 = 0;
+    for (&wet, 0..) |*sample, i| {
+        for (echoes) |echo| {
+            if (i >= echo.delay) sample.* += echo.gain * dry[i - echo.delay];
+        }
+        sample.* *= @min(1.0, @as(f32, @floatFromInt(n - 1 - i)) / fade);
+        peak = @max(peak, @abs(sample.*));
+    }
+    assert(peak > 0);
+
+    var out: [n]i16 = @splat(0);
+    for (&out, wet) |*sample, value| sample.* = @intFromFloat(value / peak * 31000.0);
+    assert(out[n - 1] == 0);
+    return out;
+}
+
+// =============================================================================
 // Mixing helpers
 // =============================================================================
 
