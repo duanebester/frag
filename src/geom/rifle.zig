@@ -39,6 +39,14 @@ pub const DISPLAY_Z: f32 = 0.060;
 pub const DISPLAY_HALF_WIDTH_M: f32 = 0.0205;
 pub const DISPLAY_HALF_HEIGHT_M: f32 = 0.0155;
 
+/// Middle of the sight, the open frame above the display. Aiming brings it
+/// level with the eye, so the target is seen through it and the digits just
+/// below. The frame is thin because everything it covers is battlefield.
+pub const SIGHT_Z: f32 = DISPLAY_Z + DISPLAY_HALF_HEIGHT_M + 0.003 + SIGHT_HALF_HEIGHT_M;
+const SIGHT_HALF_HEIGHT_M: f32 = 0.022;
+const SIGHT_HALF_WIDTH_M: f32 = 0.0215;
+const SIGHT_HALF_BAR_M: f32 = 0.0011;
+
 const gun_pieces = [_]Piece{
     // Receiver: a dark body under a white shell that stops short of the
     // stock, because the part nearest the eye covers the most screen.
@@ -61,9 +69,18 @@ const gun_pieces = [_]Piece{
     .{ .from = .{ 0.055, 0, 0.037 }, .to = .{ 0.135, 0, 0.039 }, .from_half = .{ 0.007, 0.011 }, .to_half = .{ 0.007, 0.011 } },
     .{ .from = .{ 0.065, 0, DISPLAY_Z }, .to = .{ 0.130, 0, DISPLAY_Z - 0.004 }, .from_half = .{ DISPLAY_HALF_HEIGHT_M + 0.003, DISPLAY_HALF_WIDTH_M + 0.003 }, .to_half = .{ 0.012, 0.014 } },
     .{ .from = .{ 0.0635, 0, DISPLAY_Z }, .to = .{ 0.066, 0, DISPLAY_Z }, .from_half = .{ DISPLAY_HALF_HEIGHT_M, DISPLAY_HALF_WIDTH_M }, .to_half = .{ DISPLAY_HALF_HEIGHT_M, DISPLAY_HALF_WIDTH_M }, .material = .display },
+    // Sight: two posts on the hood's edges and a bar across them.
+    sightBar(.{ SIGHT_HALF_WIDTH_M, SIGHT_Z }, .{ SIGHT_HALF_HEIGHT_M, SIGHT_HALF_BAR_M }),
+    sightBar(.{ -SIGHT_HALF_WIDTH_M, SIGHT_Z }, .{ SIGHT_HALF_HEIGHT_M, SIGHT_HALF_BAR_M }),
+    sightBar(.{ 0, SIGHT_Z + SIGHT_HALF_HEIGHT_M }, .{ SIGHT_HALF_BAR_M, SIGHT_HALF_WIDTH_M + SIGHT_HALF_BAR_M }),
     // Bolt handle on the left, the side the shooter sees.
     .{ .from = .{ 0.095, 0.026, 0.010 }, .to = .{ 0.145, 0.026, 0.010 }, .from_half = .{ 0.005, 0.007 }, .to_half = .{ 0.005, 0.005 }, .material = .accent, .joint = .bolt },
 };
+
+/// `at` is left and up, `half` is height and width.
+fn sightBar(comptime at: [2]f32, comptime half: [2]f32) Piece {
+    return .{ .from = .{ 0.066, at[0], at[1] }, .to = .{ 0.074, at[0], at[1] }, .from_half = half, .to_half = half };
+}
 
 const hand_pieces = [_]Piece{
     // Right hand on the grip, its sleeve running back past the eye.

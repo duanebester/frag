@@ -135,6 +135,15 @@ pub const Camera = extern struct {
         return self.projection(aspect).mul(view);
     }
 
+    /// Magnify the view by `1 / scale`. The scale applies to the size of
+    /// the picture and not to the angle, so the mouse can slow by the same
+    /// number.
+    pub fn zoom(self: *Camera, scale: f32) void {
+        assert(scale > 0);
+        assert(scale <= 1);
+        self.fov_y_rad = 2.0 * std.math.atan(@tan(self.fov_y_rad * 0.5) * scale);
+    }
+
     /// The lens alone, for things placed relative to the camera.
     pub fn projection(self: *const Camera, aspect: f32) math.Mat4 {
         assert(aspect > 0.0);
@@ -164,8 +173,8 @@ pub const Camera = extern struct {
 /// produce a curved path that turns in slightly the wrong
 /// direction during fast yaws.
 ///
-/// FOV / near / far stay at the defaults (75°, 0.05 m, 200 m). A
-/// future Phase 7 ADS / scope mode will hand the FOV in directly.
+/// FOV / near / far stay at the defaults (75°, 0.05 m, 200 m). Aiming
+/// narrows the FOV afterwards with `Camera.zoom`.
 pub fn fromPlayerSnapshots(
     prev: *const snapshot.PlayerSnapshot,
     latest: *const snapshot.PlayerSnapshot,

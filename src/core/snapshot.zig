@@ -363,7 +363,9 @@ pub const TracerSnapshot = extern struct {
     /// Tick at which the tracer was emitted; the FX producer fades
     /// alpha by `(current_tick - tick_spawned) / lifetime`.
     tick_spawned: u32,
-    _pad: u32 = 0,
+    /// 1 when the local player fired it. Only then must the streak start at
+    /// the first-person rifle, which moves when its owner aims.
+    from_viewer: u32 = 0,
 };
 
 comptime {

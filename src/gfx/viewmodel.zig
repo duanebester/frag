@@ -1,4 +1,4 @@
-//! The first-person rifle's motion: recoil, sway, bob, and raise.
+//! The first-person rifle's motion: recoil, sway, bob, raise, and aim.
 //!
 //! Everything here is for show. Shots leave the eye along the crosshair in
 //! `sim/weapons.zig` and never read this state, so the kick you see cannot
@@ -93,6 +93,16 @@ const MAGAZINE_OUT_S: f32 = 0.38;
 const MAGAZINE_BACK_FROM_S: f32 = 0.75;
 const MAGAZINE_BACK_BY_S: f32 = 1.15;
 
+/// Aiming brings the sight level with the eye, straight ahead.
+const AIM_MOVE_M: math.Vec3 = math.Vec3.init(0, rifle.MUZZLE_RIGHT_M, rifle.MUZZLE_DOWN_M - rifle.SIGHT_Z);
+const AIM_SECONDS: f32 = 0.16;
+/// Size of the picture's half height against the unaimed view: 75 degrees
+/// becomes 49, which magnifies 1.7 times.
+const AIM_LENS: f32 = 0.6;
+/// Share of the sway, bob and float left while aiming. The crosshair does
+/// not move with the rifle, so a loose sight would seem to miss it.
+const AIM_LOOSE: f32 = 0.2;
+
 /// Lowered pose the rifle comes up from at spawn.
 const LOWER_M: f32 = 0.22;
 const LOWER_RAD: f32 = 0.7;
@@ -121,6 +131,9 @@ pub const Viewmodel = struct {
     tipped: f32,
     /// 0 in the rifle, 1 out of sight.
     magazine_out: f32,
+    /// 0 held ready, 1 sighted. Moves at a steady rate, so it reaches both
+    /// ends exactly; `aimed` smooths it.
+    aim: f32,
     rounds: u8,
 };
 
@@ -155,6 +168,8 @@ pub const UpdateInputs = struct {
     throw_s: ?f32,
     /// The same for a reload.
     reload_s: ?f32,
+    /// The aim button is held.
+    aiming: bool,
     /// Shown on the rifle.
     rounds: u8,
 };
@@ -199,10 +214,35 @@ pub fn update(self: *Viewmodel, inputs: UpdateInputs) void {
     self.tipped += (tip_target - self.tipped) * settled(RELOAD_SETTLE, step_s);
     self.rounds = inputs.rounds;
 
+    // Anything that takes the rifle off the shoulder ends the aim. Holding
+    // the button through it aims again afterwards.
+    const busy = inputs.dead or inputs.swing_s != null or inputs.throw_s != null or inputs.reload_s != null;
+    const aim_step = step_s / AIM_SECONDS;
+    self.aim = std.math.clamp(if (inputs.aiming and !busy) self.aim + aim_step else self.aim - aim_step, 0, 1);
+
     // Dropped at once on death, so a respawn always raises it again.
     self.raised = if (inputs.dead) 0.0 else self.raised + (1.0 - self.raised) * settled(RAISE_SETTLE, step_s);
     assert(self.raised >= 0);
     assert(self.raised <= 1);
+}
+
+/// Size of the picture's half height against the unaimed view, for
+/// `Camera.zoom` and the mouse. Exactly 1 when not aiming.
+pub fn lensScale(self: *const Viewmodel) f32 {
+    const scale = 1.0 - (1.0 - AIM_LENS) * ramp(self.aim);
+    assert(scale >= AIM_LENS - 1e-6);
+    assert(scale <= 1);
+    return scale;
+}
+
+/// How far aiming has moved the barrel from where the sim starts tracers,
+/// in the world. The sim does not know who is aiming.
+pub fn barrelShift(self: *const Viewmodel, camera: *const gfx_camera.Camera) math.Vec3 {
+    assert(self.aim >= 0);
+    assert(self.aim <= 1);
+    const axes = viewAxes(camera);
+    const move = AIM_MOVE_M.scale(ramp(self.aim));
+    return axes.forward.scale(move.x()).add(axes.left.scale(move.y())).add(axes.up.scale(move.z()));
 }
 
 /// This frame's shader inputs for the rifle, seen from `camera`.
@@ -224,11 +264,9 @@ pub fn uniforms(self: *const Viewmodel, camera: *const gfx_camera.Camera, aspect
     } };
     const place = math.Mat4.translation(pose.offset).mul(pose.turn.toMat4());
 
-    const forward = camera.target.sub(camera.eye).normalize();
-    const left = camera.up.cross(forward).normalize();
-    const up = forward.cross(left);
-    const sun = math.Vec3.init(sun_dir.dot(forward), sun_dir.dot(left), sun_dir.dot(up));
-    const world_up = math.Vec3.init(forward.z(), left.z(), up.z());
+    const axes = viewAxes(camera);
+    const sun = math.Vec3.init(sun_dir.dot(axes.forward), sun_dir.dot(axes.left), sun_dir.dot(axes.up));
+    const world_up = math.Vec3.init(axes.forward.z(), axes.left.z(), axes.up.z());
 
     const flash = if (self.seen_fire_ns == 0) 0.0 else 1.0 - @min(secondsSince(self.seen_fire_ns, self.last_ns) / FLASH_SECONDS, 1.0);
     return .{
@@ -244,6 +282,17 @@ pub fn uniforms(self: *const Viewmodel, camera: *const gfx_camera.Camera, aspect
 // =============================================================================
 // Internals
 // =============================================================================
+
+const Axes = struct { forward: math.Vec3, left: math.Vec3, up: math.Vec3 };
+
+/// The camera's own axes in the world, in the order rifle space uses.
+fn viewAxes(camera: *const gfx_camera.Camera) Axes {
+    const forward = camera.target.sub(camera.eye).normalize();
+    const left = camera.up.cross(forward).normalize();
+    assert(@abs(forward.dot(left)) < 1e-3);
+    assert(left.isFinite());
+    return .{ .forward = forward, .left = left, .up = forward.cross(left) };
+}
 
 fn secondsSince(then_ns: u64, now_ns: u64) f32 {
     const elapsed: f32 = @floatFromInt(now_ns -| then_ns);
@@ -297,19 +346,22 @@ fn currentPose(self: *const Viewmodel) Pose {
     assert(self.kick >= 0);
     assert(self.kick <= KICK_MAX);
     const lowered = 1.0 - self.raised;
-    const bob_side = @sin(self.bob_angle) * BOB_SIDE_M * self.bob_size;
-    const bob_drop = @cos(2.0 * self.bob_angle) * BOB_DROP_M * self.bob_size;
+    const aimed = ramp(self.aim);
+    const loose = 1.0 - (1.0 - AIM_LOOSE) * aimed;
+    const bob_side = @sin(self.bob_angle) * BOB_SIDE_M * self.bob_size * loose;
+    const bob_drop = @cos(2.0 * self.bob_angle) * BOB_DROP_M * self.bob_size * loose;
+    const sway_yaw = self.sway_yaw * loose;
     const offset = HOLD.add(math.Vec3.init(
         -self.kick * KICK_BACK_M,
         bob_side,
-        bob_drop + self.float_m - lowered * LOWER_M,
-    )).add(SWING_MOVE_M.scale(self.swing)).add(TOSS_MOVE_M.scale(self.toss)).add(RELOAD_MOVE_M.scale(self.tipped));
+        bob_drop + self.float_m * loose - lowered * LOWER_M,
+    )).add(SWING_MOVE_M.scale(self.swing)).add(TOSS_MOVE_M.scale(self.toss)).add(RELOAD_MOVE_M.scale(self.tipped)).add(AIM_MOVE_M.scale(aimed));
     // Turning about +Y by a positive angle points the barrel down.
-    const climb = self.kick * KICK_CLIMB_RAD + self.sway_pitch - lowered * LOWER_RAD - self.toss * TOSS_DROP_RAD + self.tipped * RELOAD_RAISE_RAD;
+    const climb = self.kick * KICK_CLIMB_RAD + self.sway_pitch * loose - lowered * LOWER_RAD - self.toss * TOSS_DROP_RAD + self.tipped * RELOAD_RAISE_RAD;
     // Rolls to alternate sides, so a burst rattles instead of leaning.
     const side: f32 = if (self.shots % 2 == 0) 1.0 else -1.0;
-    const roll = self.kick * KICK_ROLL_RAD * side + self.sway_yaw * 0.8 + self.swing * SWING_ROLL_RAD + self.toss * TOSS_ROLL_RAD + self.tipped * RELOAD_ROLL_RAD;
-    const turn = math.Quat.fromAxisAngle(math.Vec3.z_axis, self.sway_yaw + self.swing * SWING_TURN_RAD)
+    const roll = self.kick * KICK_ROLL_RAD * side + sway_yaw * 0.8 + self.swing * SWING_ROLL_RAD + self.toss * TOSS_ROLL_RAD + self.tipped * RELOAD_ROLL_RAD;
+    const turn = math.Quat.fromAxisAngle(math.Vec3.z_axis, sway_yaw + self.swing * SWING_TURN_RAD)
         .mul(math.Quat.fromAxisAngle(math.Vec3.y_axis, -climb))
         .mul(math.Quat.fromAxisAngle(math.Vec3.x_axis, roll));
     return .{ .offset = offset, .turn = turn };
@@ -333,6 +385,7 @@ fn testInputs(now_ms: u64) UpdateInputs {
         .swing_s = null,
         .throw_s = null,
         .reload_s = null,
+        .aiming = false,
         .rounds = 36,
     };
 }
@@ -378,6 +431,55 @@ test "the resting barrel is drawn where the sim starts tracers" {
     // Lower right of the crosshair, and clear of it.
     try testing.expect(barrel[0] > 0.05);
     try testing.expect(barrel[1] < -0.10);
+}
+
+test "aiming centres the sight, and tracers still leave the drawn barrel" {
+    // The same projection check as above, for the raised rifle and the
+    // zoomed lens. The tracer gets the shift that `gfx/fx.zig` gives it.
+    const weapons = @import("../sim/weapons.zig");
+    var self = restingViewmodel();
+    var inputs = testInputs(2000);
+    inputs.aiming = true;
+    for (0..30) |_| {
+        inputs.now_ns += 10 * std.time.ns_per_ms;
+        update(&self, inputs);
+    }
+    const yaw: f32 = 0.7;
+    var camera = testCamera(yaw, -0.5);
+    camera.zoom(lensScale(&self));
+    const drawn = uniforms(&self, &camera, 1.6, math.Vec3.init(0, 0, -1));
+    const sight = screenPoint(drawn.clip.mulVec4(math.Vec4.init(0.07, 0, rifle.SIGHT_Z, 1)));
+    try testing.expectApproxEqAbs(@as(f32, 0), sight[0], 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 0), sight[1], 1e-3);
+
+    const barrel = screenPoint(drawn.clip.mulVec4(math.Vec4.init(rifle.MUZZLE_X, 0, 0, 1)));
+    const muzzle = weapons.muzzlePosition(yaw, camera.eye, camera.target.sub(camera.eye)).add(barrelShift(&self, &camera));
+    const tracer = screenPoint(camera.viewProj(1.6).mulVec4(math.Vec4.fromVec3(muzzle, 1)));
+    try testing.expectApproxEqAbs(tracer[0], barrel[0], 1e-3);
+    try testing.expectApproxEqAbs(tracer[1], barrel[1], 1e-3);
+}
+
+test "a reload lowers the sight, and holding the button raises it after" {
+    // Also that both ends are reached exactly: a lens stuck at 0.999 would
+    // leave the mouse slowed for the rest of the match.
+    var self = restingViewmodel();
+    try testing.expectEqual(@as(f32, 1), lensScale(&self));
+    var inputs = testInputs(2000);
+    inputs.aiming = true;
+    for ([_]?f32{ null, 0.2, null }, [_]f32{ AIM_LENS, 1, AIM_LENS }) |reload_s, lens| {
+        inputs.reload_s = reload_s;
+        for (0..30) |_| {
+            inputs.now_ns += 10 * std.time.ns_per_ms;
+            update(&self, inputs);
+        }
+        try testing.expectApproxEqAbs(lens, lensScale(&self), 1e-6);
+    }
+    inputs.aiming = false;
+    for (0..30) |_| {
+        inputs.now_ns += 10 * std.time.ns_per_ms;
+        update(&self, inputs);
+    }
+    try testing.expectEqual(@as(f32, 1), lensScale(&self));
 }
 
 test "lights follow the camera into rifle space" {

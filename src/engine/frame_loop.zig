@@ -671,7 +671,11 @@ fn runRenderPhase(
     // interp alpha is consistent with the sim's `last_tick_ns`
     // anchor that just got advanced (i.e. alpha=0 right after
     // publish, climbing toward 1 as the next tick approaches).
-    const camera = frameCamera(self, now_ns);
+    //
+    // The rifle moves first, because aiming down it sets the zoom.
+    updateViewmodel(self, now_ns, host_dead);
+    var camera = frameCamera(self, now_ns);
+    camera.zoom(gfx_viewmodel.lensScale(&self.viewmodel));
     const aspect: f32 = @floatCast(
         self.renderer.drawable_pixels.width / self.renderer.drawable_pixels.height,
     );
@@ -692,7 +696,7 @@ fn runRenderPhase(
     // FX basis interp matches the rendered camera (CLAUDE rule 16).
     // Peers come first because the FX pass adds a burst to each kill.
     producePeerFrame(self, now_ns);
-    produceFxFrame(self, now_ns);
+    produceFxFrame(self, now_ns, gfx_viewmodel.barrelShift(&self.viewmodel, &camera));
     const fx_buffer = gfx_fx.fxBuffersUpload(&self.fx_buffers, self.frame_index, &self.fx_frame);
     const fx_uniforms: gfx_shaders.FxUniforms = .{
         .view_proj = uniforms.view_proj,
@@ -741,7 +745,6 @@ fn runRenderPhase(
         .uniforms = &peer_uniforms,
     };
 
-    updateViewmodel(self, now_ns, host_dead);
     const viewmodel_uniforms = gfx_viewmodel.uniforms(&self.viewmodel, &camera, aspect, maps.active.sun_dir);
     const viewmodel_ctx = gfx_frame.ViewmodelContext{
         .pso = &self.viewmodel_pso,
@@ -841,7 +844,8 @@ fn frameCamera(self: *const Engine, now_ns: u64) gfx_camera.Camera {
 }
 
 /// Feed the rifle this frame's aim, speed and newest shot. `last_fire_ns`
-/// was re-armed earlier this frame if a shot landed in the snapshot.
+/// was re-armed earlier this frame if a shot landed in the snapshot. The
+/// zoom it ends up with slows the mouse from the next frame on.
 fn updateViewmodel(self: *Engine, now_ns: u64, host_dead: bool) void {
     assert(self.last_fire_ns <= now_ns);
     const view = snapshot.renderClaim(self.snapshots);
@@ -858,8 +862,10 @@ fn updateViewmodel(self: *Engine, now_ns: u64, host_dead: bool) void {
         .swing_s = secondsInto(self, pawn.swingAge(&self.sim.player), now_ns),
         .throw_s = secondsInto(self, weapons.throwAge(&self.sim.weapon), now_ns),
         .reload_s = secondsInto(self, weapons.reloadAge(&self.sim.weapon), now_ns),
+        .aiming = self.input_state.held_aim,
         .rounds = self.sim.weapon.rounds,
     });
+    self.input_state.look_scale = gfx_viewmodel.lensScale(&self.viewmodel);
     assert(self.viewmodel.last_ns == now_ns);
 }
 
@@ -936,7 +942,7 @@ fn updateViewAngle(self: *Engine, frame_cmd: *const commands.FrameCommand, ticks
 /// matrix per frame — negligible compared to the FX upload itself
 /// — and we avoid stashing per-frame state on `Engine` that exists
 /// purely to ferry data between `frameCamera` and `produceFx`.
-fn produceFxFrame(self: *Engine, now_ns: u64) void {
+fn produceFxFrame(self: *Engine, now_ns: u64, barrel_shift: math.Vec3) void {
     if (!self.sim.initialised) {
         self.fx_frame.instance_count = 0;
         return;
@@ -965,6 +971,7 @@ fn produceFxFrame(self: *Engine, now_ns: u64) void {
         .alpha = alpha,
         .peers = self.peer_frame.instances[0..self.peer_frame.instance_count],
         .teams = self.sim.teams,
+        .barrel_shift = barrel_shift,
     });
 }
 

@@ -1009,7 +1009,9 @@ fn tryFireShot(
     // hit, and the fire/impact audio pair. The `& 0xFFFF_FFFF`
     // narrows the tick index to the `u32` the FX rings stamp.
     const tick_u32: u32 = @intCast(inputs.tick_index & 0xFFFF_FFFF);
-    emitShotTracer(rings.tracers, inputs.player.yaw, eye, dir, shot, tick_u32);
+    // Sparks are attached for the local player's rifle only.
+    const from_viewer = rings.hit_sparks != null;
+    emitShotTracer(rings.tracers, inputs.player.yaw, eye, dir, shot, .{ .tick = tick_u32, .from_viewer = from_viewer });
     emitShotImpactFx(weapon, rings, shot, tick_u32);
     emitShotAudio(out, eye, shot, inputs.tick_index);
 }
@@ -1031,7 +1033,7 @@ fn emitShotTracer(
     eye: math.Vec3,
     dir: math.Vec3,
     shot: ShotHit,
-    tick_u32: u32,
+    options: struct { tick: u32, from_viewer: bool },
 ) void {
     assert(std.math.isFinite(shot.position.x()));
     assert(std.math.isFinite(yaw));
@@ -1041,7 +1043,8 @@ fn emitShotTracer(
         .end = shot.position,
         .color = TRACER_COLOR_RGBA,
         .radius_metres = TRACER_RADIUS_M,
-        .tick_spawned = tick_u32,
+        .tick_spawned = options.tick,
+        .from_viewer = @intFromBool(options.from_viewer),
     });
 }
 

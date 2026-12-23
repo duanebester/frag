@@ -114,12 +114,21 @@ pub const InputState = struct {
     // `takeFrame` maps it onto `FrameCommand.fire`, which the weapon
     // sim reads as the trigger-pull each tick.
     held_mouse_left: bool,
+    /// Right button: aim down the sight. The sim never sees it, because
+    /// aiming only changes the view and how far the mouse turns it.
+    held_aim: bool,
 
     /// Accumulated mouse delta since the last `takeFrame`, in points
     /// (Cocoa's `[NSEvent deltaX/Y]`). Sim integrates `delta * sens`
     /// into yaw/pitch radians.
     mouse_delta_x: f32,
     mouse_delta_y: f32,
+
+    /// How far the mouse turns the view, 1 without zoom. The engine lowers
+    /// it with the zoom so a target crosses the screen at the usual speed.
+    /// Applied as motion arrives, so the server and the prediction both get
+    /// the slowed motion and need not know about aiming.
+    look_scale: f32,
 
     /// Set true by `applyEvent` when Escape is pressed with the mouse
     /// already released; engine reads it to flip `running = false`.
@@ -159,8 +168,10 @@ pub fn initInPlace(self: *InputState) void {
     self.reload_tapped = false;
     self.held_stats = false;
     self.held_mouse_left = false;
+    self.held_aim = false;
     self.mouse_delta_x = 0;
     self.mouse_delta_y = 0;
+    self.look_scale = 1;
     self.quit_requested = false;
     self.look_captured = false;
     self.look_warp_ns = 0;
@@ -210,22 +221,28 @@ pub fn applyEvent(self: *InputState, ev: input.Event) void {
             }
             // A free cursor moving toward another window is not aim.
             if (self.look_captured) {
-                self.mouse_delta_x += @floatCast(ev.data.mouse_move.delta_x);
-                self.mouse_delta_y += @floatCast(ev.data.mouse_move.delta_y);
+                assert(self.look_scale > 0);
+                assert(self.look_scale <= 1);
+                self.mouse_delta_x += self.look_scale * @as(f32, @floatCast(ev.data.mouse_move.delta_x));
+                self.mouse_delta_y += self.look_scale * @as(f32, @floatCast(ev.data.mouse_move.delta_y));
             }
         },
-        .mouse_button_down => {
-            if (ev.data.mouse_button.button == .left) {
-                // The click that recaptures the mouse is not a shot.
-                if (self.look_captured) {
-                    self.held_mouse_left = true;
-                } else {
-                    self.look_captured = true;
-                }
-            }
+        .mouse_button_down => switch (ev.data.mouse_button.button) {
+            // The click that recaptures the mouse is not a shot.
+            .left => if (self.look_captured) {
+                self.held_mouse_left = true;
+            } else {
+                self.look_captured = true;
+            },
+            .right => if (self.look_captured) {
+                self.held_aim = true;
+            },
+            else => {},
         },
-        .mouse_button_up => {
-            if (ev.data.mouse_button.button == .left) self.held_mouse_left = false;
+        .mouse_button_up => switch (ev.data.mouse_button.button) {
+            .left => self.held_mouse_left = false,
+            .right => self.held_aim = false,
+            else => {},
         },
         // Scroll is unused for FPS movement.
         .scroll => {},
@@ -267,13 +284,14 @@ fn applyKeyDown(self: *InputState, ke: input.KeyEvent) void {
 }
 
 /// Escape frees a captured mouse, and quits once it is already free.
-/// Releasing also lifts the trigger, so a held fire doesn't keep
-/// shooting while the player is in another window.
+/// Releasing also lifts the trigger and lowers the sight, so neither
+/// stays held while the player is in another window.
 fn applyEscape(self: *InputState) void {
     assert(!self.quit_requested or !self.look_captured);
     if (self.look_captured) {
         self.look_captured = false;
         self.held_mouse_left = false;
+        self.held_aim = false;
     } else {
         self.quit_requested = true;
     }
@@ -455,11 +473,15 @@ fn keyUp(code: u16) input.Event {
 }
 
 fn leftButton(tag: input.EventTag) input.Event {
+    return mouseButton(.left, tag);
+}
+
+fn mouseButton(button: input.MouseButton, tag: input.EventTag) input.Event {
     assert(tag == .mouse_button_down or tag == .mouse_button_up);
     const click_count: u32 = if (tag == .mouse_button_down) 1 else 0;
     return .{
         .tag = tag,
-        .data = .{ .mouse_button = .{ .button = .left, .x = 0, .y = 0, .click_count = click_count } },
+        .data = .{ .mouse_button = .{ .button = button, .x = 0, .y = 0, .click_count = click_count } },
     };
 }
 
@@ -546,6 +568,44 @@ test "a freed mouse neither aims nor fires, and a click recaptures without firin
     try testing.expect(s.held_mouse_left);
     applyEvent(&s, mouseMove(3.0, 0.0));
     try testing.expectEqual(@as(f32, 3.0), s.mouse_delta_x);
+}
+
+test "the right button aims while held, and never on a free mouse" {
+    var s: InputState = undefined;
+    initInPlace(&s);
+    applyEvent(&s, mouseButton(.right, .mouse_button_down));
+    try testing.expect(!s.held_aim);
+    try testing.expect(!s.look_captured);
+    s.look_captured = true;
+    applyEvent(&s, mouseButton(.right, .mouse_button_down));
+    try testing.expect(s.held_aim);
+    try testing.expect(!s.held_mouse_left);
+    // The two buttons are independent: letting go of fire keeps the aim.
+    applyEvent(&s, leftButton(.mouse_button_down));
+    applyEvent(&s, leftButton(.mouse_button_up));
+    try testing.expect(s.held_aim);
+    applyEvent(&s, mouseButton(.right, .mouse_button_up));
+    try testing.expect(!s.held_aim);
+    applyEvent(&s, mouseButton(.right, .mouse_button_down));
+    applyEvent(&s, keyDown(KEY_ESC));
+    try testing.expect(!s.held_aim);
+}
+
+test "zoom slows only motion that arrives during it, and only once" {
+    // Methodology: motion before and after the zoom starts, then the hand
+    // back of a frame that ran no tick (`frame_loop.runSimPhase`). Scaling
+    // in `takeFrame` instead would shrink the returned motion twice.
+    var s: InputState = undefined;
+    initInPlace(&s);
+    s.look_captured = true;
+    applyEvent(&s, mouseMove(10, -4));
+    s.look_scale = 0.5;
+    applyEvent(&s, mouseMove(6, 2));
+    const cmd = takeFrame(&s);
+    try testing.expectEqual(@as(f32, 13), cmd.mouse_delta_x);
+    try testing.expectEqual(@as(f32, -3), cmd.mouse_delta_y);
+    s.mouse_delta_x += cmd.mouse_delta_x;
+    try testing.expectEqual(@as(f32, 13), takeFrame(&s).mouse_delta_x);
 }
 
 test "the cursor warp at capture does not turn the view" {

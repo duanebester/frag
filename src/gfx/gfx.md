@@ -114,8 +114,8 @@ below is **CLEANED** (audited, with actions done or deliberately triaged).
 
 ## `gfx/viewmodel.zig` (rank 3)
 
-- **Does:** Moves the local player's rifle (`geom/rifle.zig`): kick, sway, bob, float, raise and reload, all render-only. The rounds left go to the fragment shader, which lights them as seven-segment digits on the back of the block on top of the rifle. `uniforms` turns that pose into one matrix whose depth is squeezed toward the near plane, so the rifle never cuts into walls and needs no depth clear.
-- **Interface:** `Viewmodel`, `initInPlace`, `meshInitInPlace`, `update(UpdateInputs)`, `uniforms`.
+- **Does:** Moves the local player's rifle (`geom/rifle.zig`): kick, sway, bob, float, raise, reload and aim, all render-only. Aiming also gives `lensScale`, which the frame loop applies to the camera and the mouse, and `barrelShift`, which moves the start of the viewer's own tracers to the centred barrel. The rounds left go to the fragment shader, which lights them as seven-segment digits on the back of the block on top of the rifle. `uniforms` turns that pose into one matrix whose depth is squeezed toward the near plane, so the rifle never cuts into walls and needs no depth clear.
+- **Interface:** `Viewmodel`, `initInPlace`, `meshInitInPlace`, `update(UpdateInputs)`, `lensScale`, `barrelShift`, `uniforms`.
 - **Used by:** `engine.zig` and `engine/frame_loop.zig`. The shader is `viewmodel.metal`.
 
 ## `gfx/rg.zig` (491 lines, rank 3)

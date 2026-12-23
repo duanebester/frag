@@ -273,6 +273,9 @@ pub const ProduceInputs = struct {
     peers: []const shaders.PeerInstance,
     /// Gives grenades the colour of their side. Null without teams.
     teams: ?*const teams.Teams,
+    /// From the sim's muzzle to the barrel as drawn, for the viewer's own
+    /// tracers. Not zero while aiming (`viewmodel.barrelShift`).
+    barrel_shift: math.Vec3,
 };
 
 /// Build the per-frame instance list. Reads decals + tracers from
@@ -293,7 +296,7 @@ pub fn produce(frame: *FxFrame, inputs: ProduceInputs) void {
     frame.eye = inputs.eye;
 
     appendDecals(frame, inputs.snap, inputs.eye);
-    appendTracers(frame, inputs.snap, inputs.eye);
+    appendTracers(frame, inputs.snap, inputs.eye, inputs.barrel_shift);
     // Hit sparks last so they draw on top of any overlapping decal
     // or tracer — the "I connected" flash should never be punched
     // out by an older effect sharing the same pixels.
@@ -358,8 +361,10 @@ fn appendTracers(
     frame: *FxFrame,
     snap: *const snapshot.WorldSnapshot,
     eye: math.Vec3,
+    barrel_shift: math.Vec3,
 ) void {
     assert(snap.tracer_count <= limits.MAX_TRACERS);
+    assert(barrel_shift.isFinite());
 
     const tick_now: u32 = @intCast(snap.tick & 0xFFFF_FFFF);
     var i: u32 = 0;
@@ -374,7 +379,8 @@ fn appendTracers(
             @as(f32, @floatFromInt(FX_TRACER_LIFETIME_TICKS));
 
         // Streak axis = origin -> end. Skip degenerate (origin == end).
-        const streak = t.end.sub(t.origin);
+        const origin = if (t.from_viewer != 0) t.origin.add(barrel_shift) else t.origin;
+        const streak = t.end.sub(origin);
         const streak_len_sq = math.Vec3.lengthSquared(streak);
         if (streak_len_sq < 1.0e-8) continue;
         const streak_len = std.math.sqrt(streak_len_sq);
@@ -384,7 +390,7 @@ fn appendTracers(
         // the view direction (eye -> midpoint). For a tracer
         // viewed end-on the cross is near-zero; we fall back to
         // an orthogonal axis in that case.
-        const midpoint = t.origin.add(streak.scale(0.5));
+        const midpoint = origin.add(streak.scale(0.5));
         const view_dir_raw = midpoint.sub(eye);
         const view_dir_len_sq = math.Vec3.lengthSquared(view_dir_raw);
         const billboard_v_raw = if (view_dir_len_sq > 1.0e-8)
@@ -703,6 +709,7 @@ fn neutralInputs(snap: *const snapshot.WorldSnapshot) ProduceInputs {
         .alpha = 0,
         .peers = &.{},
         .teams = null,
+        .barrel_shift = math.Vec3.zero,
     };
 }
 
@@ -805,6 +812,27 @@ test "produce: tracer becomes one billboarded instance" {
     try testing.expectApproxEqAbs(@as(f32, 0.02), inst.axis_v.w(), 1e-5);
     // Alpha unfaded for a fresh tracer.
     try testing.expectApproxEqAbs(@as(f32, 1.0), inst.color.w(), 1e-5);
+}
+
+test "produce: the barrel's shift moves the viewer's tracers and no one else's" {
+    var snap = emptySnapshot();
+    snap.tracer_count = 2;
+    for (snap.tracers[0..2], 0..) |*t, i| t.* = .{
+        .origin = math.Vec3.init(0, 0, 1),
+        .end = math.Vec3.init(10, 0, 1),
+        .color = 0xCCEEFF_FF,
+        .radius_metres = 0.01,
+        .tick_spawned = 0,
+        .from_viewer = @intCast(i),
+    };
+    var frame: FxFrame = undefined;
+    fxFrameInitInPlace(&frame);
+    var inputs = neutralInputs(&snap);
+    inputs.barrel_shift = math.Vec3.init(0, 0.2, 0);
+    produce(&frame, inputs);
+    // The middle moves by half, because the far end stays on the target.
+    try testing.expectApproxEqAbs(@as(f32, 0), frame.instances[0].center.y(), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.1), frame.instances[1].center.y(), 1e-6);
 }
 
 test "produce: tracer older than FX_TRACER_LIFETIME_TICKS is skipped" {

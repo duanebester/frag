@@ -112,6 +112,7 @@ A bad flag prints a usage hint and exits before touching Metal or AppKit.
 | Mouse            | Look (yaw / pitch)              |
 | Space            | Jump                            |
 | Left mouse       | Fire (hitscan)                  |
+| Right mouse (hold) | Aim down the sight: 1.7× zoom, slower look |
 | `F`              | Melee, with a short lunge       |
 | `G`              | Throw a grenade, two per life   |
 | `R`              | Reload; an empty rifle reloads by itself |
