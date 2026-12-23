@@ -70,7 +70,7 @@ by `zig build run`):
 ```
 frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--teammates N]
      [--map NAME | --map SEED | --skyline] [--gun NAME | --gun FILE]
-     [--director] [--adviser HOST:PORT] [--windowed]
+     [--director] [--adviser HOST:PORT] [--drill PLACES] [--windowed]
 
   --map NAME           play another map (offline only): skyline_shifting, or a
                        map from the scoring test, such as sniper_perch,
@@ -99,6 +99,9 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
                        the map. Turns the director on, which checks and runs
                        each play, and picks its own when the model is slow
                        or missing
+  --drill PLACES       the bots walk this path together, over and over, and
+                       shoot nobody: --drill bridge,tunnel,plaza. The
+                       terminal prints when each one arrived. Offline only
   --windowed           stay in a window instead of going fullscreen
   --offline            single-player (default)
   --server [PORT]      listen on UDP/IPv4 (default port)

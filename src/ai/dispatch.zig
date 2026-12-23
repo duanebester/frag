@@ -17,6 +17,7 @@ const assert = std.debug.assert;
 
 const advisers = @import("adviser.zig");
 const directors = @import("director.zig");
+const drills = @import("drill.zig");
 const map_bake = @import("../geom/bake.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
@@ -77,6 +78,8 @@ pub const Dispatch = struct {
         /// Null without a stage.
         shift: ?map_bake.Shift,
         adviser: ?*advisers.Adviser,
+        /// A path to walk instead of fighting.
+        drill: ?drills.Drill,
     };
 
     pub fn initInPlace(self: *Dispatch, options: *const Options) void {
@@ -86,6 +89,8 @@ pub const Dispatch = struct {
         self.turn = .init(.game);
         self.orders = .{ .action = null, .made = 0 };
         self.director.initInPlace(options.grounds[0], options.shift);
+        self.director.drill = options.drill;
+        options.squad.peaceful = options.drill != null;
         self.adviser = options.adviser;
         self.asked = null;
         self.stopping = .init(false);
@@ -151,6 +156,9 @@ pub const Dispatch = struct {
                 assert(stage.moving());
             },
             .play => |*orders| self.assignAll(orders, t),
+            .march => |march| for (0..squad.enemy_count) |index| {
+                _ = squad.assign(@intCast(index), .{ .duty = .march, .lane = march.leg.lane }, march.target, &.{}, t + plays.ORDER_TICKS);
+            },
         }
         return action;
     }

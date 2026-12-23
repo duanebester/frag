@@ -129,6 +129,9 @@ pub const Config = struct {
     director: bool = false,
     /// `--adviser HOST:PORT`: a language model the director may listen to.
     adviser: ?socket.Endpoint = null,
+    /// `--drill PLACES`: the bots walk this path and nobody shoots. The
+    /// engine reads the names once it knows the map.
+    drill: ?[]const u8 = null,
 };
 
 /// A snapshot carries `MAX_PLAYERS` players. The host is one, and a server
@@ -350,6 +353,13 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
             i += 1;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--drill")) {
+            if (i + 1 >= args.len) return ParseError.MissingArgument;
+            cfg.drill = args[i + 1];
+            cfg.director = true;
+            i += 1;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--skyline")) {
             cfg.map = "skyline";
             continue;
@@ -393,6 +403,8 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
     // Clients could not tell the sides apart: snapshots do not carry them.
     if (cfg.teammate_count > 0 and cfg.mode != .offline) return ParseError.ConflictingModes;
     if (cfg.teammate_count > 0 and cfg.bot_count + cfg.teammate_count > MAX_TEAM_BOTS) return ParseError.BadBotCount;
+    // A drill has one team and a fixed plan, so nobody else gives orders.
+    if (cfg.drill != null and (cfg.mode != .offline or cfg.adviser != null or cfg.teammate_count > 0)) return ParseError.ConflictingModes;
     // Until the handshake includes map identity, peers must use the default map.
     if (cfg.map != null and cfg.mode != .offline) return ParseError.ConflictingModes;
     return cfg;
@@ -697,6 +709,15 @@ test "parseArgs: --bots above MAX_NET_PLAYERS → BadBotCount" {
         ParseError.BadBotCount,
         parseArgs(&.{ "frag", "--bots", "999" }),
     );
+}
+
+test "parseArgs: a drill brings its own director and takes no other orders" {
+    const cfg = try parseArgs(&.{ "frag", "--drill", "bridge,tunnel" });
+    try testing.expectEqualStrings("bridge,tunnel", cfg.drill.?);
+    try testing.expect(cfg.director);
+    try testing.expectError(ParseError.MissingArgument, parseArgs(&.{ "frag", "--drill" }));
+    try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--server", "--drill", "bridge" }));
+    try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--drill", "bridge", "--adviser", "127.0.0.1:8001" }));
 }
 
 test "parseArgs: a server takes bots and a director, and keeps room for people" {

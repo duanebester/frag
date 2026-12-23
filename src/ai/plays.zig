@@ -115,6 +115,8 @@ pub const Duty = enum {
     strike,
     /// Go through the lane and look for someone.
     roam,
+    /// Walk to the place and wait there. Only for drills.
+    march,
 };
 
 pub const Task = struct { duty: Duty, lane: u32 };

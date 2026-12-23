@@ -51,6 +51,16 @@ pub fn logDirector(self: *const Engine, action: directors.Action) void {
             seconds,                                       @tagName(orders.plan.kind),                        zones[ground.lanes[orders.plan.place]].name,
             zones[ground.lanes[orders.plan.by_lane]].name, if (orders.step == .gather) "gathering" else "go",
         }),
+        .march => |march| {
+            if (march.leg.done) |*report| {
+                std.debug.print("[drill] {d:.1} s: {s}:", .{ seconds, zones[ground.lanes[report.lane]].name });
+                for (report.ticks[0..report.count], 0..) |ticks, bot| {
+                    if (ticks) |taken| std.debug.print(" bot {d} arrived in {d:.1} s;", .{ bot, @as(f32, @floatFromInt(taken)) / limits.SIM_HZ }) else std.debug.print(" bot {d} NEVER ARRIVED;", .{bot});
+                }
+                std.debug.print("\n", .{});
+            }
+            std.debug.print("[drill] {d:.1} s: everyone to {s}\n", .{ seconds, zones[ground.lanes[march.leg.lane]].name });
+        },
         .shift => |move| std.debug.print("[director] {d:.1} s: the map {s}\n", .{ seconds, if (move.out) "opens" else "closes" }),
     }
 }

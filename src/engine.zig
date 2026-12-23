@@ -42,6 +42,7 @@ const builtin = @import("builtin");
 const ai_bot = @import("ai/bot.zig");
 const advisers = @import("ai/adviser.zig");
 const dispatches = @import("ai/dispatch.zig");
+const drills = @import("ai/drill.zig");
 const squads = @import("ai/squad.zig");
 const teams = @import("sim/teams.zig");
 const tactics = @import("ai/tactics.zig");
@@ -1386,6 +1387,7 @@ fn initDirectorInPlace(self: *Engine, gpa: std.mem.Allocator, shift: ?map_bake.S
         };
         self.explore_ns += clock.nowNanoseconds() - started;
     }
+    const drill = if (self.net_config.drill) |path| try readDrill(path, &self.ground.?) else null;
     if (self.net_config.adviser) |endpoint| {
         const adviser = try gpa.create(advisers.Adviser);
         errdefer gpa.destroy(adviser);
@@ -1401,9 +1403,23 @@ fn initDirectorInPlace(self: *Engine, gpa: std.mem.Allocator, shift: ?map_bake.S
         .grounds = .{ &self.ground.?, if (self.ground_out) |*ground| ground else &self.ground.? },
         .shift = shift,
         .adviser = self.adviser,
+        .drill = drill,
     });
     try dispatch.start();
     self.dispatch = dispatch;
+}
+
+fn readDrill(path: []const u8, ground: *const tactics.Ground) !drills.Drill {
+    assert(ground.lane_count > 0);
+    return drills.Drill.parse(path, ground) catch |err| {
+        std.debug.print("error: --drill {s}: {s}. At most {d} of these, separated by commas:", .{ path, @errorName(err), drills.MAX_LEGS });
+        for (ground.lanes[0..ground.lane_count]) |zone| {
+            assert(zone < ground.map.zones.len);
+            std.debug.print(" {s}", .{ground.map.zones[zone].name});
+        }
+        std.debug.print("\n", .{});
+        return err;
+    };
 }
 
 /// Fixed RNG seed for v1's bots. Mixed per-slot in

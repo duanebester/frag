@@ -19,6 +19,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const drills = @import("drill.zig");
 const geom = @import("../geom/comptime.zig");
 const limits = @import("../limits.zig");
 const map_bake = @import("../geom/bake.zig");
@@ -52,6 +53,8 @@ pub const State = plays.State;
 pub const Action = union(enum) {
     play: plays.Orders,
     shift: struct { out: bool },
+    /// Everyone walks to `target`, in the leg's lane.
+    march: struct { leg: drills.Leg, target: math.Vec3 },
 };
 
 /// A commander's order, already checked for names.
@@ -72,6 +75,8 @@ pub const Director = struct {
     /// Zones that send the pieces out and back. Null on a map that stays
     /// still.
     triggers: ?[2]u32,
+    /// Replaces plays and map moves when set.
+    drill: ?drills.Drill,
     play: ?plays.Running,
     advice: ?Advice,
     /// Whether the advised map move is still to come.
@@ -111,6 +116,7 @@ pub const Director = struct {
         assert(ground.map.zones.len <= limits.MAX_MAP_ZONES);
         self.ground = ground;
         self.triggers = if (map_shift) |names| .{ zoneNamed(ground.map, names.out_from), zoneNamed(ground.map, names.back_from) } else null;
+        self.drill = null;
         self.play = null;
         self.advice = null;
         self.shift_wanted = false;
@@ -163,6 +169,10 @@ pub const Director = struct {
     pub fn think(self: *Director, state: *const State) ?Action {
         assert(state.bot_count > 0);
         assert(state.bot_count <= squads.MAX_MEMBERS);
+        if (self.drill) |*drill| {
+            const leg = drill.next(state, self.ground) orelse return null;
+            return .{ .march = .{ .leg = leg, .target = floorOf(&self.ground.map.zones[self.ground.lanes[leg.lane]]) } };
+        }
         self.countDeaths(state);
         self.remember(state);
         self.feelPressure(state);
@@ -618,6 +628,7 @@ const Rehearsal = struct {
             .grounds = .{ &self.grounds[0], &self.grounds[1] },
             .shift = skyline.shifting.shift,
             .adviser = null,
+            .drill = null,
         });
         self.tick = 0;
         return self;
@@ -656,6 +667,7 @@ test "director: a camper on the bridge gets a pincer, then the bridge splits; or
     var held_beam: f32 = 0;
     for (0..30 * HZ) |_| {
         switch (show.step() orelse continue) {
+            .march => return error.TestUnexpectedResult,
             .play => |orders| if (orders.plan.kind == .pincer and std.mem.eql(u8, "bridge", show.dispatch.director.laneName(orders.plan.place))) {
                 if (orders.step == .gather and pincer == null) pincer = orders;
                 if (orders.step == .go and pincer != null) struck = true;
@@ -689,6 +701,7 @@ test "director: a camper on the bridge gets a pincer, then the bridge splits; or
     try testing.expectEqual(&show.grounds[0], show.squad.ground);
     try expectCheckedAdvice(show);
     try expectLossesAnswered(show);
+    try expectDrillRun(show);
     try expectThreadAnswers(show);
 }
 
@@ -774,6 +787,38 @@ fn expectLossesAnswered(show: *Rehearsal) !void {
     try testing.expect(std.mem.indexOf(u8, writer.buffered(), "one seen in bridge 0 s ago") != null);
     state.live = false;
     try testing.expect(!try director.describe(&state, &writer));
+}
+
+/// Every bot really walks the ordered path, in order, and shoots at nobody
+/// on the way, though the player stands in the middle of it.
+fn expectDrillRun(show: *Rehearsal) !void {
+    const ground = &show.grounds[0];
+    const director = &show.dispatch.director;
+    assert(show.squad.ground == ground);
+    try testing.expectError(error.UnknownPlace, drills.Drill.parse("bridge,moon", ground));
+    const names = [_][]const u8{ "bridge", "tunnel", "underpass" };
+    director.initInPlace(ground, null);
+    director.drill = try .parse("bridge, tunnel,underpass", ground);
+    show.squad.peaceful = true;
+    defer show.squad.peaceful = false;
+    defer director.initInPlace(ground, skyline.shifting.shift);
+    var legs: u32 = 0;
+    for (0..90 * HZ) |_| {
+        const action = show.step();
+        for (show.squad.members[0..4]) |*member| try testing.expectEqual(null, member.mind.seen_since);
+        // The first beat may still carry out an order from before.
+        const march = switch (action orelse continue) {
+            .march => |march| march,
+            else => continue,
+        };
+        try testing.expectEqualStrings(names[legs % names.len], director.laneName(march.leg.lane));
+        if (march.leg.done) |report| for (report.ticks[0..4]) |ticks| try testing.expect(ticks != null);
+        legs += 1;
+        if (legs == 5) break;
+    }
+    try testing.expectEqual(5, legs);
+    // The next check hands over a state, which happens only on a beat.
+    while (show.tick % THINK_TICKS != 0) _ = show.step();
 }
 
 /// A thread takes the state and hands the turn back. Until it does, the

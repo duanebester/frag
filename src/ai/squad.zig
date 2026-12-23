@@ -114,6 +114,8 @@ pub const Squad = struct {
     sightings: [2]Sighting,
     /// When each side may throw again.
     next_grenade: [2]u32,
+    /// Bots leave everyone alone. For drills.
+    peaceful: bool,
 
     pub const Options = struct {
         ground: *const tactics.Ground,
@@ -145,6 +147,7 @@ pub const Squad = struct {
         self.tick = 0;
         self.sightings = @splat(.{ .at = math.Vec3.zero, .tick = null });
         self.next_grenade = @splat(GRENADE_PAUSE_TICKS);
+        self.peaceful = false;
         var state = options.seed;
         for (&self.members) |*member| {
             rng.initInPlace(&member.mind.random, rng.splitMix64(&state));
@@ -182,7 +185,7 @@ pub const Squad = struct {
     /// Whether bot `index` should fight `who`, who is alive.
     fn hunts(self: *const Squad, index: u32, who: u32) bool {
         assert(index < self.count);
-        if (!self.living(who)) return false;
+        if (self.peaceful or !self.living(who)) return false;
         if (self.teams == null) return self.person(who) != null;
         const me = self.first_slot + index;
         return who != me and !teams.allied(self.teams, me, who);
@@ -235,14 +238,15 @@ pub const Squad = struct {
         const routes = self.ground.routes;
         const spot: ?u32 = switch (task.duty) {
             .home => self.homePlace(index),
-            .gather => self.gatherPlace(index, task.lane),
+            .gather => self.gatherPlace(index, task.lane, self.ground.routes.positions[self.homePlace(index)]),
+            .march => self.gatherPlace(index, task.lane, target),
             .post => self.postFor(index, target, taken),
             .strike => pathing.placeAt(routes, target) orelse
                 pathing.pickPlace(routes, self.ground.map, self.ground.lanes[task.lane], &self.members[index].mind.random),
             .roam => null,
         };
         const style: tactics.Style = switch (task.duty) {
-            .home, .gather, .post => .holder,
+            .home, .gather, .post, .march => .holder,
             .strike => .rusher,
             .roam => .flanker,
         };
@@ -258,18 +262,19 @@ pub const Squad = struct {
         return self.ground.routes.spawn_places[index % pairs * 2 + @backingInt(self.sideOf(index))];
     }
 
-    /// The near end of a lane, a little apart from the others there.
-    fn gatherPlace(self: *Squad, index: u32, lane: u32) ?u32 {
+    /// The part of a lane nearest to `near`, a little apart from the others
+    /// there.
+    fn gatherPlace(self: *Squad, index: u32, lane: u32, near: math.Vec3) ?u32 {
         const ground = self.ground;
         assert(lane < ground.lane_count);
         const zone = &ground.map.zones[ground.lanes[lane]];
-        const home = ground.routes.positions[self.homePlace(index)];
+        assert(near.isFinite());
         const random = &self.members[index].mind.random;
         var best: ?u32 = null;
         var best_distance = std.math.inf(f32);
         for (ground.routes.positions[0..ground.routes.count], 0..) |position, place| {
             if (!pathing.contains(zone.bounds_min, zone.bounds_max, position)) continue;
-            const distance = position.sub(home).length() + rng.next_range_f32(random, 0, GATHER_SPREAD_M);
+            const distance = position.sub(near).length() + rng.next_range_f32(random, 0, GATHER_SPREAD_M);
             assert(std.math.isFinite(distance));
             if (distance >= best_distance) continue;
             best_distance = distance;

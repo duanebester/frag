@@ -78,7 +78,7 @@ pub fn main(init: std.process.Init) !void {
     // Generated maps are Skyline's size and have its two ends.
     // Sides exist offline only, because clients do not know them yet.
     const has_sides = net_config.mode == .offline and (on_skyline or map.look == .rooftop);
-    if (has_sides and net_config.bot_count > 0 and !net_config.teammates_explicit) {
+    if (has_sides and net_config.drill == null and net_config.bot_count > 0 and !net_config.teammates_explicit) {
         net_config.teammate_count = @min(SKYLINE_TEAMMATES_DEFAULT, net_cli.MAX_TEAM_BOTS -| net_config.bot_count);
     }
     if (net_config.teammate_count > 0 and net_config.bot_count + net_config.teammate_count > net_cli.MAX_TEAM_BOTS) {
@@ -195,6 +195,7 @@ fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
         "error: {s}\nusage: {s} [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--teammates N] [--map NAME | --skyline] [--gun NAME] [--director]\n" ++
             "  --adviser HOST:PORT       --director, with a local language model's advice (llama-server)\n" ++
             "  --director                offline or server: bots are led; offline, Skyline splits its bridge\n" ++
+            "  --drill PLACES            bots only walk this path, such as bridge,tunnel,plaza; nobody shoots\n" ++
             "  --gun NAME                hold another gun: battle_rifle, carbine, honey_badger, fix (10x scope) or your own .zon file\n" ++
             "  --map NAME                play another map offline; a wrong name lists them all\n" ++
             "  --map SEED                play the generated map with that number; random picks one\n" ++

@@ -65,6 +65,8 @@ dependent rename deferred).
 > - `director.zig`: keeps one play going, from a copy of the match, and moves
 >   the map. It only aims plays at enemies a bot has seen, and never gathers
 >   on the enemy's spawn. It touches nothing the game owns.
+> - `drill.zig`: a fixed path the bots walk instead of fighting (`--drill`),
+>   to check that they follow the director's orders.
 > - `dispatch.zig`: runs the director on its own thread. Twice a second it
 >   carries out the last orders and hands over a new copy of the match.
 > - `adviser.zig`: asks a local language model for the next play on a third
