@@ -879,24 +879,28 @@ pub fn appendShape(self: *HudFrame, box: Box, color: math.Vec4, shape: shaders.H
     });
 }
 
-/// Append `text` with its top left corner at (`x`, `y`). `dot` is the size
-/// of one font dot, in whole pixels so that edges stay sharp. A space
-/// costs no instance.
-pub fn appendText(self: *HudFrame, text: []const u8, x: f32, y: f32, dot: f32, color: math.Vec4) void {
-    assert(dot >= 1);
-    assert(dot == @round(dot));
-    for (text, 0..) |character, index| {
-        if (character == ' ') continue;
-        const bits: u64 = glyphs.bits(character);
-        appendShape(self, .{
-            .x = @round(x) + @as(f32, @floatFromInt(index * glyphs.ADVANCE)) * dot,
-            .y = @round(y),
-            .width = glyphs.WIDTH * dot,
-            .height = glyphs.HEIGHT * dot,
-        }, color, .{
+/// Append `text` with the top left corner of a capital letter at (`x`, `y`).
+/// A space costs no instance.
+pub fn appendText(self: *HudFrame, letters: *const glyphs.Letters, style: glyphs.Style, text: []const u8, x: f32, y: f32, color: math.Vec4) void {
+    assert(std.math.isFinite(x));
+    assert(std.math.isFinite(y));
+    const baseline = @round(y + letters.capHeight(style));
+    var pen = x;
+    for (text) |character| {
+        const glyph = letters.glyph(style, character);
+        // Each letter goes to a whole pixel, which keeps it as sharp as it
+        // was drawn. The pen keeps its fraction, so the error never adds up.
+        const box: Box = .{
+            .x = @round(pen) + glyph.left * letters.stretch,
+            .y = baseline - glyph.rise * letters.stretch,
+            .width = @as(f32, @floatFromInt(glyph.width)) * letters.stretch,
+            .height = @as(f32, @floatFromInt(glyph.height)) * letters.stretch,
+        };
+        pen += glyph.advance * letters.stretch;
+        if (glyph.width > 0) appendShape(self, box, color, .{
             .kind = .glyph,
-            .bits_low = @truncate(bits),
-            .bits_high = @intCast(bits >> 32),
+            .atlas_origin = .{ glyph.x, glyph.y },
+            .atlas_size = .{ glyph.width, glyph.height },
         });
     }
 }

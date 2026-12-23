@@ -297,9 +297,10 @@ pub const opaque_fragment_fn_name: [:0]const u8 = "opaque_fragment";
 /// What the fragment shader draws inside a HUD instance's rectangle.
 pub const HudShape = extern struct {
     kind: Kind = .solid,
-    /// `glyph` only: the letter's dots, from `gfx/glyphs.zig`.
-    bits_low: u32 = 0,
-    bits_high: u32 = 0,
+    /// `glyph` only: the letter's box in the atlas of `gfx/glyphs.zig`, in
+    /// texels.
+    atlas_origin: [2]u16 = .{ 0, 0 },
+    atlas_size: [2]u16 = .{ 0, 0 },
     /// `arc` only: where on the ring the arc is centred, in radians
     /// clockwise from straight up.
     angle: f32 = 0,
@@ -392,7 +393,7 @@ pub const hud_msl: [:0]const u8 =
     \\struct HudInstance {
     \\    float4 rect;  // x, y, w, h in pixels (top-left origin)
     \\    float4 color; // linear RGBA
-    \\    uint4  shape; // kind, glyph bits low, glyph bits high, arc angle
+    \\    uint4  shape; // kind, atlas origin, atlas size, arc angle
     \\};
     \\
     \\struct HudUniforms {
@@ -438,12 +439,14 @@ pub const hud_msl: [:0]const u8 =
     \\
     \\// How much of the shape covers this point, 0 to 1. Kinds match
     \\// `HudShape.Kind`.
-    \\static float hud_coverage(uint4 shape, float2 uv) {
+    \\static float hud_coverage(uint4 shape, float2 uv, texture2d<float> letters) {
     \\    if (shape.x == 1) {
-    \\        uint2 cell = min(uint2(uv * float2(5.0, 7.0)), uint2(4, 6));
-    \\        uint bit = cell.y * 5 + cell.x;
-    \\        uint word = bit < 32 ? shape.y : shape.z;
-    \\        return float((word >> (bit & 31)) & 1);
+    \\        // Boxes sit on whole pixels, so this reads single texels, except
+    \\        // on screens so tall that letters are stretched.
+    \\        constexpr sampler smooth(coord::pixel, address::clamp_to_edge, filter::linear);
+    \\        float2 origin = float2(shape.y & 0xffff, shape.y >> 16);
+    \\        float2 size = float2(shape.z & 0xffff, shape.z >> 16);
+    \\        return letters.sample(smooth, origin + uv * size, level(0)).r;
     \\    }
     \\    float2 p = uv * 2.0 - 1.0;
     \\    if (shape.x == 2) {
@@ -461,9 +464,12 @@ pub const hud_msl: [:0]const u8 =
     \\    return smoothstep(0.55, 1.35, length(p));
     \\}
     \\
-    \\fragment float4 hud_fragment(VsHudOut in [[stage_in]]) {
+    \\fragment float4 hud_fragment(
+    \\    VsHudOut in               [[stage_in]],
+    \\    texture2d<float> letters [[texture(0)]])
+    \\{
     \\    if (in.shape.x == 0) return in.color;
-    \\    return in.color * hud_coverage(in.shape, in.uv);
+    \\    return in.color * hud_coverage(in.shape, in.uv, letters);
     \\}
 ;
 

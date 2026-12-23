@@ -146,3 +146,9 @@ module below is **CLEANED** (audited, with actions done or deliberately triaged)
   - Explicit-width types throughout (`u64`/`u32`/`f64`, `extern struct` with `u32` fields — rule 15), idempotent `init`, no allocation, no caps needed, no buffer bleed.
   - [ ] (rule 16, info) Header frames latency correlation as "a Phase 6 concern" while `display_link.zig`/`latency_stats.zig` already consume this clock for that purpose — mildly stale.
 - **Status:** CLEANED
+
+## `platform/coretext.zig` (rank 2)
+
+- **Does:** The parts of CoreText and CoreGraphics that draw letters and simple shapes into gray memory. The approach comes from Gooey's CoreText backend.
+- **Interface:** `Font` (`open`, `close`, `shapeOf`), `Bitmap` (`open`, `close`, `setInk`, `drawGlyph`, `fillRect`, `fillEllipse`), `Shape`, `Rect`.
+- **Used by:** `gfx/glyphs.zig` only.

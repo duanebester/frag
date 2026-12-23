@@ -134,7 +134,7 @@ A walk through the source tree (`src/`, ~105 files, ~63k lines of Zig):
 | **Geometry**  | `src/geom/`      | comptime geometry generators, per-vertex AO bake, bot/figure proxies             |
 | **Maps**      | `src/maps/`      | arena brushes, zones, spawn poses and fixed test fixtures                         |
 | **Sim**       | `src/sim/`       | 128 Hz tick driver, physics (AABB sweep, capsule-vs-mesh), weapons, health, decal/tracer/spark rings, broadphase, history rings, replay |
-| **Graphics**  | `src/gfx/`       | tiny render graph, pipelines, camera, HUD (5×7 bitmap font), FX, peer proxies, GPU timers |
+| **Graphics**  | `src/gfx/`       | tiny render graph, pipelines, camera, HUD (system font, baked at startup), FX, peer proxies, GPU timers |
 | **Audio**     | `src/audio/`     | comptime synth, mixer, SPSC event ring, sound table                              |
 | **Net**       | `src/net/`       | UDP transport, connection table, handshake, snapshot delta encode/decode, baseline + history rings, client prediction, reconciliation, quantisation |
 | **AI**        | `src/ai/`        | bots and their squad, the director on its own thread, its language model adviser |

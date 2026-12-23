@@ -137,35 +137,25 @@ pub const View = struct {
     teams: ?*const teams.Teams,
     /// Left to throw.
     grenades: u8,
+    letters: *const glyphs.Letters,
 };
 
 /// A frame to draw into, with the screen-relative unit.
 const Canvas = struct {
     frame: *hud.HudFrame,
+    letters: *const glyphs.Letters,
     unit: f32,
     width: f32,
     height: f32,
 
-    /// Whole pixels per font dot.
-    fn dot(self: *const Canvas, units: f32) f32 {
-        assert(units > 0);
-        assert(self.unit > 0);
-        return @max(1, @round(units * self.unit));
+    fn text(self: *const Canvas, style: glyphs.Style, words: []const u8, x: f32, y: f32, color: math.Vec4) void {
+        hud.appendText(self.frame, self.letters, style, words, x, y, color);
     }
 
-    fn text(self: *const Canvas, words: []const u8, x: f32, y: f32, dot_px: f32, color: math.Vec4) void {
-        hud.appendText(self.frame, words, x, y, dot_px, color);
-    }
-
-    fn centred(self: *const Canvas, words: []const u8, x: f32, y: f32, dot_px: f32, color: math.Vec4) void {
-        self.text(words, x - widthPx(words, dot_px) * 0.5, y, dot_px, color);
+    fn centred(self: *const Canvas, style: glyphs.Style, words: []const u8, x: f32, y: f32, color: math.Vec4) void {
+        self.text(style, words, x - self.letters.widthOf(style, words) * 0.5, y, color);
     }
 };
-
-fn widthPx(words: []const u8, dot_px: f32) f32 {
-    assert(dot_px >= 1);
-    return @as(f32, @floatFromInt(glyphs.widthOf(words))) * dot_px;
-}
 
 /// Premultiplied, as the HUD blends.
 fn paint(rgb: [3]f32, alpha: f32) math.Vec4 {
@@ -187,7 +177,7 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
     assert(view.width_px > 0);
     assert(view.height_px > 0);
     assert(view.eye.isFinite());
-    const canvas: Canvas = .{ .frame = frame, .unit = view.height_px / 1080.0, .width = view.width_px, .height = view.height_px };
+    const canvas: Canvas = .{ .frame = frame, .letters = view.letters, .unit = view.height_px / 1080.0, .width = view.width_px, .height = view.height_px };
     appendHurt(self, &canvas, view);
     if (self.health > 0) {
         appendHealth(self.health, &canvas);
@@ -269,73 +259,82 @@ fn appendHealth(health: u16, canvas: *const Canvas) void {
 /// One round mark for each grenade left, beside the shield bar.
 fn appendGrenades(count: u8, canvas: *const Canvas) void {
     assert(count <= weapons.GRENADES_CARRIED);
-    const dot = canvas.dot(3);
+    const cap = canvas.letters.capHeight(.body);
+    const icon = [_]u8{glyphs.GRENADE};
+    const step = canvas.letters.widthOf(.body, &icon) + cap * 0.1;
+    const pad = cap * 0.4;
     const bars_right = canvas.width * 0.5 + 1.5 * canvas.unit * vitals.MAX_HP;
-    const top = canvas.height - 42 * canvas.unit - dot * glyphs.HEIGHT * 0.5;
+    const top = canvas.height - 42 * canvas.unit - cap * 0.5;
     assert(top > 0);
-    const step = dot * (glyphs.ADVANCE + 1);
-    const pad = dot * 2;
     // Pale floors and the pale rifle both pass behind these.
     const plate: hud.Box = .{
         .x = bars_right + 12 * canvas.unit,
         .y = top - pad,
-        .width = step * weapons.GRENADES_CARRIED + pad,
-        .height = dot * glyphs.HEIGHT + pad * 2,
+        .width = step * weapons.GRENADES_CARRIED + pad * 2,
+        .height = cap + pad * 2,
     };
     hud.appendRect(canvas.frame, plate, paint(.{ 0.02, 0.03, 0.04 }, 0.7));
     for (0..weapons.GRENADES_CARRIED) |index| {
         const left = plate.x + pad + @as(f32, @floatFromInt(index)) * step;
-        canvas.text(&.{glyphs.GRENADE}, left, top, dot, if (index < count) paint(WHITE, 1) else paint(DIM, 0.35));
+        canvas.text(.body, &icon, left, top, if (index < count) paint(WHITE, 1) else paint(DIM, 0.35));
     }
 }
 
 fn appendKiller(killer: u8, canvas: *const Canvas, table: ?*const teams.Teams) void {
-    const dot = canvas.dot(4);
     const words = "KILLED BY ";
     // Only a grenade can do that.
     const name = if (killer == vitals.HOST_INDEX) "YOUR OWN GRENADE" else nameOf(killer);
-    const lead = @as(f32, words.len * glyphs.ADVANCE) * dot;
-    const left = (canvas.width - lead - widthPx(name, dot)) * 0.5;
+    const lead = canvas.letters.widthOf(.heading, words);
+    const left = (canvas.width - lead - canvas.letters.widthOf(.heading, name)) * 0.5;
     const top = canvas.height * 0.53;
-    canvas.text(words, left, top, dot, paint(WHITE, 1));
-    canvas.text(name, left + lead, top, dot, paint(fighterColor(killer, table), 1));
+    canvas.text(.heading, words, left, top, paint(WHITE, 1));
+    canvas.text(.heading, name, left + lead, top, paint(fighterColor(killer, table), 1));
     assert(left > 0);
 }
 
 /// Newest kill on top, against the right edge.
 fn appendFeed(self: *const CombatHud, canvas: *const Canvas, view: *const View) void {
     assert(self.feed_count <= FEED_ROWS);
-    const dot = canvas.dot(2.5);
-    const row_height = dot * (glyphs.HEIGHT + 5);
-    var row: f32 = 0;
+    const cap = canvas.letters.capHeight(.feed);
+    const row_step = cap * 2.1;
+    var top = 20 * canvas.unit;
     for (self.feed[0..self.feed_count]) |*kill| {
         // Full strength until the last fifth of its time.
         const alpha = @min(1, 5 * fade(kill.at_ns, view.now_ns, FEED_NS));
         if (alpha == 0) continue;
-        const attacker = nameOf(kill.attacker);
-        const victim = nameOf(kill.victim);
-        const symbol: []const u8 = switch (kill.kind) {
-            .body => ">",
-            .head => &.{glyphs.HEADSHOT},
-            .melee => &.{glyphs.FIST},
-            .grenade => &.{glyphs.GRENADE},
-        };
-        const pad = dot * 5;
-        const width = widthPx(attacker, dot) + widthPx(symbol, dot) + widthPx(victim, dot) + pad * 4;
-        const left = canvas.width - 20 * canvas.unit - width;
-        const top = 20 * canvas.unit + row * (row_height + dot * 2);
-        assert(left > 0);
-        const yours = kill.attacker == vitals.HOST_INDEX or kill.victim == vitals.HOST_INDEX;
-        hud.appendRect(canvas.frame, .{ .x = left, .y = top, .width = width, .height = row_height }, paint(.{ 0.02, 0.03, 0.04 }, 0.85 * alpha));
-        if (yours) hud.appendRect(canvas.frame, .{ .x = left + width, .y = top, .width = dot * 2, .height = row_height }, paint(YELLOW, alpha));
-        const line = top + dot * 2.5;
-        var x = left + pad;
-        canvas.text(attacker, x, line, dot, paint(fighterColor(kill.attacker, view.teams), alpha));
-        x += widthPx(attacker, dot) + pad;
-        canvas.text(symbol, x, line, dot, paint(if (kill.kind == .body) DIM else YELLOW, alpha));
-        x += widthPx(symbol, dot) + pad;
-        canvas.text(victim, x, line, dot, paint(fighterColor(kill.victim, view.teams), alpha));
-        row += 1;
+        appendKill(kill, canvas, view.teams, .{ .top = top, .cap = cap, .alpha = alpha });
+        top += row_step;
+    }
+    assert(top < canvas.height);
+}
+
+fn appendKill(kill: *const Kill, canvas: *const Canvas, table: ?*const teams.Teams, row: struct { top: f32, cap: f32, alpha: f32 }) void {
+    assert(row.cap > 0);
+    assert(row.alpha > 0);
+    const symbol: []const u8 = switch (kill.kind) {
+        .body => ">",
+        .head => &.{glyphs.HEADSHOT},
+        .melee => &.{glyphs.FIST},
+        .grenade => &.{glyphs.GRENADE},
+    };
+    const parts = [_]struct { words: []const u8, rgb: [3]f32 }{
+        .{ .words = nameOf(kill.attacker), .rgb = fighterColor(kill.attacker, table) },
+        .{ .words = symbol, .rgb = if (kill.kind == .body) DIM else YELLOW },
+        .{ .words = nameOf(kill.victim), .rgb = fighterColor(kill.victim, table) },
+    };
+    const pad = row.cap * 0.6;
+    const height = row.cap * 1.8;
+    var width = pad;
+    for (&parts) |*part| width += canvas.letters.widthOf(.feed, part.words) + pad;
+    const left = canvas.width - 20 * canvas.unit - width;
+    assert(left > 0);
+    hud.appendRect(canvas.frame, .{ .x = left, .y = row.top, .width = width, .height = height }, paint(.{ 0.02, 0.03, 0.04 }, 0.85 * row.alpha));
+    const yours = kill.attacker == vitals.HOST_INDEX or kill.victim == vitals.HOST_INDEX;
+    if (yours) hud.appendRect(canvas.frame, .{ .x = left + width, .y = row.top, .width = row.cap * 0.25, .height = height }, paint(YELLOW, row.alpha));
+    var x = left + pad;
+    for (&parts) |*part| {
+        canvas.text(.feed, part.words, x, row.top + (height - row.cap) * 0.5, paint(part.rgb, row.alpha));
+        x += canvas.letters.widthOf(.feed, part.words) + pad;
     }
 }
 
@@ -392,26 +391,24 @@ fn appendScore(state: *const match.MatchState, canvas: *const Canvas, table: ?*c
     const unit = canvas.unit;
     const middle = canvas.width * 0.5;
     const top = 14 * unit;
-    const large = canvas.dot(5);
-    const small = canvas.dot(2);
-    assert(large >= small);
+    assert(middle > 210 * unit);
     hud.appendRect(canvas.frame, .{ .x = middle - 210 * unit, .y = top, .width = 420 * unit, .height = 82 * unit }, paint(.{ 0.02, 0.03, 0.04 }, 0.68));
 
     var buffer: [48]u8 = undefined;
     const digits_top = top + 11 * unit;
     const ours = print(&buffer, "{d}", .{score.ours});
-    canvas.text(ours, middle - 48 * unit - widthPx(ours, large), digits_top, large, paint(score.our_rgb, 1));
-    canvas.text(score.our_name, middle - 196 * unit, digits_top, small, paint(score.our_rgb, 1));
+    canvas.text(.score, ours, middle - 48 * unit - canvas.letters.widthOf(.score, ours), digits_top, paint(score.our_rgb, 1));
+    canvas.text(.small, score.our_name, middle - 196 * unit, digits_top, paint(score.our_rgb, 1));
     const theirs = print(&buffer, "{d}", .{score.theirs});
-    canvas.text(theirs, middle + 48 * unit, digits_top, large, paint(score.their_rgb, 1));
-    canvas.text(score.their_name, middle + 196 * unit - widthPx(score.their_name, small), digits_top, small, paint(score.their_rgb, 1));
+    canvas.text(.score, theirs, middle + 48 * unit, digits_top, paint(score.their_rgb, 1));
+    canvas.text(.small, score.their_name, middle + 196 * unit - canvas.letters.widthOf(.small, score.their_name), digits_top, paint(score.their_rgb, 1));
 
-    canvas.centred(print(&buffer, "TO {d}", .{@min(state.frag_limit, SCORE_MAX)}), middle, digits_top + 11 * unit, small, paint(DIM, 1));
+    canvas.centred(.small, print(&buffer, "TO {d}", .{@min(state.frag_limit, SCORE_MAX)}), middle, digits_top + 11 * unit, paint(DIM, 1));
     const kills = @min(state.frags[vitals.HOST_INDEX], SCORE_MAX);
     const deaths = @min(state.deaths[vitals.HOST_INDEX], SCORE_MAX);
-    canvas.centred(print(&buffer, "{d} KILL{s}  {d} DEATH{s}", .{
+    canvas.centred(.small, print(&buffer, "{d} KILL{s}     {d} DEATH{s}", .{
         kills, plural(kills), deaths, plural(deaths),
-    }), middle, top + 58 * unit, small, paint(WHITE, 1));
+    }), middle, top + 58 * unit, paint(WHITE, 1));
 }
 
 fn appendWarmup(state: *const match.MatchState, canvas: *const Canvas, tick: u32) void {
@@ -422,8 +419,8 @@ fn appendWarmup(state: *const match.MatchState, canvas: *const Canvas, tick: u32
     const middle = canvas.width * 0.5;
     const plate = 240 * canvas.unit;
     hud.appendRect(canvas.frame, .{ .x = middle - plate, .y = 108 * canvas.unit, .width = plate * 2, .height = 76 * canvas.unit }, paint(.{ 0.02, 0.03, 0.04 }, 0.68));
-    canvas.centred(print(&buffer, "WARMUP {d}", .{seconds}), middle, 118 * canvas.unit, canvas.dot(4), paint(YELLOW, 1));
-    canvas.centred("KILLS DO NOT COUNT YET", middle, 160 * canvas.unit, canvas.dot(2), paint(WHITE, 1));
+    canvas.centred(.heading, print(&buffer, "WARMUP {d}", .{seconds}), middle, 118 * canvas.unit, paint(YELLOW, 1));
+    canvas.centred(.small, "KILLS DO NOT COUNT YET", middle, 160 * canvas.unit, paint(WHITE, 1));
     assert(seconds <= limits.MATCH_WARMUP_TICKS);
 }
 
@@ -435,12 +432,12 @@ fn appendResult(state: *const match.MatchState, canvas: *const Canvas, table: ?*
     const middle = canvas.width * 0.5;
     const top = canvas.height * 0.24;
     hud.appendRect(canvas.frame, .{ .x = 0, .y = top, .width = canvas.width, .height = 210 * canvas.unit }, paint(.{ 0.02, 0.03, 0.04 }, 0.78));
-    canvas.centred(if (won) "VICTORY" else "DEFEAT", middle, top + 36 * canvas.unit, canvas.dot(13), paint(if (won) YELLOW else RED, 1));
+    canvas.centred(.title, if (won) "VICTORY" else "DEFEAT", middle, top + 36 * canvas.unit, paint(if (won) YELLOW else RED, 1));
     var buffer: [48]u8 = undefined;
     const kills = @min(state.frags[best], SCORE_MAX);
-    canvas.centred(print(&buffer, "BEST PLAYER  {s}  {d} KILL{s}", .{
+    canvas.centred(.body, print(&buffer, "BEST PLAYER     {s}     {d} KILL{s}", .{
         nameOf(best), kills, plural(kills),
-    }), middle, top + 156 * canvas.unit, canvas.dot(3), paint(fighterColor(best, table), 1));
+    }), middle, top + 156 * canvas.unit, paint(fighterColor(best, table), 1));
 }
 
 fn plural(count: u32) []const u8 {
@@ -465,28 +462,37 @@ const Rig = struct {
     log: combat_log.CombatLog,
     combat: CombatHud,
     frame: hud.HudFrame,
+    letters: glyphs.Letters,
 
     fn create() !*Rig {
         const rig = try testing.allocator.create(Rig);
+        errdefer testing.allocator.destroy(rig);
+        const pixels = try testing.allocator.alloc(u8, glyphs.ATLAS_BYTES);
+        defer testing.allocator.free(pixels);
+        try rig.letters.bake(pixels, 1080);
         rig.log.initInPlace();
         rig.combat.initInPlace();
         hud.initInPlace(&rig.frame);
         return rig;
     }
+
+    fn view(self: *const Rig) View {
+        return .{
+            .now_ns = 1_000 * MS,
+            .width_px = 1920,
+            .height_px = 1080,
+            .eye = math.Vec3.zero,
+            .yaw = 0,
+            .tick = 0,
+            .match = null,
+            .teams = null,
+            .grenades = weapons.GRENADES_CARRIED,
+            .letters = &self.letters,
+        };
+    }
 };
 
 const MS = std.time.ns_per_ms;
-const test_view: View = .{
-    .now_ns = 1_000 * MS,
-    .width_px = 1920,
-    .height_px = 1080,
-    .eye = math.Vec3.zero,
-    .yaw = 0,
-    .tick = 0,
-    .match = null,
-    .teams = null,
-    .grenades = weapons.GRENADES_CARRIED,
-};
 
 fn hitOn(victim: u8, attacker: u8, from: math.Vec3) combat_log.Hit {
     return .{ .from = from, .attacker = attacker, .victim = victim, .kind = .body, .killed = false };
@@ -519,7 +525,7 @@ test "only hits on the player point at an attacker, and a burst keeps one arc" {
     for (0..3) |_| rig.log.push(hitOn(you, 4, math.Vec3.init(0, -6, 0)));
     try testing.expect(rig.combat.observe(&rig.log, vitals.MAX_HP - 24, 1_000 * MS));
 
-    append(&rig.combat, &rig.frame, &test_view);
+    append(&rig.combat, &rig.frame, &rig.view());
     var arcs: u32 = 0;
     for (hud.instanceBytes(&rig.frame)) |instance| {
         if (instance.shape.kind != .arc) continue;
@@ -575,7 +581,7 @@ test "everything at once fits the instances set aside for it" {
     @memset(&state.frags, 9_999);
     @memset(&state.deaths, 9_999);
     state.leader_slot = 8;
-    var view = test_view;
+    var view = rig.view();
     view.match = &state;
     view.teams = &sides;
     for ([_]match.MatchPhase{ .warmup, .live, .over }) |phase| {

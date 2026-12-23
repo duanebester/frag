@@ -257,6 +257,10 @@ fn runInputPhase(self: *Engine) u64 {
     // poll is two ObjC sends + one comparison — cheap.
     if (metal.ensureDepthTexture(&self.renderer)) {
         self.resize_count += 1;
+        // The in-flight gate already waited for the only frame that could
+        // still be reading the letters.
+        assert(self.renderer.in_flight_command_buffer == null);
+        self.glyph_atlas.resize(@floatCast(self.renderer.drawable_pixels.height));
         std.debug.print(
             "[gfx] resize → {d:.0}x{d:.0} px (count={d})\n",
             .{
@@ -744,6 +748,7 @@ fn runRenderPhase(
     const hud_ctx = gfx_frame.HudContext{
         .pso = &self.hud_pso,
         .frame = &self.hud,
+        .letters = self.glyph_atlas.texture,
     };
     if (!gfx_frame.encodeAndPresent(
         &self.renderer,
@@ -1128,6 +1133,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
         .match = if (client == null) &self.sim.match else null,
         .teams = self.sim.teams,
         .grenades = self.sim.weapon.grenades,
+        .letters = &self.glyph_atlas.letters,
     });
     assert(self.hud.instance_count > 0);
 }

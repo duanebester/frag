@@ -37,9 +37,9 @@ below is **CLEANED** (audited, with actions done or deliberately triaged).
 
 ## `gfx/glyphs.zig` (rank 3)
 
-- **Does:** A 5×7 font. Each letter is 35 bits inside its HUD instance, which the fragment shader reads, so text needs no texture and one quad per letter.
-- **Interface:** `bits`, `widthOf`, `HEADSHOT`, `FIST`.
-- **Used by:** `gfx/hud.zig` and `gfx/combat_hud.zig`.
+- **Does:** Draws the system font, at every size the HUD uses, into one 5 MB gray texture at startup and again when the window changes size. A letter is then one quad and one texture lookup. The kill feed's symbols are in the same texture. Covers ASCII, without kerning.
+- **Interface:** `Atlas` (`initInPlace`, `resize`), `Letters` (`bake`, `widthOf`, `capHeight`, `glyph`), `Style`, `HEADSHOT`, `FIST`, `GRENADE`. To add a text size, add a `Style` and its `specs` row; a test fails if the texture is then too small.
+- **Used by:** `engine.zig` and `engine/frame_loop.zig` own and resize the atlas; `gfx/hud.zig` and `gfx/combat_hud.zig` write with it.
 
 ## `gfx/pipelines.zig` (801 lines, rank 3)
 

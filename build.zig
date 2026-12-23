@@ -70,6 +70,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.linkFramework("QuartzCore", .{});
     exe.root_module.linkFramework("Metal", .{});
     exe.root_module.linkFramework("CoreGraphics", .{});
+    exe.root_module.linkFramework("CoreText", .{});
     exe.root_module.linkFramework("CoreVideo", .{});
     // Phase 7 Pass 7.5 — audio. AudioToolbox is the umbrella
     // framework that exports the AU C API (AudioComponentFindNext,

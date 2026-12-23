@@ -55,7 +55,7 @@ research that informed it.
 - Quake-style snapshot+delta networking with client prediction and lag compensation
 - Comptime geometry generators (box, wedge, cylinder, cone, sphere, plane, prism)
 - Per-vertex AO bake at comptime
-- Hand-coded 5×7 bitmap font for HUD
+- System font for the HUD, drawn into one gray texture at startup
 
 ---
 

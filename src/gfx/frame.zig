@@ -90,6 +90,8 @@ pub const OpaqueContext = struct {
 pub const HudContext = struct {
     pso: *const pipelines.HudPso,
     frame: *const hud.HudFrame,
+    /// The atlas of `gfx/glyphs.zig`.
+    letters: objc.Id,
 };
 
 /// Inputs to the peer pass's encode callback (Pass 7.7). Holds the
@@ -845,6 +847,8 @@ fn encodeHud(encoder: objc.Id, ctx: ?*const anyopaque) void {
     assert(hd.pso.depth_stencil != null);
     objc.msg(void, encoder, objc.sel("setRenderPipelineState:"), .{hd.pso.pipeline_state});
     objc.msg(void, encoder, objc.sel("setDepthStencilState:"), .{hd.pso.depth_stencil});
+    assert(hd.letters != null);
+    objc.msg(void, encoder, objc.sel("setFragmentTexture:atIndex:"), .{ hd.letters, @as(c_ulong, 0) });
 
     // Vertex stage: slot 0 holds the instances and slot 1 the uniforms, both
     // inlined with `setVertexBytes:`.
