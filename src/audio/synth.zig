@@ -268,10 +268,13 @@ inline fn envelopeGain(
 
 /// A rifle shot in four layers, because a real one is not a single tone:
 /// a bright crack, a noise blast that darkens as it fades, a falling
-/// thump you feel more than hear, and echoes off nearby walls.
-pub fn gunshot(comptime seed: u64, comptime duration_s: f32) [samplesFor(duration_s)]i16 {
+/// thump you feel more than hear, and echoes off nearby walls. A larger
+/// `heft` makes the blast and the thump longer and darker, for a bigger gun.
+/// The crack stays as short, or it would sound smaller instead.
+pub fn gunshot(comptime seed: u64, comptime duration_s: f32, comptime heft: f32) [samplesFor(duration_s)]i16 {
     comptime assert(duration_s >= 0.2); // Shorter would cut off the echoes.
-    @setEvalBranchQuota(4_000_000);
+    comptime assert(heft >= 1);
+    @setEvalBranchQuota(10_000_000);
     const n = comptime samplesFor(duration_s);
     const fs: f32 = @floatFromInt(limits.AUDIO_SAMPLE_RATE);
     var rng = std.Random.Xoshiro256.init(seed);
@@ -281,15 +284,16 @@ pub fn gunshot(comptime seed: u64, comptime duration_s: f32) [samplesFor(duratio
     var phase: f32 = 0;
 
     for (&wave, 0..) |*sample, i| {
-        const t: f32 = @as(f32, @floatFromInt(i)) / fs;
+        const since: f32 = @as(f32, @floatFromInt(i)) / fs;
+        const t: f32 = since / heft;
         const high: i32 = @bitCast(@as(u32, @truncate(rng.next() >> 32)));
         const white: f32 = @as(f32, @floatFromInt(high)) / 2147483648.0;
         // What a low-pass filter removes is the bright part: the crack.
         smooth += 0.45 * (white - smooth);
-        const crack = (white - smooth) * @exp(-t / 0.004);
-        blast += (0.07 + 0.40 * @exp(-t / 0.014)) * (white - blast);
+        const crack = (white - smooth) * @exp(-since / 0.004);
+        blast += (0.07 + 0.40 * @exp(-since / 0.014)) / heft * (white - blast);
         const body = blast * (@exp(-t / 0.045) + 0.22 * @exp(-t / 0.110));
-        phase += 2.0 * std.math.pi * (62.0 + 170.0 * @exp(-t / 0.025)) / fs;
+        phase += 2.0 * std.math.pi * (62.0 + 170.0 * @exp(-t / 0.025)) / fs / @sqrt(heft);
         const thump = @sin(phase) * @exp(-t / 0.045);
         // Drive the sum hard, so the attack is dense instead of spiky.
         // The blast outweighs the thump because laptop speakers barely

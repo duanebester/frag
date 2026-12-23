@@ -771,6 +771,7 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
         host_cmd.grenade = 0;
         self.weapon.burst_remaining = 0;
     }
+    weapons.equip(&self.weapon, host_cmd.weapon);
     weapons.holsterForSwing(&self.weapon, &host_cmd, &self.player);
     grenade.handle(self, snapshot.PLAYER_ID_HOST, &host_cmd);
     var host_capsules: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;

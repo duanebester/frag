@@ -1078,6 +1078,8 @@ pub noinline fn initInPlace(
     );
     try gfx_viewmodel.meshInitInPlace(&self.viewmodel_mesh, self.renderer.device, gpa, gun);
     gfx_viewmodel.initInPlace(&self.viewmodel, &gun.fit);
+    // Every command says what the gun shoots like, for the server to apply.
+    self.input_state.weapon = gun.kind;
 
     // 8e. Phase 7 Pass 7.5 — audio. The mixer is heap-allocated
     // (~1 KiB voice pool + small counters); the CoreAudio backend

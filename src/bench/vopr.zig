@@ -524,6 +524,8 @@ fn commandFor(course: *const Course, cast: *Cast, seat: u32, director: ?*const D
     if (push.arrived) walker.goal = null;
 
     var command = input_state.zero_command;
+    // Every third player brings the sniper, so both weapons meet the network.
+    if (seat % 3 == 1) command.weapon = .sniper;
     const target = if (fighting) nearestTarget(world, view.my_id, view.me.position) else null;
     if (target) |point| {
         const aim = ai_bot.aimAt(view.me, point);

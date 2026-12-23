@@ -1601,6 +1601,7 @@ const FireWithViewTickStub = struct {
     view_tick: u32,
     fire_value: f32,
     calls_total: u32,
+    weapon: snapshot.WeaponKind = .rifle,
 };
 
 fn fireWithViewTickLookupFn(
@@ -1614,6 +1615,7 @@ fn fireWithViewTickLookupFn(
     var cmd = input_state.zero_command;
     cmd.fire = s.fire_value;
     cmd.view_tick = s.view_tick;
+    cmd.weapon = s.weapon;
     return cmd;
 }
 
@@ -2567,6 +2569,38 @@ test "snapshot: PlayerSnapshot.health reflects the live HP table" {
     );
     // Host slot 0 also reads from the table (still at MAX_HP).
     try testing.expectEqual(vitals.MAX_HP, view.latest.players[0].health);
+}
+
+test "sniper: a peer kills with one headshot or two body shots" {
+    // The weapon arrives only as a byte in the peer's input, as it does on a
+    // server. A level shot between standing players hits the head.
+    for ([_]bool{ true, false }) |at_head| {
+        var rig = try TestRig.init(testing.allocator);
+        defer rig.deinit(testing.allocator);
+        const pp = try allocPeerPlayers(testing.allocator);
+        defer testing.allocator.destroy(pp);
+        peers.peerActivate(pp, 1, math.Vec3.init(-10, 5, 1), 0);
+        peers.peerActivate(pp, 2, math.Vec3.init(10, 5, 1), 0);
+        if (!at_head) aimLookAt(&pp.players[1], bodyCentreWorld(10, 5));
+        const h = try allocPlayerHistory(testing.allocator);
+        defer testing.allocator.destroy(h);
+        simAttachPlayerHistory(&rig.sim, h);
+
+        var stub: FireWithViewTickStub = .{ .target_slot = 1, .view_tick = 0, .fire_value = 0, .calls_total = 0, .weapon = .sniper };
+        simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), fireWithViewTickLookupFn);
+        for (0..4) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
+        stub.view_tick = 3;
+        stub.fire_value = 1;
+        tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
+        try testing.expectEqual(1, pp.weapons[1].shots_fired);
+        try testing.expectEqual(@as(u16, if (at_head) 0 else 35), rig.sim.health.hp[2]);
+        if (at_head) continue;
+        while (pp.weapons[1].shots_fired < 2) {
+            stub.view_tick = h.latest_tick - 1;
+            tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
+        }
+        try testing.expectEqual(0, rig.sim.health.hp[2]);
+    }
 }
 
 test "determinism: offline sim keeps every slot at MAX_HP for the run" {

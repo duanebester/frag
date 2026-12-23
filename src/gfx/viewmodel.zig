@@ -23,6 +23,8 @@ const math = @import("../core/math.zig");
 const objc = @import("../platform/objc.zig");
 const rifle = @import("../geom/rifle.zig");
 const shaders = @import("shaders.zig");
+const snapshot = @import("../core/snapshot.zig");
+const weapons = @import("../sim/weapons.zig");
 
 /// Share of the depth range the rifle uses. The world's nearest surface is
 /// a body radius away, which lands far behind this.
@@ -41,6 +43,9 @@ const KICK_BACK_M: f32 = 0.030;
 const KICK_CLIMB_RAD: f32 = 0.030;
 const KICK_ROLL_RAD: f32 = 0.030;
 const BOLT_TRAVEL_M: f32 = 0.045;
+
+/// The sniper kicks as hard with one shot as the rifle does with a burst.
+const SNIPER_KICK: f32 = 1.8;
 
 const FLASH_SECONDS: f32 = 0.050;
 
@@ -158,6 +163,7 @@ pub const Viewmodel = struct {
     /// ends exactly; `aimed` smooths it.
     aim: f32,
     rounds: u8,
+    low_rounds: u8,
 };
 
 pub fn initInPlace(self: *Viewmodel, fit: *const rifle.Fit) void {
@@ -202,6 +208,7 @@ pub const UpdateInputs = struct {
     aiming: bool,
     /// Shown on the rifle.
     rounds: u8,
+    weapon: snapshot.WeaponKind,
 };
 
 /// Step the motion by one rendered frame.
@@ -216,8 +223,12 @@ pub fn update(self: *Viewmodel, inputs: UpdateInputs) void {
     if (inputs.last_fire_ns != self.seen_fire_ns) {
         self.seen_fire_ns = inputs.last_fire_ns;
         self.shots +%= 1;
-        self.kick = @min(self.kick + KICK_SNAP, KICK_MAX);
-        self.kick_speed += KICK_PUSH;
+        const heft: f32 = switch (inputs.weapon) {
+            .rifle => 1,
+            .sniper => SNIPER_KICK,
+        };
+        self.kick = @min(self.kick + KICK_SNAP * heft, KICK_MAX);
+        self.kick_speed += KICK_PUSH * heft;
     }
 
     const turn = 2.0 * std.math.pi;
@@ -241,6 +252,7 @@ pub fn update(self: *Viewmodel, inputs: UpdateInputs) void {
     const tip_target: f32 = if (inputs.reload_s) |age| (if (age < RELOAD_TIPPED_S) 1 else 0) else 0;
     self.tipped += (tip_target - self.tipped) * settled(RELOAD_SETTLE, step_s);
     self.rounds = inputs.rounds;
+    self.low_rounds = weapons.specOf(inputs.weapon).low_rounds;
 
     const aim_step = step_s / AIM_SECONDS;
     self.aim = std.math.clamp(if (inputs.aiming and canAim(&inputs)) self.aim + aim_step else self.aim - aim_step, 0, 1);
@@ -330,7 +342,7 @@ pub fn uniforms(self: *const Viewmodel, camera: *const gfx_camera.Camera, aspect
         .clip = projection.mul(view_from_rifle).mul(place),
         .sun = math.Vec4.fromVec3(back.rotate(sun), shaders.default_ambient),
         .up = math.Vec4.fromVec3(back.rotate(world_up), self.magazine_out * MAGAZINE_DROP_M),
-        .eye = math.Vec4.fromVec3(back.rotate(pose.offset.neg()), 0),
+        .eye = math.Vec4.fromVec3(back.rotate(pose.offset.neg()), @floatFromInt(self.low_rounds)),
         // A new roll each shot, by the golden angle so no two look alike.
         .state = math.Vec4.init(@sqrt(flash), @as(f32, @floatFromInt(self.shots % 64)) * 2.4, @min(self.kick, 1.0) * BOLT_TRAVEL_M, @floatFromInt(self.rounds)),
         .muzzle = math.Vec4.fromVec3(self.fit.muzzle, 0),
@@ -498,6 +510,7 @@ fn testInputs(now_ms: u64) UpdateInputs {
         .reload_s = null,
         .aiming = false,
         .rounds = 36,
+        .weapon = .rifle,
     };
 }
 
@@ -520,7 +533,6 @@ fn restingViewmodel() Viewmodel {
 }
 
 fn testCamera(yaw: f32, pitch: f32) gfx_camera.Camera {
-    const snapshot = @import("../core/snapshot.zig");
     var player = std.mem.zeroes(snapshot.PlayerSnapshot);
     player.transform.position = math.Vec3.init(12, -7, 3);
     return gfx_camera.fromSnapshotEyeWithViewAngles(&player, &player, 1, yaw, pitch);
@@ -535,7 +547,6 @@ test "the resting barrel is drawn where the sim starts tracers" {
     // Projects both ends of the promise with a turned, tilted camera: the
     // mesh's muzzle through the rifle matrix, and the sim's muzzle through
     // the world's. A wrong axis or sign in either shows as a gap.
-    const weapons = @import("../sim/weapons.zig");
     const self = restingViewmodel();
     const yaw: f32 = 0.7;
     const pitch: f32 = -0.5;
@@ -556,7 +567,6 @@ test "the resting barrel is drawn where the sim starts tracers" {
 test "zooming centres the scope, and tracers still leave the barrel" {
     // The same projection check as above, for the raised rifle and the
     // zoomed lens. The tracer gets the shift that `gfx/fx.zig` gives it.
-    const weapons = @import("../sim/weapons.zig");
     var self = restingViewmodel();
     var inputs = testInputs(2000);
     inputs.aiming = true;

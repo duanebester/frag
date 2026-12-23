@@ -47,13 +47,14 @@
 //! consumes this field to know which tick of its capsule history
 //! ring to replay the firer's hitscan against. The wire byte
 //! count stays at 32; only the type at offset 24 changes (f32 →
-//! u32). `melee` and `grenade` share the last pad slot, at offset 28.
+//! u32). The buttons and `weapon` share the last pad slot, at offset 28.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
 
 const input = @import("../platform/input.zig");
+const snapshot = @import("../core/snapshot.zig");
 
 comptime {
     assert(builtin.target.os.tag == .macos);
@@ -128,6 +129,9 @@ pub const InputState = struct {
     mouse_delta_x: f32,
     mouse_delta_y: f32,
 
+    /// What the gun in hand shoots like. The engine sets it once at startup.
+    weapon: snapshot.WeaponKind,
+
     /// How far the mouse turns the view, 1 without zoom. The engine lowers
     /// it with the zoom so a target crosses the screen at the usual speed.
     /// Applied as motion arrives, so the server and the prediction both get
@@ -174,6 +178,7 @@ pub fn initInPlace(self: *InputState) void {
     self.held_stats = false;
     self.held_mouse_left = false;
     self.zoomed = false;
+    self.weapon = .rifle;
     self.mouse_delta_x = 0;
     self.mouse_delta_y = 0;
     self.look_scale = 1;
@@ -339,7 +344,7 @@ fn applyKeyUp(self: *InputState, ke: input.KeyEvent) void {
 /// it ends up running.
 ///
 /// `extern struct` with explicit `_pad`: pinned for Phase 8's wire
-/// format. Total 32 B = 6 × f32 + u32 + u16 + 2 × u8. The
+/// format. Total 32 B = 6 × f32 + u32 + 4 × u8. The
 /// alignment is 4 (every field is 4-aligned); a future SIMD
 /// broadcast that wanted to consume `move_*` and `mouse_*` as
 /// two `@Vector(4, f32)` lanes still works because the first 24
@@ -382,7 +387,10 @@ pub const FrameCommand = extern struct {
     view_tick: u32 = 0,
 
     /// Melee button: 0 or 1. `game/player.zig` starts a swing with it.
-    melee: u16 = 0,
+    melee: u8 = 0,
+    /// The weapon this player brought. It rides in every command, so a lost
+    /// packet cannot lose it. `sim/weapons.zig` decides when it counts.
+    weapon: snapshot.WeaponKind = .rifle,
     /// Throw button: 0 or 1. Read by `sim/systems/grenade.zig`.
     grenade: u8 = 0,
     /// Reload button: 0 or 1. Read by `sim/weapons.zig`.
@@ -398,6 +406,7 @@ comptime {
     // the byte stream.
     assert(@offsetOf(FrameCommand, "view_tick") == 24);
     assert(@offsetOf(FrameCommand, "melee") == 28);
+    assert(@offsetOf(FrameCommand, "weapon") == 29);
     assert(@offsetOf(FrameCommand, "grenade") == 30);
     assert(@offsetOf(FrameCommand, "reload") == 31);
 }
@@ -435,6 +444,7 @@ pub fn takeFrame(self: *InputState) FrameCommand {
         .mouse_delta_x = self.mouse_delta_x,
         .mouse_delta_y = self.mouse_delta_y,
         .melee = @intFromBool(self.held_melee or self.melee_tapped),
+        .weapon = self.weapon,
         .grenade = @intFromBool(self.grenade_tapped),
         .reload = @intFromBool(self.held_reload or self.reload_tapped),
     };

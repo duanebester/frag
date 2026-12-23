@@ -15,6 +15,7 @@ const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const mesh = @import("../core/mesh.zig");
 const plates = @import("plates.zig");
+const snapshot = @import("../core/snapshot.zig");
 
 /// Written to `normal.w`, where the shader uses it to look up `Fit.tints`.
 pub const Material = enum(u8) { metal = 0, shell = 1, accent = 2, display = 3, flash = 4, steel = 5, glass = 6 };
@@ -64,6 +65,8 @@ pub const Gun = struct {
     pieces: []const Piece,
     /// The palm of the hand that holds the front.
     front_hand: math.Vec3 = FRONT_HAND,
+    /// What it shoots like. The server decides what that means.
+    kind: snapshot.WeaponKind = .rifle,
     fit: Fit,
 };
 

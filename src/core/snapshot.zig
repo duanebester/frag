@@ -213,6 +213,10 @@ comptime {
     assert(@alignOf(PlayerSnapshot) == 16);
 }
 
+/// What a player's gun does when it fires; `sim/weapons.zig` holds the
+/// numbers. Sent as a byte with every input, so the values must not change.
+pub const WeaponKind = enum(u8) { rifle = 0, sniper = 1 };
+
 /// Bit values for `PlayerSnapshot.flags`. Pinned in one place so
 /// Phase 8's wire format and the renderer agree on the layout.
 pub const PLAYER_FLAG_ON_GROUND: u16 = 1 << 0;

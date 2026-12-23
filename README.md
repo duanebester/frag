@@ -55,8 +55,8 @@ zig build run -Doptimize=ReleaseFast -- --director --windowed
 # Four against four on a new rooftop; it prints the seed, so you can play it again
 zig build run -Doptimize=ReleaseFast -- --map random --windowed
 
-# Hold another gun: a built-in one, or your own .zon file
-zig build run -Doptimize=ReleaseFast -- --gun carbine --windowed
+# Hold another gun: a built-in one, or your own .zon file. This one is a sniper
+zig build run -Doptimize=ReleaseFast -- --gun fix --windowed
 
 # Run the test suite (also enforces the source-tree layer DAG)
 zig build test
@@ -80,11 +80,13 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
                        random picks a new one
   --skyline            the default map, by name
   --gun NAME           hold battle_rifle (the default), carbine, honey_badger
-                       or fix, a sniper rifle with a 10× scope
+                       or fix, a sniper rifle with a 10× scope: one shot
+                       to the head or two to the body, four rounds
   --gun FILE           hold the gun described in a .zon file. Copy
                        src/guns/battle_rifle.zon to start one. Only you see
-                       it, in any mode, and it shoots like every other gun.
-                       It may set its own scope zoom, up to 12×
+                       it, in any mode. It shoots like the battle rifle, or
+                       like the sniper with .shoots = .sniper. It may set
+                       its own scope zoom, up to 12×
   --director           let a director lead the bots, offline or on a
                        server. It thinks on its own thread. Offline it plays
                        skyline_shifting, whose bridge it can split, unless
@@ -126,7 +128,7 @@ A bad flag prints a usage hint and exits before touching Metal or AppKit.
 | `W` `A` `S` `D`  | Move                            |
 | Mouse            | Look (yaw / pitch)              |
 | Space            | Jump                            |
-| Left mouse       | Fire a three-round burst        |
+| Left mouse       | Fire a three-round burst, or one shot with the sniper |
 | Mouse wheel click | Scope on or off: 2× zoom (10× on `fix`), slower look |
 | Right mouse or `G` | Throw a grenade, two per life |
 | `F`              | Melee, with a short lunge       |

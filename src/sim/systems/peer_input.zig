@@ -133,6 +133,7 @@ fn applyOnePeerInput(
         pp.weapons[slot].burst_remaining = 0;
     }
     pawn.update(&pp.players[slot], &cmd, dt_seconds, self.bvh);
+    weapons.equip(&pp.weapons[slot], cmd.weapon);
     weapons.holsterForSwing(&pp.weapons[slot], &cmd, &pp.players[slot]);
     grenade.handle(self, @intCast(slot), &cmd);
 

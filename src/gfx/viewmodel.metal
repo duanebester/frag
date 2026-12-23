@@ -14,7 +14,7 @@ struct ViewmodelUniforms {
     float4x4 clip;
     float4 sun;   // xyz = unit direction from the sun, w = ambient floor
     float4 up;    // xyz = world up, w = magazine travel in metres
-    float4 eye;   // xyz = camera position
+    float4 eye;   // xyz = camera position, w = low round count
     float4 state; // flash size, flash roll, bolt travel in metres, rounds
     float4 muzzle;  // xyz
     float4 display; // xyz = middle, w = half height
@@ -57,7 +57,7 @@ static float digit_light(uint digit, float2 p, float soft) {
     return light;
 }
 
-static float3 display_color(float3 local, float4 display, float rounds, float3 dark) {
+static float3 display_color(float3 local, float4 display, float rounds, float low, float3 dark) {
     // The shooter looks along +X, so the display's right is -Y.
     float2 at = float2(display.y - local.y, local.z - display.z) / display.w;
     float2 p = at / 0.62;
@@ -66,8 +66,7 @@ static float3 display_color(float3 local, float4 display, float rounds, float3 d
     float soft = max(fwidth(p.y), 0.001);
     uint count = min(uint(rounds + 0.5), 99u);
     float light = p.x < 0.0 ? digit_light(count / 10, p + float2(0.86, 0.0), soft) : digit_light(count % 10, p - float2(0.86, 0.0), soft);
-    // Red for the last two bursts.
-    float3 glow = count > 6 ? float3(0.80, 0.95, 1.00) : float3(1.00, 0.10, 0.06);
+    float3 glow = float(count) > low ? float3(0.80, 0.95, 1.00) : float3(1.00, 0.10, 0.06);
     return mix(dark, glow, light);
 }
 
@@ -101,7 +100,7 @@ fragment Surface viewmodel_fragment(VsRifleOut in [[stage_in]], constant Viewmod
     float3 to_muzzle = U.muzzle.xyz - in.local;
     float reach = length(to_muzzle);
     // Depth 0 keeps holes in the wall from painting the rifle.
-    if (in.glow > 1.0) return { float4(display_color(in.local, U.display, U.state.w, in.tint), 1.0), 0.0 };
+    if (in.glow > 1.0) return { float4(display_color(in.local, U.display, U.state.w, U.eye.w, in.tint), 1.0), 0.0 };
     if (in.glow > 0.0) {
         // The flash is white at the muzzle and cools along each spike.
         float heat = in.local.x >= U.muzzle.x ? saturate(1.0 - 12.0 * reach) : 0.0;

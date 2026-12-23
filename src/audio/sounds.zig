@@ -20,6 +20,7 @@
 //!  10 — `SOUND_ID_PUNCH`    (a melee hit).
 //!  11 — `SOUND_ID_CLINK`    (a grenade bounces).
 //!  12 — `SOUND_ID_BLAST`    (a grenade goes off).
+//!  18 — `SOUND_ID_SNIPER`   (one heavy shot).
 //!
 //! Enemy-hit confirm (hitsound) note
 //! ---------------------------------
@@ -64,7 +65,8 @@
 //!   * punch:   220 ms = 10560 samples × 2 B = 20.6 KiB
 //!   * clink:   70 ms = 3360 samples × 2 B = 6.6 KiB
 //!   * blast:  1.10 s = 52800 samples × 2 B = 103 KiB
-//! Total: ~314 KiB in `.rodata`. Bumping any sound to 1 s would
+//!   * sniper: 800 ms = 38400 samples × 2 B = 75 KiB
+//! Total: ~389 KiB in `.rodata`. Bumping any sound to 1 s would
 //! cost 96 KiB; the `MAX_SOUND_DURATION_SAMPLES` cap is the gate.
 
 const std = @import("std");
@@ -84,7 +86,11 @@ const silence_pcm: [synth.samplesFor(0.001)]i16 = @splat(0);
 
 /// Gun fire. Rounds in a burst are 47 ms apart, so the 320 ms tails
 /// overlap and the three shots roll into one report.
-const fire_pcm: [synth.samplesFor(0.320)]i16 = synth.gunshot(0xF12E_5EED, 0.320);
+const fire_pcm: [synth.samplesFor(0.320)]i16 = synth.gunshot(0xF12E_5EED, 0.320, 1);
+
+/// The sniper: one long heavy report, so a player hears what shot at them.
+/// It is over before the bolt lets the next one go.
+const sniper_pcm: [synth.samplesFor(0.800)]i16 = synth.gunshot(0x534E_4950, 0.800, 2.6); // seed "SNIP"
 
 /// Bullet impact — softer 60 ms thunk at 600 Hz with a noise tail.
 /// The lower fundamental + slightly slower attack reads as "thump
@@ -254,7 +260,7 @@ const land_pcm: [synth.samplesFor(0.190)]i16 = synth.envelope(
 pub fn pitchSpread(sound_id: u8) f32 {
     assert(sound_id < limits.MAX_SOUND_IDS);
     return switch (sound_id) {
-        FIRE => 0.035,
+        FIRE, SNIPER => 0.035,
         IMPACT, SOUND_ID_CLINK => 0.08,
         SOUND_ID_STEP, SOUND_ID_OWN_STEP, SOUND_ID_JUMP, SOUND_ID_LAND => 0.10,
         else => 0,
@@ -263,6 +269,7 @@ pub fn pitchSpread(sound_id: u8) f32 {
 /// Set by `sim/weapons.zig`, which this layer may not import.
 const FIRE: u8 = 1;
 const IMPACT: u8 = 2;
+const SNIPER: u8 = 18;
 
 // =============================================================================
 // Sound metadata
@@ -333,6 +340,7 @@ const sounds: [limits.MAX_SOUND_IDS]Sound = .{
     .{ .pcm_ptr = &step_pcm, .pcm_len = step_pcm.len, .gain = 0.20 }, // 15 own step
     .{ .pcm_ptr = &jump_pcm, .pcm_len = jump_pcm.len, .gain = 0.30 }, // 16 jump
     .{ .pcm_ptr = &land_pcm, .pcm_len = land_pcm.len, .gain = 0.60 }, // 17 landing
+    .{ .pcm_ptr = &sniper_pcm, .pcm_len = sniper_pcm.len, .gain = 1.0 }, // 18 sniper
 };
 
 /// Look up a sound by `sound_id`. Returns the silence sentinel for
@@ -447,7 +455,8 @@ test "totalBytes: sums all PCM lengths" {
         @as(u32, reload_pcm.len * @sizeOf(i16)) + // slot 13
         @as(u32, step_pcm.len * 2 * @sizeOf(i16)) + // slots 14 and 15 share one
         @as(u32, jump_pcm.len * @sizeOf(i16)) + // slot 16
-        @as(u32, land_pcm.len * @sizeOf(i16)); // slot 17
+        @as(u32, land_pcm.len * @sizeOf(i16)) + // slot 17
+        @as(u32, sniper_pcm.len * @sizeOf(i16)); // slot 18
     try testing.expectEqual(expected, totalBytes());
 }
 

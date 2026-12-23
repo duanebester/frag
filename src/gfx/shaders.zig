@@ -768,7 +768,7 @@ pub const ViewmodelUniforms = extern struct {
     sun: math.Vec4,
     /// `xyz` = world up; `.w` = how far the magazine is out, in metres.
     up: math.Vec4,
-    /// `xyz` = camera position; `.w` unused.
+    /// `xyz` = camera position; `.w` = the rounds from which the display is red.
     eye: math.Vec4,
     /// Flash size in `[0, 1]`, flash roll in radians, bolt travel in
     /// metres, rounds to show on the display.

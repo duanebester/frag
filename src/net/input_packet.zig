@@ -34,8 +34,10 @@
 //!     view_tick      : u32   (Pass 8.7.7 — most recent server snapshot tick
 //!                              the client had decoded when the input was
 //!                              produced; 0 → "no rewind requested")
-//!     melee          : u16   (0 or 1)
-//!     grenade        : u16   (0 or 1)
+//!     melee          : u8    (0 or 1)
+//!     weapon         : u8    (`WeaponKind`)
+//!     grenade        : u8    (0 or 1)
+//!     reload         : u8    (0 or 1)
 //! ```
 //!
 //! Pass 8.7.7 changed the byte at offset 24 from a `f32` slot
@@ -90,6 +92,7 @@ const assert = std.debug.assert;
 const limits = @import("../limits.zig");
 const packet = @import("packet.zig");
 const input_state = @import("../game/input_state.zig");
+const snapshot = @import("../core/snapshot.zig");
 
 // =============================================================================
 // Wire-format constants
@@ -155,7 +158,7 @@ pub const EncodeInputError = error{
 /// delta encoder (`snapshot_delta.encodeDelta` does the same).
 ///
 /// Field order is locked: forward, right, jump, fire, mouse_x,
-/// mouse_y, view_tick, melee, grenade, reload. Changing the order would silently
+/// mouse_y, view_tick, melee, weapon, grenade, reload. Changing the order would silently
 /// break every deployed client — pinned by the test
 /// `encode/decode round-trip` below plus the offset assertions
 /// inside `writeFloat32`.
@@ -179,7 +182,8 @@ pub fn encodeInput(cmd: input_state.FrameCommand, out: []u8) EncodeInputError!u3
     writeU32(out, 24, cmd.view_tick);
     assert(cmd.melee <= 1);
     assert(cmd.grenade <= 1);
-    std.mem.writeInt(u16, out[28..30], cmd.melee, .little);
+    out[28] = cmd.melee;
+    out[29] = @backingInt(cmd.weapon);
     assert(cmd.reload <= 1);
     out[30] = cmd.grenade;
     out[31] = cmd.reload;
@@ -221,7 +225,9 @@ pub fn decodeInput(payload: []const u8) DecodeInputError!input_state.FrameComman
         // 8.7.8 handles every legal value including 0.
         .view_tick = readU32(payload, 24),
         // Any other value means pressed, so nothing here can be malformed.
-        .melee = @intFromBool(std.mem.readInt(u16, payload[28..30], .little) != 0),
+        .melee = @intFromBool(payload[28] != 0),
+        // A newer client may know weapons this build does not.
+        .weapon = std.enums.fromInt(snapshot.WeaponKind, payload[29]) orelse .rifle,
         .grenade = @intFromBool(payload[30] != 0),
         .reload = @intFromBool(payload[31] != 0),
     };
@@ -309,6 +315,7 @@ test "encode/decode round-trip preserves every field bit-exactly" {
         .mouse_delta_y = -3.25,
         .view_tick = 4242,
         .melee = 1,
+        .weapon = .sniper,
         // Differs from its neighbour `grenade`, so a swap shows.
         .reload = 1,
     };
@@ -326,6 +333,10 @@ test "encode/decode round-trip preserves every field bit-exactly" {
     try testing.expectEqual(original.mouse_delta_y, decoded.mouse_delta_y);
     try testing.expectEqual(original.view_tick, decoded.view_tick);
     try testing.expectEqual(original.melee, decoded.melee);
+    try testing.expectEqual(original.weapon, decoded.weapon);
+    // A byte that names no weapon must not become an invalid enum.
+    buf[29] = 200;
+    try testing.expectEqual(.rifle, (try decodeInput(&buf)).weapon);
     try testing.expectEqual(original.grenade, decoded.grenade);
     try testing.expectEqual(original.reload, decoded.reload);
 }

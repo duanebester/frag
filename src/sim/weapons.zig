@@ -1,7 +1,7 @@
 //! Hitscan weapon — Phase 7 Pass 7.3.
 //!
-//! v1 ships exactly **one** weapon: a three-round hitscan burst rifle
-//! with infinite ammo and zero spread. Sim ticks at
+//! Two hitscan weapons without spread: a rifle that fires three-round
+//! bursts, and a sniper with one strong shot (`Spec`). Sim ticks at
 //! 128 Hz; the cooldown is expressed in ticks so determinism (PLAN
 //! decision 11) is preserved bit-for-bit across replays — wall-clock
 //! comparisons would drift. Spread, recoil pattern, and ammo land in
@@ -27,10 +27,6 @@
 //!     deterministic seeded RNG already exists in `core/rng.zig`,
 //!     wiring it through `SimState` is straightforward but out of
 //!     this pass's scope.
-//!   * Multiple weapons — `Weapon` deliberately doesn't carry a
-//!     "kind" enum, because a future weapon-data table will key off
-//!     `Player.equipped_weapon_id` rather than living inside
-//!     `Weapon` itself.
 //!
 //! Determinism (PLAN decision 11)
 //! ------------------------------
@@ -54,6 +50,7 @@ const pawn = @import("../game/player.zig");
 const rifle = @import("../geom/rifle.zig");
 const snapshot = @import("../core/snapshot.zig");
 const tracer = @import("tracer_ring.zig");
+const vitals = @import("health.zig");
 
 // =============================================================================
 // Tunables
@@ -64,6 +61,71 @@ pub const BURST_ROUNDS: u32 = 3;
 /// recovery to put the first round of the fourth burst at 1.31 s.
 pub const BURST_ROUND_INTERVAL_TICKS: u32 = 6;
 pub const BURST_RECOVERY_TICKS: u32 = 44;
+
+/// What sets one weapon apart from another. Both reload in the same time.
+pub const Spec = struct {
+    /// Rounds one pull of the trigger fires, the ticks between them, and the
+    /// ticks after the last one.
+    burst_rounds: u32,
+    round_interval_ticks: u32,
+    recovery_ticks: u32,
+    magazine_rounds: u8,
+    /// The round count turns red from here down.
+    low_rounds: u8,
+    body_damage: u16,
+    /// Whether a headshot kills through a shield. Otherwise it is a body hit
+    /// until the shield is down.
+    pierces_shield: bool,
+    sound_id: u8,
+    tracer_radius_m: f32,
+};
+
+const RIFLE: Spec = .{
+    .burst_rounds = BURST_ROUNDS,
+    .round_interval_ticks = BURST_ROUND_INTERVAL_TICKS,
+    .recovery_ticks = BURST_RECOVERY_TICKS,
+    .magazine_rounds = MAGAZINE_ROUNDS,
+    .low_rounds = 2 * BURST_ROUNDS,
+    .body_damage = vitals.DAMAGE_PER_HIT,
+    .pierces_shield = false,
+    .sound_id = SOUND_ID_FIRE,
+    .tracer_radius_m = TRACER_RADIUS_M,
+};
+
+/// Halo 2's rule: one shot to the head or two to the body. The bolt takes
+/// 1.5 s, longer than the rifle's whole 1.31 s kill, so a sniper who only
+/// hits the body loses to a rifle that aims well.
+const SNIPER: Spec = .{
+    .burst_rounds = 1,
+    .round_interval_ticks = 0,
+    .recovery_ticks = limits.SIM_HZ * 3 / 2,
+    .magazine_rounds = 4,
+    .low_rounds = 1,
+    .body_damage = 80,
+    .pierces_shield = true,
+    .sound_id = SOUND_ID_SNIPER,
+    .tracer_radius_m = 2 * TRACER_RADIUS_M,
+};
+
+comptime {
+    // A body shot breaks a full shield and does not kill; the second does.
+    assert(SNIPER.body_damage > vitals.SHIELD_HP);
+    assert(SNIPER.body_damage < vitals.MAX_HP);
+    assert(2 * SNIPER.body_damage >= vitals.MAX_HP);
+    for ([_]Spec{ RIFLE, SNIPER }) |spec| {
+        // Or the last burst of every magazine would be cut short.
+        assert(spec.magazine_rounds % spec.burst_rounds == 0);
+        assert(spec.magazine_rounds <= snapshot.PLAYER_ROUNDS_MAX);
+        assert(spec.low_rounds < spec.magazine_rounds);
+    }
+}
+
+pub fn specOf(kind: snapshot.WeaponKind) *const Spec {
+    return switch (kind) {
+        .rifle => &RIFLE,
+        .sniper => &SNIPER,
+    };
+}
 
 /// Maximum range of a hitscan ray, in metres. The arena diagonal is
 /// `sqrt(64² + 64² + 8²) ≈ 90.9 m`; we round up to 128 m so a shot
@@ -176,6 +238,7 @@ pub const SOUND_ID_HIT_HEAD: u8 = 4;
 pub const SOUND_ID_KILL: u8 = 5;
 /// Played where the reloading player stands, so others can hear their chance.
 pub const SOUND_ID_RELOAD: u8 = 13;
+pub const SOUND_ID_SNIPER: u8 = 18;
 
 /// Voice priority for the gunshot, on the 0..255 scale used by
 /// `AudioEvent.voice_priority`. The mixer (Phase 7.5) will evict
@@ -238,6 +301,10 @@ pub const Weapon = extern struct {
     /// Counts down from `RELOAD_TICKS`. The new magazine is in, and the
     /// rifle fires again, once this is at `RELOAD_SETTLE_TICKS`.
     reload_ticks: u8 = 0,
+
+    /// Set by `equip`.
+    kind: snapshot.WeaponKind = .rifle,
+    _pad: [3]u8 = @splat(0),
 };
 
 /// Twelve whole bursts, enough for two kills with some misses.
@@ -255,12 +322,9 @@ pub const THROW_TICKS: u8 = limits.SIM_HZ * 3 / 4;
 pub const THROW_NO_FIRE_TICKS: u8 = limits.SIM_HZ * 3 / 10;
 
 comptime {
-    assert(@sizeOf(Weapon) == 20);
+    assert(@sizeOf(Weapon) == 24);
     assert(THROW_NO_FIRE_TICKS < THROW_TICKS);
     assert(@alignOf(Weapon) == 4);
-    // Or the last burst of every magazine would be cut short.
-    assert(MAGAZINE_ROUNDS % BURST_ROUNDS == 0);
-    assert(MAGAZINE_ROUNDS <= snapshot.PLAYER_ROUNDS_MAX);
 }
 
 /// Bit values for `Weapon.event_flags`. Set by `update`, read by the
@@ -285,8 +349,24 @@ pub fn initInPlace(self: *Weapon) void {
     self.throw_ticks = 0;
     self.rounds = MAGAZINE_ROUNDS;
     self.reload_ticks = 0;
+    self.kind = .rifle;
+    self._pad = @splat(0);
     assert(self.fire_cooldown_ticks == 0);
     assert(self.shots_fired == 0);
+}
+
+/// Take up the weapon a player's command asks for, loaded. Only before the
+/// first shot of a life: a client that could switch at any time would skip
+/// the sniper's bolt and every reload.
+pub fn equip(self: *Weapon, wanted: snapshot.WeaponKind) void {
+    if (self.kind == wanted or self.shots_fired > 0) return;
+    self.kind = wanted;
+    self.rounds = specOf(wanted).magazine_rounds;
+    self.reload_ticks = 0;
+    self.burst_remaining = 0;
+    self.fire_cooldown_ticks = 0;
+    assert(self.rounds > 0);
+    assert(reloadAge(self) == null);
 }
 
 // =============================================================================
@@ -878,7 +958,7 @@ pub fn update(
     out.last_shot_distance_m = 0;
 
     if (!fires) return stepReload(weapon, inputs, out);
-    if (weapon.burst_remaining == 0) weapon.burst_remaining = BURST_ROUNDS;
+    if (weapon.burst_remaining == 0) weapon.burst_remaining = specOf(weapon.kind).burst_rounds;
     weapon.burst_remaining -= 1;
     weapon.rounds -= 1;
     // A swing can cut a burst short, so a magazine need not end on a whole one.
@@ -889,15 +969,15 @@ pub fn update(
 
 /// Share the pre-decrement fire gate with the sim's hitbox builders.
 pub fn willFire(weapon: *const Weapon, trigger: f32) bool {
-    assert(weapon.burst_remaining < BURST_ROUNDS);
-    assert(weapon.fire_cooldown_ticks <= BURST_RECOVERY_TICKS);
+    assert(weapon.burst_remaining < specOf(weapon.kind).burst_rounds);
+    assert(weapon.fire_cooldown_ticks <= specOf(weapon.kind).recovery_ticks);
     if (weapon.rounds == 0 or reloadAge(weapon) != null) return false;
     return weapon.fire_cooldown_ticks <= 1 and (weapon.burst_remaining > 0 or trigger > 0.5);
 }
 
 /// Ticks since the running reload began, or null while the rifle is loaded.
 pub fn reloadAge(weapon: *const Weapon) ?u8 {
-    assert(weapon.rounds <= MAGAZINE_ROUNDS);
+    assert(weapon.rounds <= specOf(weapon.kind).magazine_rounds);
     assert(weapon.reload_ticks <= RELOAD_TICKS);
     if (weapon.reload_ticks <= RELOAD_SETTLE_TICKS) return null;
     return RELOAD_TICKS - weapon.reload_ticks;
@@ -914,17 +994,18 @@ pub fn throwBlocksFire(weapon: *const Weapon) bool {
 /// shots and reloads, so the server's older count waits until both are over.
 /// Nearly every round trip is shorter than the pause after a burst.
 pub fn adoptRounds(weapon: *Weapon, player: *const snapshot.PlayerSnapshot) void {
-    assert(weapon.rounds <= MAGAZINE_ROUNDS);
+    const full = specOf(weapon.kind).magazine_rounds;
+    assert(weapon.rounds <= full);
     if (player.health == 0) {
         // The next life starts loaded.
-        weapon.rounds = MAGAZINE_ROUNDS;
+        weapon.rounds = full;
         weapon.reload_ticks = 0;
         return;
     }
     if (weapon.reload_ticks > 0 or weapon.fire_cooldown_ticks > 0) return;
     // The packet decides this number, so it is bounded and not asserted.
-    weapon.rounds = @min(snapshot.unpackRounds(player.flags), MAGAZINE_ROUNDS);
-    assert(weapon.rounds <= MAGAZINE_ROUNDS);
+    weapon.rounds = @min(snapshot.unpackRounds(player.flags), full);
+    assert(weapon.rounds <= full);
 }
 
 // =============================================================================
@@ -936,15 +1017,16 @@ pub fn adoptRounds(weapon: *Weapon, player: *const snapshot.PlayerSnapshot) void
 /// need the hand that holds the magazine.
 fn stepReload(weapon: *Weapon, inputs: UpdateInputs, out: *UpdateOutputs) void {
     assert(out.audio_event_count == 0);
+    const full = specOf(weapon.kind).magazine_rounds;
     const hand_busy = pawn.swingBlocksFire(inputs.player) or throwBlocksFire(weapon);
     if (reloadAge(weapon) != null) {
         weapon.reload_ticks = if (hand_busy) 0 else weapon.reload_ticks - 1;
         if (weapon.reload_ticks != RELOAD_SETTLE_TICKS) return;
-        weapon.rounds = MAGAZINE_ROUNDS;
+        weapon.rounds = full;
         return emitReloadClick(inputs, out);
     }
     weapon.reload_ticks -|= 1;
-    const wanted = weapon.rounds == 0 or (inputs.cmd.reload != 0 and weapon.rounds < MAGAZINE_ROUNDS);
+    const wanted = weapon.rounds == 0 or (inputs.cmd.reload != 0 and weapon.rounds < full);
     if (!wanted or hand_busy or weapon.burst_remaining > 0) return;
     weapon.reload_ticks = RELOAD_TICKS;
     emitReloadClick(inputs, out);
@@ -972,10 +1054,8 @@ fn tryFireShot(
     assert(weapon.fire_cooldown_ticks == 0);
     assert(out.audio_event_count == 0);
 
-    weapon.fire_cooldown_ticks = if (weapon.burst_remaining == 0)
-        BURST_RECOVERY_TICKS
-    else
-        BURST_ROUND_INTERVAL_TICKS;
+    const spec = specOf(weapon.kind);
+    weapon.fire_cooldown_ticks = if (weapon.burst_remaining == 0) spec.recovery_ticks else spec.round_interval_ticks;
     weapon.shots_fired += 1;
     weapon.event_flags |= EVENT_FIRED_THIS_TICK;
 
@@ -1011,9 +1091,9 @@ fn tryFireShot(
     const tick_u32: u32 = @intCast(inputs.tick_index & 0xFFFF_FFFF);
     // Sparks are attached for the local player's rifle only.
     const from_viewer = rings.hit_sparks != null;
-    emitShotTracer(rings.tracers, inputs.player.yaw, eye, dir, shot, .{ .tick = tick_u32, .from_viewer = from_viewer });
+    emitShotTracer(rings.tracers, inputs.player.yaw, eye, dir, shot, .{ .tick = tick_u32, .from_viewer = from_viewer, .radius_m = spec.tracer_radius_m });
     emitShotImpactFx(weapon, rings, shot, tick_u32);
-    emitShotAudio(out, eye, shot, inputs.tick_index);
+    emitShotAudio(out, spec.sound_id, eye, shot, inputs.tick_index);
 }
 
 /// Push the shot's tracer streak from the visual gun muzzle to the
@@ -1033,7 +1113,7 @@ fn emitShotTracer(
     eye: math.Vec3,
     dir: math.Vec3,
     shot: ShotHit,
-    options: struct { tick: u32, from_viewer: bool },
+    options: struct { tick: u32, from_viewer: bool, radius_m: f32 },
 ) void {
     assert(std.math.isFinite(shot.position.x()));
     assert(std.math.isFinite(yaw));
@@ -1042,7 +1122,7 @@ fn emitShotTracer(
         .origin = muzzle,
         .end = shot.position,
         .color = TRACER_COLOR_RGBA,
-        .radius_metres = TRACER_RADIUS_M,
+        .radius_metres = options.radius_m,
         .tick_spawned = options.tick,
         .from_viewer = @intFromBool(options.from_viewer),
     });
@@ -1101,12 +1181,13 @@ fn emitShotImpactFx(
 /// on the hit for the second event.
 fn emitShotAudio(
     out: *UpdateOutputs,
+    fire_sound_id: u8,
     eye: math.Vec3,
     shot: ShotHit,
     tick_index: u64,
 ) void {
     out.audio_events_out[0] = makeAudioEvent(
-        SOUND_ID_FIRE,
+        fire_sound_id,
         FIRE_VOICE_PRIORITY,
         eye,
         tick_index,
@@ -1186,7 +1267,7 @@ pub fn throwAge(weapon: *const Weapon) ?u8 {
 /// Take the trigger away while the rifle is being swung. A burst does not
 /// resume after the swing.
 pub fn holsterForSwing(weapon: *Weapon, cmd: *input_state.FrameCommand, player: *const pawn.Player) void {
-    assert(weapon.burst_remaining < BURST_ROUNDS);
+    assert(weapon.burst_remaining < specOf(weapon.kind).burst_rounds);
     if (!pawn.swingBlocksFire(player)) return;
     cmd.fire = 0;
     weapon.burst_remaining = 0;
@@ -1267,8 +1348,8 @@ fn emptyBvh() !*accel.Bvh {
     return bvh;
 }
 
-test "Weapon size and alignment are wire-format-stable" {
-    try testing.expectEqual(@as(usize, 20), @sizeOf(Weapon));
+test "Weapon size and alignment are stable" {
+    try testing.expectEqual(@as(usize, 24), @sizeOf(Weapon));
     try testing.expectEqual(@as(usize, 4), @alignOf(Weapon));
 }
 
@@ -1490,6 +1571,46 @@ test "the reload key: ignored when full, waits for the burst, and a throw cancel
     range.weapon.throw_ticks = 0;
     for (0..300) |_| range.step();
     try testing.expectEqual(33, range.weapon.rounds);
+}
+
+test "sniper: one shot per pull, 1.5 s apart, four to a magazine" {
+    var range: Range = undefined;
+    try range.initInPlace();
+    defer testing.allocator.destroy(range.bvh);
+    equip(&range.weapon, .sniper);
+    range.cmd.fire = 1;
+    range.step();
+    range.cmd.fire = 0;
+    for (0..400) |_| range.step();
+    try testing.expectEqual(1, range.weapon.shots_fired);
+    try testing.expectEqual(3, range.weapon.rounds);
+
+    range.cmd.fire = 1;
+    range.step();
+    const second_shot = range.tick;
+    while (range.weapon.shots_fired < 3) range.step();
+    try testing.expectEqual(192, range.tick - second_shot);
+    while (range.weapon.shots_fired < 4) range.step();
+    try testing.expectEqual(0, range.weapon.rounds);
+    while (range.weapon.shots_fired < 5) range.step();
+    try testing.expectEqual(3, range.weapon.rounds);
+}
+
+test "equip: only before the first shot of a life" {
+    // Otherwise a client could swap to the rifle to skip the bolt.
+    var range: Range = undefined;
+    try range.initInPlace();
+    defer testing.allocator.destroy(range.bvh);
+    equip(&range.weapon, .sniper);
+    try testing.expectEqual(4, range.weapon.rounds);
+    range.cmd.fire = 1;
+    range.step();
+    equip(&range.weapon, .rifle);
+    try testing.expectEqual(.sniper, range.weapon.kind);
+    try testing.expectEqual(3, range.weapon.rounds);
+    initInPlace(&range.weapon);
+    equip(&range.weapon, .sniper);
+    try testing.expectEqual(4, range.weapon.rounds);
 }
 
 test "a client keeps its own round count until the server has caught up" {

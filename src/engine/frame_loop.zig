@@ -871,6 +871,7 @@ fn updateViewmodel(self: *Engine, now_ns: u64, host_dead: bool) void {
         .reload_s = secondsInto(self, weapons.reloadAge(&self.sim.weapon), now_ns),
         .aiming = false,
         .rounds = self.sim.weapon.rounds,
+        .weapon = self.sim.weapon.kind,
     };
     // It stays off after a reload or a throw until the next click, so the
     // view never jumps closer by itself.
@@ -1134,6 +1135,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
         .teams = self.sim.teams,
         .grenades = self.sim.weapon.grenades,
         .rounds = self.sim.weapon.rounds,
+        .weapon = self.sim.weapon.kind,
         .scope = gfx_viewmodel.scopeShare(&self.viewmodel),
         .world = world,
         .show_stats = self.input_state.held_stats,

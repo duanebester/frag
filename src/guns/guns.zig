@@ -1,9 +1,10 @@
 //! Guns written as ZON text, so a player can design their own without
 //! rebuilding the game.
 //!
-//! A gun file only says how the gun in your own hands looks. Shots leave the
-//! eye and the server decides what they do, so nobody else has to know the
-//! file, and it cannot be used to cheat. Everyone else sees the usual rifle.
+//! A gun file says how the gun in your own hands looks, and which of the
+//! game's weapons it shoots like. Shots leave the eye and the server decides
+//! what they do, so nobody else has to know the file, and it cannot invent a
+//! stronger weapon. Everyone else sees the usual rifle.
 //!
 //! A file looks like this. `battle_rifle.zon` is a complete one to copy:
 //!
@@ -11,6 +12,7 @@
 //!         .muzzle = .{ 0.58, 0, 0 },     // where the flash and tracers start
 //!         .scope = .{ 0.062, 0, 0.1 },   // zooming brings this to the eye
 //!         .zoom = 2,                     // optional: how much it magnifies, 1 to 12
+//!         .shoots = .rifle,              // optional: .rifle or .sniper
 //!         .display = .{ .at = .{ 0.0635, 0, 0.06 }, .half_height = 0.0155 }, // rounds left
 //!         .front_hand = .{ 0.27, 0, -0.058 },  // optional: the front palm
 //!         .colors = .{ .accent = 0xFF7A1A },   // optional: metal, shell, accent, steel, glass
@@ -33,6 +35,7 @@ const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const plates = @import("../geom/plates.zig");
 const rifle = @import("../geom/rifle.zig");
+const snapshot = @import("../core/snapshot.zig");
 
 pub const Named = struct { name: []const u8, source: [:0]const u8 };
 
@@ -74,6 +77,7 @@ const Text = struct {
     muzzle: Point,
     scope: Point,
     zoom: f32 = 2,
+    shoots: snapshot.WeaponKind = .rifle,
     display: struct { at: Point, half_height: f32 },
     front_hand: ?Point = null,
     /// 0xRRGGBB, as picture editors write them.
@@ -115,6 +119,7 @@ pub fn parse(
     assert(pieces.items.len <= limits.MAX_GUN_PIECES);
     var gun: rifle.Gun = .{
         .pieces = pieces.items,
+        .kind = text.shoots,
         .fit = .{
             .muzzle = vector(text.muzzle),
             .scope = vector(text.scope),
@@ -258,6 +263,7 @@ test "gun file: text becomes the gun it describes" {
         \\    .muzzle = .{ 0.4, 0.01, -0.02 },
         \\    .scope = .{ 0.05, 0.02, 0.09 },
         \\    .zoom = 7.5,
+        \\    .shoots = .sniper,
         \\    .display = .{ .at = .{ 0.06, -0.01, 0.05 }, .half_height = 0.012 },
         \\    .front_hand = .{ 0.2, 0.03, -0.04 },
         \\    .colors = .{ .steel = 0xFF8000 },
@@ -277,6 +283,7 @@ test "gun file: text becomes the gun it describes" {
     try testing.expectEqual(math.Vec3.init(0.2, 0.03, -0.04), gun.front_hand);
     try testing.expectEqual(math.Vec4.init(0.06, -0.01, 0.05, 0.012), gun.fit.display);
     try testing.expectEqual(7.5, gun.fit.zoom);
+    try testing.expectEqual(.sniper, gun.kind);
     // sRGB 128 is 21.6% of the light of 255, not half of it.
     const steel = gun.fit.tints[@backingInt(rifle.Material.steel)];
     try testing.expectEqual(1, steel.x());
