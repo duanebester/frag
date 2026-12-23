@@ -384,7 +384,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
     // Clients could not tell the sides apart: snapshots do not carry them.
     if (cfg.teammate_count > 0 and cfg.mode != .offline) return ParseError.ConflictingModes;
     if (cfg.teammate_count > 0 and cfg.bot_count + cfg.teammate_count > MAX_TEAM_BOTS) return ParseError.BadBotCount;
-    // Until the handshake includes map identity, peers must use the arena.
+    // Until the handshake includes map identity, peers must use the default map.
     if (cfg.map != null and cfg.mode != .offline) return ParseError.ConflictingModes;
     return cfg;
 }

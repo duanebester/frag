@@ -847,7 +847,7 @@ test "vopr: one faulty seed walks, fights, replays, and holds every invariant" {
     // `maps.active`, which can be set only once.
     const testing = std.testing;
     // Never freed: later tests read the map through that pointer.
-    var course = try Course.init(std.heap.page_allocator, maps.default_desc);
+    var course = try Course.init(std.heap.page_allocator, &@import("../maps/arena.zig").desc);
     try testing.expect(course.routes.report.sound(course.map));
 
     const scenario: script.Scenario = .{ .steps = &.{ .{ .go_to = "catwalk" }, .{ .fight = .{ .seconds = 4 } } } };

@@ -1,6 +1,6 @@
 //! Maps with one known fault each, to test the scoring in `score.zig`.
 //!
-//! Every one is a built-in map with a single thing changed, so when it
+//! Every one is a sound map with a single thing changed, so when it
 //! scores lower, that change is the reason. A score that cannot find these
 //! faults would send a map search after the wrong maps.
 //!
@@ -45,7 +45,13 @@ pub const unseen = [_]Broken{
     .{ .name = "sky_field", .desc = &sky_field, .fault = .pacing },
 };
 
-/// Built-in maps with a harmless change. A score that marks these down
+/// The maps the others were made from, which must outscore every broken one.
+pub const sound = [_]struct { name: []const u8, desc: *const map_bake.MapDesc }{
+    .{ .name = "arena", .desc = &arena.desc },
+    .{ .name = "skyline", .desc = &skyline.desc },
+};
+
+/// Sound maps with a harmless change. A score that marks these down
 /// reacts to any change, not to faults.
 pub const harmless = [_]struct { name: []const u8, desc: *const map_bake.MapDesc }{
     .{ .name = "arena_extra", .desc = &arena_extra },

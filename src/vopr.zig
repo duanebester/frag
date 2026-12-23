@@ -11,8 +11,8 @@
 //!
 //! Usage
 //! -----
-//!   zig build vopr                            16 random seeds on the arena
-//!   zig build vopr -- --map skyline           another built-in map
+//!   zig build vopr                            16 random seeds on Skyline
+//!   zig build vopr -- --map skyline_shifting  another built-in map
 //!   zig build vopr -- --map my_map.zon        a map file (maps/file.zig)
 //!   zig build vopr -- --map 1234              a generated map, by its seed
 //!   zig build vopr -- --scenario duel.zon     a scenario (bench/scenario.zig)

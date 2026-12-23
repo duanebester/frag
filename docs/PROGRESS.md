@@ -3,7 +3,8 @@
 The engine is complete through networking (PLAN Phases 1–8). Milestone 1
 (frag-limit deathmatch) is functionally done. Milestone 2 (maps) is in
 progress: maps are data, baked and validated at startup, with named zones.
-The default map is now a hand-built competitive arena (`maps/arena.zig`).
+The default map is Skyline (`maps/skyline.zig`), offline and online. The older
+arena is only a fixture for tests and the scoring test.
 The [competitive roadmap](ROADMAP.md) tracks the next milestones and measurements.
 
 This page is the current state, not a log. Git history holds the old

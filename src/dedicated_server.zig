@@ -24,6 +24,7 @@ const accel = @import("core/bvh.zig");
 const arena = @import("core/arena.zig");
 const input_state = @import("game/input_state.zig");
 const limits = @import("limits.zig");
+const map_bake = @import("geom/bake.zig");
 const maps = @import("maps/maps.zig");
 const net_cli = @import("net/cli.zig");
 const network = @import("net/net.zig");
@@ -48,6 +49,9 @@ pub fn main(init: std.process.Init) !void {
     var sentinel: arena.Sentinel = undefined;
     sentinel.initInPlace(init.gpa);
     const gpa = sentinel.allocator();
+
+    const pool = try gpa.create(map_bake.MapPool);
+    maps.activate(try map_bake.bake(pool, maps.default_desc));
 
     const bvh = try gpa.create(accel.Bvh);
     accel.initInPlace(bvh);

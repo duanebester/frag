@@ -26,7 +26,7 @@ const tactics = @import("ai/tactics.zig");
 
 const DEFAULT_ROUNDS: u32 = 100;
 const MAX_FILE_BYTES: u32 = 1 << 20;
-/// How far below the built-in maps a harmless change may score. Wider
+/// How far below the sound maps a harmless change may score. Wider
 /// than the spread between most batches of the default size.
 const HARMLESS_DROP: f32 = 0.15;
 
@@ -129,18 +129,18 @@ fn printDetail(ground: *const duel.Ground, verdict: *const score.Verdict, starte
     }
 }
 
-/// Every broken map must score below every built-in one, both overall and
+/// Every broken map must score below every sound one, both overall and
 /// for its own fault. It may have other faults too: spawn camping is unfair
 /// and quick at once. Harmless changes must score about as well as the
-/// built-in maps.
+/// sound maps.
 fn testScoring(gpa: std.mem.Allocator, rounds: u32, seed: u64) !bool {
     assert(rounds > 0);
     assert(broken_maps.all.len > 0);
     assert(broken_maps.harmless.len > 0);
     var worst_sound: score.Scores = .{ .each = @splat(1) };
     var lowest_overall: f32 = 1;
-    for (maps.named) |entry| {
-        if (entry.desc.shift != null) continue; // Duels are played on maps that stay still.
+    for (broken_maps.sound) |entry| {
+        assert(entry.desc.shift == null); // Duels are played on maps that stay still.
         const verdict = try scoreMap(gpa, entry.name, entry.desc, rounds, seed);
         lowest_overall = @min(lowest_overall, verdict.scores.overall());
         for (&worst_sound.each, verdict.scores.each) |*lowest, value| lowest.* = @min(lowest.*, value);
@@ -149,19 +149,19 @@ fn testScoring(gpa: std.mem.Allocator, rounds: u32, seed: u64) !bool {
     for (broken_maps.all ++ broken_maps.unseen) |entry| {
         const verdict = try scoreMap(gpa, entry.name, entry.desc, rounds, seed);
         if (verdict.scores.overall() >= lowest_overall) {
-            std.debug.print("  FAIL: {s} is broken but does not rank below every built-in map\n", .{entry.name});
+            std.debug.print("  FAIL: {s} is broken but does not rank below every sound map\n", .{entry.name});
             passed = false;
         }
         const fault = @backingInt(entry.fault);
         if (verdict.scores.each[fault] >= worst_sound.each[fault]) {
-            std.debug.print("  FAIL: {s} should score below every built-in map for {s}\n", .{ entry.name, @tagName(entry.fault) });
+            std.debug.print("  FAIL: {s} should score below every sound map for {s}\n", .{ entry.name, @tagName(entry.fault) });
             passed = false;
         }
     }
     for (broken_maps.harmless) |entry| {
         const verdict = try scoreMap(gpa, entry.name, entry.desc, rounds, seed);
         if (verdict.scores.overall() >= lowest_overall - HARMLESS_DROP) continue;
-        std.debug.print("  FAIL: {s} is sound but scores far below the built-in maps\n", .{entry.name});
+        std.debug.print("  FAIL: {s} is sound but scores far below the sound maps\n", .{entry.name});
         passed = false;
     }
     std.debug.print("scoring test: {s}\n", .{if (passed) "passed" else "FAILED"});

@@ -19,7 +19,7 @@ These rules hold the vision together:
 
 ## Where we are
 
-Players can fight bots offline on the default arena and on Skyline, a rooftop with an exposed bridge, an underpass and a service block with a vaulted tunnel carved through it. The rifle, the bots and their hit effects are all generated shapes. VOPR explores each map, then plays seeded online matches along every kind of route on it.
+Players can fight bots on Skyline, a rooftop with an exposed bridge, an underpass and a service block with a vaulted tunnel carved through it. The rifle, the bots and their hit effects are all generated shapes. VOPR explores each map, then plays seeded online matches along every kind of route on it.
 
 `--map 1234` plays a rooftop generated from that number, and `--map random` picks a new one. Every map has three lanes of different kinds: an open plaza, a bridge with an underpass, a tunnel block or a walk behind archways. Both halves mirror each other, so neither side has the better map.
 
@@ -27,7 +27,7 @@ Skyline is four against four: you and three blue bots start in the west, four re
 
 With `--director`, something watches how you play. Settle in one place and it pins you and sends a flanker; stay on the bridge and the bridge splits.
 
-Two gaps matter most. Skyline cannot be played online yet. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
+Two gaps matter most. Online play has only Skyline, without teams, because the server does not yet tell clients which map it runs or who is on which side. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
 
 ## Build order
 

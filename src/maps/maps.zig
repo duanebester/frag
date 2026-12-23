@@ -29,19 +29,19 @@ const skyline = @import("skyline.zig");
 /// identity) without every call site importing `geom` directly.
 pub const Map = geom.BakedMap;
 
-/// The live map for this process. Starts at the comptime bake of the default
-/// arena so unit tests and tools have a map with zero setup; the engine
-/// replaces it exactly once at init with its startup bake (`activate`).
+/// The live map for this process. Starts at the comptime bake of the old
+/// arena, which nobody plays any more, so unit tests and the soaks have a map
+/// with zero setup. The game and the server replace it exactly once at init
+/// with their startup bake (`activate`).
 pub var active: *const Map = &arena.map;
 
-/// Description the engine bakes at init. One place to change when the
-/// map comes from a CLI flag, a file, or the handshake.
-pub const default_desc: *const map_bake.MapDesc = &arena.desc;
+/// The map played when nobody names one. Online play always uses it, because
+/// the handshake does not say which map the server runs.
+pub const default_desc: *const map_bake.MapDesc = &skyline.desc;
 
 /// The built-in maps, default first.
 pub const named = [_]struct { name: []const u8, desc: *const map_bake.MapDesc }{
-    .{ .name = "arena", .desc = default_desc },
-    .{ .name = "skyline", .desc = &skyline.desc },
+    .{ .name = "skyline", .desc = default_desc },
     .{ .name = "skyline_shifting", .desc = &skyline.shifting },
 };
 

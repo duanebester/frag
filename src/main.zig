@@ -37,7 +37,7 @@ const net_cli = @import("net/cli.zig");
 /// lead; a client never does. Set this to `0` (or comment out the override block
 /// in `main`) to restore pure single-player on a flagless launch; an
 /// explicit `--bots N` always wins regardless of this value.
-const ARENA_BOTS_DEFAULT: u32 = 4;
+const BOTS_DEFAULT: u32 = 4;
 /// On Skyline the player joins these against the bots: four a side.
 const SKYLINE_TEAMMATES_DEFAULT: u32 = 3;
 
@@ -58,7 +58,7 @@ pub fn main(init: std.process.Init) !void {
         return error.UnknownMap;
     };
 
-    // Populate the offline arena with bots by default. Without this,
+    // Populate the offline map with bots by default. Without this,
     // a flagless launch is single-player (CLI default `bot_count = 0`)
     // and you'd have to type `--bots N` every time. We only fill in a
     // default when the user passed no `--bots` flag
@@ -68,11 +68,13 @@ pub fn main(init: std.process.Init) !void {
     // Comment out this block to keep flagless launches single-player.
     // A director needs someone to direct, on a server too.
     if ((net_config.mode == .offline or net_config.director) and !net_config.bots_explicit) {
-        net_config.bot_count = ARENA_BOTS_DEFAULT;
+        net_config.bot_count = BOTS_DEFAULT;
     }
     const on_skyline = map == maps.find("skyline").? or map == maps.find("skyline_shifting").?;
     // Generated maps are Skyline's size and have its two ends.
-    if ((on_skyline or map.look == .rooftop) and net_config.bot_count > 0 and !net_config.teammates_explicit) {
+    // Sides exist offline only, because clients do not know them yet.
+    const has_sides = net_config.mode == .offline and (on_skyline or map.look == .rooftop);
+    if (has_sides and net_config.bot_count > 0 and !net_config.teammates_explicit) {
         net_config.teammate_count = @min(SKYLINE_TEAMMATES_DEFAULT, net_cli.MAX_TEAM_BOTS -| net_config.bot_count);
     }
     if (net_config.teammate_count > 0 and net_config.bot_count + net_config.teammate_count > net_cli.MAX_TEAM_BOTS) {

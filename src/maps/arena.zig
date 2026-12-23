@@ -1,4 +1,6 @@
-//! The first competitive arena — the default map.
+//! The first competitive arena. Players no longer see it: Skyline replaced
+//! it. It stays because unit tests run on it, and because the scoring test
+//! (`bench/broken_maps.zig`) breaks it on purpose in eight ways.
 //!
 //! Top-down (x east, y north), 64 m × 48 m, mirror-symmetric across
 //! x = 0 so neither team gets a better side:

@@ -12,7 +12,7 @@ Zig, Metal, Cocoa, CoreAudio, and ~63k lines of code that all fits in
 
 See the [competitive roadmap](docs/ROADMAP.md) for the next playable target.
 
-> **Status:** playable. `zig build run` drops you into a symmetric arena with
+> **Status:** playable. `zig build run` drops you onto Skyline, a rooftop map, with
 > a first-person capsule, mouse-look, hitscan shooting with decals/tracers/
 > muzzle-flash + synthesized audio, and AI bots to frag. The full
 > snapshot/delta netcode (UDP transport, handshake, client prediction,
@@ -37,7 +37,7 @@ block, by design.
 ## Build & run
 
 ```sh
-# Debug build, windowed, single-player + 4 bots by default
+# Debug build, four against four on Skyline by default
 zig build run
 
 # Optimized build (recommended for anything perf-related)
@@ -69,13 +69,13 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
      [--map NAME | --map SEED | --skyline]
      [--director] [--adviser HOST:PORT] [--windowed]
 
-  --map NAME           play another map (offline only): arena, skyline, or a
+  --map NAME           play another map (offline only): skyline_shifting, or a
                        map from the scoring test, such as sniper_perch,
                        sky_perch or watched_door
   --map SEED           play the generated rooftop with that number (offline
                        only). The same number always gives the same map;
                        random picks a new one
-  --skyline            the same as --map skyline
+  --skyline            the default map, by name
   --director           let a director lead the bots, offline or on a
                        server. It thinks on its own thread. Offline it plays
                        skyline_shifting, whose bridge it can split, unless
@@ -141,7 +141,7 @@ A walk through the source tree (`src/`, ~105 files, ~63k lines of Zig):
 | **Jobs**      | `src/jobs/`      | work-stealing deques, fibers, atomic-counter sync, worker pool                   |
 | **ECS**       | `src/ecs/`       | archetype ECS with SoA chunks                                                    |
 | **Geometry**  | `src/geom/`      | comptime geometry generators, per-vertex AO bake, bot/figure proxies             |
-| **Maps**      | `src/maps/`      | arena brushes, zones, spawn poses and fixed test fixtures                         |
+| **Maps**      | `src/maps/`      | map brushes, zones, spawn poses and fixed test fixtures                         |
 | **Sim**       | `src/sim/`       | 128 Hz tick driver, physics (AABB sweep, capsule-vs-mesh), weapons, health, decal/tracer/spark rings, broadphase, history rings, replay |
 | **Graphics**  | `src/gfx/`       | tiny render graph, pipelines, camera, HUD (system font, baked at startup), FX, peer proxies, GPU timers |
 | **Audio**     | `src/audio/`     | comptime synth, mixer, SPSC event ring, sound table                              |
