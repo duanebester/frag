@@ -77,19 +77,18 @@ pub const HUD_COMBAT_INSTANCES: u32 = 448;
 pub const HUD_FLASH_INSTANCES: u32 = 1;
 
 /// Crosshair instance budget (Pass 7.3). 4 small rectangles arranged
-/// in a CS-style hollow plus: top, bottom, left, right tick. A
-/// centre dot would be a 5th instance; we leave it out so the
-/// crossing of the two implied diagonals stays visually clean
-/// against any background.
-pub const HUD_CROSSHAIR_INSTANCES: u32 = 4;
+/// in a CS-style hollow plus: top, bottom, left, right tick, each on
+/// a dark edge of its own. There is no centre dot, so nothing covers
+/// the point being aimed at.
+pub const HUD_CROSSHAIR_INSTANCES: u32 = 8;
 
 /// Hit-marker instance budget (hit-feedback #1). Four small squares
 /// in the diagonal quadrants (NE/NW/SE/SW) — a screen-space "hit
 /// confirmed" mark that lands on a connecting *local-player* shot.
 /// Four squares nestled in the *gaps* of the N/S/E/W hollow-plus
 /// crosshair give the hit-marker its own shape, not just a colour, so
-/// the connect never blends into the firing flash.
-pub const HUD_HITMARKER_INSTANCES: u32 = 4;
+/// the connect never blends into the firing flash. Each has a dark edge.
+pub const HUD_HITMARKER_INSTANCES: u32 = 8;
 
 /// Death overlay: the fullscreen dim, the respawn-bar track and the
 /// draining fill, emitted only while the local player is dead.
@@ -162,27 +161,28 @@ pub const HUD_BAR_COLOR_BAD: math.Vec4 = math.Vec4.init(0.90, 0.25, 0.25, 0.98);
 /// Threshold from green to yellow as a fraction of budget.
 pub const HUD_THRESHOLD_WARN: f32 = 0.80;
 
-// Crosshair tunables (Pass 7.3). All values in *pixels*; the HUD
-// vertex shader does the pixel-to-NDC conversion.
+// Crosshair tunables (Pass 7.3). Sizes are pixels on a 1080-line
+// screen; `centreScale` grows them with the drawable, or a 5K screen
+// would show the crosshair at a third of its size.
 
-/// Distance from the screen centre to the inner edge of each tick,
-/// in pixels. CS uses ~6 px at 1024x768; we go slightly larger
-/// (8 px) so it reads at modern 1920x1080. A future settings menu
-/// will expose this as `cl_crosshair_gap`.
-pub const HUD_CROSSHAIR_GAP_PX: f32 = 8.0;
+/// Distance from the screen centre to the inner edge of each tick.
+pub const HUD_CROSSHAIR_GAP_PX: f32 = 6.0;
 
-/// Length of each crosshair tick, in pixels (the long axis).
-/// Tick = 8 px gap + 6 px length; total reach from centre = 14 px.
-pub const HUD_CROSSHAIR_LENGTH_PX: f32 = 6.0;
+/// Length of each crosshair tick (the long axis).
+pub const HUD_CROSSHAIR_LENGTH_PX: f32 = 8.0;
 
-/// Thickness of each crosshair tick, in pixels (the short axis).
-/// 2 px reads cleanly at 1x scale and is divisible at 2x retina.
+/// Thickness of each crosshair tick (the short axis).
 pub const HUD_CROSSHAIR_THICKNESS_PX: f32 = 2.0;
 
-/// Crosshair colour when the player is *not* firing. Linear-space
-/// premultiplied RGBA with `a = 0.85` so it's visible against any
-/// background but doesn't fully obscure the pixel underneath.
-pub const HUD_CROSSHAIR_COLOR_IDLE: math.Vec4 = math.Vec4.init(0.95, 0.95, 0.95, 0.85);
+/// Width of the dark edge around each tick and hit mark. White alone
+/// vanishes on Skyline's walls and dark alone vanishes on the bots, so
+/// they carry both.
+const HUD_CROSSHAIR_EDGE_PX: f32 = 1.0;
+const HUD_CROSSHAIR_EDGE_ALPHA: f32 = 0.75;
+
+/// Crosshair colour when the player is *not* firing. Opaque, so the
+/// edge behind it does not turn it grey.
+pub const HUD_CROSSHAIR_COLOR_IDLE: math.Vec4 = math.Vec4.init(1.0, 1.0, 1.0, 1.0);
 
 /// Crosshair colour on the firing tick. Bright red — the same
 /// signal as the bar `BAD` colour so it visually rhymes with a
@@ -228,7 +228,7 @@ pub const HUD_FLASH_DURATION_NS: u64 = 80_000_000;
 // (sim's `host_capsule_hits_landed` counter), never by an incoming
 // hit — so a bot shooting the host can't raise the host's marker.
 //
-// Pixel-space like the crosshair. Headshot vs body is carried in
+// Sized like the crosshair, on a 1080-line screen. Headshot vs body is carried in
 // SHAPE/SIZE first and colour second (per HIT_FEEDBACK.md's
 // colour-collision constraint): a headshot pulls the four marks
 // into a tighter, fatter cluster and tints them gold; a body hit
@@ -457,7 +457,7 @@ pub fn update(self: *HudFrame, inputs: UpdateInputs) void {
     // Hit-marker on top of the crosshair so a connect reads *over*
     // the firing flash rather than under it (the whole point of #1:
     // a positive "you hit" signal the firing-red crosshair doesn't
-    // already provide). Skip the four slots entirely when the decay
+    // already provide). Skip the slots entirely when the decay
     // has elapsed — the common case, same rationale as the flash
     // slot. CLAUDE rule 11: positive form ("a live hit draws marks").
     if (inputs.hitmarker_intensity > 0.0) {
@@ -549,51 +549,48 @@ fn appendHistogram(
 // Crosshair
 // =============================================================================
 
-/// Append the 4-tick crosshair to the current HUD frame. Called
-/// from `update` after the bars are emitted so the crosshair lands
-/// in slots `[1 + bar_count .. 1 + bar_count + HUD_CROSSHAIR_INSTANCES)`.
+/// How much larger than on a 1080-line screen to draw the crosshair and
+/// hit marks. Never smaller: below 1080 lines they are as thin as they
+/// can get and still be seen.
+fn centreScale(viewport_h: f32) f32 {
+    assert(viewport_h > 0);
+    const scale = @max(1.0, viewport_h / 1080.0);
+    assert(std.math.isFinite(scale));
+    return scale;
+}
+
+/// Append the 4-tick crosshair to the current HUD frame: the four dark
+/// edges, then the four ticks on top of them.
 ///
-/// Layout (4 ticks, hollow plus, no centre dot):
+/// Layout (4 ticks, hollow plus, no centre dot), in the order top,
+/// bottom, left, right:
 ///
 ///   .  ^  .       (top tick: thin, gap+length tall, centred horizontally)
 ///   <  +  >       (left/right ticks: gap+length wide, thin)
 ///   .  v  .       (bottom tick: mirror of top)
 ///
-/// The ticks are placed exactly `HUD_CROSSHAIR_GAP_PX` from the
-/// screen centre on the inner edge, growing outward by
-/// `HUD_CROSSHAIR_LENGTH_PX`.
+/// Sizes are whole pixels, and the thickness an even number of them, so
+/// that all four ticks come out sharp and equally thick.
 fn appendCrosshair(self: *HudFrame, viewport_w: f32, viewport_h: f32, firing: bool) void {
     assert(self.instance_count + HUD_CROSSHAIR_INSTANCES <= HUD_INSTANCE_CAPACITY);
+    const scale = centreScale(viewport_h);
     const cx = viewport_w * 0.5;
     const cy = viewport_h * 0.5;
-    const gap = HUD_CROSSHAIR_GAP_PX;
-    const len = HUD_CROSSHAIR_LENGTH_PX;
-    const th = HUD_CROSSHAIR_THICKNESS_PX;
-    const half_th = th * 0.5;
-    const color = if (firing) HUD_CROSSHAIR_COLOR_FIRING else HUD_CROSSHAIR_COLOR_IDLE;
+    const gap = @round(HUD_CROSSHAIR_GAP_PX * scale);
+    const length = @round(HUD_CROSSHAIR_LENGTH_PX * scale);
+    const half = @round(HUD_CROSSHAIR_THICKNESS_PX * 0.5 * scale);
+    const edge = @round(HUD_CROSSHAIR_EDGE_PX * scale);
+    assert(gap > half + edge); // the four edges must not meet in the middle
 
-    // Top tick. `rect.x` is the left edge; centre minus half
-    // thickness. `rect.y` is the top edge; the tick's bottom edge
-    // sits at `cy - gap`, so its top is `cy - gap - len`.
-    appendInstance(self, .{
-        .rect = math.Vec4.init(cx - half_th, cy - gap - len, th, len),
-        .color = color,
-    });
-    // Bottom tick.
-    appendInstance(self, .{
-        .rect = math.Vec4.init(cx - half_th, cy + gap, th, len),
-        .color = color,
-    });
-    // Left tick.
-    appendInstance(self, .{
-        .rect = math.Vec4.init(cx - gap - len, cy - half_th, len, th),
-        .color = color,
-    });
-    // Right tick.
-    appendInstance(self, .{
-        .rect = math.Vec4.init(cx + gap, cy - half_th, len, th),
-        .color = color,
-    });
+    const ticks = [4]Box{
+        .{ .x = cx - half, .y = cy - gap - length, .width = half * 2, .height = length },
+        .{ .x = cx - half, .y = cy + gap, .width = half * 2, .height = length },
+        .{ .x = cx - gap - length, .y = cy - half, .width = length, .height = half * 2 },
+        .{ .x = cx + gap, .y = cy - half, .width = length, .height = half * 2 },
+    };
+    appendEdges(self, &ticks, edge, 1.0);
+    const color = if (firing) HUD_CROSSHAIR_COLOR_FIRING else HUD_CROSSHAIR_COLOR_IDLE;
+    for (ticks) |tick| appendRect(self, tick, color);
 }
 
 // =============================================================================
@@ -601,9 +598,9 @@ fn appendCrosshair(self: *HudFrame, viewport_w: f32, viewport_h: f32, firing: bo
 // =============================================================================
 
 /// Append the four diagonal hit-confirm squares to the current HUD
-/// frame. Called from `update` only when `intensity > 0`. Always
-/// emits exactly `HUD_HITMARKER_INSTANCES` (4) instances so the slot
-/// reservation is fixed.
+/// frame, their dark edges first. Called from `update` only when
+/// `intensity > 0`. Always emits exactly `HUD_HITMARKER_INSTANCES`
+/// instances so the slot reservation is fixed.
 ///
 /// Layout (four squares in the crosshair's diagonal gaps, so they
 /// never overlap the N/S/E/W hollow-plus ticks):
@@ -636,11 +633,14 @@ fn appendHitmarker(
     // Resolve geometry + tint from the region in one place so the
     // two never fall out of sync (CLAUDE rule 10), mirroring
     // `weapons.pushHitSpark`'s single region→FX table.
-    const gap: f32, const size: f32, const rgb: math.Vec4 = switch (kind) {
+    const gap_px: f32, const size_px: f32, const rgb: math.Vec4 = switch (kind) {
         .body => .{ HUD_HITMARKER_BODY_GAP_PX, HUD_HITMARKER_BODY_SIZE_PX, HUD_HITMARKER_BODY_RGB },
         .head => .{ HUD_HITMARKER_HEAD_GAP_PX, HUD_HITMARKER_HEAD_SIZE_PX, HUD_HITMARKER_HEAD_RGB },
         .kill => .{ HUD_KILL_MARKER_GAP_PX, HUD_KILL_MARKER_SIZE_PX, HUD_KILL_MARKER_RGB },
     };
+    const scale = centreScale(viewport_h);
+    const gap = @round(gap_px * scale);
+    const size = @round(size_px * scale);
     assert(gap > 0);
     assert(size > 0);
 
@@ -660,26 +660,30 @@ fn appendHitmarker(
     const top_y = cy - gap - size;
     const bottom_y = cy + gap;
 
-    // NW.
-    appendInstance(self, .{
-        .rect = math.Vec4.init(left_x, top_y, size, size),
-        .color = color,
-    });
-    // NE.
-    appendInstance(self, .{
-        .rect = math.Vec4.init(right_x, top_y, size, size),
-        .color = color,
-    });
-    // SW.
-    appendInstance(self, .{
-        .rect = math.Vec4.init(left_x, bottom_y, size, size),
-        .color = color,
-    });
-    // SE.
-    appendInstance(self, .{
-        .rect = math.Vec4.init(right_x, bottom_y, size, size),
-        .color = color,
-    });
+    const marks = [4]Box{
+        .{ .x = left_x, .y = top_y, .width = size, .height = size },
+        .{ .x = right_x, .y = top_y, .width = size, .height = size },
+        .{ .x = left_x, .y = bottom_y, .width = size, .height = size },
+        .{ .x = right_x, .y = bottom_y, .width = size, .height = size },
+    };
+    // The edges fade with the marks.
+    appendEdges(self, &marks, @round(HUD_CROSSHAIR_EDGE_PX * scale), intensity);
+    for (marks) |mark| appendRect(self, mark, color);
+}
+
+/// Draw a dark rectangle `edge` pixels larger on every side behind each box.
+fn appendEdges(self: *HudFrame, boxes: *const [4]Box, edge: f32, strength: f32) void {
+    assert(edge >= 1);
+    assert(strength > 0);
+    assert(strength <= 1);
+    // Black, so only its alpha needs scaling to stay premultiplied.
+    const color = math.Vec4.init(0, 0, 0, HUD_CROSSHAIR_EDGE_ALPHA * strength);
+    for (boxes) |box| appendRect(self, .{
+        .x = box.x - edge,
+        .y = box.y - edge,
+        .width = box.width + edge * 2,
+        .height = box.height + edge * 2,
+    }, color);
 }
 
 // =============================================================================
@@ -1060,7 +1064,7 @@ test "update produces panel + N bars + crosshair when samples are present" {
     initInPlace(&hud);
     update(&hud, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = 1280.0, .drawable_height_px = 720.0, .firing = false, .flash_intensity = 0.0, .hitmarker_intensity = 0.0, .hitmarker_headshot = false, .dead = false, .respawn_remaining = 0.0 });
 
-    // 1 panel + 5 bars + 4 crosshair instances; no flash when
+    // 1 panel + 5 bars + the crosshair; no flash when
     // `flash_intensity = 0.0`, no death overlay when `dead = false`.
     try testing.expectEqual(@as(u32, 1 + 5 + HUD_CROSSHAIR_INSTANCES), hud.instance_count);
 }
@@ -1079,47 +1083,49 @@ test "crosshair colour reflects the firing flag" {
     initInPlace(&hud_firing);
     update(&hud_firing, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = 1280.0, .drawable_height_px = 720.0, .firing = true, .flash_intensity = 0.0, .hitmarker_intensity = 0.0, .hitmarker_headshot = false, .dead = false, .respawn_remaining = 0.0 });
 
-    // The first crosshair instance is the top tick at slot
-    // [1] (panel at [0]; no bars when stats is empty). Compare
+    // The top tick is at slot [5], after the panel at [0] and the four
+    // dark edges (no bars when stats is empty). Compare
     // against the constant values rather than an inter-test
     // equality so a future colour tweak still leaves a clear
     // failure message.
-    const idle_top = hud_idle.instances[1];
-    const firing_top = hud_firing.instances[1];
-    try testing.expectEqual(HUD_CROSSHAIR_COLOR_IDLE.x(), idle_top.color.x());
-    try testing.expectEqual(HUD_CROSSHAIR_COLOR_FIRING.x(), firing_top.color.x());
-    try testing.expect(idle_top.color.x() != firing_top.color.x());
+    const idle_top = hud_idle.instances[5];
+    const firing_top = hud_firing.instances[5];
+    // Green, because white and red are equally red.
+    try testing.expectEqual(HUD_CROSSHAIR_COLOR_IDLE.y(), idle_top.color.y());
+    try testing.expectEqual(HUD_CROSSHAIR_COLOR_FIRING.y(), firing_top.color.y());
+    try testing.expect(idle_top.color.y() != firing_top.color.y());
 }
 
-test "crosshair sits on the screen centre" {
+test "crosshair sits on the screen centre, edged, and grows with the screen" {
     const clock = @import("../platform/clock.zig");
     clock.init();
     var stats: frame_stats.FrameStats = undefined;
     frame_stats.initInPlace(&stats);
 
-    const w: f32 = 1280.0;
-    const h: f32 = 720.0;
-    const cx: f32 = w * 0.5;
-    const cy: f32 = h * 0.5;
+    // Gap, length, thickness and edge in whole pixels, worked out by hand.
+    const Case = struct { width: f32, height: f32, gap: f32, length: f32, thickness: f32, edge: f32 };
+    for ([_]Case{
+        .{ .width = 1280, .height = 720, .gap = 6, .length = 8, .thickness = 2, .edge = 1 },
+        .{ .width = 5120, .height = 2880, .gap = 16, .length = 21, .thickness = 6, .edge = 3 },
+    }) |case| {
+        var hud: HudFrame = undefined;
+        initInPlace(&hud);
+        update(&hud, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = case.width, .drawable_height_px = case.height, .firing = false, .flash_intensity = 0.0, .hitmarker_intensity = 0.0, .hitmarker_headshot = false, .dead = false, .respawn_remaining = 0.0 });
 
-    var hud: HudFrame = undefined;
-    initInPlace(&hud);
-    update(&hud, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = w, .drawable_height_px = h, .firing = false, .flash_intensity = 0.0, .hitmarker_intensity = 0.0, .hitmarker_headshot = false, .dead = false, .respawn_remaining = 0.0 });
-
-    // Top tick: x at cx - half_th, y above centre. Slots when
-    // `flash_intensity = 0.0`:
-    //   [0] = panel
-    //   [1] = top tick     (slot index = 1)
-    //   [2] = bottom tick
-    //   [3] = left tick
-    //   [4] = right tick
-    const top = hud.instances[1];
-    try testing.expect(@abs(top.rect.x() - (cx - HUD_CROSSHAIR_THICKNESS_PX * 0.5)) < 1e-3);
-    try testing.expect(@abs(top.rect.y() - (cy - HUD_CROSSHAIR_GAP_PX - HUD_CROSSHAIR_LENGTH_PX)) < 1e-3);
-
-    const right = hud.instances[4];
-    try testing.expect(@abs(right.rect.x() - (cx + HUD_CROSSHAIR_GAP_PX)) < 1e-3);
-    try testing.expect(@abs(right.rect.y() - (cy - HUD_CROSSHAIR_THICKNESS_PX * 0.5)) < 1e-3);
+        // [0] is the panel, [1..5] the edges and [5..9] the ticks, each
+        // in the order top, bottom, left, right.
+        const top = hud.instances[5].rect;
+        try testing.expectEqual(case.width * 0.5 - case.thickness * 0.5, top.x());
+        try testing.expectEqual(case.height * 0.5 - case.gap - case.length, top.y());
+        try testing.expectEqual(case.thickness, top.z());
+        try testing.expectEqual(case.length, top.w());
+        const right = hud.instances[8].rect;
+        try testing.expectEqual(case.width * 0.5 + case.gap, right.x());
+        try testing.expectEqual(case.height * 0.5 - case.thickness * 0.5, right.y());
+        const edge = hud.instances[4].rect;
+        try testing.expectEqual(right.x() - case.edge, edge.x());
+        try testing.expectEqual(right.w() + case.edge * 2, edge.w());
+    }
 }
 
 test "uniforms returns the recorded viewport size" {
@@ -1210,7 +1216,7 @@ test "update emits fullscreen flash rect at slot 0 when intensity > 0" {
         1e-5,
     );
 
-    // Total instance count = 1 flash + 1 panel + 4 crosshair (no
+    // Total instance count = 1 flash + 1 panel + the crosshair (no
     // bars; empty stats ring).
     try testing.expectEqual(
         @as(u32, HUD_FLASH_INSTANCES + 1 + HUD_CROSSHAIR_INSTANCES),
@@ -1245,7 +1251,7 @@ test "update emits the death overlay (dim + draining bar) only when dead" {
     const w: f32 = 1280.0;
     const h: f32 = 720.0;
 
-    // Alive: no death instances. Empty stats ring -> panel + 4
+    // Alive: no death instances. Empty stats ring -> panel +
     // crosshair only.
     var alive: HudFrame = undefined;
     initInPlace(&alive);
@@ -1345,13 +1351,13 @@ test "computeHitmarkerIntensity: returns 0 when now precedes last_hit" {
     );
 }
 
-test "update emits four hit-marker squares when intensity > 0, skips them at 0" {
+test "update emits the edged hit-marker squares when intensity > 0, skips them at 0" {
     const clock = @import("../platform/clock.zig");
     clock.init();
     var stats: frame_stats.FrameStats = undefined;
     frame_stats.initInPlace(&stats);
 
-    // Marker on: baseline (panel + crosshair) plus exactly the four
+    // Marker on: baseline (panel + crosshair) plus exactly the
     // hit-marker slots. No flash, no death, empty stats ring.
     var on: HudFrame = undefined;
     initInPlace(&on);
@@ -1361,7 +1367,7 @@ test "update emits four hit-marker squares when intensity > 0, skips them at 0" 
         on.instance_count,
     );
 
-    // Marker off: the four slots vanish (same skip policy as the
+    // Marker off: the slots vanish (same skip policy as the
     // flash slot), leaving just panel + crosshair.
     var off: HudFrame = undefined;
     initInPlace(&off);
@@ -1385,12 +1391,12 @@ test "hit-marker squares straddle the centre in all four diagonal quadrants" {
     // Body variant (headshot = false).
     update(&hud, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = w, .drawable_height_px = h, .firing = false, .flash_intensity = 0.0, .hitmarker_intensity = 1.0, .hitmarker_headshot = false, .dead = false, .respawn_remaining = 0.0 });
 
-    // The four marks are the last four slots (crosshair precedes
+    // The four marks are the last four slots (their edges precede
     // them, death overlay is absent). Each must sit fully in its
     // diagonal quadrant: left marks end at/left of centre, right
     // marks start at/right of centre, likewise top/bottom — so the
     // crosshair's centre stays clear.
-    const base = hud.instance_count - HUD_HITMARKER_INSTANCES;
+    const base = hud.instance_count - 4;
     const gap = HUD_HITMARKER_BODY_GAP_PX;
     const size = HUD_HITMARKER_BODY_SIZE_PX;
     var saw_nw = false;
@@ -1398,7 +1404,7 @@ test "hit-marker squares straddle the centre in all four diagonal quadrants" {
     var saw_sw = false;
     var saw_se = false;
     var k: u32 = 0;
-    while (k < HUD_HITMARKER_INSTANCES) : (k += 1) {
+    while (k < 4) : (k += 1) {
         const r = hud.instances[base + k].rect;
         // Square, sized per the body tunable.
         try testing.expectApproxEqAbs(size, r.z(), 1e-4);
@@ -1446,8 +1452,8 @@ test "hit-marker: headshot reads tighter + fatter + gold vs body" {
     initInPlace(&head);
     update(&head, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = w, .drawable_height_px = h, .firing = false, .flash_intensity = 0.0, .hitmarker_intensity = 1.0, .hitmarker_headshot = true, .dead = false, .respawn_remaining = 0.0 });
 
-    const body_mark = body.instances[body.instance_count - HUD_HITMARKER_INSTANCES].rect;
-    const head_mark = head.instances[head.instance_count - HUD_HITMARKER_INSTANCES].rect;
+    const body_mark = body.instances[body.instance_count - 4].rect;
+    const head_mark = head.instances[head.instance_count - 4].rect;
 
     // Shape/size is the primary channel: headshot squares are
     // fatter (bigger side) and pulled into a tighter cluster
