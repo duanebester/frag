@@ -95,6 +95,8 @@ pub const InputState = struct {
     held_s: bool,
     held_d: bool,
     held_space: bool,
+    /// Like `melee_tapped`, for a quick jump.
+    jump_tapped: bool,
     held_melee: bool,
     /// Pressed since the last `takeFrame`. A quick tap can go down and up
     /// between two frames, which `held_melee` alone would miss.
@@ -161,6 +163,7 @@ pub fn initInPlace(self: *InputState) void {
     self.held_s = false;
     self.held_d = false;
     self.held_space = false;
+    self.jump_tapped = false;
     self.held_melee = false;
     self.melee_tapped = false;
     self.grenade_tapped = false;
@@ -264,7 +267,10 @@ fn applyKeyDown(self: *InputState, ke: input.KeyEvent) void {
         KEY_A => self.held_a = true,
         KEY_S => self.held_s = true,
         KEY_D => self.held_d = true,
-        KEY_SPACE => self.held_space = true,
+        KEY_SPACE => {
+            self.held_space = true;
+            self.jump_tapped = true;
+        },
         KEY_F => {
             self.held_melee = true;
             self.melee_tapped = true;
@@ -420,7 +426,7 @@ pub fn takeFrame(self: *InputState) FrameCommand {
     const cmd: FrameCommand = .{
         .move_forward = signedHeld(self.held_w, self.held_s),
         .move_right = signedHeld(self.held_d, self.held_a),
-        .jump = oneIfHeld(self.held_space),
+        .jump = oneIfHeld(self.held_space or self.jump_tapped),
         .fire = oneIfHeld(self.held_mouse_left),
         .mouse_delta_x = self.mouse_delta_x,
         .mouse_delta_y = self.mouse_delta_y,
@@ -431,6 +437,7 @@ pub fn takeFrame(self: *InputState) FrameCommand {
     self.melee_tapped = false;
     self.grenade_tapped = false;
     self.reload_tapped = false;
+    self.jump_tapped = false;
     self.mouse_delta_x = 0;
     self.mouse_delta_y = 0;
     assert(cmd.move_forward >= -1.0);
@@ -705,13 +712,17 @@ test "left mouse button down/up flips held_mouse_left" {
     try testing.expectEqual(@as(f32, 0.0), cmd_b.fire);
 }
 
-test "a melee tap between two frames is sent once" {
+test "a melee or jump tap between two frames is sent once" {
     var s: InputState = undefined;
     initInPlace(&s);
     applyEvent(&s, keyDown(KEY_F));
     applyEvent(&s, keyUp(KEY_F));
     try testing.expectEqual(1, takeFrame(&s).melee);
     try testing.expectEqual(0, takeFrame(&s).melee);
+    applyEvent(&s, keyDown(KEY_SPACE));
+    applyEvent(&s, keyUp(KEY_SPACE));
+    try testing.expectEqual(1, takeFrame(&s).jump);
+    try testing.expectEqual(0, takeFrame(&s).jump);
 }
 
 test "holding the grenade key throws once" {

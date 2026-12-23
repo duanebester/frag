@@ -87,6 +87,7 @@ const gfx_peers = @import("gfx/peers.zig");
 const gfx_viewmodel = @import("gfx/viewmodel.zig");
 const gfx_hud = @import("gfx/hud.zig");
 const gfx_combat_hud = @import("gfx/combat_hud.zig");
+const footwork = @import("audio/steps.zig");
 const gfx_glyphs = @import("gfx/glyphs.zig");
 const gfx_pipelines = @import("gfx/pipelines.zig");
 const gfx_rg = @import("gfx/rg.zig");
@@ -328,6 +329,8 @@ pub const Engine = struct {
     hud: gfx_hud.HudFrame,
     /// Score, health, kill feed and hit direction, drawn into `hud`.
     combat_hud: gfx_combat_hud.CombatHud,
+    /// Footsteps, jumps and landings, heard from the snapshots drawn.
+    steps: footwork.Steps,
     /// Every letter the HUD can draw.
     glyph_atlas: gfx_glyphs.Atlas,
 
@@ -1005,6 +1008,7 @@ pub noinline fn initInPlace(
     gfx_rg.graphInitInPlace(&self.graph);
     gfx_hud.initInPlace(&self.hud);
     self.combat_hud.initInPlace();
+    self.steps.initInPlace();
     try self.glyph_atlas.initInPlace(self.renderer.device, @floatCast(self.renderer.drawable_pixels.height));
     self.resize_count = 0;
 

@@ -367,6 +367,7 @@ fn runSimPhase(self: *Engine) u64 {
         if (frame_cmd.melee != 0) self.input_state.melee_tapped = true;
         if (frame_cmd.grenade != 0) self.input_state.grenade_tapped = true;
         if (frame_cmd.reload != 0) self.input_state.reload_tapped = true;
+        if (frame_cmd.jump != 0) self.input_state.jump_tapped = true;
     } else {
         assert(ticks_run <= limits.MAX_SUBSTEPS_PER_FRAME);
     }
@@ -661,6 +662,7 @@ fn runRenderPhase(
         .respawn_remaining = respawn_remaining,
     });
     updateCombatHud(self, now_ns);
+    if (self.sim.initialised) self.steps.listen(snapshot.renderClaim(self.snapshots).latest, self.sim.audio_events);
 
     // 6. Draw the lit scene + FX + HUD via the render graph. Build
     // the per-pass contexts on the stack — they're small (a few
@@ -675,7 +677,7 @@ fn runRenderPhase(
     // The rifle moves first, because aiming down it sets the zoom.
     updateViewmodel(self, now_ns, host_dead);
     var camera = frameCamera(self, now_ns);
-    camera.zoom(gfx_viewmodel.lensScale(&self.viewmodel));
+    gfx_viewmodel.moveHead(&self.viewmodel, &camera);
     const aspect: f32 = @floatCast(
         self.renderer.drawable_pixels.width / self.renderer.drawable_pixels.height,
     );
@@ -692,11 +694,10 @@ fn runRenderPhase(
     // the published snapshot. `produceFxFrame` is split out
     // (CLAUDE rule 5) because it touches the snapshot ring and the
     // function would push `runOneFrame` past its 70-line budget.
-    // Threads the same anchored `now_ns` the camera eye used so the
-    // FX basis interp matches the rendered camera (CLAUDE rule 16).
+    // Effects face the eye the frame is drawn from.
     // Peers come first because the FX pass adds a burst to each kill.
     producePeerFrame(self, now_ns);
-    produceFxFrame(self, now_ns, gfx_viewmodel.barrelShift(&self.viewmodel, &camera));
+    produceFxFrame(self, now_ns, &camera);
     const fx_buffer = gfx_fx.fxBuffersUpload(&self.fx_buffers, self.frame_index, &self.fx_frame);
     const fx_uniforms: gfx_shaders.FxUniforms = .{
         .view_proj = uniforms.view_proj,
@@ -834,13 +835,19 @@ fn frameCamera(self: *const Engine, now_ns: u64) gfx_camera.Camera {
     // `now_ns`, so the FX basis tracks this camera eye bit-for-bit.
     const alpha = renderInterpAlpha(self, now_ns);
 
-    return gfx_camera.fromSnapshotEyeWithViewAngles(
+    var camera = gfx_camera.fromSnapshotEyeWithViewAngles(
         &view.prev.players[0],
         &view.latest.players[0],
         alpha,
         self.view_yaw,
         self.view_pitch,
     );
+    // The same dip that `pawn.eyePosition` gives the shots. The frame shows
+    // a moment between the last two ticks.
+    const dip = math.Vec3.init(0, 0, pawn.landingDip(&self.sim.player, alpha - 1));
+    camera.eye = camera.eye.sub(dip);
+    camera.target = camera.target.sub(dip);
+    return camera;
 }
 
 /// Feed the rifle this frame's aim, speed and newest shot. `last_fire_ns`
@@ -929,49 +936,22 @@ fn updateViewAngle(self: *Engine, frame_cmd: *const commands.FrameCommand, ticks
     assert(self.view_pitch <= pawn.MAX_PITCH_RAD);
 }
 
-/// Build the FX instance list for the current frame from the
-/// published snapshot. Only the lerped eye position is needed
-/// after Pass 7.4's muzzle-flash relocation — every
-/// effect faces it, and bullet holes measure from it.
-///
-/// Why we don't reuse `frameCamera`'s result
-/// ------------------------------------------------------------
-/// Re-deriving the eye here from the snapshot keeps
-/// the data flow clean: render reads the snapshot exactly once per
-/// frame, in `runOneFrame`. The cost is one quaternion-derived
-/// matrix per frame — negligible compared to the FX upload itself
-/// — and we avoid stashing per-frame state on `Engine` that exists
-/// purely to ferry data between `frameCamera` and `produceFx`.
-fn produceFxFrame(self: *Engine, now_ns: u64, barrel_shift: math.Vec3) void {
-    if (!self.sim.initialised) {
-        self.fx_frame.instance_count = 0;
-        return;
-    }
+/// Build the FX instance list for the current frame from the published
+/// snapshot. Effects face the eye of `camera`, and bullet holes measure
+/// from it, so it has to be the camera the frame is drawn with.
+fn produceFxFrame(self: *Engine, now_ns: u64, camera: *const gfx_camera.Camera) void {
+    assert(camera.eye.isFinite());
+    self.fx_frame.instance_count = 0;
+    if (!self.sim.initialised) return;
     const view = snapshot.renderClaim(self.snapshots);
-    if (view.latest.player_count == 0) {
-        self.fx_frame.instance_count = 0;
-        return;
-    }
-
-    // Build the same alpha as `frameCamera` so the FX eye tracks
-    // the rendered camera frame-perfectly. CLAUDE rule 10 — the math
-    // lives once in `renderInterpAlpha`, fed the frame's anchored
-    // `now_ns` so both eyes measure the same instant (no fresh clock
-    // read here, which would desync the FX basis from the camera).
-    const alpha = renderInterpAlpha(self, now_ns);
-    const cam = gfx_camera.fromPlayerSnapshots(
-        &view.prev.players[0],
-        &view.latest.players[0],
-        alpha,
-    );
-
+    if (view.latest.player_count == 0) return;
     gfx_fx.produce(&self.fx_frame, .{
         .snap = view.latest,
-        .eye = cam.eye,
-        .alpha = alpha,
+        .eye = camera.eye,
+        .alpha = renderInterpAlpha(self, now_ns),
         .peers = self.peer_frame.instances[0..self.peer_frame.instance_count],
         .teams = self.sim.teams,
-        .barrel_shift = barrel_shift,
+        .barrel_shift = gfx_viewmodel.barrelShift(&self.viewmodel, camera),
     });
 }
 

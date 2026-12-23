@@ -214,6 +214,56 @@ const reload_pcm: [synth.samplesFor(0.090)]i16 = synth.envelope(
     .{ .attack_ms = 0, .decay_ms = 80, .peak_gain = 1.0, .sustain_gain = 1.0 },
 );
 
+pub const SOUND_ID_STEP: u8 = 14;
+/// Your own steps, under everything else: they only have to be felt.
+pub const SOUND_ID_OWN_STEP: u8 = 15;
+pub const SOUND_ID_JUMP: u8 = 16;
+pub const SOUND_ID_LAND: u8 = 17;
+/// Below gunfire and impacts, so a full mixer drops steps first.
+pub const STEP_VOICE_PRIORITY: u8 = 100;
+pub const LAND_VOICE_PRIORITY: u8 = 140;
+
+/// A boot on concrete: a dull knock and a little grit. The noise carries it
+/// on laptop speakers, which play almost nothing this low.
+const step_pcm: [synth.samplesFor(0.075)]i16 = synth.envelope(
+    synth.mix(
+        synth.mix(synth.sine(118.0, 0.075, 0.34), synth.rumble(0x5354_4550, 0.075)), // seed "STEP"
+        synth.noise(0x4752_4954, 0.075, 0.10), // seed "GRIT"
+    ),
+    .{ .attack_ms = 1, .decay_ms = 70, .peak_gain = 0.8, .sustain_gain = 0.8 },
+);
+
+/// Pushing off: a short scuff.
+const jump_pcm: [synth.samplesFor(0.110)]i16 = synth.envelope(
+    synth.mix(synth.rumble(0x4A55_4D50, 0.110), synth.noise(0x5343_5546, 0.110, 0.12)), // "JUMP", "SCUF"
+    .{ .attack_ms = 14, .decay_ms = 90, .peak_gain = 0.8, .sustain_gain = 0.8 },
+);
+
+/// A body coming down on both feet: longer and lower than a step.
+const land_pcm: [synth.samplesFor(0.190)]i16 = synth.envelope(
+    synth.mix(
+        synth.mix(synth.sine(74.0, 0.190, 0.50), synth.rumble(0x4C41_4E44, 0.190)), // seed "LAND"
+        synth.noise(0x5448_5544, 0.190, 0.10), // seed "THUD"
+    ),
+    .{ .attack_ms = 1, .decay_ms = 180, .peak_gain = 0.8, .sustain_gain = 0.8 },
+);
+
+/// How far each playing may stray from the recorded pitch, as a share. The
+/// same recording twice in a row is what makes a burst sound like a machine.
+/// Tones that carry a meaning, such as a headshot, always sound the same.
+pub fn pitchSpread(sound_id: u8) f32 {
+    assert(sound_id < limits.MAX_SOUND_IDS);
+    return switch (sound_id) {
+        FIRE => 0.035,
+        IMPACT, SOUND_ID_CLINK => 0.08,
+        SOUND_ID_STEP, SOUND_ID_OWN_STEP, SOUND_ID_JUMP, SOUND_ID_LAND => 0.10,
+        else => 0,
+    };
+}
+/// Set by `sim/weapons.zig`, which this layer may not import.
+const FIRE: u8 = 1;
+const IMPACT: u8 = 2;
+
 // =============================================================================
 // Sound metadata
 // =============================================================================
@@ -279,6 +329,10 @@ const sounds: [limits.MAX_SOUND_IDS]Sound = .{
     .{ .pcm_ptr = &clink_pcm, .pcm_len = clink_pcm.len, .gain = 0.5 }, // 11 clink
     .{ .pcm_ptr = &blast_pcm, .pcm_len = blast_pcm.len, .gain = 1.0 }, // 12 blast
     .{ .pcm_ptr = &reload_pcm, .pcm_len = reload_pcm.len, .gain = 0.6 }, // 13 reload
+    .{ .pcm_ptr = &step_pcm, .pcm_len = step_pcm.len, .gain = 0.55 }, // 14 somebody's step
+    .{ .pcm_ptr = &step_pcm, .pcm_len = step_pcm.len, .gain = 0.20 }, // 15 own step
+    .{ .pcm_ptr = &jump_pcm, .pcm_len = jump_pcm.len, .gain = 0.30 }, // 16 jump
+    .{ .pcm_ptr = &land_pcm, .pcm_len = land_pcm.len, .gain = 0.60 }, // 17 landing
 };
 
 /// Look up a sound by `sound_id`. Returns the silence sentinel for
@@ -390,7 +444,10 @@ test "totalBytes: sums all PCM lengths" {
         @as(u32, punch_pcm.len * @sizeOf(i16)) + // slot 10
         @as(u32, clink_pcm.len * @sizeOf(i16)) + // slot 11
         @as(u32, blast_pcm.len * @sizeOf(i16)) + // slot 12
-        @as(u32, reload_pcm.len * @sizeOf(i16)); // slot 13
+        @as(u32, reload_pcm.len * @sizeOf(i16)) + // slot 13
+        @as(u32, step_pcm.len * 2 * @sizeOf(i16)) + // slots 14 and 15 share one
+        @as(u32, jump_pcm.len * @sizeOf(i16)) + // slot 16
+        @as(u32, land_pcm.len * @sizeOf(i16)); // slot 17
     try testing.expectEqual(expected, totalBytes());
 }
 

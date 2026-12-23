@@ -288,6 +288,12 @@ Non-obvious rules learned the hard way. Read before touching these areas.
 
 - A jump climbs 1.75 m, not the 1.40 m it rises: the capsule's rounded foot
   slides up over an edge it meets. Walls meant to hold players must be higher.
+- A jump pressed up to 94 ms after a ledge gets the speed an on-time jump
+  would have left. At full speed it reached half a metre farther, and from
+  Skyline's gate that was enough to leave the roof.
+- Anything that moves the picture up, down or sideways also has to move
+  `pawn.eyePosition`, or shots miss the crosshair. Rolling and zooming the
+  camera is free.
 - Component IDs come from `register` call order; keep that order stable.
 - Mouse delta is split evenly across substeps; never apply it per substep.
 - `TICK_PERIOD_S = 1/128` is exactly representable; keep it that way.

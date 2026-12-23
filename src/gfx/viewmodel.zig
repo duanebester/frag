@@ -1,8 +1,11 @@
-//! The first-person rifle's motion: recoil, sway, bob, raise, and aim.
+//! The first-person rifle's motion: recoil, sway, bob, raise, and aim, and
+//! what the player's body does to the camera.
 //!
 //! Everything here is for show. Shots leave the eye along the crosshair in
 //! `sim/weapons.zig` and never read this state, so the kick you see cannot
 //! change where a bullet lands, and two machines cannot disagree about it.
+//! The camera only rolls and zooms, both about the crosshair, so what is
+//! under the crosshair stays there.
 //!
 //! The rifle is placed relative to the camera, not in the world. Its depth
 //! is squeezed toward the near plane, so it never cuts into a wall the
@@ -51,17 +54,36 @@ const FLASH_SECONDS: f32 = 0.050;
 
 /// The gun trails a turn by this share of it, up to a limit.
 const SWAY_SHARE: f32 = 0.30;
-const SWAY_SETTLE: f32 = 14.0;
-const SWAY_MAX_RAD: f32 = 0.07;
+const SWAY_SETTLE: f32 = 10.0;
+const SWAY_MAX_RAD: f32 = 0.09;
 
 /// Ground covered by one left-right swing, matching the runners' stride.
 const STRIDE_LENGTH_M: f32 = 2.6;
 const FULL_BOB_MPS: f32 = 6.0;
-const BOB_SIDE_M: f32 = 0.007;
-const BOB_DROP_M: f32 = 0.005;
+/// Small, because the rifle is close: a centimetre moves the muzzle about
+/// 27 pixels on a 5K screen. The drop goes twice per swing, so it has to be
+/// smaller yet or a run reads as jitter.
+const BOB_SIDE_M: f32 = 0.005;
+const BOB_DROP_M: f32 = 0.0025;
 /// Falling floats the gun up, and rising presses it down.
 const FLOAT_PER_MPS: f32 = 0.004;
 const FLOAT_MAX_M: f32 = 0.030;
+
+/// The arms carry the rifle like a weight on a spring: it trails when the
+/// player speeds up, and swings past its rest when they stop or land.
+const CARRY_RATE: f32 = 14.0;
+/// Below 1 the spring overshoots, here by about a fifth.
+const CARRY_DAMPING: f32 = 0.45;
+const TRAIL_PER_MPS: f32 = 0.003;
+/// Downward speed the rifle gets from each m/s of a landing.
+const LAND_PUSH: f32 = 0.10;
+
+/// Running sideways leans the head into it, 1.1 degrees at full speed.
+const LEAN_PER_MPS: f32 = 0.0033;
+const LEAN_SETTLE: f32 = 9.0;
+/// One unit of kick turns the picture 0.3 degrees and draws it 1.2% closer.
+const HEAD_ROLL_RAD: f32 = 0.005;
+const HEAD_PUNCH: f32 = 0.012;
 
 /// A melee swing drives the rifle across the view, barrel to the left. It
 /// is out when the simulation's hits land and back when it can fire.
@@ -99,8 +121,9 @@ const AIM_SECONDS: f32 = 0.16;
 /// Size of the picture's half height against the unaimed view: 75 degrees
 /// becomes 49, which magnifies 1.7 times.
 const AIM_LENS: f32 = 0.6;
-/// Share of the sway, bob and float left while aiming. The crosshair does
-/// not move with the rifle, so a loose sight would seem to miss it.
+/// Share of the lean, the jolt of a shot and the rifle's own motion left
+/// while aiming. The crosshair does not move with the rifle, so a loose
+/// sight would seem to miss it.
 const AIM_LOOSE: f32 = 0.2;
 
 /// Lowered pose the rifle comes up from at spawn.
@@ -120,7 +143,14 @@ pub const Viewmodel = struct {
     sway_pitch: f32,
     bob_angle: f32,
     bob_size: f32,
-    float_m: f32,
+    /// Where the arms hold the rifle against its rest, forward, left and
+    /// up, and how fast it moves there.
+    carry: math.Vec3,
+    carry_speed: math.Vec3,
+    /// Vertical speed of a player in the air, 0 on the ground.
+    rise: f32,
+    /// Head roll, positive to the right.
+    lean: f32,
     /// 0 lowered out of sight, 1 held ready.
     raised: f32,
     /// 0 held ready, 1 fully across the view.
@@ -202,9 +232,7 @@ pub fn update(self: *Viewmodel, inputs: UpdateInputs) void {
     self.bob_angle = @mod(self.bob_angle + speed * step_s / STRIDE_LENGTH_M * turn, turn);
     const bob_target = if (inputs.on_ground) @min(speed / FULL_BOB_MPS, 1.0) else 0.0;
     self.bob_size += (bob_target - self.bob_size) * settled(10.0, step_s);
-    const rise = if (inputs.on_ground) 0.0 else velocity.z();
-    const float_target = std.math.clamp(-rise * FLOAT_PER_MPS, -FLOAT_MAX_M, FLOAT_MAX_M);
-    self.float_m += (float_target - self.float_m) * settled(12.0, step_s);
+    carryRifle(self, inputs, step_s);
 
     self.swing = outAndBack(inputs.swing_s, .{ .out = SWING_OUT_S, .back_from = SWING_BACK_FROM_S, .back_by = SWING_BACK_BY_S });
     self.toss = outAndBack(inputs.throw_s, .{ .out = TOSS_OUT_S, .back_from = TOSS_BACK_FROM_S, .back_by = TOSS_BACK_BY_S });
@@ -235,13 +263,25 @@ pub fn lensScale(self: *const Viewmodel) f32 {
     return scale;
 }
 
-/// How far aiming has moved the barrel from where the sim starts tracers,
-/// in the world. The sim does not know who is aiming.
+/// Roll and zoom `camera` for this frame: the sight's lens, the lean of a
+/// strafe and the jolt of a shot.
+pub fn moveHead(self: *const Viewmodel, camera: *gfx_camera.Camera) void {
+    const loose = looseness(self);
+    const roll = (self.lean + self.kick * HEAD_ROLL_RAD * shotSide(self)) * loose;
+    assert(@abs(roll) < 0.1);
+    const axes = viewAxes(camera);
+    camera.up = axes.up.scale(@cos(roll)).sub(axes.left.scale(@sin(roll)));
+    camera.zoom(lensScale(self) * (1.0 - self.kick * HEAD_PUNCH * loose));
+    assert(camera.up.isFinite());
+}
+
+/// How far the barrel is from where the sim starts tracers, in the world.
+/// The sim does not know who is aiming or how the rifle swings.
 pub fn barrelShift(self: *const Viewmodel, camera: *const gfx_camera.Camera) math.Vec3 {
     assert(self.aim >= 0);
     assert(self.aim <= 1);
     const axes = viewAxes(camera);
-    const move = AIM_MOVE_M.scale(ramp(self.aim));
+    const move = AIM_MOVE_M.scale(ramp(self.aim)).add(self.carry.scale(looseness(self)));
     return axes.forward.scale(move.x()).add(axes.left.scale(move.y())).add(axes.up.scale(move.z()));
 }
 
@@ -333,6 +373,52 @@ fn settleKick(self: *Viewmodel, step_s: f32) void {
     assert(std.math.isFinite(self.kick_speed));
 }
 
+/// Step the spring that holds the rifle, and the lean of the head.
+fn carryRifle(self: *Viewmodel, inputs: UpdateInputs, step_s: f32) void {
+    assert(step_s >= 0);
+    const velocity = inputs.velocity;
+    const cos_yaw = @cos(inputs.view_yaw);
+    const sin_yaw = @sin(inputs.view_yaw);
+    const ahead = velocity.x() * cos_yaw + velocity.y() * sin_yaw;
+    const right = velocity.x() * sin_yaw - velocity.y() * cos_yaw;
+    const rise = if (inputs.on_ground) 0.0 else velocity.z();
+    if (inputs.on_ground and self.rise < 0) {
+        self.carry_speed = self.carry_speed.add(math.Vec3.init(0, 0, self.rise * LAND_PUSH));
+    }
+    self.rise = rise;
+    const target = math.Vec3.init(
+        -ahead * TRAIL_PER_MPS,
+        right * TRAIL_PER_MPS,
+        std.math.clamp(-rise * FLOAT_PER_MPS, -FLOAT_MAX_M, FLOAT_MAX_M),
+    );
+    // The spring's exact solution, so it moves the same at any frame rate.
+    const swing = CARRY_RATE * @sqrt(1.0 - CARRY_DAMPING * CARRY_DAMPING);
+    const decay = CARRY_RATE * CARRY_DAMPING;
+    const fade = @exp(-decay * step_s);
+    const c = @cos(swing * step_s);
+    const s = @sin(swing * step_s) / swing;
+    const gap = self.carry.sub(target);
+    const speed = self.carry_speed;
+    self.carry = target.add(gap.scale(c + decay * s).add(speed.scale(s)).scale(fade));
+    self.carry_speed = speed.scale(c - decay * s).sub(gap.scale(CARRY_RATE * CARRY_RATE * s)).scale(fade);
+    self.lean += (if (inputs.dead) -self.lean else right * LEAN_PER_MPS - self.lean) * settled(LEAN_SETTLE, step_s);
+    assert(self.carry.isFinite());
+    assert(self.carry.length() < 0.2);
+}
+
+/// Share of the loose motion left while aiming.
+fn looseness(self: *const Viewmodel) f32 {
+    const loose = 1.0 - (1.0 - AIM_LOOSE) * ramp(self.aim);
+    assert(loose >= AIM_LOOSE - 1e-6);
+    assert(loose <= 1);
+    return loose;
+}
+
+/// Rolls alternate sides, so a burst rattles instead of leaning.
+fn shotSide(self: *const Viewmodel) f32 {
+    return if (self.shots % 2 == 0) 1.0 else -1.0;
+}
+
 fn trail(sway: f32, change: f32, step_s: f32) f32 {
     assert(std.math.isFinite(change));
     const next = (sway - change * SWAY_SHARE) * (1.0 - settled(SWAY_SETTLE, step_s));
@@ -347,20 +433,18 @@ fn currentPose(self: *const Viewmodel) Pose {
     assert(self.kick <= KICK_MAX);
     const lowered = 1.0 - self.raised;
     const aimed = ramp(self.aim);
-    const loose = 1.0 - (1.0 - AIM_LOOSE) * aimed;
+    const loose = looseness(self);
     const bob_side = @sin(self.bob_angle) * BOB_SIDE_M * self.bob_size * loose;
     const bob_drop = @cos(2.0 * self.bob_angle) * BOB_DROP_M * self.bob_size * loose;
     const sway_yaw = self.sway_yaw * loose;
     const offset = HOLD.add(math.Vec3.init(
         -self.kick * KICK_BACK_M,
         bob_side,
-        bob_drop + self.float_m * loose - lowered * LOWER_M,
-    )).add(SWING_MOVE_M.scale(self.swing)).add(TOSS_MOVE_M.scale(self.toss)).add(RELOAD_MOVE_M.scale(self.tipped)).add(AIM_MOVE_M.scale(aimed));
+        bob_drop - lowered * LOWER_M,
+    )).add(self.carry.scale(loose)).add(SWING_MOVE_M.scale(self.swing)).add(TOSS_MOVE_M.scale(self.toss)).add(RELOAD_MOVE_M.scale(self.tipped)).add(AIM_MOVE_M.scale(aimed));
     // Turning about +Y by a positive angle points the barrel down.
     const climb = self.kick * KICK_CLIMB_RAD + self.sway_pitch * loose - lowered * LOWER_RAD - self.toss * TOSS_DROP_RAD + self.tipped * RELOAD_RAISE_RAD;
-    // Rolls to alternate sides, so a burst rattles instead of leaning.
-    const side: f32 = if (self.shots % 2 == 0) 1.0 else -1.0;
-    const roll = self.kick * KICK_ROLL_RAD * side + sway_yaw * 0.8 + self.swing * SWING_ROLL_RAD + self.toss * TOSS_ROLL_RAD + self.tipped * RELOAD_ROLL_RAD;
+    const roll = self.kick * KICK_ROLL_RAD * shotSide(self) + sway_yaw * 0.8 + self.swing * SWING_ROLL_RAD + self.toss * TOSS_ROLL_RAD + self.tipped * RELOAD_ROLL_RAD;
     const turn = math.Quat.fromAxisAngle(math.Vec3.z_axis, sway_yaw + self.swing * SWING_TURN_RAD)
         .mul(math.Quat.fromAxisAngle(math.Vec3.y_axis, -climb))
         .mul(math.Quat.fromAxisAngle(math.Vec3.x_axis, roll));
@@ -553,4 +637,61 @@ test "the rifle drops on death and comes back up after it" {
     update(&self, inputs);
     try testing.expect(self.raised > 0);
     try testing.expect(self.raised < 0.5);
+}
+
+/// Strafes right for a second, stops, and lands, stepped at `step_ms`.
+fn restlessViewmodel(step_ms: u64) Viewmodel {
+    var self = restingViewmodel();
+    var inputs = testInputs(2000);
+    var elapsed_ms: u64 = 0;
+    while (elapsed_ms < 1100) {
+        elapsed_ms += step_ms;
+        inputs.now_ns = (2000 + elapsed_ms) * std.time.ns_per_ms;
+        // Facing +X, so right is -Y.
+        inputs.velocity = if (elapsed_ms <= 1000) math.Vec3.init(0, -6, 0) else math.Vec3.zero;
+        update(&self, inputs);
+    }
+    return self;
+}
+
+test "leaning and shooting never move what is under the crosshair" {
+    // The promise that lets the camera react at all: a point straight ahead
+    // stays in the middle of the picture, however hard the head is thrown.
+    var self = restlessViewmodel(10);
+    self.lean = 0.02;
+    self.kick = KICK_MAX;
+    var camera = testCamera(0.7, -0.5);
+    const before = camera.viewProj(1.6);
+    const ahead = camera.eye.add(camera.target.sub(camera.eye).scale(30));
+    const side = ahead.add(math.Vec3.init(0, 0, 5));
+    moveHead(&self, &camera);
+    const middle = screenPoint(camera.viewProj(1.6).mulVec4(math.Vec4.fromVec3(ahead, 1)));
+    try testing.expectApproxEqAbs(@as(f32, 0), middle[0], 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 0), middle[1], 1e-4);
+    // While the rest of the picture does move.
+    const still = screenPoint(before.mulVec4(math.Vec4.fromVec3(side, 1)));
+    const thrown = screenPoint(camera.viewProj(1.6).mulVec4(math.Vec4.fromVec3(side, 1)));
+    try testing.expect(@abs(still[0] - thrown[0]) > 1e-3);
+}
+
+test "a strafe leans to its own side and trails the rifle, at any frame rate" {
+    const fast = restlessViewmodel(4);
+    const slow = restlessViewmodel(20);
+    // 0.1 s after the stop: still leaning right, the rifle swinging back.
+    try testing.expect(fast.lean > 0.002);
+    try testing.expectApproxEqAbs(fast.lean, slow.lean, 1e-4);
+    try testing.expectApproxEqAbs(fast.carry.y(), slow.carry.y(), 1e-4);
+    // The top of the head goes right, which is -Y.
+    var camera = testCamera(0, 0);
+    moveHead(&fast, &camera);
+    try testing.expect(camera.up.y() < 0);
+
+    var self = fast;
+    var inputs = testInputs(3100);
+    for (0..200) |_| {
+        inputs.now_ns += 10 * std.time.ns_per_ms;
+        update(&self, inputs);
+    }
+    try testing.expect(self.carry.length() < 1e-4);
+    try testing.expect(@abs(self.lean) < 1e-4);
 }

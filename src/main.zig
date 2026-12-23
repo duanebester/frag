@@ -367,6 +367,7 @@ comptime {
     _ = @import("audio/sounds.zig");
     _ = @import("audio/event_ring.zig");
     _ = @import("audio/mixer.zig");
+    _ = @import("audio/steps.zig");
     _ = @import("platform/coreaudio.zig");
 
     // Phase 8 Pass 8.1 — UDP socket primitives + packet header +

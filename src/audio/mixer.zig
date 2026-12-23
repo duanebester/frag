@@ -115,11 +115,9 @@ const Voice = extern struct {
     /// Steal priority. Higher wins. v1 sources from
     /// `weapons.FIRE_VOICE_PRIORITY` etc.
     priority: u8,
-    /// Padding — keeps the struct at 16 B and gives the next field
-    /// a known offset.
-    _pad0: u8 = 0,
-    /// Sample index inside the source PCM. Walks forward each
-    /// callback by `frames_to_mix`.
+    /// Pitch against the recording, in steps of 1/1024. 0 plays it as is.
+    detune: i8 = 0,
+    /// Place in the source PCM, in 1/`CURSOR_ONE` of a sample.
     cursor: u32,
     /// Pre-multiplied left/right gain (`pan * distance * sound.gain *
     /// PER_VOICE_GAIN_CEILING`). Computed at allocation time and
@@ -133,6 +131,12 @@ const Voice = extern struct {
 comptime {
     assert(@sizeOf(Voice) == 16);
     assert(@alignOf(Voice) == 4);
+}
+
+/// One whole sample of `Voice.cursor`.
+const CURSOR_ONE: u32 = 4096;
+comptime {
+    assert(limits.MAX_SOUND_DURATION_SAMPLES < std.math.maxInt(u32) / CURSOR_ONE / 2);
 }
 
 const VOICE_FREE: u8 = 0;
@@ -355,6 +359,7 @@ fn startVoice(self: *Mixer, ev: snapshot.AudioEvent) void {
         .sound_id = ev.sound_id,
         .active = VOICE_ACTIVE,
         .priority = ev.voice_priority,
+        .detune = detuneFor(ev.sound_id, self.events_by_sound_id[ev.sound_id]),
         .cursor = 0,
         .gain_l = gain_l,
         .gain_r = gain_r,
@@ -371,6 +376,16 @@ fn startVoice(self: *Mixer, ev: snapshot.AudioEvent) void {
     self.last_voice_gain_l = gain_l;
     self.last_voice_gain_r = gain_r;
     self.last_voice_distance = voiceDistanceFromEvent(self, ev);
+}
+
+/// A pitch for the `count`th playing of a sound. Steps by the golden ratio,
+/// so neighbours always differ and no pattern repeats.
+fn detuneFor(sound_id: u8, count: u32) i8 {
+    assert(sound_id < limits.MAX_SOUND_IDS);
+    const place = @mod(@as(f32, @floatFromInt(count % 1024)) * 0.618034, 1.0);
+    const steps = (place * 2 - 1) * sounds.pitchSpread(sound_id) * 1024;
+    assert(@abs(steps) <= 127);
+    return @intFromFloat(steps);
 }
 
 /// Compute the listener-relative distance for an event — same
@@ -521,35 +536,33 @@ fn mixOneVoice(voice: *Voice, out_interleaved: [*]f32, frames: u32) void {
     assert(voice.active == VOICE_ACTIVE);
 
     const sound = sounds.lookup(voice.sound_id);
-    assert(voice.cursor <= sound.pcm_len);
-
-    const remaining: u32 = sound.pcm_len - voice.cursor;
-    const to_mix: u32 = @min(frames, remaining);
-
     const gl = voice.gain_l;
     const gr = voice.gain_r;
     const pcm: [*]const i16 = sound.pcm_ptr;
-    const cursor: u32 = voice.cursor;
-
-    // Paired read-side bound for `pcm[cursor + i]` below: `to_mix` is
-    // `min(frames, pcm_len - cursor)`, so the final sample read stays
-    // inside the source PCM. (Write-side bound is `cursor <= pcm_len`
-    // asserted above.)
-    assert(cursor + to_mix <= sound.pcm_len);
+    const pcm_len = sound.pcm_len;
+    const step: u32 = @intCast(@as(i32, CURSOR_ONE) + @as(i32, voice.detune) * (CURSOR_ONE / 1024));
+    var cursor: u32 = voice.cursor;
+    assert(step > 0);
+    assert(cursor / CURSOR_ONE <= pcm_len);
 
     var i: u32 = 0;
-    while (i < to_mix) : (i += 1) {
-        const sample_i: i16 = pcm[cursor + i];
+    while (i < frames) : (i += 1) {
+        const index = cursor / CURSOR_ONE;
+        if (index >= pcm_len) break;
+        const here: f32 = @floatFromInt(pcm[index]);
+        const next: f32 = if (index + 1 < pcm_len) @floatFromInt(pcm[index + 1]) else 0;
+        const between = @as(f32, @floatFromInt(cursor % CURSOR_ONE)) / CURSOR_ONE;
         // i16 → f32 normalised to [-1, 1). Use 32768.0 (not 32767.0)
         // so a min-int sample maps exactly to -1.0; the asymmetric
         // +max maps to +0.99997 which is below the limiter anyway.
-        const sample_f: f32 = @as(f32, @floatFromInt(sample_i)) / 32768.0;
+        const sample_f = (here + (next - here) * between) / 32768.0;
         out_interleaved[i * 2 + 0] += sample_f * gl;
         out_interleaved[i * 2 + 1] += sample_f * gr;
+        cursor += step;
     }
 
-    voice.cursor += to_mix;
-    if (voice.cursor >= sound.pcm_len) voice.active = VOICE_FREE;
+    voice.cursor = cursor;
+    if (cursor / CURSOR_ONE >= pcm_len) voice.active = VOICE_FREE;
 }
 
 // =============================================================================

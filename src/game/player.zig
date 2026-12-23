@@ -38,6 +38,7 @@ const test_arena = @import("../maps/test_arena.zig");
 const accel = @import("../core/bvh.zig");
 const capsule = @import("../core/capsule.zig");
 const figure = @import("../geom/figure.zig");
+const geom = @import("../geom/comptime.zig");
 const input_state = @import("input_state.zig");
 const math = @import("../core/math.zig");
 
@@ -103,6 +104,24 @@ const JUMP_SPEED_M_S: f32 = 5.8;
 /// Gravitational acceleration, m/s². Lower than CS's 18 so jumps hang
 /// long enough to aim mid-air, the Halo arc. Tunable.
 const GRAVITY_M_S2: f32 = 12.0;
+
+/// How long a jump press waits for the ground, and how long after leaving a
+/// ledge a jump still works, both 94 ms. People press a little early or late
+/// and remember only that the game ignored them.
+const JUMP_WAIT_TICKS: u8 = 12;
+const LEDGE_TICKS: u8 = 12;
+
+/// Slack for finding the ground underfoot, on top of what a slope can drop.
+const GROUND_REACH_M: f32 = 0.01;
+
+/// The eyes sink when a fall ends and come back up within 0.28 s. The dip
+/// belongs to the eye and not to the picture, so shots leave from where the
+/// player sees them leave. Slower landings than the minimum show nothing.
+const LAND_TICKS: u8 = 36;
+const LAND_DOWN_TICKS: f32 = 8;
+const LAND_SPEED_MIN_M_S: f32 = 2.5;
+const LAND_DROP_MM_PER_M_S: f32 = 20;
+const LAND_DROP_MAX_MM: f32 = 100;
 
 /// A melee swing, start to finish: 0.7 s, which is also the shortest time
 /// between two.
@@ -170,18 +189,26 @@ pub const Player = extern struct {
     /// and never read by movement, so clients need not know it.
     melee_spent: bool = false,
 
-    /// 21 bytes of pad. Vec3's 16-byte natural alignment forces the
+    /// Ticks left in which a jump press still counts.
+    jump_wait_ticks: u8 = 0,
+    /// Ticks left in which a jump works without ground underfoot.
+    ledge_ticks: u8 = 0,
+    /// Ticks left of the dip after a landing, and its depth. Snapshots
+    /// leave these four out as well.
+    land_ticks: u8 = 0,
+    land_drop_mm: u8 = 0,
+
+    /// 17 bytes of pad. Vec3's 16-byte natural alignment forces the
     /// struct to a 64-byte total; spelling out every byte (one
     /// `_pad*` field per power-of-two boundary) per CLAUDE rule 21.
     _pad1: u8 = 0,
-    _pad2: u32 = 0,
     _pad3: u64 = 0,
     _pad4: u64 = 0,
 };
 
 comptime {
     // 16 (position) + 16 (velocity) + 4 (yaw) + 4 (pitch) + 1
-    // (on_ground) + 1 + 1 (melee) + 1 + 4 + 8 + 8 (pads) = 64. The trailing 8
+    // (on_ground) + 2 (melee) + 4 (jump, landing) + 1 + 8 + 8 (pads) = 64. The trailing 8
     // bytes (pad4) are mandatory — Vec3 is 16-aligned which forces
     // the struct's size to a multiple of 16. Pinning so a future
     // field add is a code-review event.
@@ -213,8 +240,11 @@ pub fn initInPlace(self: *Player, spawn_xy: math.Vec3, yaw: f32) void {
     self.on_ground = true;
     self.melee_ticks = 0;
     self.melee_spent = false;
+    self.jump_wait_ticks = 0;
+    self.ledge_ticks = 0;
+    self.land_ticks = 0;
+    self.land_drop_mm = 0;
     self._pad1 = 0;
-    self._pad2 = 0;
     self._pad3 = 0;
     self._pad4 = 0;
 }
@@ -232,13 +262,13 @@ pub fn initInPlace(self: *Player, spawn_xy: math.Vec3, yaw: f32) void {
 ///   2. Compute movement basis (forward/right) from yaw.
 ///   3. Build target horizontal velocity from `cmd.move_*`, or dash
 ///      while a melee swing opens.
-///   4. Apply jump impulse if on_ground & jump.
-///   5. Apply gravity if !on_ground.
+///   4. Apply the jump impulse if a jump is due (`takeJump`).
+///   5. Apply gravity, unless the player walks.
 ///   6. Compute motion vector and pass to `capsule.moveAndSlide`,
 ///      which integrates position and resolves penetrations against
 ///      the static BVH.
-///   7. Update on_ground from the sweep result; zero vertical
-///      velocity on ground contact.
+///   7. Update on_ground from the sweep, and keep a walker's feet on
+///      the floor; zero vertical velocity on ground contact.
 ///
 /// CLAUDE rule 5 (70-line limit): the body sits inside the limit
 /// because step 7's sweep is delegated to `capsule.zig`. Step 6's
@@ -274,18 +304,16 @@ pub fn update(
     advanceSwing(self, cmd.melee != 0);
     const horizontal = swingHorizontal(self, forward, wish, dt_seconds);
 
-    // 4. Vertical: jump impulse on rising edge of (on_ground & jump).
-    var vz = self.velocity.z();
-    if (self.on_ground and cmd.jump > 0.5) {
-        vz = JUMP_SPEED_M_S;
-        self.on_ground = false;
-    }
-    // 5. Gravity. Always applied — even on the ground, so the capsule
-    // re-touches the floor each tick and the sweep can re-derive
-    // `on_ground` via push-out; the post-sweep zeroing cancels it.
-    // Without this a grounded capsule with vz=0 never penetrates the
-    // floor, the sweep reports airborne, and gravity flickers on.
-    vz -= GRAVITY_M_S2 * dt_seconds;
+    // 4. Vertical: jump impulse.
+    const late_ticks = takeJump(self, cmd.jump > 0.5);
+    const walking = self.on_ground and late_ticks == null;
+    // A late jump gets the speed it would have left had it been on time, so
+    // it stays below that jump's arc and never reaches farther. Full speed
+    // would add half a metre, enough to jump off maps that are safe now.
+    var vz = if (late_ticks) |late| JUMP_SPEED_M_S - GRAVITY_M_S2 * dt_seconds * @as(f32, @floatFromInt(late)) else self.velocity.z();
+    // 5. Gravity, in the air only. On the ground it would press the
+    // capsule into a slope, and the push back out would carry it downhill.
+    vz = if (walking) 0 else vz - GRAVITY_M_S2 * dt_seconds;
 
     self.velocity = math.Vec3.init(horizontal.x(), horizontal.y(), vz);
 
@@ -308,9 +336,61 @@ pub fn update(
     // 8 m arena and we let the next tick re-derive vz from gravity).
     self.position = sweep.position;
     self.on_ground = sweep.on_ground;
-    if (sweep.on_ground and self.velocity.z() < 0) {
-        self.velocity = math.Vec3.init(self.velocity.x(), self.velocity.y(), 0);
-    }
+    // The farthest a slope can fall away under one level step.
+    const drop_max = horizontal.length() * dt_seconds * capsule.GROUND_SLOPE_MAX + GROUND_REACH_M;
+    if (walking and !sweep.on_ground) keepFooting(self, drop_max, bvh);
+    self.land_ticks -|= 1;
+    if (self.on_ground and vz < 0) touchDown(self, -vz);
+}
+
+/// Put a walker back on ground at most `drop_max` below. Without this a
+/// runner left the ground, fell onto the ramp, and left it again all the way
+/// down.
+fn keepFooting(self: *Player, drop_max: f32, bvh: *const accel.Bvh) void {
+    assert(!self.on_ground);
+    assert(self.velocity.z() == 0);
+    const standing = capsule.snapToGround(self.position, drop_max, PLAYER_HEIGHT, PLAYER_RADIUS, bvh) orelse return;
+    self.position = standing;
+    self.on_ground = true;
+}
+
+/// End a fall at `speed` m/s, with a dip if it was hard enough.
+fn touchDown(self: *Player, speed: f32) void {
+    assert(self.on_ground);
+    assert(speed > 0);
+    self.velocity = math.Vec3.init(self.velocity.x(), self.velocity.y(), 0);
+    if (speed <= LAND_SPEED_MIN_M_S) return;
+    self.land_ticks = LAND_TICKS;
+    self.land_drop_mm = @intFromFloat(@min((speed - LAND_SPEED_MIN_M_S) * LAND_DROP_MM_PER_M_S, LAND_DROP_MAX_MM));
+}
+
+/// How many ticks after leaving the ground the player takes off, 0 from the
+/// ground, or null for no jump this tick. Counts down both kinds of
+/// forgiveness, so call it once per tick.
+fn takeJump(self: *Player, pressed: bool) ?u8 {
+    assert(self.jump_wait_ticks <= JUMP_WAIT_TICKS);
+    assert(self.ledge_ticks <= LEDGE_TICKS);
+    self.jump_wait_ticks = if (pressed) JUMP_WAIT_TICKS else self.jump_wait_ticks -| 1;
+    self.ledge_ticks = if (self.on_ground) LEDGE_TICKS else self.ledge_ticks -| 1;
+    if (self.jump_wait_ticks == 0 or self.ledge_ticks == 0) return null;
+    const late = LEDGE_TICKS - self.ledge_ticks;
+    // Both are spent, so one press cannot jump twice.
+    self.jump_wait_ticks = 0;
+    self.ledge_ticks = 0;
+    return late;
+}
+
+/// How far the eyes are below their usual height, in metres. `lead_ticks`
+/// reaches back into the last tick, for a frame drawn between two.
+pub fn landingDip(self: *const Player, lead_ticks: f32) f32 {
+    assert(lead_ticks <= 0);
+    assert(self.land_ticks <= LAND_TICKS);
+    if (self.land_ticks == 0) return 0;
+    const age = @max(@as(f32, @floatFromInt(LAND_TICKS - self.land_ticks)) + lead_ticks, 0);
+    const share = if (age < LAND_DOWN_TICKS) age / LAND_DOWN_TICKS else (LAND_TICKS - age) / (LAND_TICKS - LAND_DOWN_TICKS);
+    assert(share >= 0);
+    assert(share <= 1);
+    return share * share * (3 - 2 * share) * @as(f32, @floatFromInt(self.land_drop_mm)) / 1000;
 }
 
 /// Ticks since the current swing began, or null without one.
@@ -331,14 +411,14 @@ pub fn swingBlocksFire(self: *const Player) bool {
 // Eye + look helpers (read-only)
 // =============================================================================
 
-/// World-space eye position derived from the capsule centre. Used
-/// by the renderer to build the view matrix.
+/// World-space eye position derived from the capsule centre, which is
+/// where shots start. The renderer interpolates the same point.
 pub fn eyePosition(self: *const Player) math.Vec3 {
     assert(self.position.isFinite());
     const eye = math.Vec3.init(
         self.position.x(),
         self.position.y(),
-        self.position.z() + EYE_HEIGHT_FROM_CENTER,
+        self.position.z() + EYE_HEIGHT_FROM_CENTER - landingDip(self, 0),
     );
     assert(eye.isFinite());
     return eye;
@@ -881,4 +961,146 @@ test "a held melee button swings again only when the swing is over" {
         if (swingAge(&p) == 0) p.melee_spent = true;
     }
     try testing.expectEqual(2, starts);
+}
+
+/// A 10 m floor up to x = 5 with a ramp down from it, 2 m over 6 m, onto a
+/// lower floor.
+fn slopeBvh() !*accel.Bvh {
+    const Slope = struct {
+        const top: f32 = 2;
+        const vertices = [_]geom.Vertex{
+            corner(-5, -4, top), corner(5, -4, top), corner(5, 4, top), corner(-5, 4, top),
+            corner(11, -4, 0),   corner(11, 4, 0),   corner(30, -4, 0), corner(30, 4, 0),
+        };
+        const indices = [_]u32{ 0, 1, 2, 0, 2, 3, 1, 4, 5, 1, 5, 2, 4, 6, 7, 4, 7, 5 };
+        fn corner(x: f32, y: f32, z: f32) geom.Vertex {
+            return .{ .position = math.Vec3.init(x, y, z), .normal = math.Vec3.z_axis };
+        }
+    };
+    const b = try testing.allocator.create(accel.Bvh);
+    accel.initInPlace(b);
+    accel.buildFromMesh(b, &Slope.vertices, &Slope.indices);
+    return b;
+}
+
+fn standOnSlope(x: f32, floor: f32) Player {
+    var p: Player = undefined;
+    initInPlace(&p, math.Vec3.init(x, 0, 0), 0);
+    p.position = math.Vec3.init(x, 0, floor + PLAYER_HEIGHT * 0.5);
+    return p;
+}
+
+test "a runner keeps to a ramp on the way down, at running speed" {
+    // Runs from the top floor, down the ramp and onto the lower floor. A
+    // runner who left the ramp could not jump and would steer like a leaf.
+    const bvh = try slopeBvh();
+    defer testing.allocator.destroy(bvh);
+    var p = standOnSlope(2, 2);
+    var cmd = input_state.zero_command;
+    cmd.move_forward = 1;
+    for (0..13) |_| update(&p, &cmd, 1.0 / 128.0, bvh);
+    const start = p.position.x();
+    for (0..256) |_| {
+        update(&p, &cmd, 1.0 / 128.0, bvh);
+        try testing.expect(p.on_ground);
+        try testing.expectEqual(0, p.land_ticks);
+    }
+    try testing.expectApproxEqAbs(start + 2 * WALK_SPEED_M_S, p.position.x(), 0.02);
+    try testing.expectApproxEqAbs(PLAYER_HEIGHT * 0.5, p.position.z(), 1e-2);
+}
+
+test "standing on a ramp does not creep down it" {
+    const bvh = try slopeBvh();
+    defer testing.allocator.destroy(bvh);
+    var p = standOnSlope(8, 1.05);
+    for (0..64) |_| update(&p, &input_state.zero_command, 1.0 / 128.0, bvh);
+    const rest = p.position;
+    try testing.expect(p.on_ground);
+    for (0..256) |_| update(&p, &input_state.zero_command, 1.0 / 128.0, bvh);
+    try testing.expect(p.position.sub(rest).length() < 1e-3);
+}
+
+/// Step off into empty air and press jump for the one tick `press`. Writes
+/// the height after each tick.
+fn ledgeArc(bvh: *const accel.Bvh, press: u32, out: *[128]f32) void {
+    var p: Player = undefined;
+    initInPlace(&p, math.Vec3.zero, 0);
+    for (out, 0..) |*height, tick| {
+        var cmd = input_state.zero_command;
+        cmd.jump = if (tick == press) 1 else 0;
+        update(&p, &cmd, 1.0 / 128.0, bvh);
+        height.* = p.position.z();
+    }
+}
+
+test "a jump just after a ledge works, but never beats one from the ledge" {
+    // Without a floor the first tick is the last one on the ground, so a
+    // press at tick 0 is on time. Reaching higher or farther with a late
+    // press would open ways off maps that were checked with on-time jumps.
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+    var on_time: [128]f32 = undefined;
+    ledgeArc(bvh, 0, &on_time);
+    var fall: [128]f32 = undefined;
+    ledgeArc(bvh, 1000, &fall);
+    for ([_]u32{ 1, 6, LEDGE_TICKS - 1 }) |press| {
+        var late: [128]f32 = undefined;
+        ledgeArc(bvh, press, &late);
+        try testing.expect(late[60] > fall[60] + 1.5);
+        for (late, on_time) |height, best| try testing.expect(height <= best + 1e-3);
+    }
+    var missed: [128]f32 = undefined;
+    ledgeArc(bvh, LEDGE_TICKS, &missed);
+    try testing.expectEqual(fall, missed);
+}
+
+test "a jump pressed just before landing happens on landing, once" {
+    const bvh = try slopeBvh();
+    defer testing.allocator.destroy(bvh);
+    for ([_]u32{ 8, 40 }, [_]u32{ 1, 0 }) |ticks_early, jumps_expected| {
+        // Find when an untouched fall lands, then press before that.
+        var landing: u32 = 0;
+        var p = standOnSlope(0, 3);
+        p.on_ground = false;
+        while (!p.on_ground) : (landing += 1) update(&p, &input_state.zero_command, 1.0 / 128.0, bvh);
+        p = standOnSlope(0, 3);
+        p.on_ground = false;
+        var jumps: u32 = 0;
+        for (0..landing + 256) |tick| {
+            var cmd = input_state.zero_command;
+            cmd.jump = if (tick + ticks_early == landing) 1 else 0;
+            const before = p.velocity.z();
+            update(&p, &cmd, 1.0 / 128.0, bvh);
+            if (p.velocity.z() > before + 1 and p.velocity.z() > 0) jumps += 1;
+        }
+        try testing.expectEqual(jumps_expected, jumps);
+    }
+}
+
+test "the eyes dip after a hard landing, smoothly, and come back" {
+    const bvh = try slopeBvh();
+    defer testing.allocator.destroy(bvh);
+    var p = standOnSlope(0, 2);
+    var cmd = input_state.zero_command;
+    cmd.jump = 1;
+    update(&p, &cmd, 1.0 / 128.0, bvh);
+    for (0..200) |_| {
+        if (p.on_ground) break;
+        update(&p, &input_state.zero_command, 1.0 / 128.0, bvh);
+    }
+    try testing.expect(p.on_ground);
+    var deepest: f32 = 0;
+    var last: f32 = 0;
+    for (0..LAND_TICKS + 1) |_| {
+        const dip = landingDip(&p, 0);
+        try testing.expectApproxEqAbs(p.position.z() + EYE_HEIGHT_FROM_CENTER - dip, eyePosition(&p).z(), 1e-6);
+        // No jolt: under 2 cm between two ticks.
+        try testing.expect(@abs(dip - last) < 0.02);
+        deepest = @max(deepest, dip);
+        last = dip;
+        update(&p, &input_state.zero_command, 1.0 / 128.0, bvh);
+    }
+    try testing.expect(deepest > 0.04);
+    try testing.expect(deepest < 0.10);
+    try testing.expectEqual(0, landingDip(&p, 0));
 }

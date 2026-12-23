@@ -297,9 +297,14 @@ fn snapPlayerFromSnapshot(
     src: *const snapshot.PlayerSnapshot,
     predicted: *const pawn.Player,
 ) void {
-    // Snapshots leave the swing out. The server ran it from these same
-    // commands, so what this client had at that tick is what to resume.
+    // Snapshots leave the swing, the jump forgiveness and the landing out.
+    // The server ran them from these same commands, so what this client had
+    // at that tick is what to resume.
     player.melee_ticks = predicted.melee_ticks;
+    player.jump_wait_ticks = predicted.jump_wait_ticks;
+    player.ledge_ticks = predicted.ledge_ticks;
+    player.land_ticks = predicted.land_ticks;
+    player.land_drop_mm = predicted.land_drop_mm;
     player.position = src.transform.position;
     player.velocity = src.velocity.linear;
     player.yaw = src.look_yaw;

@@ -35,7 +35,8 @@
 //!   * a step-up / stair-climb solver — that's Pass 7.3+. Today the
 //!     box arena is one flat floor.
 //!   * a slope-friction model — `on_ground` flips on push-out with
-//!     an upward normal, that's it.
+//!     an upward normal, that's it. Staying on a slope on the way down
+//!     is `snapToGround`, which the player controller calls.
 //!
 //! Algorithm shape (Quake3-derived)
 //! --------------------------------
@@ -354,6 +355,30 @@ pub fn moveAndSlide(
     }
 
     return .{ .position = new_pos, .on_ground = on_ground, .iterations_used = iterations };
+}
+
+/// Steepest ground, as metres of drop per metre walked: the tangent of the
+/// angle whose cosine is `GROUND_NORMAL_Z`.
+pub const GROUND_SLOPE_MAX: f32 = @sqrt(1.0 - GROUND_NORMAL_Z * GROUND_NORMAL_Z) / GROUND_NORMAL_Z;
+
+/// Lower a capsule that stands clear of the mesh onto ground at most
+/// `drop_max` below it, or return null when there is none.
+///
+/// It moves straight down. `moveAndSlide` with a downward motion would push
+/// back along the slope's normal, which carries the capsule downhill: a
+/// player would run faster down a ramp and creep down it at rest.
+pub fn snapToGround(pos: math.Vec3, drop_max: f32, height: f32, radius: f32, bvh: *const accel.Bvh) ?math.Vec3 {
+    assert(pos.isFinite());
+    assert(drop_max > 0);
+    if (bvh.tri_count == 0) return null;
+    const lowest = pos.sub(math.Vec3.init(0, 0, drop_max));
+    const contact = findDeepestContact(lowest, height, radius, bvh);
+    if (!contact.found or contact.normal.z() <= GROUND_NORMAL_Z) return null;
+    // Raising by this much clears a plane exactly. Over an edge it is a
+    // little too much, which the cap keeps from lifting anyone.
+    const raise = @min(contact.penetration / contact.normal.z() + SKIN_M, drop_max);
+    assert(raise >= 0);
+    return lowest.add(math.Vec3.init(0, 0, raise));
 }
 
 // =============================================================================

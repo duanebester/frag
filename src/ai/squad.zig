@@ -484,6 +484,10 @@ const Drill = struct {
     player: pawn.Player,
     squad: Squad,
     tick: u32,
+    /// Tick each bot last pulled the trigger, and the shortest wait between
+    /// two pulls by the same bot.
+    fired: [MAX_MEMBERS]?u32,
+    shortest_pause: u32,
 
     const accel = @import("../core/bvh.zig");
     const map_bake = @import("../geom/bake.zig");
@@ -501,6 +505,8 @@ const Drill = struct {
         for (0..count) |slot| peers.peerActivate(&self.peer_players, @intCast(slot), map.spawns[slot % 2 * 2 + 1], 0);
         self.squad.initInPlace(&.{ .ground = &self.ground, .peer_players = &self.peer_players, .host = &self.player, .health = &self.health, .first_slot = 0, .count = count, .teams = null, .enemy_count = count, .seed = 5 });
         self.tick = 0;
+        self.fired = @splat(null);
+        self.shortest_pause = std.math.maxInt(u32);
         return self;
     }
 
@@ -514,7 +520,11 @@ const Drill = struct {
         var shots: u32 = 0;
         for (0..self.squad.count) |slot| {
             const command = lookup(&self.squad, @intCast(slot), self.tick).?;
-            shots += @intFromBool(command.fire > 0.5);
+            if (command.fire > 0.5) {
+                shots += 1;
+                if (self.fired[slot]) |last| self.shortest_pause = @min(self.shortest_pause, self.tick - last);
+                self.fired[slot] = self.tick;
+            }
             pawn.update(&self.peer_players.players[slot], &command, 1.0 / @as(f32, HZ), &self.bvh);
         }
         self.tick += 1;
@@ -532,9 +542,10 @@ test "squad: bots find a player who stands still, and take turns shooting" {
         for (drill.squad.members[0..4]) |*member| turns += @intFromBool(member.turn_until > drill.squad.tick);
         try testing.expect(turns <= SHOOTERS_MAX);
     }
-    // Two shooters with a pause of 0.9 s can fire at most 90 bursts.
     try testing.expect(shots > 15);
-    try testing.expect(shots <= 90);
+    // 0.9 s. The pause is each bot's own: one that takes over a turn may
+    // shoot at once.
+    try testing.expect(drill.shortest_pause >= HZ * 9 / 10);
 }
 
 test "squad: an ordered bot climbs to its post and an order runs out" {

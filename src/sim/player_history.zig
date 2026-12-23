@@ -462,8 +462,11 @@ fn playerFromSnapshot(
     // rewind's bit-identical replay path.
     out.melee_ticks = 0;
     out.melee_spent = false;
+    out.jump_wait_ticks = 0;
+    out.ledge_ticks = 0;
+    out.land_ticks = 0;
+    out.land_drop_mm = 0;
     out._pad1 = 0;
-    out._pad2 = 0;
     out._pad3 = 0;
     out._pad4 = 0;
 }
