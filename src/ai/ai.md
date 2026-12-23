@@ -49,7 +49,9 @@ dependent rename deferred).
 > - `drafts.zig`: turns a seed into a map worth playing. It explores each
 >   generated layout and takes the first one without a fault.
 > - `routes.zig`: explores a map with the real movement code, then plans and
->   walks routes over the result.
+>   walks routes over the result. A walker heads straight for the
+>   furthest step it can reach over floor the explorer walked, instead of
+>   zigzagging from cell to cell.
 > - `tactics.zig`: one bot's mind. The offline game and the map scoring share
 >   it, so maps are scored by the bots people meet. With half a magazine or
 >   less and nobody in view, it reloads.

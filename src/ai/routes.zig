@@ -425,6 +425,17 @@ const ARRIVE_RADIUS_M: f32 = 0.3;
 const ARRIVE_HEIGHT_M: f32 = 0.6;
 /// How late a step may run before the walker looks for another route.
 const STEP_GRACE_TICKS: u32 = limits.SIM_HZ / 2;
+/// Longest straight run checked at once. It bounds the work per tick, and a
+/// longer one is found as the walker comes closer.
+const STRAIGHT_MAX_M: f32 = 14;
+/// Half a cell, so a straight run is checked in every cell it crosses.
+const SAMPLE_M: f32 = CELL_M * 0.5;
+/// Floor needed on either side of a straight run, since a walker drifts a
+/// little and would slip off the edge of a ramp.
+const MARGIN_M: f32 = 0.3;
+/// More than a ramp rises between two samples, and less than a ledge worth
+/// walking round.
+const SAMPLE_RISE_MAX_M: f32 = 0.32;
 
 /// Working memory for one route search. Shared by every walker in a
 /// match; too large for the stack.
@@ -464,8 +475,12 @@ pub const Walker = struct {
     steps: [ROUTE_STEPS_MAX]Step,
     step_count: u32,
     step_index: u32,
-    /// Ticks spent on the current step.
+    /// Ticks spent on the current step, and how many it should take.
     step_ticks: u32,
+    step_budget: u32,
+    /// Heads straight for a later step where the floor allows it. Off after
+    /// a straight run got stuck, until the next goal.
+    straight: bool,
     jumped: bool,
     jump_cost: u32,
     failed: [FAILED_MOVES_MAX]Step,
@@ -476,6 +491,8 @@ pub const Walker = struct {
         self.step_count = 0;
         self.step_index = 0;
         self.step_ticks = 0;
+        self.step_budget = 0;
+        self.straight = true;
         self.jumped = false;
         self.jump_cost = 0;
         self.failed_count = 0;
@@ -488,6 +505,7 @@ pub const Walker = struct {
         self.step_count = 0;
         self.step_index = 0;
         self.failed_count = 0;
+        self.straight = true;
         self.jump_cost = JUMP_COST_TICKS[random.next_u32_below(rng, JUMP_COST_TICKS.len)];
         assert(self.step_index == self.step_count);
     }
@@ -505,17 +523,21 @@ pub fn steer(walker: *Walker, planner: *Planner, self: *const Routes, player: *c
     assert(goal < self.count);
     if (walker.step_index < walker.step_count) {
         const step = walker.steps[walker.step_index];
-        const late = walker.step_ticks > self.ticks[step.from][step.move] + STEP_GRACE_TICKS;
+        const late = walker.step_ticks > walker.step_budget + STEP_GRACE_TICKS;
         // Too late on a step, or respawned elsewhere: this route is over.
         if (late) {
-            if (walker.failed_count < FAILED_MOVES_MAX) {
+            const cut = walker.step_budget != self.ticks[step.from][step.move];
+            // The move itself was never tried, only the short way to it.
+            if (cut) {
+                walker.straight = false;
+            } else if (walker.failed_count < FAILED_MOVES_MAX) {
                 walker.failed[walker.failed_count] = step;
                 walker.failed_count += 1;
             }
             walker.step_count = 0;
             walker.step_index = 0;
         } else if (player.on_ground and near(player.position, self.positions[step.place])) {
-            nextStep(walker);
+            nextStep(walker, self);
         }
     }
     if (walker.step_index >= walker.step_count) {
@@ -524,6 +546,7 @@ pub fn steer(walker: *Walker, planner: *Planner, self: *const Routes, player: *c
         plan(walker, planner, self, player.position, goal);
         if (walker.step_count == 0) return HOLD;
     }
+    if (walker.straight and player.on_ground) straighten(walker, self, player.position);
     return follow(walker, self, player);
 }
 
@@ -542,12 +565,90 @@ pub fn steerCommand(command: *input_state.FrameCommand, me: *const pawn.Player, 
     command.jump = if (push.jump) 1 else 0;
 }
 
-fn nextStep(walker: *Walker) void {
+fn nextStep(walker: *Walker, self: *const Routes) void {
     assert(walker.step_index < walker.step_count);
-    walker.step_index += 1;
+    beginStep(walker, self, walker.step_index + 1);
+    assert(walker.step_index <= walker.step_count);
+}
+
+fn beginStep(walker: *Walker, self: *const Routes, index: u32) void {
+    assert(index <= walker.step_count);
+    walker.step_index = index;
     walker.step_ticks = 0;
     walker.jumped = false;
-    assert(walker.step_index <= walker.step_count);
+    if (index == walker.step_count) return;
+    const step = walker.steps[index];
+    walker.step_budget = self.ticks[step.from][step.move];
+    assert(walker.step_budget > 0);
+}
+
+/// Aim one step further along the route if the way there is clear. Moves
+/// only go in eight directions, so walking them one by one zigzags. One
+/// more step per tick is several times faster than anyone walks them, and
+/// spreads the work out.
+fn straighten(walker: *Walker, self: *const Routes, position: math.Vec3) void {
+    assert(walker.straight);
+    assert(walker.step_index < walker.step_count);
+    if (walker.step_index + 1 == walker.step_count) return;
+    // A jump has to start from its own place.
+    if (walker.steps[walker.step_index].move >= HEADINGS) return;
+    if (walker.steps[walker.step_index + 1].move >= HEADINGS) return;
+    const target = self.positions[walker.steps[walker.step_index + 1].place];
+    const x = target.x() - position.x();
+    const y = target.y() - position.y();
+    const distance = @sqrt(x * x + y * y);
+    if (distance > STRAIGHT_MAX_M or !clearRun(self, position, target)) return;
+    beginStep(walker, self, walker.step_index + 1);
+    // One more than any walk this long takes, which also marks it as a cut.
+    const budget: u32 = @intFromFloat(@ceil(distance / RUN_SPEED_M_S * limits.SIM_HZ));
+    walker.step_budget = @max(budget, WALK_TICKS_MAX) + 1;
+}
+
+/// Whether the straight line between two spots can be walked. Every cell on
+/// it must lead to the next one by a walk the explorer really made, so the
+/// side of a ramp counts as the wall it is. It costs table lookups only.
+fn clearRun(self: *const Routes, from: math.Vec3, to: math.Vec3) bool {
+    assert(from.isFinite());
+    assert(to.isFinite());
+    const x = to.x() - from.x();
+    const y = to.y() - from.y();
+    const distance = @sqrt(x * x + y * y);
+    if (distance < SAMPLE_M) return @abs(to.z() - from.z()) <= SAMPLE_RISE_MAX_M;
+    const side = math.Vec3.init(-y / distance, x / distance, 0).scale(MARGIN_M);
+    const count: u32 = @intFromFloat(@ceil(distance / SAMPLE_M));
+    var here = floorAt(self, from) orelse return false;
+    for (1..count + 1) |index| {
+        const along = @as(f32, @floatFromInt(index)) / @as(f32, @floatFromInt(count));
+        const spot = math.Vec3.init(from.x() + x * along, from.y() + y * along, self.positions[here].z());
+        const next = floorAt(self, spot) orelse return false;
+        if (next != here and !walksTo(self, here, next)) return false;
+        here = next;
+        // It may start beside a wall or an edge, as long as it leads away.
+        if (along * distance < CELL_M) continue;
+        if (floorAt(self, spot.add(side)) == null) return false;
+        if (floorAt(self, spot.sub(side)) == null) return false;
+    }
+    return @abs(to.z() - self.positions[here].z()) <= SAMPLE_RISE_MAX_M;
+}
+
+/// The place in the cell at `spot`, or null if nobody can stand there at
+/// about that height.
+fn floorAt(self: *const Routes, spot: math.Vec3) ?u32 {
+    assert(spot.isFinite());
+    assert(SAMPLE_RISE_MAX_M < CELL_M);
+    for ([_]f32{ 0, CELL_M, -CELL_M }) |lift| {
+        const found = placeAt(self, spot.add(math.Vec3.init(0, 0, lift))) orelse continue;
+        if (@abs(self.positions[found].z() - spot.z()) <= SAMPLE_RISE_MAX_M) return found;
+    }
+    return null;
+}
+
+/// Whether a single walk leads from one place to the other.
+fn walksTo(self: *const Routes, from: u32, to: u32) bool {
+    assert(from < self.count);
+    assert(to < self.count);
+    for (self.targets[from][0..HEADINGS]) |target| if (target == to) return true;
+    return false;
 }
 
 fn follow(walker: *Walker, self: *const Routes, player: *const pawn.Player) Steer {
@@ -599,6 +700,7 @@ fn plan(walker: *Walker, planner: *Planner, self: *const Routes, position: math.
         walker.steps[length] = .{ .place = cursor, .from = planner.parent[cursor], .move = planner.parent_move[cursor] };
     }
     assert(length == 0);
+    beginStep(walker, self, 0);
 }
 
 /// Ticks to every place within `ticks_max` of `position`. Places beyond
@@ -793,4 +895,39 @@ test "walker: reaches a ledge by its ramp, which nobody can reach without one" {
         pawn.update(&player, &command, DT, rig.bvh);
     } else return error.NeverArrived;
     try testing.expectEqual(@as(u64, 1), zonesAt(rig.map, player.position));
+}
+
+test "walker: crosses open floor in a straight line, and still goes round a wall" {
+    const open = try Rig.init(&yard(4), &.{});
+    defer open.deinit();
+    const walled = try Rig.init(&(yard(4) ++ .{block(at(-0.25, -2.5, 0), at(0.25, 1, 4))}), &.{});
+    defer walled.deinit();
+    const planner = try testing.allocator.create(Planner);
+    defer testing.allocator.destroy(planner);
+    var rng = random.init(7);
+    for ([_]*const Rig{ &open, &walled }) |rig| {
+        // Halfway between two of the eight directions, where zigzags are
+        // worst.
+        const start = at(-3, -1.25, 0.9);
+        const target = at(2.5, 1.03, 0.9);
+        var walker: Walker = undefined;
+        walker.initInPlace();
+        walker.setGoal(nearestPlace(rig.routes, target), &rng);
+        walker.jump_cost = JUMP_COST_TICKS[1];
+        var player: pawn.Player = undefined;
+        pawn.initInPlace(&player, start, 0);
+        const way = rig.routes.positions[walker.goal.?].sub(player.position);
+        var drift: f32 = 0;
+        for (0..limits.SIM_HZ * 6) |_| {
+            const push = steer(&walker, planner, rig.routes, &player);
+            if (push.arrived) break;
+            var command = input_state.zero_command;
+            steerCommand(&command, &player, push);
+            pawn.update(&player, &command, DT, rig.bvh);
+            const gone = player.position.sub(start);
+            drift = @max(drift, @abs(gone.x() * way.y() - gone.y() * way.x()) / @sqrt(way.x() * way.x() + way.y() * way.y()));
+        } else return error.NeverArrived;
+        try testing.expect(walker.straight); // Nothing got in the way.
+        if (rig == &open) try testing.expect(drift < 0.25) else try testing.expect(drift > 1);
+    }
 }
