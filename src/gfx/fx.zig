@@ -57,12 +57,15 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const grenade = @import("../sim/systems/grenade.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const metal_api = @import("../platform/metal_api.zig");
 const objc = @import("../platform/objc.zig");
+const peer_colors = @import("peers.zig");
 const shaders = @import("shaders.zig");
 const snapshot = @import("../core/snapshot.zig");
+const teams = @import("../sim/teams.zig");
 
 // =============================================================================
 // Public caps + tunables
@@ -77,9 +80,10 @@ const snapshot = @import("../core/snapshot.zig");
 ///   * up to `MAX_TRACERS` tracer quads
 ///   * up to `MAX_HIT_SPARKS` hit flashes, each with its spray
 ///   * up to one kill burst per other player
+///   * up to `MAX_PROJECTILES` grenades or blasts
 pub const MAX_FX_INSTANCES: u32 =
     limits.MAX_DECALS + limits.MAX_TRACERS + limits.MAX_HIT_SPARKS * (1 + HIT_SPRAY_COUNT) +
-    (limits.MAX_PLAYERS - 1) * (1 + KILL_SPRAY_COUNT);
+    (limits.MAX_PLAYERS - 1) * (1 + KILL_SPRAY_COUNT) + limits.MAX_PROJECTILES * (2 + BLAST_SPRAY_COUNT);
 
 /// Glowing streaks thrown off by one hit, and by a kill.
 const HIT_SPRAY_COUNT: u32 = 8;
@@ -89,6 +93,22 @@ const KILL_SPRAY_SECONDS: f32 = 0.60;
 /// The white flash at the heart of a kill.
 const KILL_FLASH_SECONDS: f32 = 0.14;
 const KILL_FLASH_RADIUS_M: f32 = 1.1;
+
+const BLAST_SPRAY_COUNT: u32 = 40;
+const BLAST_SPRAY_SECONDS: f32 = 0.65;
+const BLAST_FLASH_SECONDS: f32 = 0.20;
+const BLAST_FLASH_RADIUS_M: f32 = 3.2;
+/// The shell grows to the exact edge of the damage, so a player can see
+/// whether they stood too close.
+const BLAST_SHELL_SECONDS: f32 = 0.30;
+/// Larger than the ball that bounces, to be seen coming.
+const GRENADE_RADIUS_M: f32 = 0.13;
+const GRENADE_TRAIL_SECONDS: f32 = 0.10;
+
+comptime {
+    assert(BLAST_SPRAY_SECONDS * limits.SIM_HZ <= @as(f32, grenade.BURST_TICKS));
+    assert(BLAST_SHELL_SECONDS < BLAST_SPRAY_SECONDS);
+}
 
 /// One GPU buffer slot per in-flight frame. Matches `MAX_DRAWABLES`
 /// (the max frames the swap chain has in flight) so the slot the CPU
@@ -251,6 +271,8 @@ pub const ProduceInputs = struct {
     alpha: f32,
     /// This frame's peers. Those with a death time get a kill burst.
     peers: []const shaders.PeerInstance,
+    /// Gives grenades the colour of their side. Null without teams.
+    teams: ?*const teams.Teams,
 };
 
 /// Build the per-frame instance list. Reads decals + tracers from
@@ -277,6 +299,7 @@ pub fn produce(frame: *FxFrame, inputs: ProduceInputs) void {
     // out by an older effect sharing the same pixels.
     appendHitSparks(frame, inputs);
     appendKills(frame, inputs.peers, inputs.eye);
+    appendProjectiles(frame, &inputs);
 
     assert(frame.instance_count <= MAX_FX_INSTANCES);
 }
@@ -457,16 +480,92 @@ fn appendKills(frame: *FxFrame, peers: []const shaders.PeerInstance, eye: math.V
     }
 }
 
+/// Grenades on their way, and blasts.
+fn appendProjectiles(frame: *FxFrame, inputs: *const ProduceInputs) void {
+    const snap = inputs.snap;
+    assert(snap.projectile_count <= limits.MAX_PROJECTILES);
+    for (snap.projectiles[0..snap.projectile_count], 0..) |*shown, index| {
+        const rgb: [3]f32 = if (inputs.teams) |table|
+            peer_colors.sideColor(table.sides[shown.owner_slot])
+        else
+            .{ 1.0, 0.62, 0.05 };
+        const color = math.Vec4.init(rgb[0], rgb[1], rgb[2], 1);
+        if (shown.state == .burst) {
+            const age_s = (@as(f32, @floatFromInt(shown.ticks)) + inputs.alpha) / limits.SIM_HZ;
+            appendBlast(frame, .{ .at = shown.position, .color = color, .age_s = age_s, .seed = @intCast(index) }, inputs.eye);
+        } else appendGrenade(frame, shown, color, inputs);
+    }
+    assert(frame.instance_count <= MAX_FX_INSTANCES);
+}
+
+/// A lit ball with a trail. It blinks once the fuse burns, faster near the
+/// end.
+fn appendGrenade(frame: *FxFrame, shown: *const snapshot.ProjectileSnapshot, color: math.Vec4, inputs: *const ProduceInputs) void {
+    assert(shown.state != .burst);
+    assert(shown.velocity.isFinite());
+    const at = shown.position.add(shown.velocity.scale(inputs.alpha / limits.SIM_HZ));
+    const period: u32 = if (shown.ticks > limits.SIM_HZ / 3) 24 else 10;
+    const blink = shown.state == .lit and shown.ticks % period < period / 2;
+    const speed = shown.velocity.length();
+    if (speed > 2) {
+        const along = shown.velocity.scale(1 / speed);
+        const middle = at.sub(shown.velocity.scale(0.5 * GRENADE_TRAIL_SECONDS));
+        const side = along.cross(middle.sub(inputs.eye));
+        appendInstance(frame, .{
+            .center = math.Vec4.fromVec3(middle, @backingInt(shaders.FxShape.streak)),
+            .axis_u = math.Vec4.fromVec3(along, speed * GRENADE_TRAIL_SECONDS),
+            .axis_v = math.Vec4.fromVec3(if (side.length() > 1e-4) side.normalize() else orthogonalAxis(along), 0.07),
+            .color = math.Vec4.init(color.x(), color.y(), color.z(), 0.7),
+        });
+    }
+    appendFacing(frame, .ball, at, GRENADE_RADIUS_M, if (blink) math.Vec4.init(1, 1, 1, 1) else color, inputs.eye);
+}
+
+const Blast = struct { at: math.Vec3, color: math.Vec4, age_s: f32, seed: u32 };
+
+fn appendBlast(frame: *FxFrame, blast: Blast, eye: math.Vec3) void {
+    assert(blast.age_s >= 0);
+    assert(blast.at.isFinite());
+    const color = blast.color;
+    appendSpray(frame, .{
+        .origin = blast.at,
+        .push = math.Vec3.init(0, 0, 4),
+        .color = color,
+        .speed = 13,
+        .age_s = blast.age_s,
+        .life_s = BLAST_SPRAY_SECONDS,
+        .count = BLAST_SPRAY_COUNT,
+        .seed = blast.seed +% 31,
+    }, eye);
+    if (blast.age_s < BLAST_SHELL_SECONDS) {
+        // Fast at first, then easing out to its full size.
+        const rest = 1 - blast.age_s / BLAST_SHELL_SECONDS;
+        const size = grenade.BLAST_RADIUS_M * (1 - rest * rest * rest);
+        if (size > 0.05) appendFacing(frame, .shell, blast.at, size, math.Vec4.init(color.x(), color.y(), color.z(), 0.9 * rest), eye);
+    }
+    if (blast.age_s < BLAST_FLASH_SECONDS) {
+        const fade = 1 - blast.age_s / BLAST_FLASH_SECONDS;
+        appendFacing(frame, .spark, blast.at, BLAST_FLASH_RADIUS_M * (1.2 - 0.6 * fade), math.Vec4.init(1.0, 0.55, 0.12, fade), eye);
+    }
+}
+
+/// A square that faces the camera.
+fn appendFacing(frame: *FxFrame, shape: shaders.FxShape, at: math.Vec3, radius_metres: f32, color: math.Vec4, eye: math.Vec3) void {
+    assert(radius_metres > 0);
+    assert(color.w() >= 0);
+    const axes = facingAxes(eye, at);
+    appendInstance(frame, .{
+        .center = math.Vec4.fromVec3(at, @backingInt(shape)),
+        .axis_u = math.Vec4.fromVec3(axes[0], radius_metres * 2.0),
+        .axis_v = math.Vec4.fromVec3(axes[1], radius_metres * 2.0),
+        .color = color,
+    });
+}
+
 fn appendFlash(frame: *FxFrame, flash: struct { position: math.Vec3, radius_metres: f32, color: math.Vec4 }, eye: math.Vec3) void {
     assert(flash.radius_metres > 0);
     assert(flash.color.w() >= 0);
-    const axes = facingAxes(eye, flash.position);
-    appendInstance(frame, .{
-        .center = math.Vec4.fromVec3(flash.position, @backingInt(shaders.FxShape.spark)),
-        .axis_u = math.Vec4.fromVec3(axes[0], flash.radius_metres * 2.0),
-        .axis_v = math.Vec4.fromVec3(axes[1], flash.radius_metres * 2.0),
-        .color = flash.color,
-    });
+    appendFacing(frame, .spark, flash.position, flash.radius_metres, flash.color, eye);
 }
 
 const Spray = struct {
@@ -485,7 +584,7 @@ const Spray = struct {
 /// Streaks thrown from one point. Each is a formula of its number and
 /// age, so nothing is stored or stepped between frames.
 fn appendSpray(frame: *FxFrame, spray: Spray, eye: math.Vec3) void {
-    assert(spray.count <= KILL_SPRAY_COUNT);
+    assert(spray.count <= BLAST_SPRAY_COUNT);
     assert(spray.age_s >= 0);
     var i: u32 = 0;
     while (i < spray.count) : (i += 1) {
@@ -603,6 +702,7 @@ fn neutralInputs(snap: *const snapshot.WorldSnapshot) ProduceInputs {
         .eye = math.Vec3.init(0, 0, 1.6),
         .alpha = 0,
         .peers = &.{},
+        .teams = null,
     };
 }
 
@@ -867,7 +967,7 @@ test "unpackRgbaWithFade: fade=0 zeroes alpha but not rgb" {
     try testing.expect(c.x() > 0); // still has chroma
 }
 
-test "every hit and every kill bursting at once stays inside the cap" {
+test "every hit, kill and grenade bursting at once stays inside the cap" {
     // The appenders assert the cap, so an undersized buffer would crash
     // the game in the busiest fight. Streaks need some age to have length,
     // and must still be alive, so the kills are 20 ms old.
@@ -888,6 +988,14 @@ test "every hit and every kill bursting at once stays inside the cap" {
         .push = math.Vec4.init(4, 0, 0, 0),
     };
     const peers: [limits.MAX_PLAYERS - 1]shaders.PeerInstance = @splat(dead);
+    snap.projectile_count = limits.MAX_PROJECTILES;
+    for (&snap.projectiles) |*shown| shown.* = .{
+        .position = math.Vec3.init(5, 0, 0.1),
+        .velocity = math.Vec3.zero,
+        .owner_slot = 0,
+        .state = .burst,
+        .ticks = 3,
+    };
     var inputs = neutralInputs(&snap);
     inputs.peers = &peers;
     var frame: FxFrame = undefined;

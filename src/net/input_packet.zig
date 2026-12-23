@@ -34,11 +34,12 @@
 //!     view_tick      : u32   (Pass 8.7.7 — most recent server snapshot tick
 //!                              the client had decoded when the input was
 //!                              produced; 0 → "no rewind requested")
-//!     melee          : u32   (0 or 1)
+//!     melee          : u16   (0 or 1)
+//!     grenade        : u16   (0 or 1)
 //! ```
 //!
 //! Pass 8.7.7 changed the byte at offset 24 from a `f32` slot
-//! (`_pad0`) to a `u32` slot (`view_tick`). The trailing pad, now `melee`,
+//! (`_pad0`) to a `u32` slot (`view_tick`). The trailing pad, now the buttons,
 //! likewise switched from `f32` to `u32` so the trailing 8 bytes
 //! are uniformly integer-typed and the decoder doesn't need to
 //! finite-check them. Total payload size is unchanged at 32 B,
@@ -154,7 +155,7 @@ pub const EncodeInputError = error{
 /// delta encoder (`snapshot_delta.encodeDelta` does the same).
 ///
 /// Field order is locked: forward, right, jump, fire, mouse_x,
-/// mouse_y, view_tick, melee. Changing the order would silently
+/// mouse_y, view_tick, melee, grenade. Changing the order would silently
 /// break every deployed client — pinned by the test
 /// `encode/decode round-trip` below plus the offset assertions
 /// inside `writeFloat32`.
@@ -177,7 +178,9 @@ pub fn encodeInput(cmd: input_state.FrameCommand, out: []u8) EncodeInputError!u3
     // "no rewind requested."
     writeU32(out, 24, cmd.view_tick);
     assert(cmd.melee <= 1);
-    writeU32(out, 28, cmd.melee);
+    assert(cmd.grenade <= 1);
+    std.mem.writeInt(u16, out[28..30], cmd.melee, .little);
+    std.mem.writeInt(u16, out[30..32], cmd.grenade, .little);
 
     return INPUT_PAYLOAD_BYTES;
 }
@@ -216,7 +219,8 @@ pub fn decodeInput(payload: []const u8) DecodeInputError!input_state.FrameComman
         // 8.7.8 handles every legal value including 0.
         .view_tick = readU32(payload, 24),
         // Any other value means pressed, so nothing here can be malformed.
-        .melee = @intFromBool(readU32(payload, 28) != 0),
+        .melee = @intFromBool(std.mem.readInt(u16, payload[28..30], .little) != 0),
+        .grenade = @intFromBool(std.mem.readInt(u16, payload[30..32], .little) != 0),
     };
 
     // Validate every f32 field is finite. NaN propagation through
@@ -224,7 +228,7 @@ pub fn decodeInput(payload: []const u8) DecodeInputError!input_state.FrameComman
     // catching it here is cheap. CLAUDE rule 11: split into
     // six checks so the failing field is identifiable by which
     // assertion fires under a debug build. `view_tick` and
-    // `melee` are integers, so finiteness is structural, not runtime.
+    // the buttons are integers, so finiteness is structural, not runtime.
     if (!std.math.isFinite(cmd.move_forward)) return DecodeInputError.NonFiniteField;
     if (!std.math.isFinite(cmd.move_right)) return DecodeInputError.NonFiniteField;
     if (!std.math.isFinite(cmd.jump)) return DecodeInputError.NonFiniteField;
@@ -317,6 +321,7 @@ test "encode/decode round-trip preserves every field bit-exactly" {
     try testing.expectEqual(original.mouse_delta_y, decoded.mouse_delta_y);
     try testing.expectEqual(original.view_tick, decoded.view_tick);
     try testing.expectEqual(original.melee, decoded.melee);
+    try testing.expectEqual(original.grenade, decoded.grenade);
 }
 
 test "encode writes exactly INPUT_PAYLOAD_BYTES into a larger buffer" {

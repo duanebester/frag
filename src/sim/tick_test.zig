@@ -29,6 +29,7 @@ const components = @import("components.zig");
 const decal = @import("decal_ring.zig");
 const hit_spark = @import("hit_spark_ring.zig");
 const vitals = @import("health.zig");
+const input_log = @import("input_history.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
@@ -42,6 +43,7 @@ const weapons = @import("weapons.zig");
 const movement = @import("systems/movement.zig");
 const lagcomp = @import("systems/lagcomp.zig");
 const damage = @import("systems/damage.zig");
+const grenade = @import("systems/grenade.zig");
 const respawn = @import("systems/respawn.zig");
 
 // The driver under test. Bound as `driver`, not `tick`, because several
@@ -2819,4 +2821,107 @@ test "melee: misses out of reach, behind, a teammate, and from the dead" {
         for (0..60) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
         try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[3]);
     }
+}
+
+/// Run until the host's grenade has gone off and its blast has cleared.
+fn throwAndWait(rig: *TestRig) void {
+    var cmd = input_state.zero_command;
+    cmd.grenade = 1;
+    tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+    for (0..5 * limits.SIM_HZ) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
+}
+
+test "grenade: hurts the enemy it lands by, not a teammate, and scores the kill for the thrower" {
+    // Aimed level, it lands near a target about 10 m out. Regeneration is
+    // slower than the check, because only the combat log is read.
+    for ([_]bool{ false, true }) |allies| {
+        var rig = try TestRig.init(testing.allocator);
+        defer rig.deinit(testing.allocator);
+        const pp = try allocPeerPlayers(testing.allocator);
+        defer testing.allocator.destroy(pp);
+        peers.peerActivate(pp, 3, math.Vec3.init(12, 0, 1), std.math.pi);
+        var stub: FireWithViewTickStub = .{ .target_slot = 999, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
+        simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), fireWithViewTickLookupFn);
+        var sides: @import("teams.zig").Teams = undefined;
+        sides.initInPlace(0, 4);
+        if (allies) rig.sim.teams = &sides;
+        rig.sim.health.hp[3] = 10;
+        rig.sim.match.phase = .live;
+        throwAndWait(&rig);
+        try testing.expectEqual(0, rig.sim.grenades.count);
+        try testing.expectEqual(1, rig.sim.weapon.grenades);
+        var seen: u64 = 0;
+        const hit = rig.sim.combat.next(&seen);
+        if (allies) {
+            try testing.expectEqual(null, hit);
+            continue;
+        }
+        try testing.expectEqual(3, hit.?.victim);
+        try testing.expectEqual(.grenade, hit.?.kind);
+        try testing.expect(hit.?.killed);
+        // The arc on the victim's screen points at the blast.
+        try testing.expect(hit.?.from.x() > 7);
+        try testing.expectEqual(1, rig.sim.match.frags[vitals.HOST_INDEX]);
+    }
+}
+
+test "grenade: dropped at the thrower's own feet it kills them and costs a point" {
+    var rig = try TestRig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    rig.sim.match.phase = .live;
+    rig.sim.match.frags[vitals.HOST_INDEX] = 4;
+    rig.sim.player.pitch = -pawn.MAX_PITCH_RAD;
+    var cmd = input_state.zero_command;
+    cmd.grenade = 1;
+    var throws: u32 = 0;
+    for (0..2 * limits.SIM_HZ) |_| {
+        const before = rig.sim.weapon.grenades;
+        tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+        throws += before - rig.sim.weapon.grenades;
+        if (rig.sim.health.hp[vitals.HOST_INDEX] == 0) break;
+    }
+    try testing.expectEqual(0, rig.sim.health.hp[vitals.HOST_INDEX]);
+    try testing.expectEqual(3, rig.sim.match.frags[vitals.HOST_INDEX]);
+    try testing.expectEqual(1, rig.sim.match.deaths[vitals.HOST_INDEX]);
+    // Held down, the button throws again only after a pause.
+    try testing.expectEqual(2, throws);
+    for (0..vitals.RESPAWN_DELAY_TICKS + 2) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
+    try testing.expectEqual(weapons.GRENADES_CARRIED, rig.sim.weapon.grenades);
+}
+
+test "grenade: a client shows its own throw but decides nothing" {
+    var rig = try TestRig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    const history = try testing.allocator.create(input_log.InputHistory);
+    defer testing.allocator.destroy(history);
+    input_log.inputHistoryInitInPlace(history);
+    rig.sim.input_history = history;
+    rig.sim.player.pitch = -pawn.MAX_PITCH_RAD;
+    var cmd = input_state.zero_command;
+    cmd.grenade = 1;
+    tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+    try testing.expectEqual(1, snapshot.renderClaim(rig.snapshots).latest.projectile_count);
+    for (0..2 * limits.SIM_HZ) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
+    try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[vitals.HOST_INDEX]);
+}
+
+test "grenade: a client follows the server's count, except during its own throw" {
+    var server = try TestRig.init(testing.allocator);
+    defer server.deinit(testing.allocator);
+    server.sim.weapon.grenades = 1;
+    tickOnce(&server.sim, TICK_PERIOD_S, &input_state.zero_command);
+    var player = snapshot.renderClaim(server.snapshots).latest.players[0];
+
+    var weapon: weapons.Weapon = undefined;
+    weapons.initInPlace(&weapon);
+    weapon.grenades = 0;
+    weapon.throw_ticks = 1;
+    grenade.adoptCount(&weapon, &player);
+    try testing.expectEqual(0, weapon.grenades);
+    weapon.throw_ticks = 0;
+    grenade.adoptCount(&weapon, &player);
+    try testing.expectEqual(1, weapon.grenades);
+    player.health = 0;
+    grenade.adoptCount(&weapon, &player);
+    try testing.expectEqual(0, weapon.grenades);
 }

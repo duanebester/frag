@@ -481,14 +481,14 @@ pub fn netReconcileLocal(
     return outcome;
 }
 
-/// Read the local player's vitals from the newest decoded server snapshot.
-pub fn clientHealth(self: *const NetState) ?u16 {
+/// The local player as the newest decoded server snapshot has them.
+pub fn clientPlayer(self: *const NetState) ?*const snapshot.PlayerSnapshot {
     assert(self.mode == .client);
     if (!self.client_handshake.response_received) return null;
     const decoded = self.latest_decoded orelse return null;
     assert(decoded.player_count <= limits.MAX_PLAYERS);
     const slot = findMySlotByClientId(decoded, self.client_handshake.response.client_id) orelse return null;
-    return decoded.players[slot].health;
+    return &decoded.players[slot];
 }
 
 /// Scan `decoded.player_ids[0..decoded.player_count]` for the

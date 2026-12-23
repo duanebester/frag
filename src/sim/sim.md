@@ -218,6 +218,12 @@ module below is **CLEANED** (audited, with actions done or deliberately triaged)
 - **Interface:** `resolve`, `reaches`, `damageTo`, `REACH_M`.
 - **Used by:** `sim/tick.zig`; the duels and bots use `reaches`, `damageTo` and `REACH_M`.
 
+## `sim/systems/grenade.zig` (rank 3)
+
+- **Does:** Throws, bounces and sets off grenades, and decides who a blast hurts. Walls block it and teammates are safe, but the thrower is not. A client shows its own throw and hurts nobody.
+- **Interface:** `Grenades`, `handle`, `step`, `harmTo`, `copyLive`, `adoptCount` (a client takes the server's count, which travels in `PlayerSnapshot.flags`), `BLAST_RADIUS_M`, `BURST_TICKS`.
+- **Used by:** `sim/tick.zig`, `sim/systems/peer_input.zig`, `sim/systems/snapshot_write.zig`, `gfx/fx.zig`, `engine/frame_loop.zig` and VOPR.
+
 ## `sim/combat_log.zig` (rank 3)
 
 - **Does:** Keeps the last 256 hits for the HUD. Nothing in the simulation reads it.
@@ -226,8 +232,8 @@ module below is **CLEANED** (audited, with actions done or deliberately triaged)
 
 ## `sim/systems/damage.zig` (rank 3)
 
-- **Does:** Every hit ends in `strike`, bullet or melee: it applies damage, records the hit and scores a kill in the live phase. `applyDamageFromCapsuleHit` turns a resolved `.capsule` shot into an HP deduction — `.head` → `headshotDamage` (lethal once shields are down), `.body` → `DAMAGE_PER_HIT` — on the target's health-table slot. Called from both the host (`tickOnce`) and peer (`peer_input`) fire paths.
-- **Interface:** `applyDamageFromCapsuleHit`, `strike`, `playerOf`.
+- **Does:** Every hit ends in `strike`, whether bullet, melee or blast: it applies damage, records the hit and scores a kill in the live phase. `applyDamageFromCapsuleHit` turns a resolved `.capsule` shot into an HP deduction — `.head` → `headshotDamage` (lethal once shields are down), `.body` → `DAMAGE_PER_HIT` — on the target's health-table slot. Called from both the host (`tickOnce`) and peer (`peer_input`) fire paths.
+- **Interface:** `applyDamageFromCapsuleHit`, `strike`, `playerOf`, `weaponOf`, `fighterId`, `play`, `confirmHostHit`.
 - **Used by:** `sim/tick.zig` (host fire) and `sim/systems/peer_input.zig` (peer fire).
 - **Cleanup:**
   - [x] (rule 16, S) "Architecture Cleanup item 3" doc-drift (shared, all six systems headers). Done: the dead (Architecture Cleanup item N) tag was stripped from this header. Closed under cross-cutting finding 6.

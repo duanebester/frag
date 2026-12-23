@@ -40,6 +40,12 @@ const TURN_TICKS: u32 = 2 * HZ;
 const WARNING_TICKS: u32 = HZ * 3 / 5;
 /// Between two bursts of one bot.
 const BURST_PAUSE_TICKS: u32 = HZ * 9 / 10;
+/// A side throws one grenade in about this long, so blasts stay events.
+const GRENADE_PAUSE_TICKS: u32 = 5 * HZ;
+/// Aiming straight at someone this far away sets it off near them, and
+/// nearer than this the thrower would be in the blast.
+const GRENADE_NEAR_M: f32 = 8;
+const GRENADE_FAR_M: f32 = 14;
 /// A callout older than this is no longer worth following.
 const CALLOUT_TICKS: u32 = 12 * HZ;
 /// Further than anyone moves in a tick, so the bot was put somewhere.
@@ -99,6 +105,8 @@ pub const Squad = struct {
     tick: u32,
     /// By `teams.Side`.
     sightings: [2]Sighting,
+    /// When each side may throw again.
+    next_grenade: [2]u32,
 
     pub const Options = struct {
         ground: *const tactics.Ground,
@@ -129,6 +137,7 @@ pub const Squad = struct {
         self.here = @splat(false);
         self.tick = 0;
         self.sightings = @splat(.{ .at = math.Vec3.zero, .tick = null });
+        self.next_grenade = @splat(GRENADE_PAUSE_TICKS);
         var state = options.seed;
         for (&self.members) |*member| {
             rng.initInPlace(&member.mind.random, rng.splitMix64(&state));
@@ -281,6 +290,7 @@ pub fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.Fram
             command.melee = 0;
         }
     }
+    if (command.fire > 0.5 and t < member.turn_until) command.grenade = @intFromBool(throwNow(self, index, me, foe, t));
     if (command.fire > 0.5) {
         if (t < member.turn_until and t >= member.next_burst) {
             member.next_burst = t + BURST_PAUSE_TICKS;
@@ -292,6 +302,22 @@ pub fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.Fram
     // at, and one that names no tick hits nobody. Bots see the present.
     command.view_tick = t;
     return command;
+}
+
+/// Whether a bot that is on target should throw instead of shoot.
+fn throwNow(self: *Squad, index: u32, me: *const pawn.Player, foe: *const pawn.Player, t: u32) bool {
+    assert(index < self.count);
+    const side = @backingInt(self.sideOf(index));
+    if (t < self.next_grenade[side]) return false;
+    if (self.peer_players.weapons[self.first_slot + index].grenades == 0) return false;
+    const way = foe.position.sub(me.position);
+    const flat = @sqrt(way.x() * way.x() + way.y() * way.y());
+    assert(std.math.isFinite(flat));
+    if (flat < GRENADE_NEAR_M or flat > GRENADE_FAR_M or @abs(way.z()) > 1.5) return false;
+    // Uneven, so nobody can count the seconds.
+    const random = &self.members[index].mind.random;
+    self.next_grenade[side] = t + GRENADE_PAUSE_TICKS / 2 + rng.next_u32_below(random, GRENADE_PAUSE_TICKS);
+    return true;
 }
 
 /// Keep up with what the simulation did to this bot since the last tick.

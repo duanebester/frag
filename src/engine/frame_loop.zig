@@ -46,7 +46,9 @@ const audio_event_ring = @import("../audio/event_ring.zig");
 const gfx_peers = @import("../gfx/peers.zig");
 const gfx_viewmodel = @import("../gfx/viewmodel.zig");
 const gfx_shaders = @import("../gfx/shaders.zig");
+const grenade = @import("../sim/systems/grenade.zig");
 const vitals = @import("../sim/health.zig");
+const weapons = @import("../sim/weapons.zig");
 const input = @import("../platform/input.zig");
 const commands = @import("../game/input_state.zig");
 const match = @import("../game/match.zig");
@@ -352,13 +354,14 @@ fn runSimPhase(self: *Engine) u64 {
 
     // A tickless frame (render outpacing the 128 Hz sim) consumed no look
     // input, but `takeFrame` already zeroed the accumulator. Hand the delta
-    // back, and a melee tap with it, so the next tick applies both. Otherwise
+    // back, and any tap with it, so the next tick applies them. Otherwise
     // the turn is lost from the authoritative angle, `updateViewAngle` snaps
-    // the view back to it, and a quick tap never swings.
+    // the view back to it, and the tap does nothing.
     if (ticks_run == 0) {
         self.input_state.mouse_delta_x += frame_cmd.mouse_delta_x;
         self.input_state.mouse_delta_y += frame_cmd.mouse_delta_y;
         if (frame_cmd.melee != 0) self.input_state.melee_tapped = true;
+        if (frame_cmd.grenade != 0) self.input_state.grenade_tapped = true;
     } else {
         assert(ticks_run <= limits.MAX_SUBSTEPS_PER_FRAME);
     }
@@ -460,6 +463,7 @@ fn runSimPhase(self: *Engine) u64 {
                 self.sim.tick_index,
                 self.bvh,
             );
+            if (network.clientPlayer(ns)) |player| grenade.adoptCount(&self.sim.weapon, player);
         }
     }
 
@@ -841,12 +845,19 @@ fn updateViewmodel(self: *Engine, now_ns: u64, host_dead: bool) void {
         .velocity = if (ready) player.velocity.linear else math.Vec3.zero,
         .on_ground = !ready or player.flags & snapshot.PLAYER_FLAG_ON_GROUND != 0,
         .dead = host_dead,
-        .swing_s = if (pawn.swingAge(&self.sim.player)) |age|
-            (@as(f32, @floatFromInt(age)) + renderInterpAlpha(self, now_ns)) / limits.SIM_HZ
-        else
-            null,
+        .swing_s = secondsInto(self, pawn.swingAge(&self.sim.player), now_ns),
+        .throw_s = secondsInto(self, weapons.throwAge(&self.sim.weapon), now_ns),
     });
     assert(self.viewmodel.last_ns == now_ns);
+}
+
+/// An age in ticks as seconds at the moment being drawn.
+fn secondsInto(self: *const Engine, ticks: ?u8, now_ns: u64) ?f32 {
+    assert(now_ns > 0);
+    const age = ticks orelse return null;
+    const seconds = (@as(f32, @floatFromInt(age)) + renderInterpAlpha(self, now_ns)) / limits.SIM_HZ;
+    assert(seconds >= 0);
+    return seconds;
 }
 
 /// Advance the render-rate view angle (perf lever 4),
@@ -941,6 +952,7 @@ fn produceFxFrame(self: *Engine, now_ns: u64) void {
         .eye = cam.eye,
         .alpha = alpha,
         .peers = self.peer_frame.instances[0..self.peer_frame.instance_count],
+        .teams = self.sim.teams,
     });
 }
 
@@ -1091,7 +1103,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
     assert(now_ns > 0);
     const client: ?*const network.NetState = if (self.net) |ns| (if (ns.mode == .client) ns else null) else null;
     const health = if (client) |ns|
-        network.clientHealth(ns) orelse 0
+        if (network.clientPlayer(ns)) |player| player.health else 0
     else
         self.sim.health.hp[vitals.HOST_INDEX];
     if (self.combat_hud.observe(&self.sim.combat, @min(health, vitals.MAX_HP), now_ns)) {
@@ -1115,6 +1127,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
         .tick = @truncate(self.sim.tick_index),
         .match = if (client == null) &self.sim.match else null,
         .teams = self.sim.teams,
+        .grenades = self.sim.weapon.grenades,
     });
     assert(self.hud.instance_count > 0);
 }

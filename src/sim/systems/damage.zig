@@ -5,14 +5,16 @@
 //! deduction on the target's health-table slot. Called from both
 //! fire paths — `tickOnce` (host fire) and
 //! `peer_input.applyOnePeerInput` (peer fire) — with the firer's
-//! stable wire id so the self-hit assertion can fire. Melee joins at
-//! `strike`, below the part that is about bullets.
+//! stable wire id so the self-hit assertion can fire. Melee and
+//! grenades join at `strike`, below the part that is about bullets.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
 const limits = @import("../../limits.zig");
+const audio_event_ring = @import("../../audio/event_ring.zig");
 const combat_log = @import("../combat_log.zig");
+const math = @import("../../core/math.zig");
 const pawn = @import("../../game/player.zig");
 const snapshot = @import("../../core/snapshot.zig");
 const vitals = @import("../health.zig");
@@ -87,36 +89,87 @@ pub fn applyDamageFromCapsuleHit(
         .body => vitals.DAMAGE_PER_HIT,
     };
 
-    _ = strike(self, firer_id, target_id, damage, if (weapon_out.last_shot_region == .head) .head else .body);
+    _ = strike(self, .{
+        .attacker = firer_id,
+        .target = target_id,
+        .damage = damage,
+        .kind = if (weapon_out.last_shot_region == .head) .head else .body,
+        .from = playerOf(self, firer_id).position,
+    });
 }
 
-/// Hurt `target_id`, tell the combat log, and score a kill. Every hit in
-/// the game ends here, by bullet or by melee.
+/// One hit, by wire ids.
+pub const Strike = struct {
+    attacker: u8,
+    target: u8,
+    damage: u16,
+    kind: combat_log.Kind,
+    /// Where the target should look to see what hurt it.
+    from: math.Vec3,
+};
+
+/// Hurt the target, tell the combat log, and score a kill. Every hit in
+/// the game ends here, by bullet, melee or grenade.
 ///
 /// Scoring is frozen in warmup and after the victory (`phase != .live`): a
 /// kill then still takes the target down, but moves no score.
-pub fn strike(self: *SimState, attacker_id: u8, target_id: u8, damage: u16, kind: combat_log.Kind) vitals.DamageOutcome {
-    assert(attacker_id != target_id);
-    const attacker_slot = vitals.healthIndexForId(attacker_id);
-    const target_slot = vitals.healthIndexForId(target_id);
+pub fn strike(self: *SimState, hit: Strike) vitals.DamageOutcome {
+    const attacker_slot = vitals.healthIndexForId(hit.attacker);
+    const target_slot = vitals.healthIndexForId(hit.target);
+    // Only a grenade can hurt the one who used it.
+    if (attacker_slot == target_slot) assert(hit.kind == .grenade);
     assert(!teams.allied(self.teams, attacker_slot, target_slot));
-    const outcome = vitals.applyDamage(&self.health, target_id, damage, @truncate(self.tick_index));
+    const outcome = vitals.applyDamage(&self.health, hit.target, hit.damage, @truncate(self.tick_index));
     if (outcome == .already_dead) return outcome;
     self.combat.push(.{
-        .from = playerOf(self, attacker_id).position,
+        .from = hit.from,
         .attacker = @intCast(attacker_slot),
         .victim = @intCast(target_slot),
-        .kind = kind,
+        .kind = hit.kind,
         .killed = outcome == .killed,
     });
     if (outcome == .killed and self.match.phase == .live) self.match.recordFrag(attacker_slot, target_slot);
     return outcome;
 }
 
+/// Tell the player at this machine that a swing or a blast of theirs
+/// landed, the way a bullet does.
+pub fn confirmHostHit(self: *SimState, killed: bool) void {
+    assert(self.combat.total > 0);
+    self.host_capsule_hits_landed +%= 1;
+    self.host_last_hit_region = .body;
+    self.host_last_hit_killed = killed;
+    if (killed) play(self, weapons.SOUND_ID_KILL, weapons.HIT_CONFIRM_VOICE_PRIORITY, self.player.position);
+    assert(self.host_last_hit_region == .body);
+}
+
 pub fn playerOf(self: *SimState, id: u8) *pawn.Player {
     if (id == snapshot.PLAYER_ID_HOST) return &self.player;
     assert(self.peer_players.?.state[id] == .active);
     return &self.peer_players.?.players[id];
+}
+
+pub fn weaponOf(self: *SimState, id: u8) *weapons.Weapon {
+    if (id == snapshot.PLAYER_ID_HOST) return &self.weapon;
+    assert(self.peer_players.?.state[id] == .active);
+    return &self.peer_players.?.weapons[id];
+}
+
+/// The wire id of the living fighter in a health slot, or null.
+pub fn fighterId(self: *const SimState, slot: u32) ?u8 {
+    assert(slot < vitals.HEALTH_TABLE_SIZE);
+    if (!vitals.isAlive(&self.health, slot)) return null;
+    if (slot == vitals.HOST_INDEX) return snapshot.PLAYER_ID_HOST;
+    assert(slot < limits.MAX_NET_PLAYERS);
+    const peer_players = self.peer_players orelse return null;
+    return if (peer_players.state[slot] == .active) @intCast(slot) else null;
+}
+
+pub fn play(self: *SimState, sound_id: u8, priority: u8, at: math.Vec3) void {
+    assert(sound_id < limits.MAX_SOUND_IDS);
+    assert(at.isFinite());
+    // A full ring drops the sound and counts it.
+    _ = audio_event_ring.push(self.audio_events, weapons.makeAudioEvent(sound_id, priority, at, self.tick_index));
 }
 
 /// Append one accepted hit to `log`. The host's view tick is 0 (live

@@ -87,7 +87,9 @@ pub const MAX_PLAYERS: u32 = 32; // CS-class
 /// a code-review event (CLAUDE rule 4).
 pub const MAX_HIT_CAPSULES: u32 = MAX_NET_PLAYERS * 2;
 
-pub const MAX_PROJECTILES: u32 = 1024;
+/// Grenades in the air plus blasts still being drawn. Every fighter can
+/// have both of theirs out at once, just about.
+pub const MAX_PROJECTILES: u32 = 64;
 pub const MAX_DECALS: u32 = 512;
 pub const MAX_TRACERS: u32 = 128;
 
@@ -577,7 +579,7 @@ pub const MAX_SOUND_DURATION_SAMPLES: u32 = 96000;
 /// Index 0 is reserved for silence so a stray `sound_id = 0` event is a
 /// no-op rather than a buffer-OOB read; indices 1..N hold the palette
 /// (`SOUND_ID_FIRE`, `SOUND_ID_IMPACT`, …). Every slot is in use.
-pub const MAX_SOUND_IDS: u32 = 11;
+pub const MAX_SOUND_IDS: u32 = 13;
 
 // =============================================================================
 // Window / platform (Phase 1)

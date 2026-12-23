@@ -31,7 +31,7 @@ below is **CLEANED** (audited, with actions done or deliberately triaged).
 
 ## `gfx/combat_hud.zig` (rank 3)
 
-- **Does:** Shows how the fight is going: score, health bars, kill feed, who killed you, the match result, and an arc towards each attacker. `observe` reads the simulation's combat log once per frame; `append` draws on top of `gfx/hud.zig`'s elements.
+- **Does:** Shows how the fight is going: score, health bars, grenades left, kill feed, who killed you, the match result, and an arc towards each attacker. `observe` reads the simulation's combat log once per frame; `append` draws on top of `gfx/hud.zig`'s elements.
 - **Interface:** `CombatHud`, `View`, `append`. A network client passes no match state, because the server does not send the score.
 - **Used by:** `engine.zig` and `engine/frame_loop.zig`.
 
@@ -56,7 +56,7 @@ below is **CLEANED** (audited, with actions done or deliberately triaged).
 
 ## `gfx/fx.zig` (782 lines, rank 3)
 
-- **Does:** FX pass producer + per-in-flight-frame GPU buffer ring. `produce` walks the published `WorldSnapshot` and stages age-faded decal, tracer, and hit-spark quads into an inline `FxFrame`; `fxBuffersUpload` picks the frame's `MTLBuffer` slot (`frame_index % MAX_DRAWABLES`) and memcpies the staged instances into unified memory.
+- **Does:** FX pass producer + per-in-flight-frame GPU buffer ring. `produce` walks the published `WorldSnapshot` and stages age-faded decal, tracer, hit-spark and grenade quads into an inline `FxFrame`; `fxBuffersUpload` picks the frame's `MTLBuffer` slot (`frame_index % MAX_DRAWABLES`) and memcpies the staged instances into unified memory.
 - **Interface:** caps/tunables (`MAX_FX_INSTANCES`, `FX_INFLIGHT_SLOTS`, `FX_DECAL_FADE_TICKS`, `FX_TRACER_LIFETIME_TICKS = 20`, `FX_HIT_SPARK_LIFETIME_TICKS`); `FxFrame`, `FxBuffers`, `ProduceInputs`; fns `fxFrameInitInPlace`, `fxBuffersInitInPlace` (noinline), `fxBuffersUpload` (returns `?objc.Id`, rule 11 positive form), `produce`. Private appenders + `facingAxes`/`orthogonalAxis`/`unpackRgbaWithFade`. Every function is ≤~68 lines.
 - **Used by:** Imported as `gfx_fx` by `engine.zig`, `engine/frame_loop.zig`, and `engine/diagnostics.zig` (named in `main.zig`). Live symbols: `produce`, `FxFrame`/`FxBuffers`, `fxBuffersUpload`, both init fns, `MAX_FX_INSTANCES`, `FX_DECAL_FADE_TICKS`, `FX_TRACER_LIFETIME_TICKS`. No dead public symbols.
 - **Cleanup:**

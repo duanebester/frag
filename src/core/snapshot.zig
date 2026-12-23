@@ -178,7 +178,8 @@ pub const PlayerSnapshot = extern struct {
     transform: transform.Transform,
     velocity: transform.Velocity,
     health: u16,
-    /// Bitfield: bit 0 = on_ground, bit 1 = crouched, bit 2 = firing.
+    /// Bitfield: bit 0 = on_ground, bit 1 = crouched, bit 2 = firing,
+    /// bits 3 and 4 = grenades left.
     /// Producer (sim) sets bit 0 from `Player.on_ground`; bits 1/2
     /// stay zero in v1 and are reserved for Pass 7.2/7.3.
     flags: u16,
@@ -217,6 +218,23 @@ comptime {
 pub const PLAYER_FLAG_ON_GROUND: u16 = 1 << 0;
 pub const PLAYER_FLAG_CROUCHED: u16 = 1 << 1;
 pub const PLAYER_FLAG_FIRING: u16 = 1 << 2;
+/// Bits 3 and 4 hold the grenades a player has left. A client cannot work
+/// that out alone, because only the server knows when it died or respawned.
+const PLAYER_GRENADES_SHIFT: u4 = 3;
+const PLAYER_GRENADES_MAX: u16 = 3;
+
+pub fn packGrenades(count: u8) u16 {
+    assert(count <= PLAYER_GRENADES_MAX);
+    const bits = @as(u16, count) << PLAYER_GRENADES_SHIFT;
+    assert(bits & (PLAYER_FLAG_ON_GROUND | PLAYER_FLAG_CROUCHED | PLAYER_FLAG_FIRING) == 0);
+    return bits;
+}
+
+pub fn unpackGrenades(flags: u16) u8 {
+    const count: u8 = @intCast((flags >> PLAYER_GRENADES_SHIFT) & PLAYER_GRENADES_MAX);
+    assert(count <= PLAYER_GRENADES_MAX);
+    return count;
+}
 
 // =============================================================================
 // Stable player identity (Pass 8.7.4)
@@ -261,14 +279,23 @@ comptime {
     assert(PLAYER_ID_HOST < PLAYER_ID_NONE);
 }
 
-/// Per-projectile snapshot data. Just transform + velocity for v1.
+/// A grenade in the air, or the blast it left. Written by
+/// `sim/systems/grenade.zig` and read by the FX pass.
 pub const ProjectileSnapshot = extern struct {
-    transform: transform.Transform,
-    velocity: transform.Velocity,
+    position: math.Vec3,
+    velocity: math.Vec3,
+    /// Health table slot of the thrower, for its colour.
+    owner_slot: u32,
+    state: State,
+    /// Ticks until it goes off, or since it did.
+    ticks: u32,
+    _pad: u32 = 0,
+
+    pub const State = enum(u32) { flying = 0, lit = 1, burst = 2 };
 };
 
 comptime {
-    assert(@sizeOf(ProjectileSnapshot) == 32 + 16);
+    assert(@sizeOf(ProjectileSnapshot) == 48);
     assert(@alignOf(ProjectileSnapshot) == 16);
 }
 

@@ -17,6 +17,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const damage = @import("damage.zig");
+const grenade = @import("grenade.zig");
 const vitals = @import("../health.zig");
 const lagcomp = @import("lagcomp.zig");
 const limits = @import("../../limits.zig");
@@ -127,10 +128,12 @@ fn applyOnePeerInput(
     if (!peer_alive) {
         cmd.fire = 0;
         cmd.melee = 0;
+        cmd.grenade = 0;
         pp.weapons[slot].burst_remaining = 0;
     }
     pawn.update(&pp.players[slot], &cmd, dt_seconds, self.bvh);
     weapons.holsterForSwing(&pp.weapons[slot], &cmd, &pp.players[slot]);
+    grenade.handle(self, @intCast(slot), &cmd);
 
     // Fire pipeline, split into leaves so this parent stays a flat
     // per-slot dispatch (CLAUDE rule 5 / rule 6 — push ifs up, fors

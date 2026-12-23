@@ -21,6 +21,7 @@ const limits = @import("../limits.zig");
 const peers = @import("peers.zig");
 const teams = @import("../sim/teams.zig");
 const vitals = @import("../sim/health.zig");
+const weapons = @import("../sim/weapons.zig");
 
 const FEED_ROWS: u32 = 5;
 const FEED_NS: u64 = 6 * std.time.ns_per_s;
@@ -134,6 +135,8 @@ pub const View = struct {
     /// Null on a network client: the server does not send the score.
     match: ?*const match.MatchState,
     teams: ?*const teams.Teams,
+    /// Left to throw.
+    grenades: u8,
 };
 
 /// A frame to draw into, with the screen-relative unit.
@@ -188,6 +191,7 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
     appendHurt(self, &canvas, view);
     if (self.health > 0) {
         appendHealth(self.health, &canvas);
+        appendGrenades(view.grenades, &canvas);
     } else if (self.killer != NOBODY) {
         appendKiller(self.killer, &canvas, view.teams);
     }
@@ -262,11 +266,34 @@ fn appendHealth(health: u16, canvas: *const Canvas) void {
     }
 }
 
+/// One round mark for each grenade left, beside the shield bar.
+fn appendGrenades(count: u8, canvas: *const Canvas) void {
+    assert(count <= weapons.GRENADES_CARRIED);
+    const dot = canvas.dot(3);
+    const bars_right = canvas.width * 0.5 + 1.5 * canvas.unit * vitals.MAX_HP;
+    const top = canvas.height - 42 * canvas.unit - dot * glyphs.HEIGHT * 0.5;
+    assert(top > 0);
+    const step = dot * (glyphs.ADVANCE + 1);
+    const pad = dot * 2;
+    // Pale floors and the pale rifle both pass behind these.
+    const plate: hud.Box = .{
+        .x = bars_right + 12 * canvas.unit,
+        .y = top - pad,
+        .width = step * weapons.GRENADES_CARRIED + pad,
+        .height = dot * glyphs.HEIGHT + pad * 2,
+    };
+    hud.appendRect(canvas.frame, plate, paint(.{ 0.02, 0.03, 0.04 }, 0.7));
+    for (0..weapons.GRENADES_CARRIED) |index| {
+        const left = plate.x + pad + @as(f32, @floatFromInt(index)) * step;
+        canvas.text(&.{glyphs.GRENADE}, left, top, dot, if (index < count) paint(WHITE, 1) else paint(DIM, 0.35));
+    }
+}
+
 fn appendKiller(killer: u8, canvas: *const Canvas, table: ?*const teams.Teams) void {
-    assert(killer != vitals.HOST_INDEX);
     const dot = canvas.dot(4);
     const words = "KILLED BY ";
-    const name = nameOf(killer);
+    // Only a grenade can do that.
+    const name = if (killer == vitals.HOST_INDEX) "YOUR OWN GRENADE" else nameOf(killer);
     const lead = @as(f32, words.len * glyphs.ADVANCE) * dot;
     const left = (canvas.width - lead - widthPx(name, dot)) * 0.5;
     const top = canvas.height * 0.53;
@@ -291,6 +318,7 @@ fn appendFeed(self: *const CombatHud, canvas: *const Canvas, view: *const View) 
             .body => ">",
             .head => &.{glyphs.HEADSHOT},
             .melee => &.{glyphs.FIST},
+            .grenade => &.{glyphs.GRENADE},
         };
         const pad = dot * 5;
         const width = widthPx(attacker, dot) + widthPx(symbol, dot) + widthPx(victim, dot) + pad * 4;
@@ -457,6 +485,7 @@ const test_view: View = .{
     .tick = 0,
     .match = null,
     .teams = null,
+    .grenades = weapons.GRENADES_CARRIED,
 };
 
 fn hitOn(victim: u8, attacker: u8, from: math.Vec3) combat_log.Hit {

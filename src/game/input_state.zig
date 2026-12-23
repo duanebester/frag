@@ -47,7 +47,7 @@
 //! consumes this field to know which tick of its capsule history
 //! ring to replay the firer's hitscan against. The wire byte
 //! count stays at 32; only the type at offset 24 changes (f32 →
-//! u32). `melee` took the last pad slot, at offset 28.
+//! u32). `melee` and `grenade` share the last pad slot, at offset 28.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -73,6 +73,7 @@ const KEY_A: u16 = 0x00;
 const KEY_S: u16 = 0x01;
 const KEY_D: u16 = 0x02;
 const KEY_F: u16 = 0x03;
+const KEY_G: u16 = 0x05;
 const KEY_W: u16 = 0x0D;
 const KEY_SPACE: u16 = 0x31;
 const KEY_ESC: u16 = 0x35;
@@ -96,6 +97,9 @@ pub const InputState = struct {
     /// Pressed since the last `takeFrame`. A quick tap can go down and up
     /// between two frames, which `held_melee` alone would miss.
     melee_tapped: bool,
+    /// The same for a throw. Holding the key throws once, because running
+    /// out of grenades by accident costs more than a second press.
+    grenade_tapped: bool,
 
     // Mouse buttons. `held_mouse_left` drives the fire input:
     // `takeFrame` maps it onto `FrameCommand.fire`, which the weapon
@@ -141,6 +145,7 @@ pub fn initInPlace(self: *InputState) void {
     self.held_space = false;
     self.held_melee = false;
     self.melee_tapped = false;
+    self.grenade_tapped = false;
     self.held_mouse_left = false;
     self.mouse_delta_x = 0;
     self.mouse_delta_y = 0;
@@ -235,6 +240,7 @@ fn applyKeyDown(self: *InputState, ke: input.KeyEvent) void {
             self.held_melee = true;
             self.melee_tapped = true;
         },
+        KEY_G => self.grenade_tapped = true,
         KEY_ESC => applyEscape(self),
         else => {},
     }
@@ -286,7 +292,7 @@ fn applyKeyUp(self: *InputState, ke: input.KeyEvent) void {
 /// it ends up running.
 ///
 /// `extern struct` with explicit `_pad`: pinned for Phase 8's wire
-/// format. Total 32 B = 6 × f32 + 2 × u32. The
+/// format. Total 32 B = 6 × f32 + u32 + 2 × u16. The
 /// alignment is 4 (every field is 4-aligned); a future SIMD
 /// broadcast that wanted to consume `move_*` and `mouse_*` as
 /// two `@Vector(4, f32)` lanes still works because the first 24
@@ -329,7 +335,9 @@ pub const FrameCommand = extern struct {
     view_tick: u32 = 0,
 
     /// Melee button: 0 or 1. `game/player.zig` starts a swing with it.
-    melee: u32 = 0,
+    melee: u16 = 0,
+    /// Throw button: 0 or 1. Read by `sim/systems/grenade.zig`.
+    grenade: u16 = 0,
 };
 
 comptime {
@@ -341,6 +349,7 @@ comptime {
     // the byte stream.
     assert(@offsetOf(FrameCommand, "view_tick") == 24);
     assert(@offsetOf(FrameCommand, "melee") == 28);
+    assert(@offsetOf(FrameCommand, "grenade") == 30);
 }
 
 /// All-zero frame command. Used by tests + the replay determinism
@@ -376,8 +385,10 @@ pub fn takeFrame(self: *InputState) FrameCommand {
         .mouse_delta_x = self.mouse_delta_x,
         .mouse_delta_y = self.mouse_delta_y,
         .melee = @intFromBool(self.held_melee or self.melee_tapped),
+        .grenade = @intFromBool(self.grenade_tapped),
     };
     self.melee_tapped = false;
+    self.grenade_tapped = false;
     self.mouse_delta_x = 0;
     self.mouse_delta_y = 0;
     assert(cmd.move_forward >= -1.0);
@@ -617,6 +628,14 @@ test "a melee tap between two frames is sent once" {
     applyEvent(&s, keyUp(KEY_F));
     try testing.expectEqual(1, takeFrame(&s).melee);
     try testing.expectEqual(0, takeFrame(&s).melee);
+}
+
+test "holding the grenade key throws once" {
+    var s: InputState = undefined;
+    initInPlace(&s);
+    applyEvent(&s, keyDown(KEY_G));
+    try testing.expectEqual(1, takeFrame(&s).grenade);
+    try testing.expectEqual(0, takeFrame(&s).grenade);
 }
 
 test "FrameCommand size and alignment are wire-format-stable" {

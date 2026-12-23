@@ -116,6 +116,7 @@ fn applyTransition(self: *SimState, next: match.MatchPhase, winner: ?u32, now_ti
 /// CLAUDE rule 5: 12 lines.
 fn roundReset(self: *SimState) void {
     respawn.respawnAllSlots(self);
+    self.grenades.clear();
     @memset(self.match.frags[0..], 0);
     @memset(self.match.deaths[0..], 0);
     self.match.leader_slot = 0;

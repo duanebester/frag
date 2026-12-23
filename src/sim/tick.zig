@@ -99,6 +99,7 @@ const lagcomp = @import("systems/lagcomp.zig");
 const combat_log = @import("combat_log.zig");
 const damage = @import("systems/damage.zig");
 const melee = @import("systems/melee.zig");
+const grenade = @import("systems/grenade.zig");
 const respawn = @import("systems/respawn.zig");
 // Milestone 1 — the match "referee": the `SimState`-aware driver that
 // advances the phase clock, stamps the winner, and runs the round
@@ -225,6 +226,8 @@ pub const SimState = struct {
 
     /// The last hits, for the HUD.
     combat: combat_log.CombatLog,
+
+    grenades: grenade.Grenades,
 
     /// Moves the map's sliding pieces. Null on maps that stay still.
     stage: ?*stages.Stage,
@@ -477,6 +480,7 @@ pub fn simInitInPlace(
     self.hit_spark_ring = null;
     self.hit_log = null;
     self.combat.initInPlace();
+    self.grenades.clear();
     self.stage = null;
     self.teams = null;
     // Hit-feedback #1 — local-player connect counter starts at 0 so
@@ -633,6 +637,7 @@ pub fn hostCommandForLiveness(
     out.jump = 0;
     out.fire = 0;
     out.melee = 0;
+    out.grenade = 0;
     out.mouse_delta_x = 0;
     out.mouse_delta_y = 0;
     // Negative space (CLAUDE rule 11): the carry-along fields are
@@ -769,9 +774,11 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // the previous tick's firing flag without emitting a shot.
     if (!round_in_play or !vitals.isAlive(&self.health, vitals.HOST_INDEX)) {
         host_cmd.fire = 0;
+        host_cmd.grenade = 0;
         self.weapon.burst_remaining = 0;
     }
     weapons.holsterForSwing(&self.weapon, &host_cmd, &self.player);
+    grenade.handle(self, snapshot.PLAYER_ID_HOST, &host_cmd);
     var host_capsules: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
     const host_capsule_count = packHostFireCapsules(self, &host_cmd, &host_capsules);
 
@@ -843,6 +850,7 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     }
 
     melee.resolve(self);
+    grenade.step(self, dt_seconds);
 
     // Milestone 1 — advance the match phase clock now that *every*
     // kill this tick has been attributed (peer/bot fire resolved in

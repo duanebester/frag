@@ -300,6 +300,34 @@ pub fn gunshot(comptime seed: u64, comptime duration_s: f32) [samplesFor(duratio
     return finishShot(n, wave);
 }
 
+/// A blast: a sharp front, a wall of noise that darkens as it rolls away,
+/// and a thump that falls below hearing. Slower than a shot everywhere, so
+/// nobody takes one for the other.
+pub fn explosion(comptime seed: u64, comptime duration_s: f32) [samplesFor(duration_s)]i16 {
+    comptime assert(duration_s >= 0.5); // Shorter would cut off the roll.
+    @setEvalBranchQuota(8_000_000);
+    const n = comptime samplesFor(duration_s);
+    const fs: f32 = @floatFromInt(limits.AUDIO_SAMPLE_RATE);
+    var rng = std.Random.Xoshiro256.init(seed);
+    var wave: [n]f32 = @splat(0);
+    var roll: f32 = 0;
+    var phase: f32 = 0;
+    for (&wave, 0..) |*sample, i| {
+        const t: f32 = @as(f32, @floatFromInt(i)) / fs;
+        const high: i32 = @bitCast(@as(u32, @truncate(rng.next() >> 32)));
+        const white: f32 = @as(f32, @floatFromInt(high)) / 2147483648.0;
+        const front = white * @exp(-t / 0.010);
+        roll += (0.025 + 0.35 * @exp(-t / 0.060)) * (white - roll);
+        const wall = roll * (@exp(-t / 0.120) + 0.35 * @exp(-t / 0.400));
+        phase += 2.0 * std.math.pi * (34.0 + 95.0 * @exp(-t / 0.080)) / fs;
+        const thump = @sin(phase) * @exp(-t / 0.220);
+        // Driven hard, like the shot, for laptop speakers.
+        const driven = 3.5 * (0.7 * front + 5.0 * wall + 0.7 * thump);
+        sample.* = driven / (1.0 + @abs(driven));
+    }
+    return finishShot(n, wave);
+}
+
 /// Add wall echoes, fade the end to zero so it cannot click, and scale
 /// the loudest sample to just under full range.
 fn finishShot(comptime n: u32, comptime dry: [n]f32) [n]i16 {

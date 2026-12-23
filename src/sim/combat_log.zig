@@ -12,21 +12,22 @@ const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const vitals = @import("health.zig");
 
-pub const Kind = enum(u8) { body, head, melee };
+pub const Kind = enum(u8) { body, head, melee, grenade };
 
 pub const Hit = struct {
-    /// Where the attacker stood when it landed. They may be dead, or
-    /// somewhere else, by the time it is drawn.
+    /// Where the attacker stood when it landed, or where the grenade went
+    /// off. The attacker may be elsewhere, or dead, once it is drawn.
     from: math.Vec3,
-    /// Health table slots, like `teams.Teams`.
+    /// Health table slots, like `teams.Teams`. Both are the same when a
+    /// grenade hurts whoever threw it.
     attacker: u8,
     victim: u8,
     kind: Kind,
     killed: bool,
 };
 
-/// One fighter lands at most one hit per tick, so a reader that looks every
-/// frame never misses one.
+/// One fighter lands at most one shot or swing per tick, so a reader that
+/// looks every frame has room to spare for a few blasts as well.
 pub const CAPACITY: u32 = 256;
 
 comptime {
@@ -47,7 +48,7 @@ pub const CombatLog = struct {
     pub fn push(self: *CombatLog, hit: Hit) void {
         assert(hit.attacker < vitals.HEALTH_TABLE_SIZE);
         assert(hit.victim < vitals.HEALTH_TABLE_SIZE);
-        assert(hit.attacker != hit.victim);
+        if (hit.attacker == hit.victim) assert(hit.kind == .grenade);
         assert(hit.from.isFinite());
         self.hits[@intCast(self.total % CAPACITY)] = hit;
         self.total += 1;

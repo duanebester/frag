@@ -13,9 +13,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const accel = @import("../../core/bvh.zig");
-const audio_event_ring = @import("../../audio/event_ring.zig");
 const damage = @import("damage.zig");
-const limits = @import("../../limits.zig");
 const math = @import("../../core/math.zig");
 const pawn = @import("../../game/player.zig");
 const snapshot = @import("../../core/snapshot.zig");
@@ -75,10 +73,10 @@ pub fn resolve(self: *SimState) void {
     var landings: [vitals.HEALTH_TABLE_SIZE]Landing = undefined;
     var count: u32 = 0;
     for (0..vitals.HEALTH_TABLE_SIZE) |index| {
-        const attacker = fighterId(self, @intCast(index)) orelse continue;
+        const attacker = damage.fighterId(self, @intCast(index)) orelse continue;
         const player = damage.playerOf(self, attacker);
         // The tick a swing begins is the only one with age 0.
-        if (pawn.swingAge(player) == 0) play(self, sounds.SOUND_ID_SWING, weapons.IMPACT_VOICE_PRIORITY, player.position);
+        if (pawn.swingAge(player) == 0) damage.play(self, sounds.SOUND_ID_SWING, weapons.IMPACT_VOICE_PRIORITY, player.position);
         const target = nearestInReach(self, attacker) orelse continue;
         landings[count] = .{ .attacker = attacker, .target = target };
         count += 1;
@@ -96,7 +94,7 @@ fn nearestInReach(self: *SimState, attacker: u8) ?u8 {
     for (0..vitals.HEALTH_TABLE_SIZE) |index| {
         const other: u32 = @intCast(index);
         if (other == slot or teams.allied(self.teams, slot, other)) continue;
-        const target = fighterId(self, other) orelse continue;
+        const target = damage.fighterId(self, other) orelse continue;
         const distance = reaches(player, damage.playerOf(self, target), self.bvh) orelse continue;
         if (distance >= nearest) continue;
         nearest = distance;
@@ -112,30 +110,8 @@ fn land(self: *SimState, landing: Landing) void {
     attacker.melee_spent = true;
     const hp = self.health.hp[vitals.healthIndexForId(landing.target)];
     if (hp == 0) return; // Another swing got there first this tick.
-    const outcome = damage.strike(self, landing.attacker, landing.target, damageTo(hp), .melee);
+    const outcome = damage.strike(self, .{ .attacker = landing.attacker, .target = landing.target, .damage = damageTo(hp), .kind = .melee, .from = attacker.position });
     assert(outcome != .already_dead);
-    play(self, sounds.SOUND_ID_PUNCH, weapons.FIRE_VOICE_PRIORITY, damage.playerOf(self, landing.target).position);
-    if (landing.attacker != snapshot.PLAYER_ID_HOST) return;
-    // The same confirmation a bullet gives the player at this machine.
-    self.host_capsule_hits_landed +%= 1;
-    self.host_last_hit_region = .body;
-    self.host_last_hit_killed = outcome == .killed;
-    if (outcome == .killed) play(self, weapons.SOUND_ID_KILL, weapons.HIT_CONFIRM_VOICE_PRIORITY, attacker.position);
-}
-
-/// The wire id of the living fighter in a health slot, or null.
-fn fighterId(self: *const SimState, slot: u32) ?u8 {
-    assert(slot < vitals.HEALTH_TABLE_SIZE);
-    if (!vitals.isAlive(&self.health, slot)) return null;
-    if (slot == vitals.HOST_INDEX) return snapshot.PLAYER_ID_HOST;
-    assert(slot < limits.MAX_NET_PLAYERS);
-    const peer_players = self.peer_players orelse return null;
-    return if (peer_players.state[slot] == .active) @intCast(slot) else null;
-}
-
-fn play(self: *SimState, sound_id: u8, priority: u8, at: math.Vec3) void {
-    assert(sound_id < limits.MAX_SOUND_IDS);
-    assert(at.isFinite());
-    // A full ring drops the sound and counts it.
-    _ = audio_event_ring.push(self.audio_events, weapons.makeAudioEvent(sound_id, priority, at, self.tick_index));
+    damage.play(self, sounds.SOUND_ID_PUNCH, weapons.FIRE_VOICE_PRIORITY, damage.playerOf(self, landing.target).position);
+    if (landing.attacker == snapshot.PLAYER_ID_HOST) damage.confirmHostHit(self, outcome == .killed);
 }

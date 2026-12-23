@@ -52,7 +52,8 @@ dependent rename deferred).
 >   it, so maps are scored by the bots people meet.
 > - `squad.zig`: the bots as a group, offline or on a server, with limited
 >   shooters per person. Bots share sightings only with their own side, and
->   sides come from `sim/teams.zig`. It feeds `sim/tick.zig` through
+>   sides come from `sim/teams.zig`. Each side throws a grenade about every
+>   five seconds, at someone 8 to 14 m away. It feeds `sim/tick.zig` through
 >   `lookup`.
 > - `director.zig`: decides from a copy of the match who should pin whom, who
 >   flanks and when the map moves. It touches nothing the game owns.

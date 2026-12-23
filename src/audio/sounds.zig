@@ -18,6 +18,8 @@
 //!   8 — `SOUND_ID_HURT`     (you were hit).
 //!   9 — `SOUND_ID_SWING`    (a melee lunge).
 //!  10 — `SOUND_ID_PUNCH`    (a melee hit).
+//!  11 — `SOUND_ID_CLINK`    (a grenade bounces).
+//!  12 — `SOUND_ID_BLAST`    (a grenade goes off).
 //!
 //! Enemy-hit confirm (hitsound) note
 //! ---------------------------------
@@ -60,7 +62,9 @@
 //!   * hurt:    160 ms = 7680 samples × 2 B = 15 KiB
 //!   * swing:   180 ms = 8640 samples × 2 B = 16.9 KiB
 //!   * punch:   220 ms = 10560 samples × 2 B = 20.6 KiB
-//! Total: ~204 KiB in `.rodata`. Bumping any sound to 1 s would
+//!   * clink:   70 ms = 3360 samples × 2 B = 6.6 KiB
+//!   * blast:  1.10 s = 52800 samples × 2 B = 103 KiB
+//! Total: ~314 KiB in `.rodata`. Bumping any sound to 1 s would
 //! cost 96 KiB; the `MAX_SOUND_DURATION_SAMPLES` cap is the gate.
 
 const std = @import("std");
@@ -162,6 +166,8 @@ const grind_pcm: [synth.samplesFor(0.500)]i16 = synth.envelope(
 pub const SOUND_ID_HURT: u8 = 8;
 pub const SOUND_ID_SWING: u8 = 9;
 pub const SOUND_ID_PUNCH: u8 = 10;
+pub const SOUND_ID_CLINK: u8 = 11;
+pub const SOUND_ID_BLAST: u8 = 12;
 /// Above gunfire, so a crowded fight cannot swallow the news that you are
 /// being shot.
 pub const HURT_VOICE_PRIORITY: u8 = 220;
@@ -190,6 +196,14 @@ const punch_pcm: [synth.samplesFor(0.220)]i16 = synth.envelope(
     ),
     .{ .attack_ms = 1, .decay_ms = 205, .peak_gain = 1.0, .sustain_gain = 1.0 },
 );
+
+/// A small hard ball on concrete.
+const clink_pcm: [synth.samplesFor(0.070)]i16 = synth.envelope(
+    synth.mix(synth.sine(2350.0, 0.070, 0.42), synth.sine(3710.0, 0.070, 0.26)),
+    .{ .attack_ms = 0, .decay_ms = 60, .peak_gain = 1.0, .sustain_gain = 1.0 },
+);
+
+const blast_pcm = synth.explosion(0x424C_5354, 1.10); // seed "BLST"
 
 // =============================================================================
 // Sound metadata
@@ -253,6 +267,8 @@ const sounds: [limits.MAX_SOUND_IDS]Sound = .{
     .{ .pcm_ptr = &hurt_pcm, .pcm_len = hurt_pcm.len, .gain = 0.8 }, // 8 hurt
     .{ .pcm_ptr = &swing_pcm, .pcm_len = swing_pcm.len, .gain = 0.6 }, // 9 swing
     .{ .pcm_ptr = &punch_pcm, .pcm_len = punch_pcm.len, .gain = 1.0 }, // 10 punch
+    .{ .pcm_ptr = &clink_pcm, .pcm_len = clink_pcm.len, .gain = 0.5 }, // 11 clink
+    .{ .pcm_ptr = &blast_pcm, .pcm_len = blast_pcm.len, .gain = 1.0 }, // 12 blast
 };
 
 /// Look up a sound by `sound_id`. Returns the silence sentinel for
@@ -361,7 +377,9 @@ test "totalBytes: sums all PCM lengths" {
         @as(u32, grind_pcm.len * @sizeOf(i16)) + // slot 7
         @as(u32, hurt_pcm.len * @sizeOf(i16)) + // slot 8
         @as(u32, swing_pcm.len * @sizeOf(i16)) + // slot 9
-        @as(u32, punch_pcm.len * @sizeOf(i16)); // slot 10
+        @as(u32, punch_pcm.len * @sizeOf(i16)) + // slot 10
+        @as(u32, clink_pcm.len * @sizeOf(i16)) + // slot 11
+        @as(u32, blast_pcm.len * @sizeOf(i16)); // slot 12
     try testing.expectEqual(expected, totalBytes());
 }
 

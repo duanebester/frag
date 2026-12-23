@@ -40,6 +40,7 @@ const map_bake = @import("../geom/bake.zig");
 const maps = @import("../maps/maps.zig");
 const math = @import("../core/math.zig");
 const melee = @import("../sim/systems/melee.zig");
+const grenade = @import("../sim/systems/grenade.zig");
 const network = @import("../net/net.zig");
 const pathing = @import("../ai/routes.zig");
 const pawn = @import("../game/player.zig");
@@ -184,7 +185,7 @@ pub const Outcome = struct {
     step_unfinished: ?u32,
 };
 
-const HitTally = struct { checked: u64, invalid: u64, swings: u64 };
+const HitTally = struct { checked: u64, invalid: u64, swings: u64, blasts: u64 };
 const PlaceTally = struct { off_map: u64, in_wall: u64, first: ?math.Vec3 };
 
 /// What each player is doing. Seat 0 is the host, seat i + 1 client i.
@@ -299,7 +300,7 @@ fn play(
     var hit_log: damage.HitLog = undefined;
     hit_log.count = 0;
     tick.simAttachHitLog(&server.sim, &hit_log);
-    var hits: HitTally = .{ .checked = 0, .invalid = 0, .swings = 0 };
+    var hits: HitTally = .{ .checked = 0, .invalid = 0, .swings = 0, .blasts = 0 };
     var combat_seen: u64 = 0;
     var places: PlaceTally = .{ .off_map = 0, .in_wall = 0, .first = null };
     var zones_visited: u64 = 0;
@@ -320,9 +321,17 @@ fn play(
         hits.invalid += countInvalidHits(server, &hit_log);
         hit_log.count = 0;
         while (server.sim.combat.next(&combat_seen)) |hit| {
-            if (hit.kind != .melee) continue;
-            hits.swings += 1;
-            hits.invalid += @intFromBool(!swingCouldLand(server, &hit));
+            switch (hit.kind) {
+                .body, .head => {},
+                .melee => {
+                    hits.swings += 1;
+                    hits.invalid += @intFromBool(!swingCouldLand(server, &hit));
+                },
+                .grenade => {
+                    hits.blasts += 1;
+                    hits.invalid += @intFromBool(!blastCouldLand(server, &hit));
+                },
+            }
         }
         const seen = checkPlaces(course, cast, server, &places);
         zones_visited |= seen.zones;
@@ -523,7 +532,10 @@ fn commandFor(course: *const Course, cast: *Cast, seat: u32, director: ?*const D
         command.fire = aim.fire;
         // From where a swing's dash just about reaches.
         const way = point.sub(view.me.position);
-        if (way.x() * way.x() + way.y() * way.y() < 2.5 * 2.5) command.melee = 1;
+        const flat = @sqrt(way.x() * way.x() + way.y() * way.y());
+        if (flat < 2.5) command.melee = 1;
+        // Near enough to land by the target, far enough to live.
+        if (flat > 6 and flat < 14 and aim.fire > 0.5) command.grenade = 1;
     }
     pathing.steerCommand(&command, view.me, push);
     assert(command.fire == 0.0 or command.fire == 1.0);
@@ -602,7 +614,7 @@ fn outcomeOf(
         .dropped = sim_net.counters.dropped_total,
         .prediction_error_m_max = 0,
         .clients_unseen = 0,
-        .hits = .{ .checked = 0, .invalid = 0, .swings = 0 },
+        .hits = .{ .checked = 0, .invalid = 0, .swings = 0, .blasts = 0 },
         .places = .{ .off_map = 0, .in_wall = 0, .first = null },
         .zones_visited = 0,
         .step_unfinished = null,
@@ -689,6 +701,24 @@ fn swingCouldLand(server: *const soak_peer.SoakPeer, hit: *const combat_log.Hit)
     if (@sqrt(way.x() * way.x() + way.y() * way.y()) > melee.REACH_M + HIT_TOLERANCE_M) return false;
     if (distance < 0.1) return true;
     return !accel.traceRay(server.bvh, math.Ray.init(hit.from, way.scale(1 / distance)), distance).hit;
+}
+
+/// Whether a blast from the tick just run was near enough, with the
+/// victim's head or chest in the open.
+fn blastCouldLand(server: *const soak_peer.SoakPeer, hit: *const combat_log.Hit) bool {
+    assert(hit.kind == .grenade);
+    assert(hit.from.isFinite());
+    const seat = if (hit.victim == limits.MAX_NET_PLAYERS) 0 else hit.victim + 1;
+    const victim = seatPlayer(server, seat) orelse return false;
+    const furthest = grenade.BLAST_RADIUS_M + pawn.PLAYER_HEIGHT * 0.5 + pawn.PLAYER_RADIUS;
+    if (victim.position.sub(hit.from).length() > furthest) return false;
+    for ([_]math.Vec3{ pawn.bodyCenterPosition(victim), pawn.eyePosition(victim) }) |point| {
+        const way = point.sub(hit.from);
+        const distance = way.length();
+        if (distance < 0.1) return true;
+        if (!accel.traceRay(server.bvh, math.Ray.init(hit.from, way.scale(1 / distance)), distance).hit) return true;
+    }
+    return false;
 }
 
 /// Whether `distance_m` is where `ray` enters the target's `region`

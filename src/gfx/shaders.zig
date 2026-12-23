@@ -522,7 +522,7 @@ pub const FxInstance = extern struct {
 
 /// What the fragment shader draws inside an FX quad. The values are
 /// repeated as `HOLE`, `STREAK` and `SPARK` in `fx_msl`.
-pub const FxShape = enum(u8) { hole = 0, streak = 1, spark = 2 };
+pub const FxShape = enum(u8) { hole = 0, streak = 1, spark = 2, ball = 3, shell = 4 };
 
 comptime {
     assert(@sizeOf(FxInstance) == 64);
@@ -569,7 +569,7 @@ pub const fx_msl: [:0]const u8 =
     \\    float4 eye;
     \\};
     \\
-    \\constant uint HOLE = 0, STREAK = 1;
+    \\constant uint HOLE = 0, STREAK = 1, BALL = 3, SHELL = 4;
     \\
     \\struct VsFxOut {
     \\    float4 position [[position]];
@@ -654,6 +654,18 @@ pub const fx_msl: [:0]const u8 =
     \\        // The glow is a deeper tint, so it shows on white walls too.
     \\        color = mix(color * color * color * color, float3(1.0), core);
     \\        alpha = max(core, 0.6 * glow * glow) * reach * min(1.0, 2.0 * alpha);
+    \\    } else if (in.shape == BALL) {
+    \\        // Shaded as if round and lit from above, with a dark rim so it
+    \\        // stands out on white walls.
+    \\        float edge = max(fwidth(r), 1e-4);
+    \\        float facing = sqrt(saturate(1.0 - r * r));
+    \\        color = mix(float3(0.02), color * (0.75 + 0.5 * facing) + 0.25 * facing * facing, smoothstep(0.35, 0.55, facing));
+    \\        alpha *= saturate((1.0 - r) / edge + 0.5);
+    \\    } else if (in.shape == SHELL) {
+    \\        // A thin bright rim, faint inside, like a pressure wave.
+    \\        float rim = smoothstep(0.80, 0.97, r) * (1.0 - smoothstep(0.97, 1.0, r));
+    \\        color = mix(color, float3(1.0), 0.35 * rim);
+    \\        alpha *= rim + 0.10 * step(r, 0.97);
     \\    } else {
     \\        // A white-hot point inside a round flash.
     \\        float flash = saturate(1.0 - r);

@@ -839,7 +839,7 @@ test "integrateLook agrees with update step 1 for the same delta" {
 }
 
 /// Metres covered in `seconds` of holding W, with or without melee held.
-fn runDistance(bvh: *const accel.Bvh, seconds: u32, melee: u32) f32 {
+fn runDistance(bvh: *const accel.Bvh, seconds: u32, melee: u16) f32 {
     var p: Player = undefined;
     initInPlace(&p, math.Vec3.init(-14, 0, 0), 0);
     var cmd = input_state.zero_command;

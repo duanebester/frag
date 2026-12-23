@@ -225,10 +225,22 @@ pub const Weapon = extern struct {
 
     /// Rounds still owed by the current burst, even after trigger release.
     burst_remaining: u32 = 0,
+
+    /// Grenades left this life, and ticks until the next throw. Kept by
+    /// `systems/grenade.zig`; here so that a respawn refills them.
+    grenades: u8 = GRENADES_CARRIED,
+    throw_ticks: u8 = 0,
+    _pad: u16 = 0,
 };
 
+pub const GRENADES_CARRIED: u8 = 2;
+/// Between two throws: 0.75 s. The rifle is back up after 0.3 s.
+pub const THROW_TICKS: u8 = limits.SIM_HZ * 3 / 4;
+pub const THROW_NO_FIRE_TICKS: u8 = limits.SIM_HZ * 3 / 10;
+
 comptime {
-    assert(@sizeOf(Weapon) == 16);
+    assert(@sizeOf(Weapon) == 20);
+    assert(THROW_NO_FIRE_TICKS < THROW_TICKS);
     assert(@alignOf(Weapon) == 4);
 }
 
@@ -250,6 +262,9 @@ pub fn initInPlace(self: *Weapon) void {
     self.shots_fired = 0;
     self.event_flags = 0;
     self.burst_remaining = 0;
+    self.grenades = GRENADES_CARRIED;
+    self.throw_ticks = 0;
+    self._pad = 0;
     assert(self.fire_cooldown_ticks == 0);
     assert(self.shots_fired == 0);
 }
@@ -1074,6 +1089,13 @@ pub fn makeAudioEvent(
     };
 }
 
+/// Ticks since the last throw, or null once the next one is allowed.
+pub fn throwAge(weapon: *const Weapon) ?u8 {
+    assert(weapon.throw_ticks <= THROW_TICKS);
+    if (weapon.throw_ticks == 0) return null;
+    return THROW_TICKS - weapon.throw_ticks;
+}
+
 /// Take the trigger away while the rifle is being swung. A burst does not
 /// resume after the swing.
 pub fn holsterForSwing(weapon: *Weapon, cmd: *input_state.FrameCommand, player: *const pawn.Player) void {
@@ -1159,7 +1181,7 @@ fn emptyBvh() !*accel.Bvh {
 }
 
 test "Weapon size and alignment are wire-format-stable" {
-    try testing.expectEqual(@as(usize, 16), @sizeOf(Weapon));
+    try testing.expectEqual(@as(usize, 20), @sizeOf(Weapon));
     try testing.expectEqual(@as(usize, 4), @alignOf(Weapon));
 }
 

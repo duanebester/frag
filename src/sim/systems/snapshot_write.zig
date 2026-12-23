@@ -15,6 +15,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const decal = @import("../decal_ring.zig");
+const grenade = @import("grenade.zig");
 const hit_spark = @import("../hit_spark_ring.zig");
 const vitals = @import("../health.zig");
 const limits = @import("../../limits.zig");
@@ -52,7 +53,7 @@ pub fn writeSnapshot(
     // ordering is deterministic across runs (Phase 4 Pass 3's
     // determinism gate).
     writePlayers(self, buf);
-    buf.projectile_count = 0;
+    buf.projectile_count = grenade.copyLive(&self.grenades, &buf.projectiles);
     writeDecals(self, buf);
     writeTracers(self, buf);
     writeHitSparks(self, buf);
@@ -114,6 +115,7 @@ fn writePlayerZero(self: *const SimState, buf: *snapshot.WorldSnapshot) void {
     const p = &self.player;
     var flags: u16 = 0;
     if (p.on_ground) flags |= snapshot.PLAYER_FLAG_ON_GROUND;
+    flags |= snapshot.packGrenades(self.weapon.grenades);
     if (self.weapon.event_flags & weapons.EVENT_FIRED_THIS_TICK != 0) {
         flags |= snapshot.PLAYER_FLAG_FIRING;
     }
@@ -261,6 +263,7 @@ fn writePeerSnapshotSlot(
 
     var flags: u16 = 0;
     if (p.on_ground) flags |= snapshot.PLAYER_FLAG_ON_GROUND;
+    flags |= snapshot.packGrenades(w.grenades);
     // Pass 8.7.5 — surface this tick's fire pulse so remote
     // clients can drive an edge-triggered muzzle flash on the
     // peer's body. CLAUDE rule 11: positive form ("the bit is

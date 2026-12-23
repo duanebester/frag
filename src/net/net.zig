@@ -698,7 +698,7 @@ pub const netLookupInputForSim = server.netLookupInputForSim;
 pub const clientSendInput = client.clientSendInput;
 pub const clientSendRecentInputs = client.clientSendRecentInputs;
 pub const clientTakeTickCorrection = client.clientTakeTickCorrection;
-pub const clientHealth = client.clientHealth;
+pub const clientPlayer = client.clientPlayer;
 pub const netReconcileLocal = client.netReconcileLocal;
 
 // =============================================================================
