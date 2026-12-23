@@ -23,10 +23,12 @@ const broken_maps = @import("bench/broken_maps.zig");
 const clock = @import("platform/clock.zig");
 const drafts = @import("ai/drafts.zig");
 const engine = @import("engine.zig");
+const guns = @import("guns/guns.zig");
 const limits = @import("limits.zig");
 const map_bake = @import("geom/bake.zig");
 const maps = @import("maps/maps.zig");
 const net_cli = @import("net/cli.zig");
+const rifle = @import("geom/rifle.zig");
 
 /// Default AI bot population for a plain offline launch (no `--bots`
 /// flag). Matches PLAN §7's Phase 7 done-when — "a player + 4 bots
@@ -57,6 +59,8 @@ pub fn main(init: std.process.Init) !void {
         printMapNames(net_config.map.?);
         return error.UnknownMap;
     };
+
+    const gun = try loadGun(init.io, init.gpa, init.arena.allocator(), net_config.gun orelse guns.named[0].name);
 
     // Populate the offline map with bots by default. Without this,
     // a flagless launch is single-player (CLI default `bot_count = 0`)
@@ -102,7 +106,7 @@ pub fn main(init: std.process.Init) !void {
     const eng = try gpa.create(engine.Engine);
     defer gpa.destroy(eng);
 
-    try engine.initInPlace(eng, gpa, net_config, map);
+    try engine.initInPlace(eng, gpa, net_config, map, &gun);
     // Note: `engine.deinit` is called *after* the disarm below; we
     // can't `defer` it ahead of `sentinel.armed = false` because
     // teardown frees memory and a still-armed sentinel would abort.
@@ -144,6 +148,33 @@ fn generatedMap(gpa: std.mem.Allocator, name: []const u8) !?*const map_bake.MapD
     return &draft.desc;
 }
 
+/// The gun called `name`, or the one in the file `name` if it ends in
+/// `.zon`. Prints what is wrong before it returns an error.
+fn loadGun(io: std.Io, gpa: std.mem.Allocator, gun_arena: std.mem.Allocator, name: []const u8) !rifle.Gun {
+    const source = guns.find(name) orelse source: {
+        if (!std.mem.endsWith(u8, name, ".zon")) {
+            std.debug.print("error: no gun named {s}\nguns: any .zon file,", .{name});
+            for (guns.named) |entry| std.debug.print(" {s}", .{entry.name});
+            std.debug.print("\n", .{});
+            return error.UnknownGun;
+        }
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, name, gun_arena, .limited(limits.MAX_GUN_FILE_BYTES)) catch |err| {
+            std.debug.print("error: cannot read {s}\n", .{name});
+            return err;
+        };
+        break :source try gun_arena.dupeSentinel(u8, bytes, 0);
+    };
+    assert(source.len == 0 or source[source.len] == 0);
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    var fault: guns.Fault = undefined;
+    return guns.parse(gpa, gun_arena, source, &diagnostics, &fault) catch |err| {
+        if (err == error.ParseZon) diagnostics.log(name);
+        if (err == error.UnfitGun and fault.part == 0) std.debug.print("error: {s}: the gun {s}\n", .{ name, fault.reason });
+        if (err == error.UnfitGun and fault.part > 0) std.debug.print("error: {s}: part {d} {s}\n", .{ name, fault.part, fault.reason });
+        return err;
+    };
+}
+
 fn printMapNames(unknown: []const u8) void {
     assert(findMap(unknown) == null);
     assert(maps.named.len > 0);
@@ -161,9 +192,10 @@ fn printMapNames(unknown: []const u8) void {
 fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
     const program = if (args.len > 0) args[0] else "frag";
     std.debug.print(
-        "error: {s}\nusage: {s} [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--teammates N] [--map NAME | --skyline] [--director]\n" ++
+        "error: {s}\nusage: {s} [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--teammates N] [--map NAME | --skyline] [--gun NAME] [--director]\n" ++
             "  --adviser HOST:PORT       --director, with a local language model's advice (llama-server)\n" ++
             "  --director                offline or server: bots are led; offline, Skyline splits its bridge\n" ++
+            "  --gun NAME                hold another gun: battle_rifle, carbine, honey_badger, fix (10x scope) or your own .zon file\n" ++
             "  --map NAME                play another map offline; a wrong name lists them all\n" ++
             "  --map SEED                play the generated map with that number; random picks one\n" ++
             "  --teammates N             N bots on your side (offline; 3 on Skyline and generated maps, 0 elsewhere)\n" ++
@@ -471,6 +503,7 @@ comptime {
 
     // The first-person rifle: its mesh, and the recoil and sway that move it.
     _ = @import("geom/rifle.zig");
+    _ = @import("guns/guns.zig");
     _ = @import("gfx/viewmodel.zig");
 
     // AI bots for offline play. `ai/bot.zig` owns the `BotDriver`

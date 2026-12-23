@@ -1,0 +1,46 @@
+// A short white carbine with twin barrels and an open sight, to show how
+// different a gun file can look from the battle rifle.
+//
+//   zig build run -Doptimize=ReleaseFast -- --gun carbine
+.{
+    .muzzle = .{ 0.44, 0, 0.003 },
+    .scope = .{ 0.1, 0, 0.1 },
+    .display = .{ .at = .{ 0.075, 0, 0.056 }, .half_height = 0.014 },
+    .front_hand = .{ 0.235, 0, -0.052 },
+    .colors = .{ .metal = 0x25292F, .shell = 0xD3D8DE, .accent = 0xFF7A1A, .steel = 0x59626E },
+    .parts = .{
+        // Body: a dark core under a white shell that slopes down to the front.
+        .{ .box = .{ .from = .{ -0.22, 0, -0.008 }, .to = .{ 0.142, 0, -0.008 }, .from_half = .{ 0.03, 0.022 }, .to_half = .{ 0.028, 0.0235 } } },
+        .{ .box = .{ .from = .{ -0.26, 0, 0.022 }, .to = .{ 0.1, 0, 0.022 }, .from_half = .{ 0.014, 0.024 }, .to_half = .{ 0.014, 0.028 }, .material = .shell } },
+        .{ .box = .{ .from = .{ 0.095, 0, 0.0215 }, .to = .{ 0.345, 0, 0.006 }, .from_half = .{ 0.0138, 0.0278 }, .to_half = .{ 0.01, 0.019 }, .material = .shell } },
+        .{ .box = .{ .from = .{ -0.085, 0, 0.035 }, .to = .{ -0.085, 0, 0.044 }, .from_half = .{ 0.165, 0.021 }, .to_half = .{ 0.15, 0.012 }, .material = .shell } },
+        // Three slanted bars through the side.
+        .{ .box = .{ .from = .{ -0.06, 0, -0.028 }, .to = .{ -0.035, 0, 0.006 }, .from_half = .{ 0.005, 0.0236 }, .to_half = .{ 0.005, 0.0236 }, .material = .accent } },
+        .{ .box = .{ .from = .{ -0.02, 0, -0.028 }, .to = .{ 0.005, 0, 0.006 }, .from_half = .{ 0.005, 0.0238 }, .to_half = .{ 0.005, 0.0238 }, .material = .accent } },
+        .{ .box = .{ .from = .{ 0.02, 0, -0.028 }, .to = .{ 0.045, 0, 0.006 }, .from_half = .{ 0.005, 0.024 }, .to_half = .{ 0.005, 0.024 }, .material = .accent } },
+        // Handguard, and cooling fins on the slope above it.
+        .{ .box = .{ .from = .{ 0.24, 0, 0.002 }, .to = .{ 0.235, 0, -0.052 }, .from_half = .{ 0.105, 0.026 }, .to_half = .{ 0.07, 0.018 } } },
+        .{ .box = .{ .from = .{ 0.185, 0, 0.026 }, .to = .{ 0.17, 0, 0.044 }, .from_half = .{ 0.006, 0.015 }, .to_half = .{ 0.004, 0.009 }, .material = .steel } },
+        .{ .box = .{ .from = .{ 0.225, 0, 0.022 }, .to = .{ 0.21, 0, 0.04 }, .from_half = .{ 0.006, 0.015 }, .to_half = .{ 0.004, 0.009 }, .material = .steel } },
+        .{ .box = .{ .from = .{ 0.265, 0, 0.018 }, .to = .{ 0.25, 0, 0.036 }, .from_half = .{ 0.006, 0.015 }, .to_half = .{ 0.004, 0.009 }, .material = .steel } },
+        // Two barrels, one above the other, in one shroud.
+        .{ .rod = .{ .from = .{ 0.33, 0, 0.0125 }, .to = .{ 0.44, 0, 0.0125 }, .from_radius = 0.008, .to_radius = 0.0075 } },
+        .{ .rod = .{ .from = .{ 0.33, 0, -0.0065 }, .to = .{ 0.44, 0, -0.0065 }, .from_radius = 0.008, .to_radius = 0.0075 } },
+        .{ .box = .{ .from = .{ 0.385, 0, 0.003 }, .to = .{ 0.42, 0, 0.003 }, .from_half = .{ 0.021, 0.0125 }, .to_half = .{ 0.0195, 0.0115 }, .material = .accent } },
+        // An open stock: a strut from the grip to the butt plate.
+        .{ .box = .{ .from = .{ -0.27, 0, 0.034 }, .to = .{ -0.28, 0, -0.095 }, .from_half = .{ 0.014, 0.02 }, .to_half = .{ 0.011, 0.016 } } },
+        .{ .box = .{ .from = .{ -0.27, 0, -0.078 }, .to = .{ -0.07, 0, -0.03 }, .from_half = .{ 0.009, 0.01 }, .to_half = .{ 0.01, 0.013 }, .material = .steel } },
+        // Grip, trigger guard, and a magazine in front of them.
+        .{ .box = .{ .from = .{ -0.015, 0, -0.135 }, .to = .{ 0.02, 0, -0.034 }, .from_half = .{ 0.018, 0.014 }, .to_half = .{ 0.024, 0.017 } } },
+        .{ .box = .{ .from = .{ 0.035, 0, -0.078 }, .to = .{ 0.1, 0, -0.07 }, .from_half = .{ 0.004, 0.008 }, .to_half = .{ 0.004, 0.008 } } },
+        .{ .box = .{ .from = .{ 0.142, 0, -0.14 }, .to = .{ 0.122, 0, -0.03 }, .from_half = .{ 0.02, 0.012 }, .to_half = .{ 0.023, 0.016 }, .material = .steel, .moves = .magazine } },
+        .{ .box = .{ .from = .{ 0.144, 0, -0.152 }, .to = .{ 0.142, 0, -0.139 }, .from_half = .{ 0.022, 0.014 }, .to_half = .{ 0.022, 0.014 }, .material = .accent, .moves = .magazine } },
+        // Ammo display, with an open sight on top of its hood.
+        .{ .box = .{ .from = .{ 0.0765, 0, 0.056 }, .to = .{ 0.14, 0, 0.046 }, .from_half = .{ 0.017, 0.0215 }, .to_half = .{ 0.012, 0.014 } } },
+        .{ .box = .{ .from = .{ 0.1, 0.0205, 0.066 }, .to = .{ 0.1, 0.0205, 0.122 }, .from_half = .{ 0.012, 0.002 }, .to_half = .{ 0.007, 0.002 }, .material = .shell } },
+        .{ .box = .{ .from = .{ 0.1, -0.0205, 0.066 }, .to = .{ 0.1, -0.0205, 0.122 }, .from_half = .{ 0.012, 0.002 }, .to_half = .{ 0.007, 0.002 }, .material = .shell } },
+        .{ .box = .{ .from = .{ 0.093, 0, 0.122 }, .to = .{ 0.107, 0, 0.122 }, .from_half = .{ 0.002, 0.0225 }, .to_half = .{ 0.002, 0.0225 }, .material = .shell } },
+        // Bolt handle on the left, the side the shooter sees.
+        .{ .box = .{ .from = .{ 0, 0.027, 0.024 }, .to = .{ 0.035, 0.028, 0.024 }, .from_half = .{ 0.0045, 0.007 }, .to_half = .{ 0.0045, 0.005 }, .material = .accent, .moves = .bolt } },
+    },
+}

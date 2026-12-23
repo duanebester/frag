@@ -773,20 +773,20 @@ pub const ViewmodelUniforms = extern struct {
     /// Flash size in `[0, 1]`, flash roll in radians, bolt travel in
     /// metres, rounds to show on the display.
     state: math.Vec4,
+    /// The rest is `rifle.Fit`, which no frame changes.
+    muzzle: math.Vec4,
+    display: math.Vec4,
+    tints: [rifle.TINTS.len]math.Vec4,
 };
 
 comptime {
-    assert(@sizeOf(ViewmodelUniforms) == 128);
+    assert(@sizeOf(ViewmodelUniforms) == 272);
     assert(@alignOf(ViewmodelUniforms) == 16);
 }
 
 pub const viewmodel_msl: [:0]const u8 = std.fmt.comptimePrint(
-    \\constant float MUZZLE_X = {d};
-    \\constant float DISPLAY_Z = {d};
-    \\constant float2 DISPLAY_HALF = float2({d}, {d});
-    \\
-,
-    .{ rifle.MUZZLE_X, rifle.DISPLAY_Z, rifle.DISPLAY_HALF_WIDTH_M, rifle.DISPLAY_HALF_HEIGHT_M },
+    "constant float DISPLAY_ASPECT = {d};\nconstant unsigned int TINT_COUNT = {d};\n",
+    .{ rifle.DISPLAY_ASPECT, rifle.TINTS.len },
 ) ++ @embedFile("viewmodel.metal");
 
 pub const viewmodel_vertex_fn_name: [:0]const u8 = "viewmodel_vertex";

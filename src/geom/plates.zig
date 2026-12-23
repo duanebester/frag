@@ -16,6 +16,10 @@ const mesh = @import("../core/mesh.zig");
 pub const PIECE_VERTS: u32 = 24;
 pub const PIECE_INDICES: u32 = 36;
 
+/// How much of a piece's direction may be sideways. Its halves are measured
+/// against that axis, so a piece straight along it has no up.
+pub const SIDEWAYS_MAX: f32 = 0.95;
+
 /// A box from `from` to `to`. Each end has its own half sizes: first the
 /// extent across the model's front-to-back plane, then sideways. For a box
 /// that points forward these are its half height and half width.
@@ -38,7 +42,7 @@ pub fn Piece(comptime Material: type, comptime Joint: type) type {
 /// An eight-sided rod in the place of `core`, whose halves are the radii
 /// to its flat sides. Four boxes through one axis, each as wide as one
 /// side, fill the octagon exactly, so round parts need no new shape.
-pub fn rod(comptime core: anytype) [4]@TypeOf(core) {
+pub fn rod(core: anytype) [4]@TypeOf(core) {
     assert(core.from_half[0] == core.from_half[1]);
     assert(core.to_half[0] == core.to_half[1]);
     const side = @tan(std.math.pi / 8.0);
@@ -57,12 +61,22 @@ pub const Mesh = struct {
     indices: []const u32,
 };
 
-/// Build a mesh at comptime. Triangles wind CCW seen from outside, to
-/// match the back-face culling of the passes that draw them.
+/// Build a mesh at comptime.
 pub inline fn bake(comptime pieces: anytype) Mesh {
     @setEvalBranchQuota(400_000);
     var vertices: [pieces.len * PIECE_VERTS]mesh.Vertex = undefined;
     var indices: [pieces.len * PIECE_INDICES]u32 = undefined;
+    bakeInto(pieces, &vertices, &indices);
+    const vertices_const = vertices;
+    const indices_const = indices;
+    return .{ .vertices = &vertices_const, .indices = &indices_const };
+}
+
+/// Write the triangles of `pieces`. They wind CCW seen from outside, to
+/// match the back-face culling of the passes that draw them.
+pub fn bakeInto(pieces: anytype, vertices: []mesh.Vertex, indices: []u32) void {
+    assert(vertices.len == pieces.len * PIECE_VERTS);
+    assert(indices.len == pieces.len * PIECE_INDICES);
     for (pieces, 0..) |piece, index| {
         vertices[index * PIECE_VERTS ..][0..PIECE_VERTS].* = boxVertices(piece);
         for (0..PIECE_VERTS / 4) |face| {
@@ -70,20 +84,17 @@ pub inline fn bake(comptime pieces: anytype) Mesh {
             indices[index * PIECE_INDICES + face * 6 ..][0..6].* = .{ base, base + 1, base + 2, base, base + 2, base + 3 };
         }
     }
-    const vertices_const = vertices;
-    const indices_const = indices;
-    return .{ .vertices = &vertices_const, .indices = &indices_const };
 }
 
 /// Four vertices for each of six faces. Vertices 0 and 6 are opposite
 /// corners, so their midpoint is the piece's centre.
-fn boxVertices(piece: anytype) [PIECE_VERTS]mesh.Vertex {
+pub fn boxVertices(piece: anytype) [PIECE_VERTS]mesh.Vertex {
     const from = math.Vec3.init(piece.from[0], piece.from[1], piece.from[2]);
     const to = math.Vec3.init(piece.to[0], piece.to[1], piece.to[2]);
     assert(to.sub(from).length() > 0.001);
     const along = to.sub(from).normalize();
     // No piece runs straight sideways, so this cross never vanishes.
-    assert(@abs(along.y()) < 0.95);
+    assert(@abs(along.y()) < SIDEWAYS_MAX);
     const level = math.Vec3.y_axis.cross(along).normalize();
     const across = level.scale(@cos(piece.roll)).add(along.cross(level).scale(@sin(piece.roll)));
     const sideways = along.cross(across);

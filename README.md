@@ -55,6 +55,9 @@ zig build run -Doptimize=ReleaseFast -- --director --windowed
 # Four against four on a new rooftop; it prints the seed, so you can play it again
 zig build run -Doptimize=ReleaseFast -- --map random --windowed
 
+# Hold another gun: a built-in one, or your own .zon file
+zig build run -Doptimize=ReleaseFast -- --gun carbine --windowed
+
 # Run the test suite (also enforces the source-tree layer DAG)
 zig build test
 ```
@@ -66,7 +69,7 @@ by `zig build run`):
 
 ```
 frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--teammates N]
-     [--map NAME | --map SEED | --skyline]
+     [--map NAME | --map SEED | --skyline] [--gun NAME | --gun FILE]
      [--director] [--adviser HOST:PORT] [--windowed]
 
   --map NAME           play another map (offline only): skyline_shifting, or a
@@ -76,6 +79,12 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
                        only). The same number always gives the same map;
                        random picks a new one
   --skyline            the default map, by name
+  --gun NAME           hold battle_rifle (the default), carbine, honey_badger
+                       or fix, a sniper rifle with a 10× scope
+  --gun FILE           hold the gun described in a .zon file. Copy
+                       src/guns/battle_rifle.zon to start one. Only you see
+                       it, in any mode, and it shoots like every other gun.
+                       It may set its own scope zoom, up to 12×
   --director           let a director lead the bots, offline or on a
                        server. It thinks on its own thread. Offline it plays
                        skyline_shifting, whose bridge it can split, unless
@@ -118,7 +127,7 @@ A bad flag prints a usage hint and exits before touching Metal or AppKit.
 | Mouse            | Look (yaw / pitch)              |
 | Space            | Jump                            |
 | Left mouse       | Fire a three-round burst        |
-| Mouse wheel click | Scope on or off: 2× zoom, slower look |
+| Mouse wheel click | Scope on or off: 2× zoom (10× on `fix`), slower look |
 | Right mouse or `G` | Throw a grenade, two per life |
 | `F`              | Melee, with a short lunge       |
 | `R`              | Reload; an empty rifle reloads by itself |

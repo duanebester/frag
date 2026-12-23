@@ -181,6 +181,11 @@ pub const SCORE_WORKERS: u32 = 8;
 /// (24 verts each) stay far under it.
 pub const MAX_MAP_BRUSHES: u32 = 1024;
 pub const MAX_MAP_SPAWNS: u32 = 32;
+/// Boxes in one gun file. A rod is four. The battle rifle has 70, and each
+/// box is 24 vertices drawn once a frame.
+pub const MAX_GUN_PIECES: u32 = 256;
+/// Largest gun file read. One line per box comes to about 60 KB.
+pub const MAX_GUN_FILE_BYTES: u32 = 256 * 1024;
 /// Sliding pieces in one map, and the collision vertices they may have
 /// between them. Every one is rewritten each tick of a move.
 pub const MAX_MAP_PIECES: u32 = 8;

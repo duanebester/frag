@@ -24,14 +24,6 @@ const objc = @import("../platform/objc.zig");
 const rifle = @import("../geom/rifle.zig");
 const shaders = @import("shaders.zig");
 
-/// Where the resting rifle's origin sits from the eye. Derived from the
-/// tracer origin, so shots always leave the visible barrel.
-const HOLD: math.Vec3 = math.Vec3.init(
-    rifle.MUZZLE_FORWARD_M - rifle.MUZZLE_X,
-    -rifle.MUZZLE_RIGHT_M,
-    -rifle.MUZZLE_DOWN_M,
-);
-
 /// Share of the depth range the rifle uses. The world's nearest surface is
 /// a body radius away, which lands far behind this.
 const DEPTH_SHARE: f32 = 0.1;
@@ -116,15 +108,10 @@ const MAGAZINE_OUT_S: f32 = 0.38;
 const MAGAZINE_BACK_FROM_S: f32 = 0.75;
 const MAGAZINE_BACK_BY_S: f32 = 1.15;
 
-/// Zooming lifts the scope to the eye, straight ahead.
-const AIM_MOVE_M: math.Vec3 = math.Vec3.init(0, rifle.MUZZLE_RIGHT_M, rifle.MUZZLE_DOWN_M - rifle.SIGHT_Z);
 const AIM_SECONDS: f32 = 0.12;
 /// How far up the rifle is when the view through the scope takes over. It
 /// is no longer drawn from there, or its own scope would fill the screen.
 const SCOPE_FROM: f32 = 0.6;
-/// Size of the picture's half height against the unzoomed view: 2x, like the
-/// battle rifle's.
-const AIM_LENS: f32 = 0.5;
 /// Share of the lean, the jolt of a shot and the rifle's own motion left
 /// while zoomed, because the scope magnifies all of it.
 const AIM_LOOSE: f32 = 0.2;
@@ -135,6 +122,9 @@ const LOWER_RAD: f32 = 0.7;
 const RAISE_SETTLE: f32 = 9.0;
 
 pub const Viewmodel = struct {
+    /// The gun held, which is the only thing here that outlives a frame of
+    /// motion unchanged.
+    fit: rifle.Fit,
     last_ns: u64,
     seen_fire_ns: u64,
     shots: u32,
@@ -170,20 +160,27 @@ pub const Viewmodel = struct {
     rounds: u8,
 };
 
-pub fn initInPlace(self: *Viewmodel) void {
+pub fn initInPlace(self: *Viewmodel, fit: *const rifle.Fit) void {
     self.* = std.mem.zeroes(Viewmodel);
+    self.fit = fit.*;
     assert(self.raised == 0);
     assert(self.kick == 0);
 }
 
-/// Upload the rifle once at startup.
-pub noinline fn meshInitInPlace(self: *buffers.StaticMesh, device: objc.Id) void {
+/// Build and upload the gun once at startup.
+pub noinline fn meshInitInPlace(self: *buffers.StaticMesh, device: objc.Id, gpa: std.mem.Allocator, gun: *const rifle.Gun) !void {
     assert(device != null);
-    const baked = comptime rifle.bake();
-    // `StaticMesh` carries occlusion for the level. A rifle has none baked.
-    const unoccluded: [rifle.TOTAL_VERTS]f32 = @splat(1.0);
-    assert(baked.vertices.len == unoccluded.len);
-    buffers.initInPlace(self, device, baked.vertices, baked.indices, &unoccluded);
+    const bench = try gpa.create(rifle.Workbench);
+    defer gpa.destroy(bench);
+
+    const model = rifle.build(bench, gun);
+    // `StaticMesh` carries occlusion for the level. A gun has none baked.
+    const unoccluded = try gpa.alloc(f32, model.vertices.len);
+    defer gpa.free(unoccluded);
+
+    @memset(unoccluded, 1.0);
+    assert(model.vertices.len == unoccluded.len);
+    buffers.initInPlace(self, device, model.vertices, model.indices, unoccluded);
 }
 
 pub const UpdateInputs = struct {
@@ -274,8 +271,10 @@ pub fn scopeShare(self: *const Viewmodel) f32 {
 /// Size of the picture's half height against the unzoomed view, for
 /// `Camera.zoom` and the mouse. Exactly 1 when not aiming.
 pub fn lensScale(self: *const Viewmodel) f32 {
-    const scale = 1.0 - (1.0 - AIM_LENS) * ramp(self.aim);
-    assert(scale >= AIM_LENS - 1e-6);
+    assert(self.fit.zoom >= 1);
+    const zoomed = 1.0 / self.fit.zoom;
+    const scale = 1.0 - (1.0 - zoomed) * ramp(self.aim);
+    assert(scale >= zoomed - 1e-6);
     assert(scale <= 1);
     return scale;
 }
@@ -293,12 +292,13 @@ pub fn moveHead(self: *const Viewmodel, camera: *gfx_camera.Camera) void {
 }
 
 /// How far the barrel is from where the sim starts tracers, in the world.
-/// The sim does not know who is aiming or how the rifle swings.
+/// The sim does not know who is aiming, how the rifle swings, or where the
+/// barrel of this one ends.
 pub fn barrelShift(self: *const Viewmodel, camera: *const gfx_camera.Camera) math.Vec3 {
     assert(self.aim >= 0);
     assert(self.aim <= 1);
     const axes = viewAxes(camera);
-    const move = AIM_MOVE_M.scale(ramp(self.aim)).add(self.carry.scale(looseness(self)));
+    const move = aimMove(self).scale(ramp(self.aim)).add(self.carry.scale(looseness(self))).add(self.fit.muzzle.sub(rifle.MUZZLE));
     return axes.forward.scale(move.x()).add(axes.left.scale(move.y())).add(axes.up.scale(move.z()));
 }
 
@@ -333,6 +333,9 @@ pub fn uniforms(self: *const Viewmodel, camera: *const gfx_camera.Camera, aspect
         .eye = math.Vec4.fromVec3(back.rotate(pose.offset.neg()), 0),
         // A new roll each shot, by the golden angle so no two look alike.
         .state = math.Vec4.init(@sqrt(flash), @as(f32, @floatFromInt(self.shots % 64)) * 2.4, @min(self.kick, 1.0) * BOLT_TRAVEL_M, @floatFromInt(self.rounds)),
+        .muzzle = math.Vec4.fromVec3(self.fit.muzzle, 0),
+        .display = self.fit.display,
+        .tints = self.fit.tints,
     };
 }
 
@@ -423,6 +426,13 @@ fn carryRifle(self: *Viewmodel, inputs: UpdateInputs, step_s: f32) void {
     assert(self.carry.length() < 0.2);
 }
 
+/// Zooming lifts the scope to the eye, straight ahead.
+fn aimMove(self: *const Viewmodel) math.Vec3 {
+    const resting = rifle.HOLD.add(self.fit.scope);
+    assert(resting.isFinite());
+    return math.Vec3.init(0, -resting.y(), -resting.z());
+}
+
 /// Share of the loose motion left while aiming.
 fn looseness(self: *const Viewmodel) f32 {
     const loose = 1.0 - (1.0 - AIM_LOOSE) * ramp(self.aim);
@@ -454,11 +464,11 @@ fn currentPose(self: *const Viewmodel) Pose {
     const bob_side = @sin(self.bob_angle) * BOB_SIDE_M * self.bob_size * loose;
     const bob_drop = @cos(2.0 * self.bob_angle) * BOB_DROP_M * self.bob_size * loose;
     const sway_yaw = self.sway_yaw * loose;
-    const offset = HOLD.add(math.Vec3.init(
+    const offset = rifle.HOLD.add(math.Vec3.init(
         -self.kick * KICK_BACK_M,
         bob_side,
         bob_drop - lowered * LOWER_M,
-    )).add(self.carry.scale(loose)).add(SWING_MOVE_M.scale(self.swing)).add(TOSS_MOVE_M.scale(self.toss)).add(RELOAD_MOVE_M.scale(self.tipped)).add(AIM_MOVE_M.scale(aimed));
+    )).add(self.carry.scale(loose)).add(SWING_MOVE_M.scale(self.swing)).add(TOSS_MOVE_M.scale(self.toss)).add(RELOAD_MOVE_M.scale(self.tipped)).add(aimMove(self).scale(aimed));
     // Turning about +Y by a positive angle points the barrel down.
     const climb = self.kick * KICK_CLIMB_RAD + self.sway_pitch * loose - lowered * LOWER_RAD - self.toss * TOSS_DROP_RAD + self.tipped * RELOAD_RAISE_RAD;
     const roll = self.kick * KICK_ROLL_RAD * shotSide(self) + sway_yaw * 0.8 + self.swing * SWING_ROLL_RAD + self.toss * TOSS_ROLL_RAD + self.tipped * RELOAD_ROLL_RAD;
@@ -491,10 +501,19 @@ fn testInputs(now_ms: u64) UpdateInputs {
     };
 }
 
+/// Unlike any built-in gun, and off centre, so nothing passes by relying on
+/// one gun's numbers.
+const test_fit: rifle.Fit = .{
+    .muzzle = math.Vec3.init(0.41, 0.012, -0.02),
+    .scope = math.Vec3.init(0.07, -0.015, 0.083),
+    .zoom = 8,
+    .display = math.Vec4.init(0.06, 0, 0.05, 0.012),
+};
+
 /// A rifle that has been held still for two seconds.
 fn restingViewmodel() Viewmodel {
     var self: Viewmodel = undefined;
-    initInPlace(&self);
+    initInPlace(&self, &test_fit);
     var ms: u64 = 0;
     while (ms <= 2000) : (ms += 10) update(&self, testInputs(ms));
     return self;
@@ -522,10 +541,10 @@ test "the resting barrel is drawn where the sim starts tracers" {
     const pitch: f32 = -0.5;
     const camera = testCamera(yaw, pitch);
     const drawn = uniforms(&self, &camera, 1.6, math.Vec3.init(0, 0, -1));
-    const barrel = screenPoint(drawn.clip.mulVec4(math.Vec4.init(rifle.MUZZLE_X, 0, 0, 1)));
+    const barrel = screenPoint(drawn.clip.mulVec4(math.Vec4.fromVec3(test_fit.muzzle, 1)));
 
     const look = camera.target.sub(camera.eye);
-    const muzzle = weapons.muzzlePosition(yaw, camera.eye, look);
+    const muzzle = weapons.muzzlePosition(yaw, camera.eye, look).add(barrelShift(&self, &camera));
     const tracer = screenPoint(camera.viewProj(1.6).mulVec4(math.Vec4.fromVec3(muzzle, 1)));
     try testing.expectApproxEqAbs(tracer[0], barrel[0], 1e-3);
     try testing.expectApproxEqAbs(tracer[1], barrel[1], 1e-3);
@@ -549,11 +568,11 @@ test "zooming centres the scope, and tracers still leave the barrel" {
     var camera = testCamera(yaw, -0.5);
     camera.zoom(lensScale(&self));
     const drawn = uniforms(&self, &camera, 1.6, math.Vec3.init(0, 0, -1));
-    const sight = screenPoint(drawn.clip.mulVec4(math.Vec4.init(0.07, 0, rifle.SIGHT_Z, 1)));
+    const sight = screenPoint(drawn.clip.mulVec4(math.Vec4.fromVec3(test_fit.scope, 1)));
     try testing.expectApproxEqAbs(@as(f32, 0), sight[0], 1e-3);
     try testing.expectApproxEqAbs(@as(f32, 0), sight[1], 1e-3);
 
-    const barrel = screenPoint(drawn.clip.mulVec4(math.Vec4.init(rifle.MUZZLE_X, 0, 0, 1)));
+    const barrel = screenPoint(drawn.clip.mulVec4(math.Vec4.fromVec3(test_fit.muzzle, 1)));
     const muzzle = weapons.muzzlePosition(yaw, camera.eye, camera.target.sub(camera.eye)).add(barrelShift(&self, &camera));
     const tracer = screenPoint(camera.viewProj(1.6).mulVec4(math.Vec4.fromVec3(muzzle, 1)));
     try testing.expectApproxEqAbs(tracer[0], barrel[0], 1e-3);
@@ -567,7 +586,7 @@ test "a reload takes the scope off the eye, and both ends are exact" {
     try testing.expectEqual(@as(f32, 1), lensScale(&self));
     var inputs = testInputs(2000);
     inputs.aiming = true;
-    for ([_]?f32{ null, 0.2, null }, [_]f32{ AIM_LENS, 1, AIM_LENS }) |reload_s, lens| {
+    for ([_]?f32{ null, 0.2, null }, [_]f32{ 0.125, 1, 0.125 }) |reload_s, lens| {
         inputs.reload_s = reload_s;
         for (0..30) |_| {
             inputs.now_ns += 10 * std.time.ns_per_ms;

@@ -46,6 +46,7 @@ const squads = @import("ai/squad.zig");
 const teams = @import("sim/teams.zig");
 const tactics = @import("ai/tactics.zig");
 const occlusion = @import("geom/ao.zig");
+const rifle = @import("geom/rifle.zig");
 const app_delegate = @import("platform/app_delegate.zig");
 // Singular module noun (`audio_event`) so the import doesn't shadow
 // the same-name `audio_event_ring` field on `Engine`, mirroring the
@@ -603,6 +604,7 @@ pub noinline fn initInPlace(
     gpa: std.mem.Allocator,
     net_config: net_cli.Config,
     description: *const map_bake.MapDesc,
+    gun: *const rifle.Gun,
 ) !void {
     // Field-by-field init to avoid creating a struct literal on the
     // stack (CLAUDE rule 14). Order matters: clock first because
@@ -1074,8 +1076,8 @@ pub noinline fn initInPlace(
         self.renderer.surface_format,
         1, // sample_count -- no MSAA
     );
-    gfx_viewmodel.meshInitInPlace(&self.viewmodel_mesh, self.renderer.device);
-    gfx_viewmodel.initInPlace(&self.viewmodel);
+    try gfx_viewmodel.meshInitInPlace(&self.viewmodel_mesh, self.renderer.device, gpa, gun);
+    gfx_viewmodel.initInPlace(&self.viewmodel, &gun.fit);
 
     // 8e. Phase 7 Pass 7.5 — audio. The mixer is heap-allocated
     // (~1 KiB voice pool + small counters); the CoreAudio backend

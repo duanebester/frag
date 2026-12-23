@@ -120,6 +120,9 @@ pub const Config = struct {
     teammates_explicit: bool = false,
     /// `--map NAME`, or null for the default map. `main` looks it up.
     map: ?[]const u8 = null,
+    /// `--gun NAME` or `--gun FILE`, or null for the battle rifle. Any mode
+    /// may have one, because it never leaves this machine.
+    gun: ?[]const u8 = null,
     /// `--windowed`. Never enter native fullscreen.
     windowed: bool = false,
     /// `--director`: something runs the bots, and the map if it can move.
@@ -354,6 +357,12 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
         if (std.mem.eql(u8, arg, "--map")) {
             if (i + 1 >= args.len) return ParseError.MissingArgument;
             cfg.map = args[i + 1];
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--gun")) {
+            if (i + 1 >= args.len) return ParseError.MissingArgument;
+            cfg.gun = args[i + 1];
             i += 1;
             continue;
         }
@@ -655,6 +664,10 @@ test "a chosen map is offline only and permits an empty inspection run" {
     try testing.expectEqualStrings("sky_perch", named.map.?);
     try testing.expect(named.windowed);
     try testing.expectError(ParseError.MissingArgument, parseArgs(&.{ "frag", "--map" }));
+    try testing.expectError(ParseError.MissingArgument, parseArgs(&.{ "frag", "--gun" }));
+    // A gun is only a look, so a client may bring one.
+    const armed = try parseArgs(&.{ "frag", "--client", "127.0.0.1:9000", "--gun", "my.zon" });
+    try testing.expectEqualStrings("my.zon", armed.gun.?);
     try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--server", "--map", "sky_perch" }));
     try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--skyline", "--server" }));
     try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--client", "127.0.0.1:1234", "--skyline" }));

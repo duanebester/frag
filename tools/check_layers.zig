@@ -20,7 +20,7 @@ const assert = std.debug.assert;
 //
 //   rank 0  core                                     (leaf kernel)
 //   rank 1  jobs, ecs, geom, audio                     (depend only on core)
-//   rank 2  maps, game, platform                       (acyclic mid-tier)
+//   rank 2  maps, guns, game, platform                 (acyclic mid-tier)
 //   rank 3  sim, gfx, telemetry                         (sim core + sim-free consumers)
 //   rank 4  net, ai                                     (consumers that import sim)
 //   rank 5  engine, bench, main/bot_soak/bench mains  (top-level orchestration)
@@ -102,6 +102,7 @@ fn rankForDir(dir: []const u8) ?u8 {
         // core-only utility layers at rank 1.
         .{ .name = "audio", .rank = 1 },
         .{ .name = "maps", .rank = 2 },
+        .{ .name = "guns", .rank = 2 },
         .{ .name = "game", .rank = 2 },
         .{ .name = "platform", .rank = 2 },
         // `sim` is the simulation core (tick, snapshot interp, broadphase).

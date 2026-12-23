@@ -16,6 +16,9 @@ struct ViewmodelUniforms {
     float4 up;    // xyz = world up, w = magazine travel in metres
     float4 eye;   // xyz = camera position
     float4 state; // flash size, flash roll, bolt travel in metres, rounds
+    float4 muzzle;  // xyz
+    float4 display; // xyz = middle, w = half height
+    float4 tints[TINT_COUNT]; // by material: 3 is the display, 4 the flash
 };
 
 struct Surface {
@@ -29,16 +32,6 @@ struct VsRifleOut {
     float3 normal;
     float3 tint [[flat]];
     float glow [[flat]]; // 1 flash, 2 ammo display
-};
-
-constant float3 TINT[7] = {
-    float3(0.050, 0.056, 0.070), // metal
-    float3(0.78, 0.80, 0.83),    // shell
-    float3(0.04, 0.24, 0.80),    // accent, the blue team's
-    float3(0.010, 0.014, 0.020), // display, behind the digits
-    float3(1.00, 0.62, 0.18),    // flash
-    float3(0.19, 0.235, 0.29),   // steel
-    float3(0.020, 0.070, 0.130), // glass
 };
 
 // Which bars of a seven-segment digit are lit. Bit 0 is the top bar, then
@@ -64,9 +57,9 @@ static float digit_light(uint digit, float2 p, float soft) {
     return light;
 }
 
-static float3 display_color(float3 local, float rounds, float3 dark) {
+static float3 display_color(float3 local, float4 display, float rounds, float3 dark) {
     // The shooter looks along +X, so the display's right is -Y.
-    float2 at = float2(-local.y, local.z - DISPLAY_Z) / DISPLAY_HALF.y;
+    float2 at = float2(display.y - local.y, local.z - display.z) / display.w;
     float2 p = at / 0.62;
     // Leaning digits read faster than upright ones.
     p.x -= 0.10 * p.y;
@@ -89,9 +82,9 @@ vertex VsRifleOut viewmodel_vertex(
     if (v.position.w == 2.0) {
         // At size 0 the whole star is one point, which draws nothing.
         float c = cos(U.state.y), s = sin(U.state.y);
-        p.yz = float2(c * p.y - s * p.z, s * p.y + c * p.z);
-        p.yz *= U.state.x;
-        p.x = MUZZLE_X + (p.x - MUZZLE_X) * U.state.x;
+        float3 spike = p - U.muzzle.xyz;
+        spike.yz = float2(c * spike.y - s * spike.z, s * spike.y + c * spike.z);
+        p = U.muzzle.xyz + spike * U.state.x;
     }
     if (v.position.w == 3.0) p.z -= U.up.w;
     uint material = uint(v.normal.w);
@@ -99,19 +92,19 @@ vertex VsRifleOut viewmodel_vertex(
     out.position = U.clip * float4(p, 1.0);
     out.local = p;
     out.normal = v.normal.xyz;
-    out.tint = TINT[material];
+    out.tint = U.tints[material].xyz;
     out.glow = material == 3 ? 2.0 : material == 4 ? 1.0 : 0.0;
     return out;
 }
 
 fragment Surface viewmodel_fragment(VsRifleOut in [[stage_in]], constant ViewmodelUniforms& U [[buffer(2)]]) {
-    float3 to_muzzle = float3(MUZZLE_X, 0, 0) - in.local;
+    float3 to_muzzle = U.muzzle.xyz - in.local;
     float reach = length(to_muzzle);
     // Depth 0 keeps holes in the wall from painting the rifle.
-    if (in.glow > 1.0) return { float4(display_color(in.local, U.state.w, in.tint), 1.0), 0.0 };
+    if (in.glow > 1.0) return { float4(display_color(in.local, U.display, U.state.w, in.tint), 1.0), 0.0 };
     if (in.glow > 0.0) {
         // The flash is white at the muzzle and cools along each spike.
-        float heat = in.local.x >= MUZZLE_X ? saturate(1.0 - 12.0 * reach) : 0.0;
+        float heat = in.local.x >= U.muzzle.x ? saturate(1.0 - 12.0 * reach) : 0.0;
         return { float4(mix(in.tint, float3(1.0, 0.97, 0.88), heat), 1.0), 0.0 };
     }
     float3 n = normalize(in.normal);

@@ -1,0 +1,73 @@
+// The battle rifle, modelled on Halo 2's. Copy this file to start your own gun:
+//
+//   zig build run -Doptimize=ReleaseFast -- --gun path/to/my_gun.zon
+//
+// Only you see it, and it changes nothing about how the gun shoots.
+//
+// Everything is in metres. The origin is above the grip, on the line of the
+// barrel. +X points down the barrel, +Y is left and +Z is up. `src/guns/guns.zig`
+// explains every field.
+.{
+    .muzzle = .{ 0.58, 0, 0 },
+    .scope = .{ 0.062, 0, 0.1 },
+    .display = .{ .at = .{ 0.0635, 0, 0.06 }, .half_height = 0.0155 },
+    .parts = .{
+        // Black core, open along the side behind the steel zigzag.
+        .{ .box = .{ .from = .{ -0.2, 0, -0.01 }, .to = .{ 0.16, 0, -0.01 }, .from_half = .{ 0.028, 0.0215 }, .to_half = .{ 0.028, 0.0235 } } },
+        // Steel band along the top, with sloped shoulders where the scope
+        // stands and on the stock. Between them the dark bolt cover shows.
+        .{ .box = .{ .from = .{ -0.32, 0, 0.018 }, .to = .{ 0.165, 0, 0.018 }, .from_half = .{ 0.012, 0.024 }, .to_half = .{ 0.012, 0.027 }, .material = .steel } },
+        .{ .box = .{ .from = .{ 0.09, 0, 0.029 }, .to = .{ 0.09, 0, 0.046 }, .from_half = .{ 0.075, 0.026 }, .to_half = .{ 0.052, 0.014 }, .material = .steel } },
+        .{ .box = .{ .from = .{ -0.215, 0, 0.029 }, .to = .{ -0.215, 0, 0.048 }, .from_half = .{ 0.105, 0.024 }, .to_half = .{ 0.09, 0.014 }, .material = .steel } },
+        .{ .box = .{ .from = .{ -0.05, 0, 0.029 }, .to = .{ -0.05, 0, 0.037 }, .from_half = .{ 0.066, 0.018 }, .to_half = .{ 0.066, 0.012 } } },
+        // Steel band along the bottom of the open side, and the zigzag.
+        .{ .box = .{ .from = .{ -0.2, 0, -0.026 }, .to = .{ 0.155, 0, -0.026 }, .from_half = .{ 0.004, 0.0235 }, .to_half = .{ 0.004, 0.0265 }, .material = .steel } },
+        .{ .box = .{ .from = .{ -0.123, 0, -0.025 }, .to = .{ -0.087, 0, 0.009 }, .from_half = .{ 0.0032, 0.0252 }, .to_half = .{ 0.0032, 0.0252 }, .material = .steel } },
+        .{ .box = .{ .from = .{ -0.083, 0, 0.009 }, .to = .{ -0.047, 0, -0.025 }, .from_half = .{ 0.0032, 0.0252 }, .to_half = .{ 0.0032, 0.0252 }, .material = .steel } },
+        .{ .box = .{ .from = .{ -0.043, 0, -0.025 }, .to = .{ -0.007, 0, 0.009 }, .from_half = .{ 0.0032, 0.0252 }, .to_half = .{ 0.0032, 0.0252 }, .material = .steel } },
+        .{ .box = .{ .from = .{ -0.003, 0, 0.009 }, .to = .{ 0.033, 0, -0.025 }, .from_half = .{ 0.0032, 0.0252 }, .to_half = .{ 0.0032, 0.0252 }, .material = .steel } },
+        .{ .box = .{ .from = .{ 0.037, 0, -0.025 }, .to = .{ 0.073, 0, 0.009 }, .from_half = .{ 0.0032, 0.0252 }, .to_half = .{ 0.0032, 0.0252 }, .material = .steel } },
+        .{ .box = .{ .from = .{ 0.077, 0, 0.009 }, .to = .{ 0.113, 0, -0.025 }, .from_half = .{ 0.0032, 0.0252 }, .to_half = .{ 0.0032, 0.0252 }, .material = .steel } },
+        .{ .box = .{ .from = .{ 0.117, 0, -0.025 }, .to = .{ 0.153, 0, 0.009 }, .from_half = .{ 0.0032, 0.0252 }, .to_half = .{ 0.0032, 0.0252 }, .material = .steel } },
+        // Bolt handle on the left, the side the shooter sees.
+        .{ .box = .{ .from = .{ -0.015, 0.024, 0.034 }, .to = .{ 0.02, 0.025, 0.034 }, .from_half = .{ 0.0045, 0.007 }, .to_half = .{ 0.0045, 0.005 }, .material = .accent, .moves = .bolt } },
+        // Handguard: a black chin that narrows downwards, a team stripe, and
+        // the steel arch with daylight between it and the barrel's shroud.
+        .{ .box = .{ .from = .{ 0.256, 0, 0.012 }, .to = .{ 0.256, 0, -0.058 }, .from_half = .{ 0.105, 0.031 }, .to_half = .{ 0.068, 0.02 } } },
+        .{ .box = .{ .from = .{ 0.175, 0, 0.003 }, .to = .{ 0.345, 0, 0.003 }, .from_half = .{ 0.0022, 0.0304 }, .to_half = .{ 0.0022, 0.0304 }, .material = .accent } },
+        .{ .box = .{ .from = .{ 0.15, 0, 0.012 }, .to = .{ 0.355, 0, 0.012 }, .from_half = .{ 0.012, 0.017 }, .to_half = .{ 0.012, 0.015 } } },
+        .{ .box = .{ .from = .{ 0.14, 0, 0.039 }, .to = .{ 0.292, 0, 0.041 }, .from_half = .{ 0.007, 0.014 }, .to_half = .{ 0.006, 0.013 }, .material = .steel } },
+        .{ .box = .{ .from = .{ 0.288, 0, 0.041 }, .to = .{ 0.362, 0, 0.014 }, .from_half = .{ 0.006, 0.013 }, .to_half = .{ 0.009, 0.017 }, .material = .steel } },
+        .{ .box = .{ .from = .{ 0.35, 0, 0.002 }, .to = .{ 0.378, 0, 0 }, .from_half = .{ 0.024, 0.024 }, .to_half = .{ 0.016, 0.015 }, .material = .steel } },
+        // Stock, grip, trigger guard, and the magazine behind them.
+        .{ .box = .{ .from = .{ -0.255, 0, 0.008 }, .to = .{ -0.262, 0, -0.095 }, .from_half = .{ 0.07, 0.022 }, .to_half = .{ 0.055, 0.016 } } },
+        .{ .box = .{ .from = .{ -0.015, 0, -0.135 }, .to = .{ 0.02, 0, -0.034 }, .from_half = .{ 0.018, 0.014 }, .to_half = .{ 0.024, 0.017 } } },
+        .{ .box = .{ .from = .{ 0.035, 0, -0.078 }, .to = .{ 0.095, 0, -0.07 }, .from_half = .{ 0.004, 0.008 }, .to_half = .{ 0.004, 0.008 } } },
+        .{ .box = .{ .from = .{ 0.095, 0, -0.074 }, .to = .{ 0.105, 0, -0.034 }, .from_half = .{ 0.004, 0.008 }, .to_half = .{ 0.004, 0.008 } } },
+        .{ .box = .{ .from = .{ -0.11, 0, -0.112 }, .to = .{ -0.1, 0, -0.03 }, .from_half = .{ 0.036, 0.016 }, .to_half = .{ 0.04, 0.019 }, .moves = .magazine } },
+        .{ .box = .{ .from = .{ -0.112, 0, -0.124 }, .to = .{ -0.11, 0, -0.111 }, .from_half = .{ 0.034, 0.017 }, .to_half = .{ 0.038, 0.018 }, .material = .steel, .moves = .magazine } },
+        // The ammo display under the scope: a hood and the lit face towards
+        // the shooter.
+        .{ .box = .{ .from = .{ 0.065, 0, 0.06 }, .to = .{ 0.13, 0, 0.056 }, .from_half = .{ 0.0185, 0.0235 }, .to_half = .{ 0.012, 0.014 } } },
+        // Barrel, the gas tube below it, and the collar and three prongs of the
+        // flash hider.
+        .{ .rod = .{ .from = .{ 0.37, 0, 0 }, .to = .{ 0.53, 0, 0 }, .from_radius = 0.0095, .to_radius = 0.008 } },
+        .{ .rod = .{ .from = .{ 0.37, 0, -0.019 }, .to = .{ 0.425, 0, -0.019 }, .from_radius = 0.006, .to_radius = 0.006, .material = .steel } },
+        .{ .rod = .{ .from = .{ 0.515, 0, 0 }, .to = .{ 0.542, 0, 0 }, .from_radius = 0.012, .to_radius = 0.0135 } },
+        .{ .box = .{ .from = .{ 0.54, 0, 0.01 }, .to = .{ 0.58, 0, 0.01 }, .from_half = .{ 0.0035, 0.0045 }, .to_half = .{ 0.0025, 0.0035 } } },
+        .{ .box = .{ .from = .{ 0.54, 0.009, -0.006 }, .to = .{ 0.58, 0.009, -0.006 }, .from_half = .{ 0.0045, 0.0035 }, .to_half = .{ 0.0035, 0.0025 } } },
+        .{ .box = .{ .from = .{ 0.54, -0.009, -0.006 }, .to = .{ 0.58, -0.009, -0.006 }, .from_half = .{ 0.0045, 0.0035 }, .to_half = .{ 0.0035, 0.0025 } } },
+        // Eyepiece, tube and front bell, held by two rings. The display's hood
+        // carries the rear ring and a leg on the arch carries the front one.
+        .{ .rod = .{ .from = .{ 0.062, 0, 0.1 }, .to = .{ 0.092, 0, 0.1 }, .from_radius = 0.0175, .to_radius = 0.0165 } },
+        .{ .rod = .{ .from = .{ 0.061, 0, 0.1 }, .to = .{ 0.063, 0, 0.1 }, .from_radius = 0.0135, .to_radius = 0.0135, .material = .glass } },
+        .{ .rod = .{ .from = .{ 0.09, 0, 0.1 }, .to = .{ 0.2, 0, 0.1 }, .from_radius = 0.012, .to_radius = 0.012 } },
+        .{ .rod = .{ .from = .{ 0.108, 0, 0.1 }, .to = .{ 0.12, 0, 0.1 }, .from_radius = 0.015, .to_radius = 0.015, .material = .steel } },
+        .{ .rod = .{ .from = .{ 0.172, 0, 0.1 }, .to = .{ 0.184, 0, 0.1 }, .from_radius = 0.015, .to_radius = 0.015, .material = .steel } },
+        .{ .rod = .{ .from = .{ 0.195, 0, 0.1 }, .to = .{ 0.262, 0, 0.1 }, .from_radius = 0.013, .to_radius = 0.02 } },
+        .{ .box = .{ .from = .{ 0.146, 0, 0.108 }, .to = .{ 0.146, 0, 0.12 }, .from_half = .{ 0.009, 0.009 }, .to_half = .{ 0.007, 0.007 } } },
+        .{ .box = .{ .from = .{ 0.137, 0.015, 0.1 }, .to = .{ 0.155, 0.015, 0.1 }, .from_half = .{ 0.007, 0.006 }, .to_half = .{ 0.007, 0.006 } } },
+        .{ .box = .{ .from = .{ 0.114, 0, 0.044 }, .to = .{ 0.114, 0, 0.092 }, .from_half = .{ 0.01, 0.01 }, .to_half = .{ 0.006, 0.008 }, .material = .steel } },
+        .{ .box = .{ .from = .{ 0.178, 0, 0.04 }, .to = .{ 0.178, 0, 0.092 }, .from_half = .{ 0.016, 0.011 }, .to_half = .{ 0.006, 0.008 }, .material = .steel } },
+    },
+}

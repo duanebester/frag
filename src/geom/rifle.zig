@@ -1,25 +1,31 @@
-//! The first-person rifle, its two gloved hands and its muzzle flash.
+//! The first-person gun: a list of flat plates and rods, plus the two gloved
+//! hands and the muzzle flash that every gun gets.
 //!
-//! `gfx/viewmodel.zig` holds and moves this mesh. It is built from the same
-//! flat plates as the runners. Its shape and colours follow Halo 2's battle
-//! rifle: a blue-gray steel spine over black furniture.
+//! The guns themselves are files, read by `guns/guns.zig`. This module says
+//! what a gun is, whether one is fit to be shown, and turns it into a mesh
+//! for `gfx/viewmodel.zig` to hold and move.
 //!
 //! Model space: the origin is on the bore line above the grip, +X points
 //! down the barrel, +Y is left and +Z is up.
 
 const std = @import("std");
+const assert = std.debug.assert;
 
+const limits = @import("../limits.zig");
+const math = @import("../core/math.zig");
+const mesh = @import("../core/mesh.zig");
 const plates = @import("plates.zig");
 
-/// Written to `normal.w`; `viewmodel.metal` repeats the values.
-const Material = enum(u8) { metal = 0, shell = 1, accent = 2, display = 3, flash = 4, steel = 5, glass = 6 };
+/// Written to `normal.w`, where the shader uses it to look up `Fit.tints`.
+pub const Material = enum(u8) { metal = 0, shell = 1, accent = 2, display = 3, flash = 4, steel = 5, glass = 6 };
+const MATERIAL_COUNT = @typeInfo(Material).@"enum".field_names.len;
 
 /// Written to `position.w`. The bolt slides back on each shot. Flash
 /// pieces grow out of the muzzle and vanish within a few frames. The
 /// magazine drops out and comes back during a reload.
-const Joint = enum(u8) { none = 0, bolt = 1, flash = 2, magazine = 3 };
+pub const Joint = enum(u8) { none = 0, bolt = 1, flash = 2, magazine = 3 };
 
-const Piece = plates.Piece(Material, Joint);
+pub const Piece = plates.Piece(Material, Joint);
 
 /// Where the resting muzzle sits from the eye, along the view's own axes.
 /// The one source for both the drawn rifle (`gfx/viewmodel.zig`) and the
@@ -31,109 +37,124 @@ pub const MUZZLE_FORWARD_M: f32 = 0.80;
 pub const MUZZLE_RIGHT_M: f32 = 0.13;
 pub const MUZZLE_DOWN_M: f32 = 0.135;
 
-/// The same muzzle in model space, at the end of the bore line.
-pub const MUZZLE_X: f32 = 0.58;
+/// The muzzle those three describe, in model space. A gun that ends somewhere
+/// else moves the start of its owner's tracers there, on their screen only.
+pub const MUZZLE: math.Vec3 = math.Vec3.init(0.58, 0, 0);
 
-/// The ammo display: the back of the block on top of the rifle. The
-/// fragment shader lights the digits on it, so they cost no geometry.
-pub const DISPLAY_Z: f32 = 0.060;
-pub const DISPLAY_HALF_WIDTH_M: f32 = 0.0205;
-pub const DISPLAY_HALF_HEIGHT_M: f32 = 0.0155;
+/// Where the resting gun's origin sits from the eye. The same for every gun,
+/// so the hands stay put whatever they hold.
+pub const HOLD: math.Vec3 = math.Vec3.init(MUZZLE_FORWARD_M, -MUZZLE_RIGHT_M, -MUZZLE_DOWN_M).sub(MUZZLE);
 
-/// Axis of the scope on top of the display. Zooming lifts it to the eye.
-pub const SIGHT_Z: f32 = 0.100;
+/// Width of the ammo display against its height. Room for two digits.
+pub const DISPLAY_ASPECT: f32 = 1.32;
 
-/// Laid out like Halo 2's battle rifle: a deep black handguard under a
-/// steel arch, a thin barrel, a slim scope on a hump, the magazine behind
-/// the grip and a deep stock. A piece that points up or down and narrows on
-/// the way gives a part its sloped sides.
-const gun_pieces = body_pieces ++ furniture_pieces ++ barrel_pieces ++ scope_pieces;
-
-const body_pieces = [_]Piece{
-    // Black core, open along the side behind the steel zigzag.
-    .{ .from = .{ -0.20, 0, -0.010 }, .to = .{ 0.16, 0, -0.010 }, .from_half = .{ 0.028, 0.0215 }, .to_half = .{ 0.028, 0.0235 } },
-    // Steel band along the top, with sloped shoulders where the scope
-    // stands and on the stock. Between them the dark bolt cover shows.
-    .{ .from = .{ -0.32, 0, 0.018 }, .to = .{ 0.165, 0, 0.018 }, .from_half = .{ 0.012, 0.024 }, .to_half = .{ 0.012, 0.027 }, .material = .steel },
-    .{ .from = .{ 0.090, 0, 0.029 }, .to = .{ 0.090, 0, 0.046 }, .from_half = .{ 0.075, 0.026 }, .to_half = .{ 0.052, 0.014 }, .material = .steel },
-    .{ .from = .{ -0.215, 0, 0.029 }, .to = .{ -0.215, 0, 0.048 }, .from_half = .{ 0.105, 0.024 }, .to_half = .{ 0.090, 0.014 }, .material = .steel },
-    .{ .from = .{ -0.050, 0, 0.029 }, .to = .{ -0.050, 0, 0.037 }, .from_half = .{ 0.066, 0.018 }, .to_half = .{ 0.066, 0.012 } },
-    // Steel band along the bottom of the open side, and the zigzag.
-    .{ .from = .{ -0.20, 0, -0.026 }, .to = .{ 0.155, 0, -0.026 }, .from_half = .{ 0.004, 0.0235 }, .to_half = .{ 0.004, 0.0265 }, .material = .steel },
-    zigzag(-0.105, 1),
-    zigzag(-0.065, -1),
-    zigzag(-0.025, 1),
-    zigzag(0.015, -1),
-    zigzag(0.055, 1),
-    zigzag(0.095, -1),
-    zigzag(0.135, 1),
-    // Bolt handle on the left, the side the shooter sees.
-    .{ .from = .{ -0.015, 0.024, 0.034 }, .to = .{ 0.020, 0.025, 0.034 }, .from_half = .{ 0.0045, 0.007 }, .to_half = .{ 0.0045, 0.005 }, .material = .accent, .joint = .bolt },
+/// Linear colours, in the order of `Material`. A gun file may change all but
+/// the display's and the flash's.
+pub const TINTS: [MATERIAL_COUNT]math.Vec4 = .{
+    math.Vec4.init(0.050, 0.056, 0.070, 0), // metal
+    math.Vec4.init(0.78, 0.80, 0.83, 0), // shell
+    math.Vec4.init(0.04, 0.24, 0.80, 0), // accent, the blue team's
+    math.Vec4.init(0.010, 0.014, 0.020, 0), // display, behind the digits
+    math.Vec4.init(1.00, 0.62, 0.18, 0), // flash
+    math.Vec4.init(0.19, 0.235, 0.29, 0), // steel
+    math.Vec4.init(0.020, 0.070, 0.130, 0), // glass
 };
 
-const furniture_pieces = [_]Piece{
-    // Handguard: a black chin that narrows downwards, a team stripe, and
-    // the steel arch with daylight between it and the barrel's shroud.
-    .{ .from = .{ 0.256, 0, 0.012 }, .to = .{ 0.256, 0, -0.058 }, .from_half = .{ 0.105, 0.031 }, .to_half = .{ 0.068, 0.020 } },
-    .{ .from = .{ 0.175, 0, 0.003 }, .to = .{ 0.345, 0, 0.003 }, .from_half = .{ 0.0022, 0.0304 }, .to_half = .{ 0.0022, 0.0304 }, .material = .accent },
-    .{ .from = .{ 0.150, 0, 0.012 }, .to = .{ 0.355, 0, 0.012 }, .from_half = .{ 0.012, 0.017 }, .to_half = .{ 0.012, 0.015 } },
-    .{ .from = .{ 0.140, 0, 0.039 }, .to = .{ 0.292, 0, 0.041 }, .from_half = .{ 0.007, 0.014 }, .to_half = .{ 0.006, 0.013 }, .material = .steel },
-    .{ .from = .{ 0.288, 0, 0.041 }, .to = .{ 0.362, 0, 0.014 }, .from_half = .{ 0.006, 0.013 }, .to_half = .{ 0.009, 0.017 }, .material = .steel },
-    .{ .from = .{ 0.350, 0, 0.002 }, .to = .{ 0.378, 0, 0 }, .from_half = .{ 0.024, 0.024 }, .to_half = .{ 0.016, 0.015 }, .material = .steel },
-    // Stock, grip, trigger guard, and the magazine behind them.
-    .{ .from = .{ -0.255, 0, 0.008 }, .to = .{ -0.262, 0, -0.095 }, .from_half = .{ 0.070, 0.022 }, .to_half = .{ 0.055, 0.016 } },
-    .{ .from = .{ -0.015, 0, -0.135 }, .to = .{ 0.020, 0, -0.034 }, .from_half = .{ 0.018, 0.014 }, .to_half = .{ 0.024, 0.017 } },
-    .{ .from = .{ 0.035, 0, -0.078 }, .to = .{ 0.095, 0, -0.070 }, .from_half = .{ 0.004, 0.008 }, .to_half = .{ 0.004, 0.008 } },
-    .{ .from = .{ 0.095, 0, -0.074 }, .to = .{ 0.105, 0, -0.034 }, .from_half = .{ 0.004, 0.008 }, .to_half = .{ 0.004, 0.008 } },
-    .{ .from = .{ -0.110, 0, -0.112 }, .to = .{ -0.100, 0, -0.030 }, .from_half = .{ 0.036, 0.016 }, .to_half = .{ 0.040, 0.019 }, .joint = .magazine },
-    .{ .from = .{ -0.112, 0, -0.124 }, .to = .{ -0.110, 0, -0.111 }, .from_half = .{ 0.034, 0.017 }, .to_half = .{ 0.038, 0.018 }, .material = .steel, .joint = .magazine },
-    // The ammo display under the scope: a hood and the lit face towards
-    // the shooter.
-    .{ .from = .{ 0.065, 0, DISPLAY_Z }, .to = .{ 0.130, 0, DISPLAY_Z - 0.004 }, .from_half = .{ DISPLAY_HALF_HEIGHT_M + 0.003, DISPLAY_HALF_WIDTH_M + 0.003 }, .to_half = .{ 0.012, 0.014 } },
-    .{ .from = .{ 0.0635, 0, DISPLAY_Z }, .to = .{ 0.066, 0, DISPLAY_Z }, .from_half = .{ DISPLAY_HALF_HEIGHT_M, DISPLAY_HALF_WIDTH_M }, .to_half = .{ DISPLAY_HALF_HEIGHT_M, DISPLAY_HALF_WIDTH_M }, .material = .display },
+pub const Gun = struct {
+    pieces: []const Piece,
+    /// The palm of the hand that holds the front.
+    front_hand: math.Vec3 = FRONT_HAND,
+    fit: Fit,
 };
 
-/// Barrel, the gas tube below it, and the collar and three prongs of the
-/// flash hider.
-const barrel_pieces = rodPart(0, .{ 0.37, 0.53 }, .{ 0.0095, 0.0080 }, .metal) ++
-    rodPart(-0.019, .{ 0.37, 0.425 }, .{ 0.0060, 0.0060 }, .steel) ++
-    rodPart(0, .{ 0.515, 0.542 }, .{ 0.0120, 0.0135 }, .metal) ++ [_]Piece{
-    .{ .from = .{ 0.540, 0, 0.010 }, .to = .{ MUZZLE_X, 0, 0.010 }, .from_half = .{ 0.0035, 0.0045 }, .to_half = .{ 0.0025, 0.0035 } },
-    .{ .from = .{ 0.540, 0.009, -0.006 }, .to = .{ MUZZLE_X, 0.009, -0.006 }, .from_half = .{ 0.0045, 0.0035 }, .to_half = .{ 0.0035, 0.0025 } },
-    .{ .from = .{ 0.540, -0.009, -0.006 }, .to = .{ MUZZLE_X, -0.009, -0.006 }, .from_half = .{ 0.0045, 0.0035 }, .to_half = .{ 0.0035, 0.0025 } },
+/// What drawing and moving the gun needs to know about it.
+pub const Fit = struct {
+    /// Where the flash and the tracers start.
+    muzzle: math.Vec3,
+    /// Zooming brings this point to the eye.
+    scope: math.Vec3,
+    /// How many times larger the scope shows the world.
+    zoom: f32 = 2,
+    /// Middle of the ammo display, which faces the shooter, and in `w` half
+    /// its height. The shader lights the digits, so they cost no geometry.
+    display: math.Vec4,
+    tints: [MATERIAL_COUNT]math.Vec4 = TINTS,
 };
 
-/// Eyepiece, tube and front bell, held by two rings. The display's hood
-/// carries the rear ring and a leg on the arch carries the front one.
-const scope_pieces = rodPart(SIGHT_Z, .{ 0.062, 0.092 }, .{ 0.0175, 0.0165 }, .metal) ++
-    rodPart(SIGHT_Z, .{ 0.0610, 0.0630 }, .{ 0.0135, 0.0135 }, .glass) ++
-    rodPart(SIGHT_Z, .{ 0.090, 0.200 }, .{ 0.0120, 0.0120 }, .metal) ++
-    rodPart(SIGHT_Z, .{ 0.108, 0.120 }, .{ 0.0150, 0.0150 }, .steel) ++
-    rodPart(SIGHT_Z, .{ 0.172, 0.184 }, .{ 0.0150, 0.0150 }, .steel) ++
-    rodPart(SIGHT_Z, .{ 0.195, 0.262 }, .{ 0.0130, 0.0200 }, .metal) ++ [_]Piece{
-    .{ .from = .{ 0.146, 0, SIGHT_Z + 0.008 }, .to = .{ 0.146, 0, SIGHT_Z + 0.020 }, .from_half = .{ 0.009, 0.009 }, .to_half = .{ 0.007, 0.007 } },
-    .{ .from = .{ 0.137, 0.015, SIGHT_Z }, .to = .{ 0.155, 0.015, SIGHT_Z }, .from_half = .{ 0.007, 0.006 }, .to_half = .{ 0.007, 0.006 } },
-    .{ .from = .{ 0.114, 0, 0.044 }, .to = .{ 0.114, 0, SIGHT_Z - 0.008 }, .from_half = .{ 0.010, 0.010 }, .to_half = .{ 0.006, 0.008 }, .material = .steel },
-    .{ .from = .{ 0.178, 0, 0.040 }, .to = .{ 0.178, 0, SIGHT_Z - 0.008 }, .from_half = .{ 0.016, 0.011 }, .to_half = .{ 0.006, 0.008 }, .material = .steel },
-};
+// =============================================================================
+// Checks
+// =============================================================================
 
-/// One slanted bar of the zigzag, centred on `x`. It runs through the
-/// whole body, so it shows on both sides.
-fn zigzag(comptime x: f32, comptime slope: f32) Piece {
-    return .{ .from = .{ x - 0.018, 0, -0.008 - slope * 0.017 }, .to = .{ x + 0.018, 0, -0.008 + slope * 0.017 }, .from_half = .{ 0.0032, 0.0252 }, .to_half = .{ 0.0032, 0.0252 }, .material = .steel };
+/// How far a gun may reach from its origin, against the muzzle's 0.58.
+const REACH_BACK_M: f32 = 0.6;
+const REACH_FRONT_M: f32 = 1.0;
+const REACH_SIDE_M: f32 = 0.3;
+/// Thinner than this flickers, and thicker than this is a wall.
+const HALF_MIN_M: f32 = 0.0005;
+const HALF_MAX_M: f32 = 0.2;
+const LENGTH_MIN_M: f32 = 0.002;
+/// Tangent of the angle around the crosshair to keep clear: 42 pixels on a
+/// 1080-line screen, where the crosshair reaches 14.
+const CLEAR_TANGENT: f32 = 0.06;
+
+/// Whether `point` is close enough to the hands. False for NaN.
+pub fn withinReach(point: math.Vec3) bool {
+    const along = point.x() >= -REACH_BACK_M and point.x() <= REACH_FRONT_M;
+    const beside = @abs(point.y()) <= REACH_SIDE_M and @abs(point.z()) <= REACH_SIDE_M;
+    return along and beside;
 }
 
-/// An eight-sided part of the scope or barrel, at height `z`. `along` is
-/// where it starts and ends, and `radii` its size at both ends.
-fn rodPart(comptime z: f32, comptime along: [2]f32, comptime radii: [2]f32, comptime material: Material) [4]Piece {
-    return plates.rod(Piece{ .from = .{ along[0], 0, z }, .to = .{ along[1], 0, z }, .from_half = @splat(radii[0]), .to_half = @splat(radii[1]), .material = material });
+/// What is wrong with a piece, or null. A piece without a fault bakes safely
+/// and leaves the crosshair clear while the gun rests.
+pub fn fault(piece: *const Piece) ?[]const u8 {
+    assert(piece.joint != .flash);
+    assert(piece.material != .display);
+    const from = vector(piece.from);
+    const to = vector(piece.to);
+    if (!withinReach(from) or !withinReach(to)) return "is too far from the grip: X may be -0.6 to 1.0, Y and Z -0.3 to 0.3";
+    for ([_]f32{ piece.from_half[0], piece.from_half[1], piece.to_half[0], piece.to_half[1] }) |half| {
+        if (!(half >= HALF_MIN_M and half <= HALF_MAX_M)) return "has a half size outside 0.0005 to 0.2";
+    }
+    if (!(@abs(piece.roll) <= 2.0 * std.math.pi)) return "turns more than 360 degrees";
+    const length = to.sub(from).length();
+    if (length < LENGTH_MIN_M) return "is shorter than 0.002";
+    if (@abs(to.y() - from.y()) >= plates.SIDEWAYS_MAX * length) return "runs straight sideways: run it along X or Z and make it wide instead";
+    if (coversCrosshair(piece)) return "covers the crosshair";
+    return null;
 }
 
-const hand_pieces = [_]Piece{
+/// Whether a piece may come close to the middle of the screen. A box lies on
+/// one side of a plane when its corners do, so it is clear if all of them are
+/// beyond the same side of the clear square. That also holds for corners
+/// behind the eye, where a projection would not.
+fn coversCrosshair(piece: *const Piece) bool {
+    var beyond: [4]bool = @splat(true);
+    for (plates.boxVertices(piece.*)) |vertex| {
+        const seen = vector(.{ vertex.position.x(), vertex.position.y(), vertex.position.z() }).add(HOLD);
+        const margin = seen.x() * CLEAR_TANGENT;
+        for (&beyond, [_]f32{ seen.y(), -seen.y(), seen.z(), -seen.z() }) |*side, reach| {
+            side.* = side.* and reach >= margin;
+        }
+    }
+    return std.mem.allEqual(bool, &beyond, false);
+}
+
+// =============================================================================
+// Hands and flash
+// =============================================================================
+
+/// Where `front_hand` holds.
+const FRONT_HAND: math.Vec3 = math.Vec3.init(0.27, 0, -0.058);
+
+const back_hand = [_]Piece{
     // Right hand on the grip, its sleeve running back past the eye and
     // clear of the magazine.
     .{ .from = .{ -0.020, -0.004, -0.100 }, .to = .{ 0.022, -0.004, -0.045 }, .from_half = .{ 0.034, 0.030 }, .to_half = .{ 0.032, 0.028 } },
     .{ .from = .{ -0.28, -0.17, -0.25 }, .to = .{ -0.035, -0.016, -0.095 }, .from_half = .{ 0.055, 0.050 }, .to_half = .{ 0.032, 0.030 } },
+};
+
+/// Held under the handguard, and moved with `Gun.front_hand`.
+const front_hand = [_]Piece{
     // Left hand under the handguard, with thumb and fingers up its side.
     .{ .from = .{ 0.215, 0.006, -0.076 }, .to = .{ 0.325, 0.004, -0.068 }, .from_half = .{ 0.022, 0.037 }, .to_half = .{ 0.018, 0.032 } },
     .{ .from = .{ 0.245, 0.040, -0.062 }, .to = .{ 0.262, 0.034, -0.020 }, .from_half = .{ 0.012, 0.009 }, .to_half = .{ 0.009, 0.006 } },
@@ -145,9 +166,9 @@ const hand_pieces = [_]Piece{
     .{ .from = .{ -0.02, 0.150, -0.204 }, .to = .{ 0.140, 0.067, -0.104 }, .from_half = .{ 0.012, 0.030 }, .to_half = .{ 0.008, 0.022 }, .material = .shell },
 };
 
-/// A star of thin spikes: solid geometry, so the flash needs no blending
-/// and no pass of its own.
-const flash_pieces = [_]Piece{
+/// A star of thin spikes from the muzzle: solid geometry, so the flash needs
+/// no blending and no pass of its own.
+const flash_spikes = [_]Piece{
     flashSpike(.{ 0.20, 0, 0 }, 0.026),
     flashSpike(.{ 0.05, 0.085, 0.030 }, 0.013),
     flashSpike(.{ 0.05, -0.085, 0.030 }, 0.013),
@@ -156,33 +177,84 @@ const flash_pieces = [_]Piece{
     flashSpike(.{ 0.05, 0, 0.100 }, 0.013),
 };
 
-fn flashSpike(comptime reach: [3]f32, comptime half: f32) Piece {
-    return .{
-        .from = .{ MUZZLE_X, 0, 0 },
-        .to = .{ MUZZLE_X + reach[0], reach[1], reach[2] },
-        .from_half = .{ half, half },
-        .to_half = .{ 0.001, 0.001 },
-        .material = .flash,
-        .joint = .flash,
-    };
+fn flashSpike(reach: [3]f32, half: f32) Piece {
+    return .{ .from = .{ 0, 0, 0 }, .to = reach, .from_half = .{ half, half }, .to_half = .{ 0.001, 0.001 }, .material = .flash, .joint = .flash };
 }
 
-const pieces = gun_pieces ++ hand_pieces ++ flash_pieces;
+// =============================================================================
+// Mesh
+// =============================================================================
 
-pub const TOTAL_VERTS: u32 = pieces.len * plates.PIECE_VERTS;
+const PIECES_MAX = limits.MAX_GUN_PIECES + back_hand.len + front_hand.len + flash_spikes.len + 1;
 
-/// Build the mesh at comptime; the slices land in `.rodata`.
-pub inline fn bake() plates.Mesh {
-    return plates.bake(&pieces);
+/// Room to build one gun: about 300 KB, so it goes on the heap.
+pub const Workbench = struct {
+    pieces: [PIECES_MAX]Piece,
+    vertices: [PIECES_MAX * plates.PIECE_VERTS]mesh.Vertex,
+    indices: [PIECES_MAX * plates.PIECE_INDICES]u32,
+};
+
+/// Build the mesh of `gun` with its hands and flash. The result points into
+/// `bench`.
+pub noinline fn build(bench: *Workbench, gun: *const Gun) plates.Mesh {
+    assert(gun.pieces.len > 0);
+    assert(gun.pieces.len <= limits.MAX_GUN_PIECES);
+    var count: u32 = 0;
+    count = append(bench, count, gun.pieces, math.Vec3.zero);
+    count = append(bench, count, &back_hand, math.Vec3.zero);
+    count = append(bench, count, &front_hand, gun.front_hand.sub(FRONT_HAND));
+    count = append(bench, count, &flash_spikes, gun.fit.muzzle);
+    count = append(bench, count, &.{displayFace(&gun.fit)}, math.Vec3.zero);
+    const vertices = bench.vertices[0 .. count * plates.PIECE_VERTS];
+    const indices = bench.indices[0 .. count * plates.PIECE_INDICES];
+    plates.bakeInto(bench.pieces[0..count], vertices, indices);
+    return .{ .vertices = vertices, .indices = indices };
 }
 
-test "the barrel ends at the muzzle that tracers start from" {
-    // `gfx/viewmodel.zig` hangs the mesh by its muzzle, so a longer barrel here would swallow the tracer's start.
-    const m = comptime bake();
-    var tip: f32 = 0;
-    for (m.vertices) |vertex| {
-        if (vertex.normal.v[3] == @as(f32, @floatFromInt(@backingInt(Material.flash)))) continue;
-        tip = @max(tip, vertex.position.x());
+fn append(bench: *Workbench, count: u32, pieces: []const Piece, shift: math.Vec3) u32 {
+    assert(count + pieces.len <= PIECES_MAX);
+    assert(shift.isFinite());
+    for (bench.pieces[count..][0..pieces.len], pieces) |*out, piece| {
+        out.* = piece;
+        for (&out.from, &out.to, [_]f32{ shift.x(), shift.y(), shift.z() }) |*from, *to, by| {
+            from.* += by;
+            to.* += by;
+        }
     }
-    try std.testing.expectApproxEqAbs(MUZZLE_X, tip, 1e-5);
+    return count + @as(u32, @intCast(pieces.len));
+}
+
+/// A thin plate whose back is the display.
+fn displayFace(fit: *const Fit) Piece {
+    const half = fit.display.w();
+    assert(half > 0);
+    assert(fit.display.xyz().isFinite());
+    const at: [3]f32 = .{ fit.display.x(), fit.display.y(), fit.display.z() };
+    const halves: [2]f32 = .{ half, half * DISPLAY_ASPECT };
+    return .{ .from = at, .to = .{ at[0] + 0.0025, at[1], at[2] }, .from_half = halves, .to_half = halves, .material = .display };
+}
+
+fn vector(point: [3]f32) math.Vec3 {
+    return math.Vec3.init(point[0], point[1], point[2]);
+}
+
+test "a gun part may be anywhere but in front of the crosshair" {
+    // The eye looks along +X past the gun, up and to the left of it.
+    const eye_line = HOLD.neg();
+    const Case = struct { y: f32, z: f32, x: f32 = 0.4, half: f32 = 0.01, covers: bool };
+    for ([_]Case{
+        .{ .y = eye_line.y(), .z = eye_line.z(), .covers = true },
+        .{ .y = eye_line.y(), .z = eye_line.z() - 0.045, .covers = true }, // 0.037 to clear at 0.62 m
+        .{ .y = eye_line.y(), .z = eye_line.z() - 0.05, .covers = false },
+        .{ .y = eye_line.y() - 0.06, .z = eye_line.z(), .covers = false },
+        .{ .y = eye_line.y() + 0.06, .z = eye_line.z(), .covers = false },
+        .{ .y = 0, .z = 0, .covers = false },
+        // Corners on every side of the middle, though none is near it.
+        .{ .y = eye_line.y(), .z = eye_line.z(), .half = 0.15, .covers = true },
+    }) |case| {
+        const piece: Piece = .{ .from = .{ case.x - 0.02, case.y, case.z }, .to = .{ case.x, case.y, case.z }, .from_half = @splat(case.half), .to_half = @splat(case.half) };
+        const found = fault(&piece);
+        try std.testing.expectEqual(case.covers, found != null);
+        if (found) |reason| try std.testing.expectEqualStrings("covers the crosshair", reason);
+    }
 }
