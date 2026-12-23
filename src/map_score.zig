@@ -3,6 +3,7 @@
 //!
 //!   zig build map-score -Doptimize=ReleaseFast            test the scoring
 //!   zig build map-score -Doptimize=ReleaseFast -- skyline my_map.zon
+//!   ... -- 1234 1235                          generated maps, by their seeds
 //!   ... -- --rounds 60 --seed 0x7
 //!
 //! Without a map it runs the scoring test: every deliberately broken map
@@ -14,6 +15,7 @@ const assert = std.debug.assert;
 
 const broken_maps = @import("bench/broken_maps.zig");
 const clock = @import("platform/clock.zig");
+const drafts = @import("ai/drafts.zig");
 const duel = @import("bench/duel.zig");
 const limits = @import("limits.zig");
 const map_bake = @import("geom/bake.zig");
@@ -59,7 +61,13 @@ pub fn main(init: std.process.Init) !void {
         if (!try testScoring(gpa, rounds, seed)) std.process.exit(1);
         return;
     }
-    for (names.items) |name| _ = try scoreMap(gpa, name, maps.find(name) orelse loadMap(init.io, gpa, arena, name), rounds, seed);
+    for (names.items) |name| {
+        const desc = maps.find(name) orelse if (try drafts.fromName(arena, name)) |draft|
+            &draft.desc
+        else
+            loadMap(init.io, gpa, arena, name);
+        _ = try scoreMap(gpa, name, desc, rounds, seed);
+    }
 }
 
 fn fail(comptime format: []const u8, args: anytype) noreturn {

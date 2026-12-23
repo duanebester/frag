@@ -52,6 +52,9 @@ zig build run -Doptimize=ReleaseFast -- --skyline --windowed --bots 0
 # Fight on a Skyline whose bridge splits when you camp it
 zig build run -Doptimize=ReleaseFast -- --director --windowed
 
+# Four against four on a new rooftop; it prints the seed, so you can play it again
+zig build run -Doptimize=ReleaseFast -- --map random --windowed
+
 # Run the test suite (also enforces the source-tree layer DAG)
 zig build test
 ```
@@ -63,12 +66,15 @@ by `zig build run`):
 
 ```
 frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--teammates N]
-     [--map NAME | --skyline]
+     [--map NAME | --map SEED | --skyline]
      [--director] [--adviser HOST:PORT] [--windowed]
 
   --map NAME           play another map (offline only): arena, skyline, or a
                        map from the scoring test, such as sniper_perch,
                        sky_perch or watched_door
+  --map SEED           play the generated rooftop with that number (offline
+                       only). The same number always gives the same map;
+                       random picks a new one
   --skyline            the same as --map skyline
   --director           let a director lead the bots, offline or on a
                        server. It thinks on its own thread. Offline it plays

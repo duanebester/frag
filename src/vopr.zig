@@ -14,6 +14,7 @@
 //!   zig build vopr                            16 random seeds on the arena
 //!   zig build vopr -- --map skyline           another built-in map
 //!   zig build vopr -- --map my_map.zon        a map file (maps/file.zig)
+//!   zig build vopr -- --map 1234              a generated map, by its seed
 //!   zig build vopr -- --scenario duel.zon     a scenario (bench/scenario.zig)
 //!   zig build vopr -- --seeds 200             200 random seeds
 //!   zig build vopr -- --seed 0x1234           replay one seed
@@ -24,6 +25,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const clock = @import("platform/clock.zig");
+const drafts = @import("ai/drafts.zig");
 const limits = @import("limits.zig");
 const map_bake = @import("geom/bake.zig");
 const map_file = @import("maps/file.zig");
@@ -78,7 +80,10 @@ pub fn main(init: std.process.Init) !void {
     if (options.map != null and scenario.map != null) fail("the scenario already names its map", .{});
     const map_name = options.map orelse scenario.map orelse maps.named[0].name;
 
-    const desc = maps.find(map_name) orelse try loadMap(init.io, gpa, arena, map_name);
+    const desc = maps.find(map_name) orelse if (try drafts.fromName(arena, map_name)) |draft|
+        &draft.desc
+    else
+        try loadMap(init.io, gpa, arena, map_name);
     // Nothing frees the course: it lives as long as the process.
     var course = vopr.Course.init(arena, desc) catch |err| fail("map {s}: {s}", .{ map_name, @errorName(err) });
     scenario.validate(course.map) catch |err| fail("scenario on {s}: {s}", .{ map_name, @errorName(err) });
@@ -282,6 +287,7 @@ fn printReplay(seed: u64, options: Options) void {
 
 test {
     _ = @import("ai/routes.zig");
+    _ = @import("ai/drafts.zig");
     _ = @import("bench/scenario.zig");
     _ = @import("bench/vopr.zig");
     _ = @import("maps/file.zig");

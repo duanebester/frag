@@ -20,6 +20,8 @@ const assert = std.debug.assert;
 
 const arena = @import("core/arena.zig");
 const broken_maps = @import("bench/broken_maps.zig");
+const clock = @import("platform/clock.zig");
+const drafts = @import("ai/drafts.zig");
 const engine = @import("engine.zig");
 const limits = @import("limits.zig");
 const map_bake = @import("geom/bake.zig");
@@ -51,7 +53,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (net_config.director and net_config.mode == .offline and net_config.map == null) net_config.map = "skyline_shifting";
-    const map = findMap(net_config.map) orelse {
+    const map = findMap(net_config.map) orelse try generatedMap(init.gpa, net_config.map.?) orelse {
         printMapNames(net_config.map.?);
         return error.UnknownMap;
     };
@@ -69,7 +71,8 @@ pub fn main(init: std.process.Init) !void {
         net_config.bot_count = ARENA_BOTS_DEFAULT;
     }
     const on_skyline = map == maps.find("skyline").? or map == maps.find("skyline_shifting").?;
-    if (on_skyline and net_config.bot_count > 0 and !net_config.teammates_explicit) {
+    // Generated maps are Skyline's size and have its two ends.
+    if ((on_skyline or map.look == .rooftop) and net_config.bot_count > 0 and !net_config.teammates_explicit) {
         net_config.teammate_count = @min(SKYLINE_TEAMMATES_DEFAULT, net_cli.MAX_TEAM_BOTS -| net_config.bot_count);
     }
     if (net_config.teammate_count > 0 and net_config.bot_count + net_config.teammate_count > net_cli.MAX_TEAM_BOTS) {
@@ -128,10 +131,21 @@ fn findMap(name: ?[]const u8) ?*const map_bake.MapDesc {
     return found;
 }
 
+/// The map a seed stands for, or null when `name` is not one. It is made
+/// before the allocator is sealed and lives as long as the process.
+fn generatedMap(gpa: std.mem.Allocator, name: []const u8) !?*const map_bake.MapDesc {
+    if (name.len == 0) return null;
+    assert(findMap(name) == null);
+    clock.init();
+    const draft = try drafts.fromName(gpa, name) orelse return null;
+    assert(draft.desc.look == .rooftop);
+    return &draft.desc;
+}
+
 fn printMapNames(unknown: []const u8) void {
     assert(findMap(unknown) == null);
     assert(maps.named.len > 0);
-    std.debug.print("error: no map named {s}\nmaps:", .{unknown});
+    std.debug.print("error: no map named {s}\nmaps: random, any number (a seed),", .{unknown});
     inline for (.{ &maps.named, &broken_maps.all, &broken_maps.unseen, &broken_maps.harmless }) |list| {
         for (list) |entry| std.debug.print(" {s}", .{entry.name});
     }
@@ -149,7 +163,8 @@ fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
             "  --adviser HOST:PORT       --director, with a local language model's advice (llama-server)\n" ++
             "  --director                offline or server: bots are led; offline, Skyline splits its bridge\n" ++
             "  --map NAME                play another map offline; a wrong name lists them all\n" ++
-            "  --teammates N             N bots on your side (offline; 3 on Skyline, 0 elsewhere)\n" ++
+            "  --map SEED                play the generated map with that number; random picks one\n" ++
+            "  --teammates N             N bots on your side (offline; 3 on Skyline and generated maps, 0 elsewhere)\n" ++
             "  --skyline                 the same as --map skyline\n" ++
             "  --offline                 single-player (default)\n" ++
             "  --server [{d}]            listen on UDP/IPv4 (default port {d})\n" ++
@@ -265,6 +280,7 @@ comptime {
     _ = @import("maps/test_arena.zig");
     _ = @import("maps/arena.zig");
     _ = @import("maps/skyline.zig");
+    _ = @import("maps/generate.zig");
     _ = @import("gfx/sun_map.zig");
 
     // Phase 6.1 — lit static-mesh rendering. `shaders.zig` and

@@ -46,6 +46,8 @@ dependent rename deferred).
 > from. The entry below is the original record.
 > The layer now also holds:
 >
+> - `drafts.zig`: turns a seed into a map worth playing. It explores each
+>   generated layout and takes the first one without a fault.
 > - `routes.zig`: explores a map with the real movement code, then plans and
 >   walks routes over the result.
 > - `tactics.zig`: one bot's mind. The offline game and the map scoring share

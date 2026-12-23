@@ -119,7 +119,7 @@ pub noinline fn initInPlace(
     assert(indices.len > 0);
     assert(indices.len % 3 == 0); // Triangles only.
     assert(ao_values.len == vertices.len);
-    assert(vertices.len <= limits.MAX_VERTICES_TOTAL);
+    assert(vertices.len <= limits.MAX_DRAW_VERTICES);
     assert(indices.len <= limits.MAX_DRAW_INDICES);
 
     const new_buffer_with_bytes = objc.sel("newBufferWithBytes:length:options:");

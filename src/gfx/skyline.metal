@@ -225,8 +225,8 @@ static half3 paving(float3 world) {
     float joint = max(bars(cell.x, 0.008, width.x), bars(cell.y, 0.008, width.y));
     half3 color = PAVING * half(1.0 - 0.45 * joint);
     float across = abs(abs(world.x) - 12.5);
-    // Only two short lanes carry chevrons.
-    if (across > 1.0 || world.y > -4.9 || world.y < -9.5) return color;
+    // Only Skyline has them, on two short lanes. Set by `engine.zig`.
+    if (!RAMP_MARKS || across > 1.0 || world.y > -4.9 || world.y < -9.5) return color;
     float pixel = max(2.0 * (width.x + width.y), 1e-4);
     float lane = saturate((0.9 - across) / pixel) * saturate((world.y + 9.4) / pixel) * saturate((-5.0 - world.y) / pixel);
     float chevron = bars((world.y + across) * 1.1, 0.42, 1.1 * pixel);

@@ -83,7 +83,7 @@ pub const WedgeMesh = struct {
 
 /// Which horizontal axis a wedge climbs along; the ridge runs along the
 /// other one.
-pub const RisingAxis = enum { x, y };
+pub const RisingAxis = enum { x, y, minus_x, minus_y };
 
 /// Comptime brush constructor over `boxMesh` — one emitter, two callers.
 pub fn box(min_corner: math.Vec3, max_corner: math.Vec3) Brush {
@@ -354,7 +354,25 @@ pub fn wedgeMesh(min_corner: math.Vec3, max_corner: math.Vec3, rising_axis: Risi
     return switch (rising_axis) {
         .x => wedgeRisingX(min_corner, max_corner),
         .y => wedgeRisingY(min_corner, max_corner),
+        .minus_x => turnedAround(wedgeRisingX(min_corner, max_corner), min_corner, max_corner),
+        .minus_y => turnedAround(wedgeRisingY(min_corner, max_corner), min_corner, max_corner),
     };
+}
+
+/// Half a turn about the middle of the brush. Unlike a mirror image, that
+/// keeps every triangle's winding.
+fn turnedAround(solid: WedgeMesh, min_corner: math.Vec3, max_corner: math.Vec3) WedgeMesh {
+    assert(min_corner.x() < max_corner.x());
+    assert(min_corner.y() < max_corner.y());
+    const across = min_corner.add(max_corner);
+    var out = solid;
+    for (&out.vertices) |*vertex| {
+        const p = vertex.position;
+        const n = vertex.normal;
+        vertex.position = math.Vec3.init(across.x() - p.x(), across.y() - p.y(), p.z());
+        vertex.normal = math.Vec3.init(-n.x(), -n.y(), n.z());
+    }
+    return out;
 }
 
 /// `wedge` with `rising_axis == .x`: the ramp climbs along +X, the
@@ -805,6 +823,27 @@ test "wedge (.y): vertices stay within min/max corners, ramp touches ground at y
         try testing.expect(v.position.z() <= max_corner.z() + 1.0e-5);
         if (v.position.z() > min_corner.z() + 1.0e-4) {
             try testing.expect(v.position.y() >= max_corner.y() - 1.0e-4);
+        }
+    }
+}
+
+test "wedge (.minus_x, .minus_y): high at the near end, with faces still wound outwards" {
+    // A mirrored ramp would pass the height check and be see-through from
+    // outside, so the winding is compared with the normals as well.
+    const low = math.Vec3.init(-1, -2, 0);
+    const high = math.Vec3.init(3, 4, 2);
+    for ([_]RisingAxis{ .minus_x, .minus_y }) |rising| {
+        const solid = wedgeMesh(low, high, rising);
+        for (solid.vertices) |vertex| {
+            if (vertex.position.z() < 1.9) continue;
+            const along = if (rising == .minus_x) vertex.position.x() - low.x() else vertex.position.y() - low.y();
+            try testing.expectApproxEqAbs(@as(f32, 0), along, 1.0e-5);
+        }
+        for (0..solid.indices.len / 3) |triangle| {
+            const corner = solid.indices[triangle * 3 ..][0..3];
+            const a = solid.vertices[corner[0]].position;
+            const area = solid.vertices[corner[1]].position.sub(a).cross(solid.vertices[corner[2]].position.sub(a));
+            try testing.expect(area.dot(solid.vertices[corner[0]].normal) > 0);
         }
     }
 }

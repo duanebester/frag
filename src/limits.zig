@@ -147,7 +147,8 @@ pub const MAX_VERTICES_TOTAL: u32 = 1 << 18; // 256k vertices resident
 pub const MAX_INDICES_TOTAL: u32 = 1 << 19; // 512k indices
 /// Collision and drawing together. The Skyline look divides surfaces finely
 /// to hold baked light, so it needs far more than collision, whose smaller
-/// cap also sizes the BVH.
+/// caps also size the BVH. A carved wall counts twice, once for each.
+pub const MAX_DRAW_VERTICES: u32 = 1 << 19;
 pub const MAX_DRAW_INDICES: u32 = 1 << 20;
 
 // The field lab samples one quadrant at a time, then mirrors the contour.
@@ -190,6 +191,11 @@ pub const MAX_WALL_CUTS: u32 = 16;
 pub const MAX_CARVE_SPLITS: u32 = 256;
 pub const MAX_CARVE_PIECES: u32 = 1 << 14;
 pub const MAX_CARVE_POINTS: u32 = 1 << 16;
+/// Generated maps (`maps/generate.zig`): how many layouts a seed may try
+/// before it counts as a fault in the generator, and what one may hold.
+pub const MAX_MAP_ATTEMPTS: u32 = 16;
+pub const MAX_GENERATED_BRUSHES: u32 = 384;
+pub const MAX_GENERATED_CUTS: u32 = 48;
 /// Named zones (`mid`, `b_ramp`, …) are the vocabulary bot orders and
 /// the game master refer to; a handful per map, 64 is generous.
 pub const MAX_MAP_ZONES: u32 = 64;

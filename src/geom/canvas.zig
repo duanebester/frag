@@ -49,7 +49,7 @@ const BURIED: Sample = @splat(-1);
 /// A grid of vertices, or for a carved wall one loose row of them.
 const Patch = struct { first: u32, columns: u32, rows: u32, loose: bool = false };
 
-/// ~5 MiB of init-time scratch. Heap-allocate it, then free it after upload.
+/// ~10 MiB of init-time scratch. Heap-allocate it, then free it after upload.
 pub const Canvas = struct {
     vertices: []geom.Vertex,
     indices: []u32,
@@ -58,8 +58,8 @@ pub const Canvas = struct {
     index_count: u32,
     patch_count: u32,
     patches: [limits.MAX_LIGHT_PATCHES]Patch,
-    samples: [limits.MAX_VERTICES_TOTAL]Sample,
-    order: [limits.MAX_VERTICES_TOTAL]u32,
+    samples: [limits.MAX_DRAW_VERTICES]Sample,
+    order: [limits.MAX_DRAW_VERTICES]u32,
 
     pub noinline fn initInPlace(self: *Canvas, vertices: []geom.Vertex, indices: []u32, light: []f32) void {
         assert(vertices.len > 0);
@@ -309,8 +309,8 @@ const Job = struct {
     rays: [limits.LIGHT_RAYS]Vec3,
 
     fn run(self: *Job) void {
-        assert(self.count <= limits.MAX_VERTICES_TOTAL);
-        for (0..limits.MAX_VERTICES_TOTAL / CHUNK_VERTICES + 1) |_| {
+        assert(self.count <= limits.MAX_DRAW_VERTICES);
+        for (0..limits.MAX_DRAW_VERTICES / CHUNK_VERTICES + 1) |_| {
             const first = self.next.fetchAdd(CHUNK_VERTICES, .monotonic);
             if (first >= self.count) return;
             for (first..@min(first + CHUNK_VERTICES, self.count)) |index| {

@@ -161,7 +161,17 @@ pub const Look = enum {
     /// The baked mesh as it is, lit without shadows.
     plain,
     /// Bevels, sun shadows and the city around the roof.
+    rooftop,
+    /// The same, with the lamps and floor markings of that one map.
     skyline,
+
+    /// Whether the map is drawn as a roof in the city.
+    pub fn outdoors(self: Look) bool {
+        return switch (self) {
+            .plain => false,
+            .rooftop, .skyline => true,
+        };
+    }
 };
 
 pub const BakeError = error{
@@ -187,12 +197,12 @@ pub const BakeError = error{
     ZoneOutsideMap,
 };
 
-/// Fixed-capacity output of `bake`. ~17 MiB (8 MiB of vertices), so it
+/// Fixed-capacity output of `bake`. ~25 MiB (16 MiB of vertices), so it
 /// is always heap-allocated with `gpa.create` before the sentinel arms
 /// (CLAUDE rules 2, 14). `map`'s slices point into the arrays above it,
 /// so the pool must outlive every reader of `map`.
 pub const MapPool = struct {
-    vertices: [limits.MAX_VERTICES_TOTAL]Vertex,
+    vertices: [limits.MAX_DRAW_VERTICES]Vertex,
     indices: [limits.MAX_DRAW_INDICES]u32,
     spawns: [limits.MAX_MAP_SPAWNS]math.Vec3,
     spawn_yaws: [limits.MAX_MAP_SPAWNS]f32,

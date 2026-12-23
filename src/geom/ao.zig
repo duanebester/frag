@@ -107,17 +107,17 @@ pub const RAY_EPSILON: f32 = 1.0e-3;
 pub const BAKE_SEED: u64 = 0xA0A0_BEEF_5EED_5EED;
 
 // =============================================================================
-// AoPool — fixed-cap [MAX_VERTICES_TOTAL]f32
+// AoPool — fixed-cap [MAX_DRAW_VERTICES]f32
 // =============================================================================
 
 /// Per-vertex AO storage. Parallel to the source mesh's vertex slice:
 /// `ao_values[i]` is the AO for `vertices[i]`. Range `[0, 1]` where
 /// 1 = fully unoccluded.
 ///
-/// CLAUDE rule 14: ~1 MiB at full capacity, heap-allocated.
+/// CLAUDE rule 14: ~2 MiB at full capacity, heap-allocated.
 pub const AoPool = struct {
     /// Fixed-capacity pool. Slots past `count` are undefined.
-    ao_values: [limits.MAX_VERTICES_TOTAL]f32,
+    ao_values: [limits.MAX_DRAW_VERTICES]f32,
     /// Number of valid entries; matches the source mesh's
     /// `vertices.len` after `bake()`.
     count: u32,
@@ -129,9 +129,9 @@ pub const AoPool = struct {
 };
 
 comptime {
-    // Pinned size — the pool is intentionally large (1 MiB) and
+    // Pinned size — the pool is intentionally large (2 MiB) and
     // must live on the heap, not on a worker stack.
-    assert(@sizeOf(AoPool) >= 1024 * 1024);
+    assert(@sizeOf(AoPool) >= 2 * 1024 * 1024);
 }
 
 // =============================================================================
@@ -141,7 +141,7 @@ comptime {
 pub noinline fn initInPlace(self: *AoPool) void {
     self.count = 0;
     // Don't initialise ao_values — the bake fills exactly `count`
-    // entries. Touching all 256K slots here would dominate init
+    // entries. Touching all 512K slots here would dominate init
     // time on small maps.
 }
 
@@ -156,7 +156,7 @@ pub noinline fn bakeFromMesh(
     bvh: *const accel.Bvh,
     vertices: []const mesh.Vertex,
 ) void {
-    assert(vertices.len <= limits.MAX_VERTICES_TOTAL);
+    assert(vertices.len <= limits.MAX_DRAW_VERTICES);
     self.count = @intCast(vertices.len);
 
     var rng_state: rng.Rng = undefined;

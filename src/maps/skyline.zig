@@ -265,11 +265,10 @@ pub const Surface = struct {
     piece_count: u32 = 0,
 };
 
-/// Draw `map`, which is Skyline or a variant of it. Its first brush is the
-/// roof.
+/// Draw any rooftop `map`. Its first brush is the roof.
 pub fn finish(gpa: std.mem.Allocator, map: *const bake.MapDesc, pool: *bake.MapPool, tree: *const accel.Bvh, ambient: *occlusion.AoPool) !Surface {
     assert(tree.tri_count * 3 == pool.map.indices.len);
-    assert(map.look == .skyline);
+    assert(map.look.outdoors());
     assert(map.sun_dir.z() < 0);
     const canvas = try gpa.create(surfaces.Canvas);
     defer gpa.destroy(canvas);
@@ -329,7 +328,7 @@ fn compose(canvas: *surfaces.Canvas, carver: *carve.Carver, map: *const bake.Map
     assert(pieces.len == map.pieces.len);
     assert(canvas.vertex_count == 0);
     for (map.brushes, 0..) |*brush, index| try draw(canvas, carver, brush, if (index == 0) .roof else null);
-    if (pieces.len == 0) lamps(canvas, -7.2, 7.2);
+    if (map.look == .skyline and pieces.len == 0) lamps(canvas, -7.2, 7.2);
     for (map.pieces, pieces) |*piece, *out| {
         const first_vertex = canvas.vertex_count;
         const first_index = canvas.index_count;

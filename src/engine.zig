@@ -736,7 +736,7 @@ pub noinline fn initInPlace(
     occlusion.initInPlace(self.ao);
 
     const t_ao_start = clock.nowNanoseconds();
-    const surface = if (description.look == .skyline) try skyline.finish(gpa, description, self.map_pool, self.bvh, self.ao) else arena: {
+    const surface = if (description.look.outdoors()) try skyline.finish(gpa, description, self.map_pool, self.bvh, self.ao) else arena: {
         occlusion.bakeFromMesh(self.ao, self.bvh, maps.active.vertices);
         break :arena skyline.Surface{
             .vertices = maps.active.vertices,
@@ -749,7 +749,7 @@ pub noinline fn initInPlace(
     defer gpa.free(moved);
     if (net_config.director and description.pieces.len > 0) {
         // Only that shader can draw a piece away from where it was baked.
-        if (description.look != .skyline) return error.MovingMapNeedsSkylineLook;
+        if (!description.look.outdoors()) return error.MovingMapNeedsSkylineLook;
         const stage = try gpa.create(stages.Stage);
         errdefer gpa.destroy(stage);
         stage.initInPlace(maps.active, self.map_pool.vertices[0..maps.active.vertices.len], self.bvh);
@@ -941,7 +941,7 @@ pub noinline fn initInPlace(
         surface.indices,
         surface.light,
     );
-    if (description.look == .skyline) {
+    if (description.look.outdoors()) {
         const pieces = if (self.stage != null) surface.pieces[0..surface.piece_count] else &.{};
         gfx_buffers.attachPieces(&self.mesh, self.renderer.device, pieces, moved);
     }
@@ -954,13 +954,18 @@ pub noinline fn initInPlace(
         self.renderer.depth_format,
         self.renderer.surface_format,
         1, // sample_count -- no MSAA in 6.1
-        if (description.look == .skyline) gfx_shaders.opaque_common ++ @embedFile("gfx/skyline.metal") else gfx_shaders.opaque_msl,
+        switch (description.look) {
+            .plain => gfx_shaders.opaque_msl,
+            inline else => |look| gfx_shaders.opaque_common ++
+                (if (look == .skyline) "constant bool RAMP_MARKS = true;\n" else "constant bool RAMP_MARKS = false;\n") ++
+                @embedFile("gfx/skyline.metal"),
+        },
     );
     self.pso_build_ns = clock.nowNanoseconds() - t_pso_start;
     self.opaque_pso.build_ns = self.pso_build_ns;
 
     self.sun = null;
-    if (description.look == .skyline) {
+    if (description.look.outdoors()) {
         // Typed, so the optional itself is set and only its payload is undefined.
         self.sun = @as(gfx_sun_map.SunMap, undefined);
         try gfx_sun_map.initInPlace(&self.sun.?, &.{

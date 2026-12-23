@@ -21,6 +21,8 @@ These rules hold the vision together:
 
 Players can fight bots offline on the default arena and on Skyline, a rooftop with an exposed bridge, an underpass and a service block with a vaulted tunnel carved through it. The rifle, the bots and their hit effects are all generated shapes. VOPR explores each map, then plays seeded online matches along every kind of route on it.
 
+`--map 1234` plays a rooftop generated from that number, and `--map random` picks a new one. Every map has three lanes of different kinds: an open plaza, a bridge with an underpass, a tunnel block or a walk behind archways. Both halves mirror each other, so neither side has the better map.
+
 Skyline is four against four: you and three orange bots start in the west, four blue bots in the east. Bots fight as a squad: at most two shoot at the same player, and they tell their own side where an enemy was. The screen stays nearly empty: one bar for shield and body, a radar, and an arc towards whoever hit you. The rifle shows its own rounds, 36 to a magazine, and `R` reloads. Holding the right mouse button aims down its sight: the view zooms 1.7 times and the mouse slows to match, while damage, accuracy and running speed stay the same. Holding `Tab` shows the score, everyone's kills and deaths, and who killed whom. `F` lunges and strikes: it breaks a full shield, or kills if none is left. `G` throws one of two grenades per life: it bounces, goes off a second after it first lands, and walls block the blast. Bots throw them too.
 
 With `--director`, something watches how you play. Settle in one place and it pins you and sends a flanker; stay on the bridge and the bridge splits.
@@ -32,7 +34,7 @@ Two gaps matter most. Skyline cannot be played online yet. The game can carve tu
 1. **VOPR as an API**, with the map explorer and bots that follow real routes (stage 3). Built; disconnects and full rounds remain.
 2. **The carved wall**, the first proof of the flexible geometry (stage 4). Built; blended shapes remain.
 3. **The scoring test**: matches between bots with different styles must score deliberately broken maps lowest (stages 5 and 7). Built, and not passed yet: see stage 7.
-4. **The map generator**, then the search across many generated maps (stages 4 and 7).
+4. **The map generator**, then the search across many generated maps (stages 4 and 7). The generator is built; the search remains.
 
 The first playable target is still a rooftop duel on Skyline: two protected starts, a fast exposed bridge and a longer covered flank. A bot should be able to take either route on command. A player should be able to read the routes, peek over cover and trust every shot at the edge of a wall.
 
@@ -92,7 +94,8 @@ A scenario looks like this:
 
 ## 4. Generate routes before architecture
 
-- [ ] Turn a seeded arena specification (lanes, elevation, cover, connections) into brushes, zones and spawn poses. Reproduce each layout from its version and seed. Reject invalid layouts within a fixed attempt budget.
+- [x] Turn a seeded arena specification (lanes, elevation, cover, connections) into brushes, zones and spawn poses. Reproduce each layout from its version and seed. Reject invalid layouts within a fixed attempt budget. `maps/generate.zig` turns a seed into a plan and a plan into brushes. `ai/drafts.zig` explores each layout with the real movement code, and tries the next one if a player could leave the roof, get stuck, miss a zone or see an enemy spawn from their own. Of about 1,000 seeds, 91% passed with their first layout and none needed more than four of the 16 allowed.
+- [ ] Generate more than one family of maps. Every layout has three straight lanes between two ends, so they differ in what fills the lanes, not in how the routes connect.
 - [ ] Use white structure, grey recesses, red traversal routes, orange and blue orientation cues and contrasting player silhouettes. Keep skyline detail outside combat sightlines. Test the rooftop duel and a second layout with different engagement distances.
 
 ### Carve shapes from fields
@@ -170,7 +173,7 @@ Use the score to reject maps with no cover or a useless lane. It cannot yet judg
 
 ### Search many maps for good ones
 
-- [ ] Generate a map from a seed, then reject bad layouts with the explorer before playing a match.
+- [x] Generate a map from a seed, then reject bad layouts with the explorer before playing a match. `map-score` and `vopr` accept seeds as map names. Seeds 1 to 16 score 0.33 to 0.59, where the arena scores 0.50 and Skyline 0.59; pacing is always the lowest part. Fairness runs from 0.71 to 0.99 although the halves mirror each other, which shows how much of that number is chance.
 - [ ] Score the survivors, then play them through VOPR.
 - [ ] Keep the best of each kind, such as tight, open and vertical, then vary those and repeat. One overall score would return many copies of the same map.
 - [ ] Have people playtest the finalists before any layout becomes ranked. Bots cannot judge whether a map is fun or readable.
