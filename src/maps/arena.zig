@@ -74,18 +74,18 @@ pub const desc: map_bake.MapDesc = .{
 
         // Mid: pillar plus four waist-high boxes.
         pillar(0, 0, 1.5, HEIGHT),
-        // Mid cover takes the color of its half, so "orange box" and
-        // "blue box" are callouts and a glance says which side you are on.
+        // Mid cover takes the color of its half, so "blue box" and
+        // "red box" are callouts and a glance says which side you are on.
         .{ .box = .{ .min = v(-8, 2, 0), .max = v(-6, 6, LOW_COVER), .material = .west } },
         .{ .box = .{ .min = v(6, 2, 0), .max = v(8, 6, LOW_COVER), .material = .east } },
         .{ .box = .{ .min = v(-8, -6, 0), .max = v(-6, -2, LOW_COVER), .material = .west } },
         .{ .box = .{ .min = v(6, -6, 0), .max = v(8, -2, LOW_COVER), .material = .east } },
 
         // Catwalk block and its two ramps, rising north onto its south edge.
-        // Red marks the way up, Mirror's Edge runner vision.
+        // Yellow marks the way up; every ramp gets yellow arrows.
         .{ .box = .{ .min = v(-12, 16, 0), .max = v(12, 20, CATWALK_Z), .material = .runner } },
-        .{ .wedge = .{ .min = v(-12, 8, 0), .max = v(-8, 16, CATWALK_Z), .rising_axis = .y, .material = .runner } },
-        .{ .wedge = .{ .min = v(8, 8, 0), .max = v(12, 16, CATWALK_Z), .rising_axis = .y, .material = .runner } },
+        .{ .wedge = .{ .min = v(-12, 8, 0), .max = v(-8, 16, CATWALK_Z), .rising_axis = .y } },
+        .{ .wedge = .{ .min = v(8, 8, 0), .max = v(12, 16, CATWALK_Z), .rising_axis = .y } },
 
         // South lane: two pillars and a low wall.
         pillar(-10, -14, 1.0, HEIGHT),

@@ -34,7 +34,7 @@ struct VsRifleOut {
 constant float3 TINT[5] = {
     float3(0.050, 0.056, 0.070), // metal
     float3(0.78, 0.80, 0.83),    // shell
-    float3(0.80, 0.035, 0.025),  // accent
+    float3(0.04, 0.24, 0.80),    // accent, the blue team's
     float3(0.010, 0.014, 0.020), // display, behind the digits
     float3(1.00, 0.62, 0.18),    // flash
 };

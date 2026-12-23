@@ -737,10 +737,11 @@ pub noinline fn initInPlace(
 
     const t_ao_start = clock.nowNanoseconds();
     const surface = if (description.look.outdoors()) try skyline.finish(gpa, description, self.map_pool, self.bvh, self.ao) else arena: {
-        occlusion.bakeFromMesh(self.ao, self.bvh, maps.active.vertices);
+        const painted = try map_bake.paintRamps(self.map_pool, description);
+        occlusion.bakeFromMesh(self.ao, self.bvh, painted.vertices);
         break :arena skyline.Surface{
-            .vertices = maps.active.vertices,
-            .indices = maps.active.indices,
+            .vertices = painted.vertices,
+            .indices = painted.indices,
             .light = self.ao.slice(),
         };
     };

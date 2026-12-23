@@ -205,9 +205,9 @@ pub const opaque_common =
     \\// `U.albedo` so the level's base color stays tunable per frame.
     \\constant float3 MATERIAL_ALBEDO[4] = {
     \\    float3(0.95, 0.95, 0.93), // plain: near-white (U.albedo wins)
-    \\    float3(0.70, 0.03, 0.02), // runner: Mirror's Edge red
-    \\    float3(0.90, 0.30, 0.04), // west: warm orange
-    \\    float3(0.04, 0.28, 0.80), // east: cool blue
+    \\    float3(0.90, 0.50, 0.03), // runner: yellow
+    \\    float3(0.04, 0.28, 0.80), // west: blue
+    \\    float3(0.78, 0.03, 0.02), // east: red
     \\};
     \\
     \\// What solid geometry leaves behind: its colour, and how far away it

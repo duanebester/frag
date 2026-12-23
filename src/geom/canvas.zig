@@ -3,7 +3,8 @@
 //!
 //! Collision wants few triangles and lighting wants many, so the visual
 //! mesh is separate. It stays inside the collision surface: bevels cut
-//! corners by a few centimetres and never stick out.
+//! corners by a few centimetres and never stick out. Only the arrows painted
+//! on ramps do, by one.
 //!
 //! Each vertex keeps the fraction of sky it sees plus one bounce of
 //! coloured sunlight. Both change slowly across a surface, so a coarse
@@ -33,14 +34,16 @@ const CHUNK_VERTICES: u32 = 256;
 /// Materials from here up are scenery: far from play and unlit by the bake.
 pub const SCENERY_MATERIAL: u8 = 5;
 
-// Paired with SUN, SKY and the tints in `gfx/skyline.metal`.
+// Paired with SUN, SKY and PLAIN in `gfx/skyline.metal`, and with
+// `MATERIAL_ALBEDO` in `gfx/shaders.zig`. Change both, or a wall glows in
+// its old colour.
 const SUN: Sample = .{ 1.95, 1.62, 1.22, 0 };
 const SKY: Sample = .{ 0.40, 0.56, 0.84, 0 };
 const ALBEDO = [SCENERY_MATERIAL]Sample{
     .{ 0.84, 0.84, 0.82, 0 },
-    .{ 0.70, 0.03, 0.02, 0 },
-    .{ 0.90, 0.30, 0.04, 0 },
+    .{ 0.90, 0.50, 0.03, 0 },
     .{ 0.04, 0.28, 0.80, 0 },
+    .{ 0.78, 0.03, 0.02, 0 },
     .{ 0.62, 0.64, 0.66, 0 },
 };
 /// Marks a vertex buried inside another brush.

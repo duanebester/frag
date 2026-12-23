@@ -110,7 +110,7 @@ fn span(comptime side: f32, near: f32, far: f32, low: Vec3, high: Vec3, material
     return box(v(@min(a, b), low.y(), low.z()), v(@max(a, b), high.y(), high.z()), material);
 }
 
-/// Cover that waits just under the paving, with a red cap that shows
+/// Cover that waits just under the paving, with a yellow cap that shows
 /// where it is the moment it cracks the surface.
 fn cover(comptime x: f32, comptime y: f32, comptime height: f32) [2]Brush {
     assert(height > 0.5);
@@ -236,7 +236,7 @@ fn half(comptime side: f32) [19]Brush {
         box(v(gate - 1.8, 0, 0), v(gate + 1.8, 4, 5.6), .plain),
         box(v(gate - 2.4, -0.6, 5.6), v(gate + 2.4, 4.6, 6), .plain),
         box(v(gate - 1.25, 0.6, 6), v(gate + 1.25, 3.4, 7.5), team),
-        .{ .wedge = .{ .min = v(ramp - 2.5, -5, 0), .max = v(ramp + 2.5, 5, deck), .rising_axis = .y, .material = .runner } },
+        .{ .wedge = .{ .min = v(ramp - 2.5, -5, 0), .max = v(ramp + 2.5, 5, deck), .rising_axis = .y } },
         box(v(ramp - 2.5, 5, 0), v(ramp + 2.5, 10, 3.05), .plain),
         // Tall paired fins frame the bridge without closing the underpass.
         box(v(mast - 0.6, 5.35, 0), v(mast + 0.6, 6.1, 3.05), .plain),
@@ -374,6 +374,14 @@ fn draw(canvas: *surfaces.Canvas, carver: *carve.Carver, brush: *const Brush, to
                 var corners: [4]Vec3 = undefined;
                 for (&corners, face) |*corner, index| corner.* = solid.vertices[index].position;
                 canvas.flat(corners, solid.vertices[face[0]].normal, material);
+            }
+            for (0..limits.MAX_RAMP_ARROWS) |index| {
+                const arms = geom.rampArrow(w.min, w.max, w.rising_axis, @intCast(index)) orelse break;
+                for (arms) |arm| canvas.flat(
+                    .{ arm[0].position, arm[1].position, arm[2].position, arm[3].position },
+                    arm[0].normal,
+                    @backingInt(bake.Material.runner),
+                );
             }
         },
     }

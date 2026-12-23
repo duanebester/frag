@@ -428,11 +428,12 @@ fn appendPeer(frame: *PeerFrame, reaction: *const Reaction, tint: [3]f32, now_ns
 }
 
 /// Teams wear the colour their end of the map is painted in, so one glance
-/// says friend or enemy.
+/// says friend or enemy. Offline the player is on the west side, so enemies
+/// are red here and on the radar.
 pub fn sideColor(side: teams.Side) [3]f32 {
     return switch (side) {
-        .west => .{ 0.95, 0.30, 0.02 },
-        .east => .{ 0.04, 0.24, 0.95 },
+        .west => .{ 0.04, 0.24, 0.95 },
+        .east => .{ 0.95, 0.05, 0.03 },
     };
 }
 

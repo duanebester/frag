@@ -196,6 +196,8 @@ pub const MAX_CARVE_POINTS: u32 = 1 << 16;
 pub const MAX_MAP_ATTEMPTS: u32 = 16;
 pub const MAX_GENERATED_BRUSHES: u32 = 384;
 pub const MAX_GENERATED_CUTS: u32 = 48;
+/// Arrows painted up one ramp. A longer ramp spaces them out.
+pub const MAX_RAMP_ARROWS: u32 = 8;
 /// Named zones (`mid`, `b_ramp`, …) are the vocabulary bot orders and
 /// the game master refer to; a handful per map, 64 is generous.
 pub const MAX_MAP_ZONES: u32 = 64;

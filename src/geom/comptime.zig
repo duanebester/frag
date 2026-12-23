@@ -45,6 +45,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const mesh = @import("../core/mesh.zig");
 const primitives = @import("primitives.zig");
@@ -359,6 +360,62 @@ pub fn wedgeMesh(min_corner: math.Vec3, max_corner: math.Vec3, rising_axis: Risi
     };
 }
 
+/// Arrow `index` of the ones painted up a ramp: two arms that meet at a
+/// point uphill, wound to be seen from above. Null after the last one.
+/// They are drawn but never collided with.
+pub fn rampArrow(min_corner: math.Vec3, max_corner: math.Vec3, rising_axis: RisingAxis, index: u32) ?[2][4]Vertex {
+    assert(min_corner.z() < max_corner.z());
+    const size = max_corner.sub(min_corner);
+    const along_x = rising_axis == .x or rising_axis == .minus_x;
+    const run = if (along_x) size.x() else size.y();
+    const wide = if (along_x) size.y() else size.x();
+    const flat: math.Vec3 = switch (rising_axis) {
+        .x => math.Vec3.init(1, 0, 0),
+        .y => math.Vec3.init(0, 1, 0),
+        .minus_x => math.Vec3.init(-1, 0, 0),
+        .minus_y => math.Vec3.init(0, -1, 0),
+    };
+    const length = @sqrt(run * run + size.z() * size.z());
+    const count: u32 = @intFromFloat(@min(@max(1, @floor(length / ARROW_PITCH_M)), @as(f32, limits.MAX_RAMP_ARROWS)));
+    if (index >= count) return null;
+
+    const uphill = flat.scale(run / length).add(math.Vec3.z_axis.scale(size.z() / length));
+    const right = math.Vec3.init(flat.y(), -flat.x(), 0);
+    var normal = right.cross(uphill);
+    assert(normal.z() > 0);
+    const middle = min_corner.add(max_corner).scale(0.5);
+    const foot = math.Vec3.init(middle.x(), middle.y(), min_corner.z()).sub(flat.scale(run / 2)).add(normal.scale(ARROW_LIFT_M));
+    // A steep or tiny ramp gets a smaller arrow, never one over its edge.
+    const pitch = length / @as(f32, @floatFromInt(count));
+    const half = @min(0.3 * wide, 0.45 * pitch);
+    const thick = 0.25 * pitch;
+    const start = foot.add(uphill.scale((@as(f32, @floatFromInt(index)) + 0.5) * pitch - (half + thick) / 2));
+    const band = uphill.scale(thick);
+    const tip = start.add(uphill.scale(half));
+    const left_end = start.sub(right.scale(half));
+    const right_end = start.add(right.scale(half));
+    normal.v[3] = 0;
+    return .{
+        arrowArm(.{ left_end, tip, tip.add(band), left_end.add(band) }, normal),
+        arrowArm(.{ tip, right_end, right_end.add(band), tip.add(band) }, normal),
+    };
+}
+
+/// Distance from one arrow to the next, up the slope.
+const ARROW_PITCH_M: f32 = 1.7;
+/// Enough to win the depth test from the far end of a map, and too little
+/// to see that feet sink in.
+const ARROW_LIFT_M: f32 = 0.01;
+
+fn arrowArm(corners: [4]math.Vec3, normal: math.Vec3) [4]Vertex {
+    var out: [4]Vertex = undefined;
+    for (&out, corners) |*vertex, corner| {
+        assert(std.math.isFinite(corner.z()));
+        vertex.* = .{ .position = corner, .normal = normal };
+    }
+    return out;
+}
+
 /// Half a turn about the middle of the brush. Unlike a mirror image, that
 /// keeps every triangle's winding.
 fn turnedAround(solid: WedgeMesh, min_corner: math.Vec3, max_corner: math.Vec3) WedgeMesh {
@@ -546,14 +603,8 @@ pub fn bake(comptime config: BakeConfig) BakedMap {
         i_total += @as(u32, @intCast(brush.indices.len));
     }
 
-    // Pull these out of `limits.zig` at comptime to avoid making this
-    // module depend on it for one constant. The numbers below match
-    // `MAX_VERTICES_TOTAL = 1 << 18` and `MAX_INDICES_TOTAL = 1 << 19`.
-    // A tighter coupling would import limits but force every test
-    // that ever wants to call `bake` to also wire limits — not worth
-    // it for two static constants.
-    comptime assert(v_total <= (1 << 18));
-    comptime assert(i_total <= (1 << 19));
+    comptime assert(v_total <= limits.MAX_VERTICES_TOTAL);
+    comptime assert(i_total <= limits.MAX_INDICES_TOTAL);
 
     // Allocate the merged arrays at comptime.
     var verts_out: [v_total]Vertex = undefined;
@@ -845,5 +896,34 @@ test "wedge (.minus_x, .minus_y): high at the near end, with faces still wound o
             const area = solid.vertices[corner[1]].position.sub(a).cross(solid.vertices[corner[2]].position.sub(a));
             try testing.expect(area.dot(solid.vertices[corner[0]].normal) > 0);
         }
+    }
+}
+
+test "rampArrow: arrows stay on the ramp, face up and point uphill" {
+    // Built by rotating one layout, so a wrong sign on one axis would put
+    // arrows beside the ramp, hide them underneath or point them down.
+    const low = math.Vec3.init(1, -3, 0);
+    const high = math.Vec3.init(6, 4, 2);
+    for ([_]RisingAxis{ .x, .y, .minus_x, .minus_y }) |rising| {
+        const slope = wedgeMesh(low, high, rising).vertices[8];
+        var count: u32 = 0;
+        while (rampArrow(low, high, rising, count)) |arms| : (count += 1) {
+            for (arms) |arm| {
+                const area = arm[1].position.sub(arm[0].position).cross(arm[3].position.sub(arm[0].position));
+                try testing.expect(area.dot(slope.normal) > 0);
+                for (arm) |vertex| {
+                    const p = vertex.position;
+                    try testing.expect(p.x() > low.x() and p.x() < high.x());
+                    try testing.expect(p.y() > low.y() and p.y() < high.y());
+                    const above = p.sub(slope.position).dot(slope.normal);
+                    try testing.expect(above > 0.005 and above < 0.015);
+                }
+            }
+            // Both arms share the tip, which is higher than their ends.
+            try testing.expect(arms[0][1].position.z() > arms[0][0].position.z() + 0.1);
+            try testing.expect(arms[1][0].position.z() > arms[1][1].position.z() + 0.1);
+        }
+        try testing.expect(count > 1);
+        try testing.expect(count <= limits.MAX_RAMP_ARROWS);
     }
 }

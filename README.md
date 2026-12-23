@@ -43,7 +43,7 @@ zig build run
 # Optimized build (recommended for anything perf-related)
 zig build run -Doptimize=ReleaseFast
 
-# Four against four on Skyline: you and three orange bots against four blue
+# Four against four on Skyline: you and three blue bots against four red
 zig build run -Doptimize=ReleaseFast -- --skyline --windowed
 
 # Explore Skyline alone

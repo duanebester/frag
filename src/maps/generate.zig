@@ -483,8 +483,8 @@ fn addBridge(self: *Draft, lane: *const Lane) void {
 
     self.box(v(-end, low, below), v(end, high, deck), .plain);
     const foot = end + deck / RAMP_SLOPE;
-    self.add(.{ .wedge = .{ .min = v(-foot, ramp_low, 0), .max = v(-end, ramp_low + RAMP_WIDTH_M, deck), .rising_axis = .x, .material = .runner } });
-    self.add(.{ .wedge = .{ .min = v(end, ramp_low, 0), .max = v(foot, ramp_low + RAMP_WIDTH_M, deck), .rising_axis = .minus_x, .material = .runner } });
+    self.add(.{ .wedge = .{ .min = v(-foot, ramp_low, 0), .max = v(-end, ramp_low + RAMP_WIDTH_M, deck), .rising_axis = .x } });
+    self.add(.{ .wedge = .{ .min = v(end, ramp_low, 0), .max = v(foot, ramp_low + RAMP_WIDTH_M, deck), .rising_axis = .minus_x } });
 
     // Portals give the deck cover and mark it from afar.
     const mast = end * 0.55;

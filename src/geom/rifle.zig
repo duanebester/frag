@@ -1,7 +1,7 @@
 //! The first-person rifle, its two gloved hands and its muzzle flash.
 //!
 //! `gfx/viewmodel.zig` holds and moves this mesh. It is built from the same
-//! flat plates as the runners: white shell, charcoal metal, red accents.
+//! flat plates as the runners: white shell, charcoal metal, blue accents.
 //!
 //! Model space: the origin is on the bore line above the grip, +X points
 //! down the barrel, +Y is left and +Z is up.

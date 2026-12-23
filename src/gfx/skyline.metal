@@ -111,7 +111,7 @@ static half4 sky_read(texture2d<half> sky, float3 ray) {
     return sky.sample(smooth, sky_uv(ray), level(0));
 }
 
-// Compressing each channel alone turns bright orange yellow. Mostly scale by
+// Compressing each channel alone turns bright yellow pale. Mostly scale by
 // the brightest channel instead, so team colours keep their hue.
 static half3 expose(half3 light) {
     half peak = max(max(light.r, light.g), max(light.b, 1e-3h));
@@ -218,7 +218,7 @@ static half3 city(SkylineOut in, float3 normal, float3 sun, float3 eye, texture2
     return color * in.veil.a + in.veil.rgb;
 }
 
-// Paving slabs, and the red chevrons that point runners at each ramp.
+// Paving slabs, and the yellow chevrons that point runners at each ramp.
 static half3 paving(float3 world) {
     float2 cell = world.xy / 2.0;
     float2 width = fwidth(cell);

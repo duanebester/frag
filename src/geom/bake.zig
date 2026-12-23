@@ -40,11 +40,12 @@ const Vertex = geom.Vertex;
 pub const Material = enum(u8) {
     /// Off-white walls, grey floors, glowing ceiling.
     plain = 0,
-    /// Red: the path up (ramps, catwalk), like Mirror's Edge runner vision.
+    /// Yellow: the path up (arrows on ramps, ledges), like Mirror's Edge runner
+    /// vision. Not its red, which here means the other team.
     runner = 1,
-    /// Warm orange: the west team's side.
+    /// Blue: the west team's side, where the player starts offline.
     west = 2,
-    /// Cool blue: the east team's side.
+    /// Red: the east team's side.
     east = 3,
 };
 
@@ -392,6 +393,30 @@ pub fn validate(desc: *const MapDesc) BakeError!void {
 // =============================================================================
 // Emission
 // =============================================================================
+
+/// The baked map with arrows painted up its ramps, for drawing only. The
+/// arrows go into the pool behind the map, so collision never sees them.
+pub fn paintRamps(pool: *MapPool, desc: *const MapDesc) BakeError!geom.Brush {
+    var vertex_count: u32 = @intCast(pool.map.vertices.len);
+    var index_count: u32 = @intCast(pool.map.indices.len);
+    assert(vertex_count > 0);
+    for (desc.brushes) |brush| {
+        if (brush != .wedge) continue;
+        const ramp = brush.wedge;
+        for (0..limits.MAX_RAMP_ARROWS) |index| {
+            const arms = geom.rampArrow(ramp.min, ramp.max, ramp.rising_axis, @intCast(index)) orelse break;
+            for (arms) |arm| {
+                if (vertex_count + arm.len > pool.vertices.len) return error.TooManyVertices;
+                if (index_count + 6 > pool.indices.len) return error.TooManyIndices;
+                var painted = arm;
+                for (&painted) |*vertex| vertex.normal.v[3] = @floatFromInt(@backingInt(Material.runner));
+                copyMesh(&pool.vertices, &pool.indices, &vertex_count, &index_count, &painted, &.{ 0, 1, 2, 0, 2, 3 });
+            }
+        }
+    }
+    assert(index_count % 3 == 0);
+    return .{ .vertices = pool.vertices[0..vertex_count], .indices = pool.indices[0..index_count] };
+}
 
 /// Append one brush at the running offsets. Indices are shifted by the
 /// brush's first vertex so the merged blob indexes correctly. The caller
