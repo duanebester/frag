@@ -20,19 +20,21 @@ const directors = @import("director.zig");
 const map_bake = @import("../geom/bake.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
-const pathing = @import("routes.zig");
+const match = @import("../game/match.zig");
+const plays = @import("plays.zig");
 const squads = @import("squad.zig");
 const stages = @import("../sim/stage.zig");
 const tactics = @import("tactics.zig");
-const vitals = @import("../sim/health.zig");
 
 pub const nap = advisers.nap;
 /// How often the thread looks for a new state, in milliseconds.
 const POLL_MS: u32 = 10;
 /// Orders older than this describe a fight that has moved on.
 const STALE_TICKS: u32 = 2 * limits.SIM_HZ;
-/// Between two questions to the adviser.
-const QUESTION_TICKS: u32 = 4 * limits.SIM_HZ;
+/// Between two questions to the commander, and the least of it after a run
+/// of deaths.
+const QUESTION_TICKS: u32 = 15 * limits.SIM_HZ;
+const URGENT_TICKS: u32 = 6 * limits.SIM_HZ;
 
 /// Who may touch `state` and `orders`.
 const Turn = enum(u8) { game, director };
@@ -52,12 +54,14 @@ pub const Dispatch = struct {
     // The thread's.
     director: directors.Director,
     adviser: ?*advisers.Adviser,
-    next_question: u32,
+    /// Tick of the last question, or null before the first.
+    asked: ?u32,
     stopping: std.atomic.Value(bool),
     thread: ?std.Thread,
 
     // The game's.
     squad: *squads.Squad,
+    match: *const match.MatchState,
     /// Null on a map that stays still.
     stage: ?*stages.Stage,
     /// What bots know with the pieces at rest, and slid out.
@@ -67,6 +71,7 @@ pub const Dispatch = struct {
 
     pub const Options = struct {
         squad: *squads.Squad,
+        match: *const match.MatchState,
         stage: ?*stages.Stage,
         grounds: [2]*const tactics.Ground,
         /// Null without a stage.
@@ -82,10 +87,11 @@ pub const Dispatch = struct {
         self.orders = .{ .action = null, .made = 0 };
         self.director.initInPlace(options.grounds[0], options.shift);
         self.adviser = options.adviser;
-        self.next_question = 0;
+        self.asked = null;
         self.stopping = .init(false);
         self.thread = null;
         self.squad = options.squad;
+        self.match = options.match;
         self.stage = options.stage;
         self.grounds = options.grounds;
         self.late = 0;
@@ -144,16 +150,25 @@ pub const Dispatch = struct {
                 self.briefSquad();
                 assert(stage.moving());
             },
-            .squeeze => |plan| {
-                if (!squad.living(plan.person)) return null;
-                const target = squad.person(plan.person).?;
-                const until = t + directors.ORDER_TICKS;
-                const spot = pathing.placeAt(squad.ground.routes, target.position);
-                squad.command(plan.flank, .{ .style = .rusher, .lane = plan.by_lane, .foe = plan.person, .spot = spot, .until = until });
-                if (plan.pin) |pin| squad.command(pin, .{ .style = .holder, .lane = plan.by_lane, .foe = plan.person, .spot = squad.pinSpot(pin, target), .until = until });
-            },
+            .play => |*orders| self.assignAll(orders, t),
         }
         return action;
+    }
+
+    /// Give every bot its part. Each hears where the others stand, so that
+    /// posts are spread out.
+    fn assignAll(self: *Dispatch, orders: *const plays.Orders, t: u32) void {
+        const squad = self.squad;
+        assert(orders.count <= squad.enemy_count);
+        assert(orders.count > 0);
+        var taken: [squads.MAX_MEMBERS]math.Vec3 = undefined;
+        var count: u32 = 0;
+        for (orders.tasks[0..orders.count], 0..) |task, index| {
+            const spot = squad.assign(@intCast(index), task, orders.target, taken[0..count], t + plays.ORDER_TICKS) orelse continue;
+            if (task.duty != .post) continue;
+            taken[count] = spot;
+            count += 1;
+        }
     }
 
     fn observe(self: *const Dispatch, t: u32) directors.State {
@@ -161,20 +176,27 @@ pub const Dispatch = struct {
         assert(squad.count <= squads.MAX_MEMBERS);
         var state: directors.State = .{
             .tick = t,
-            .people = @splat(.{ .position = math.Vec3.zero, .hp = 0, .here = false }),
+            .foes = @splat(.{ .position = math.Vec3.zero, .hp = 0, .here = false, .person = false, .seen = false }),
             .bots = undefined,
             .bot_count = squad.enemy_count,
-            .teammates = squad.count - squad.enemy_count,
+            .score = .{ 0, 0 },
+            .score_limit = self.match.frag_limit,
+            .live = self.match.phase == .live,
             .out = if (self.stage) |stage| stage.out else false,
             .moving = if (self.stage) |stage| stage.moving() else false,
         };
-        for (&state.people, 0..) |*person, index| if (squad.person(@intCast(index))) |player| {
-            person.* = .{ .position = player.position, .hp = squad.health.hp[index], .here = true };
-        };
-        for (state.bots[0..squad.enemy_count], 0..) |*bot, index| {
-            bot.* = .{ .position = squad.bot(@intCast(index)).position, .hp = squad.botHealth(@intCast(index)), .here = true };
+        for (&state.foes, self.match.frags, 0..) |*foe, frags, index| {
+            const who: u32 = @intCast(index);
+            const ours = who >= squad.first_slot and who < squad.first_slot + squad.enemy_count;
+            state.score[@intFromBool(!ours)] += frags;
+            if (ours) continue;
+            const player = squad.fighter(who) orelse continue;
+            foe.* = .{ .position = player.position, .hp = squad.health.hp[index], .here = true, .person = squad.person(who) != null, .seen = squad.spotted(who) };
         }
-        assert(state.people[vitals.HOST_INDEX].here);
+        for (state.bots[0..squad.enemy_count], 0..) |*bot, index| {
+            const slot: u32 = @intCast(index);
+            bot.* = .{ .position = squad.bot(slot).position, .hp = squad.botHealth(slot), .ready = squad.inPlace(slot) };
+        }
         return state;
     }
 
@@ -187,27 +209,41 @@ pub const Dispatch = struct {
         self.turn.store(.game, .release);
     }
 
-    /// Pass finished advice to the director and ask for more. It never
-    /// waits for an answer.
+    /// Pass a finished order to the director and ask for the next one. It
+    /// never waits for an answer.
     fn consultAdviser(self: *Dispatch) void {
         const adviser = self.adviser orelse return;
         const t = self.state.tick;
         assert(self.stopping.raw or self.thread != null);
         if (adviser.take()) |finished| {
-            if (finished) |*answer| {
-                const lane = self.director.laneNamed(answer.flank());
-                const taken = if (lane) |index| self.director.advise(.{ .flank_lane = index, .shift = answer.shift, .made = answer.asked }, t) else false;
-                logAdvice(answer, taken, t);
-            }
-        } else |_| std.debug.print("[adviser] no answer; the director carries on alone\n", .{});
-        if (t < self.next_question or !adviser.ready()) return;
+            if (finished) |*answer| logAdvice(answer, self.pass(answer, t), t);
+        } else |_| std.debug.print("[commander] no answer; the director carries on alone\n", .{});
+        const pause = if (self.director.turned) URGENT_TICKS else QUESTION_TICKS;
+        if (self.asked) |last| if (t - last < pause) return;
+        if (!adviser.ready()) return;
         var text: [advisers.MAX_QUESTION_BYTES]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&text);
         // A question too long to fit is one not worth asking.
         if (!(self.director.describe(&self.state, &writer) catch false)) return;
-        adviser.ask(writer.buffered(), t);
-        self.next_question = t + QUESTION_TICKS;
+        var names: [tactics.MAX_LANES][]const u8 = undefined;
+        const lanes = self.grounds[0].lane_count;
+        for (names[0..lanes], 0..) |*name, lane| name.* = self.director.laneName(@intCast(lane));
+        adviser.ask(writer.buffered(), names[0..lanes], t);
+        self.asked = t;
         assert(!adviser.ready());
+    }
+
+    /// Whether the director took the order. Unknown places are refused.
+    fn pass(self: *Dispatch, answer: *const advisers.Answer, t: u32) bool {
+        assert(answer.asked <= t);
+        assert(self.adviser != null);
+        const place = self.director.laneNamed(answer.place.text()) orelse return false;
+        const by_lane = self.director.laneNamed(answer.by.text()) orelse return false;
+        return self.director.advise(.{
+            .plan = .{ .kind = answer.kind, .place = place, .by_lane = by_lane },
+            .shift = answer.move_map,
+            .made = answer.asked,
+        }, t);
     }
 };
 
@@ -223,11 +259,13 @@ fn run(self: *Dispatch) void {
 fn logAdvice(answer: *const advisers.Answer, taken: bool, t: u32) void {
     assert(t >= answer.asked);
     assert(limits.SIM_HZ > 0);
-    std.debug.print("[adviser] {s} after {d:.1} s: flank by {s}{s} ({s})\n", .{
+    std.debug.print("[commander] {s} after {d:.1} s: {s} at {s} by {s}{s} ({s})\n", .{
         if (taken) "taken" else "refused",
         @as(f32, @floatFromInt(t - answer.asked)) / limits.SIM_HZ,
-        answer.flank(),
-        if (answer.shift) ", move the map" else "",
+        @tagName(answer.kind),
+        answer.place.text(),
+        answer.by.text(),
+        if (answer.move_map) ", move the map" else "",
         answer.why(),
     });
 }

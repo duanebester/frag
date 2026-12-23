@@ -58,12 +58,20 @@ dependent rename deferred).
 >   sides come from `sim/teams.zig`. Each side throws a grenade about every
 >   five seconds, at someone 8 to 14 m away. It feeds `sim/tick.zig` through
 >   `lookup`.
-> - `director.zig`: decides from a copy of the match who should pin whom, who
->   flanks and when the map moves. It touches nothing the game owns.
+> - `plays.zig`: the team plays: regroup, push, pincer, hold and hunt. A push
+>   or a pincer gathers first, then everyone goes at once: when all are in
+>   place, after 7 s, or as soon as one of them is in trouble. Whoever dies
+>   during a strike waits at home for the next play.
+> - `director.zig`: keeps one play going, from a copy of the match, and moves
+>   the map. It only aims plays at enemies a bot has seen, and never gathers
+>   on the enemy's spawn. It touches nothing the game owns.
 > - `dispatch.zig`: runs the director on its own thread. Twice a second it
 >   carries out the last orders and hands over a new copy of the match.
-> - `adviser.zig`: asks a local language model for advice on a third thread.
->   The director only sees finished, checked answers.
+> - `adviser.zig`: asks a local language model for the next play on a third
+>   thread, every 15 s or 6 s after a run of deaths. The model may think for
+>   256 tokens. The director only sees finished, checked answers. Anything
+>   that picks one play from the list could take its place, such as a small
+>   decision model.
 
 ---
 

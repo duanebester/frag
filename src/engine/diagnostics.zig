@@ -47,8 +47,9 @@ pub fn logDirector(self: *const Engine, action: directors.Action) void {
     assert(ground.lane_count > 0);
     const seconds = @as(f32, @floatFromInt(self.sim.tick_index)) / limits.SIM_HZ;
     switch (action) {
-        .squeeze => |plan| std.debug.print("[director] {d:.1} s: {s} {d} holds {s}; bot {d} flanks by {s}, bot {?d} pins\n", .{
-            seconds, if (plan.person == vitals.HOST_INDEX) "host" else "client", plan.person, zones[plan.zone].name, plan.flank, zones[ground.lanes[plan.by_lane]].name, plan.pin,
+        .play => |*orders| std.debug.print("[director] {d:.1} s: {s} at {s} by {s}, {s}\n", .{
+            seconds,                                       @tagName(orders.plan.kind),                        zones[ground.lanes[orders.plan.place]].name,
+            zones[ground.lanes[orders.plan.by_lane]].name, if (orders.step == .gather) "gathering" else "go",
         }),
         .shift => |move| std.debug.print("[director] {d:.1} s: the map {s}\n", .{ seconds, if (move.out) "opens" else "closes" }),
     }

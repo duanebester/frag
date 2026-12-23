@@ -120,7 +120,7 @@ pub fn insideMap(map: *const geom.BakedMap, position: math.Vec3) bool {
     return position.z() >= map.bounds_min.z();
 }
 
-fn contains(low: math.Vec3, high: math.Vec3, point: math.Vec3) bool {
+pub fn contains(low: math.Vec3, high: math.Vec3, point: math.Vec3) bool {
     assert(low.x() <= high.x());
     assert(low.z() <= high.z());
     if (point.x() < low.x() or point.x() > high.x()) return false;

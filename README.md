@@ -87,13 +87,17 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
                        it, in any mode. It shoots like the battle rifle, or
                        like the sniper with .shoots = .sniper. It may set
                        its own scope zoom, up to 12×
-  --director           let a director lead the bots, offline or on a
-                       server. It thinks on its own thread. Offline it plays
+  --director           let a director run the red bots as one team, offline
+                       or on a server: they gather, then push, pincer, hold
+                       or regroup together. It thinks on its own thread.
+                       Offline it plays
                        skyline_shifting, whose bridge it can split, unless
                        --map says otherwise
-  --adviser HOST:PORT  let a local language model advise the director, over
-                       the chat protocol llama-server speaks. Turns the
-                       director on; it carries on alone if the model is slow
+  --adviser HOST:PORT  let a local language model command the red team, over
+                       the chat protocol llama-server speaks. It thinks
+                       briefly, then picks the next team play and may move
+                       the map. Turns the director on, which checks and runs
+                       each play, and picks its own when the model is slow
                        or missing
   --windowed           stay in a window instead of going fullscreen
   --offline            single-player (default)
@@ -157,7 +161,7 @@ A walk through the source tree (`src/`, ~105 files, ~63k lines of Zig):
 | **Graphics**  | `src/gfx/`       | tiny render graph, pipelines, camera, HUD (system font, baked at startup), FX, peer proxies, GPU timers |
 | **Audio**     | `src/audio/`     | comptime synth, mixer, SPSC event ring, sound table                              |
 | **Net**       | `src/net/`       | UDP transport, connection table, handshake, snapshot delta encode/decode, baseline + history rings, client prediction, reconciliation, quantisation |
-| **AI**        | `src/ai/`        | bots and their squad, the director on its own thread, its language model adviser |
+| **AI**        | `src/ai/`        | bots and their squad, the director on its own thread, its team plays, a language model as commander |
 | **Telemetry** | `src/telemetry/` | frame/GPU/pass stats, hitch counter, latency stats                               |
 | **Engine**    | `src/engine/`    | frame loop + diagnostics; `src/engine.zig` ties everything together              |
 | **Benches**   | `src/bench/`     | the headless soak/stress harnesses (see below)                                   |

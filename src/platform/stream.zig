@@ -26,16 +26,19 @@ const c = struct {
 
 pub const Error = error{ Unreachable, Broken, TooLong };
 
-/// Send `request` and read until the other side closes. No single read or
-/// write waits longer than `patience_s`.
-pub fn exchange(endpoint: datagram.Endpoint, request: []const u8, reply: []u8, patience_s: u32) Error![]const u8 {
+/// How often a waiting read looks up to see whether anyone still cares.
+const WAIT_MS: u32 = 250;
+
+/// Send `request` and read until the other side closes. Gives up after
+/// `patience_s` without a byte, or soon after `cancelled` is set.
+pub fn exchange(endpoint: datagram.Endpoint, request: []const u8, reply: []u8, patience_s: u32, cancelled: *const std.atomic.Value(bool)) Error![]const u8 {
     assert(request.len > 0);
     assert(patience_s > 0);
     const fd = c.socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return error.Unreachable;
     defer _ = c.close(fd); // Nothing useful is left to do if this fails.
 
-    const patience: Timeval = .{ .seconds = patience_s, .microseconds = 0 };
+    const patience: Timeval = .{ .seconds = 0, .microseconds = WAIT_MS * std.time.us_per_ms };
     const on: c_int = 1;
     for ([_]c_int{ SO_SNDTIMEO, SO_RCVTIMEO }) |option| {
         if (c.setsockopt(fd, SOL_SOCKET, option, &patience, @sizeOf(Timeval)) != 0) return error.Broken;
@@ -51,9 +54,16 @@ pub fn exchange(endpoint: datagram.Endpoint, request: []const u8, reply: []u8, p
         sent += @intCast(count);
     }
     var received: usize = 0;
+    var waits: u32 = 0;
     while (received < reply.len) {
         const count = c.read(fd, reply.ptr + received, reply.len - received);
-        if (count < 0) return error.Broken;
+        if (count < 0) {
+            const quiet = std.c.errno(count) == .AGAIN;
+            waits += 1;
+            if (!quiet or cancelled.load(.acquire) or waits >= patience_s * std.time.ms_per_s / WAIT_MS) return error.Broken;
+            continue;
+        }
+        waits = 0;
         if (count == 0) return reply[0..received];
         received += @intCast(count);
     }

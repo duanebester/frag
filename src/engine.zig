@@ -1396,6 +1396,7 @@ fn initDirectorInPlace(self: *Engine, gpa: std.mem.Allocator, shift: ?map_bake.S
     errdefer gpa.destroy(dispatch);
     dispatch.initInPlace(&.{
         .squad = self.squad.?,
+        .match = &self.sim.match,
         .stage = stage,
         .grounds = .{ &self.ground.?, if (self.ground_out) |*ground| ground else &self.ground.? },
         .shift = shift,
