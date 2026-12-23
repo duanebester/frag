@@ -638,6 +638,7 @@ pub fn hostCommandForLiveness(
     out.fire = 0;
     out.melee = 0;
     out.grenade = 0;
+    out.reload = 0;
     out.mouse_delta_x = 0;
     out.mouse_delta_y = 0;
     // Negative space (CLAUDE rule 11): the carry-along fields are

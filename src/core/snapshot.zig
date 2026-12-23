@@ -179,7 +179,7 @@ pub const PlayerSnapshot = extern struct {
     velocity: transform.Velocity,
     health: u16,
     /// Bitfield: bit 0 = on_ground, bit 1 = crouched, bit 2 = firing,
-    /// bits 3 and 4 = grenades left.
+    /// bits 3 and 4 = grenades left, bits 5 to 10 = rounds in the rifle.
     /// Producer (sim) sets bit 0 from `Player.on_ground`; bits 1/2
     /// stay zero in v1 and are reserved for Pass 7.2/7.3.
     flags: u16,
@@ -222,6 +222,23 @@ pub const PLAYER_FLAG_FIRING: u16 = 1 << 2;
 /// that out alone, because only the server knows when it died or respawned.
 const PLAYER_GRENADES_SHIFT: u4 = 3;
 const PLAYER_GRENADES_MAX: u16 = 3;
+
+/// Bits 5 to 10 hold the rounds in the rifle, for the same reason.
+const PLAYER_ROUNDS_SHIFT: u4 = 5;
+pub const PLAYER_ROUNDS_MAX: u16 = 63;
+
+pub fn packRounds(count: u8) u16 {
+    assert(count <= PLAYER_ROUNDS_MAX);
+    const bits = @as(u16, count) << PLAYER_ROUNDS_SHIFT;
+    assert(bits & (PLAYER_GRENADES_MAX << PLAYER_GRENADES_SHIFT) == 0);
+    return bits;
+}
+
+pub fn unpackRounds(flags: u16) u8 {
+    const count: u8 = @intCast((flags >> PLAYER_ROUNDS_SHIFT) & PLAYER_ROUNDS_MAX);
+    assert(count <= PLAYER_ROUNDS_MAX);
+    return count;
+}
 
 pub fn packGrenades(count: u8) u16 {
     assert(count <= PLAYER_GRENADES_MAX);

@@ -155,7 +155,7 @@ pub const EncodeInputError = error{
 /// delta encoder (`snapshot_delta.encodeDelta` does the same).
 ///
 /// Field order is locked: forward, right, jump, fire, mouse_x,
-/// mouse_y, view_tick, melee, grenade. Changing the order would silently
+/// mouse_y, view_tick, melee, grenade, reload. Changing the order would silently
 /// break every deployed client — pinned by the test
 /// `encode/decode round-trip` below plus the offset assertions
 /// inside `writeFloat32`.
@@ -180,7 +180,9 @@ pub fn encodeInput(cmd: input_state.FrameCommand, out: []u8) EncodeInputError!u3
     assert(cmd.melee <= 1);
     assert(cmd.grenade <= 1);
     std.mem.writeInt(u16, out[28..30], cmd.melee, .little);
-    std.mem.writeInt(u16, out[30..32], cmd.grenade, .little);
+    assert(cmd.reload <= 1);
+    out[30] = cmd.grenade;
+    out[31] = cmd.reload;
 
     return INPUT_PAYLOAD_BYTES;
 }
@@ -220,7 +222,8 @@ pub fn decodeInput(payload: []const u8) DecodeInputError!input_state.FrameComman
         .view_tick = readU32(payload, 24),
         // Any other value means pressed, so nothing here can be malformed.
         .melee = @intFromBool(std.mem.readInt(u16, payload[28..30], .little) != 0),
-        .grenade = @intFromBool(std.mem.readInt(u16, payload[30..32], .little) != 0),
+        .grenade = @intFromBool(payload[30] != 0),
+        .reload = @intFromBool(payload[31] != 0),
     };
 
     // Validate every f32 field is finite. NaN propagation through
@@ -306,6 +309,8 @@ test "encode/decode round-trip preserves every field bit-exactly" {
         .mouse_delta_y = -3.25,
         .view_tick = 4242,
         .melee = 1,
+        // Differs from its neighbour `grenade`, so a swap shows.
+        .reload = 1,
     };
 
     var buf: [INPUT_PAYLOAD_BYTES]u8 = undefined;
@@ -322,6 +327,7 @@ test "encode/decode round-trip preserves every field bit-exactly" {
     try testing.expectEqual(original.view_tick, decoded.view_tick);
     try testing.expectEqual(original.melee, decoded.melee);
     try testing.expectEqual(original.grenade, decoded.grenade);
+    try testing.expectEqual(original.reload, decoded.reload);
 }
 
 test "encode writes exactly INPUT_PAYLOAD_BYTES into a larger buffer" {

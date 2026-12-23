@@ -21,6 +21,7 @@ const pathing = @import("routes.zig");
 const pawn = @import("../game/player.zig");
 const rng = @import("../core/rng.zig");
 const vitals = @import("../sim/health.zig");
+const weapons = @import("../sim/weapons.zig");
 
 const HZ = limits.SIM_HZ;
 const DT: f32 = 1.0 / @as(f32, HZ);
@@ -48,6 +49,7 @@ const CHARGE_DISTANCE_M: f32 = 4.5;
 /// Swinging pays off from here: most of the dash, then the reach.
 const SWING_DISTANCE_M: f32 = melee.REACH_M + 0.8;
 const HOLD_TICKS: u32 = 15 * HZ;
+const RELOAD_BELOW_ROUNDS: u8 = weapons.MAGAZINE_ROUNDS / 2;
 /// A hurt player looks for cover this far away, and looks again this often
 /// while the other can still see it.
 const COVER_REACH_TICKS: u32 = 3 * HZ;
@@ -201,6 +203,8 @@ pub const Scene = struct {
     /// Where the other player was `AIM_LAG_TICKS` ago, which is where a
     /// bot aims.
     foe_lagged: math.Vec3,
+    /// Left in this bot's rifle.
+    rounds: u8,
     t: u32,
 };
 
@@ -296,6 +300,9 @@ pub const Mind = struct {
             // Turn at a third of the speed of a snap onto a target.
             command.mouse_delta_x = aim.dx / 3;
             command.mouse_delta_y = aim.dy / 3;
+            // In a quiet moment, so the next fight starts with a full rifle.
+            const quiet = scene.t >= self.alert_until;
+            command.reload = @intFromBool(quiet and scene.rounds <= RELOAD_BELOW_ROUNDS);
         }
         pathing.steerCommand(&command, scene.me, push);
         return command;

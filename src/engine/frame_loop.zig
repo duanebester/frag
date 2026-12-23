@@ -366,6 +366,7 @@ fn runSimPhase(self: *Engine) u64 {
         self.input_state.mouse_delta_y += frame_cmd.mouse_delta_y;
         if (frame_cmd.melee != 0) self.input_state.melee_tapped = true;
         if (frame_cmd.grenade != 0) self.input_state.grenade_tapped = true;
+        if (frame_cmd.reload != 0) self.input_state.reload_tapped = true;
     } else {
         assert(ticks_run <= limits.MAX_SUBSTEPS_PER_FRAME);
     }
@@ -467,7 +468,10 @@ fn runSimPhase(self: *Engine) u64 {
                 self.sim.tick_index,
                 self.bvh,
             );
-            if (network.clientPlayer(ns)) |player| grenade.adoptCount(&self.sim.weapon, player);
+            if (network.clientPlayer(ns)) |player| {
+                grenade.adoptCount(&self.sim.weapon, player);
+                weapons.adoptRounds(&self.sim.weapon, player);
+            }
         }
     }
 
@@ -652,6 +656,7 @@ fn runRenderPhase(
         .hitmarker_intensity = hitmarker_intensity,
         .hitmarker_headshot = self.last_hit_was_headshot,
         .hitmarker_kill = self.last_hit_killed,
+        .histogram = self.input_state.held_stats,
         .dead = host_dead,
         .respawn_remaining = respawn_remaining,
     });
@@ -852,6 +857,8 @@ fn updateViewmodel(self: *Engine, now_ns: u64, host_dead: bool) void {
         .dead = host_dead,
         .swing_s = secondsInto(self, pawn.swingAge(&self.sim.player), now_ns),
         .throw_s = secondsInto(self, weapons.throwAge(&self.sim.weapon), now_ns),
+        .reload_s = secondsInto(self, weapons.reloadAge(&self.sim.weapon), now_ns),
+        .rounds = self.sim.weapon.rounds,
     });
     assert(self.viewmodel.last_ns == now_ns);
 }
@@ -1123,6 +1130,8 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
             .tick_emitted = @truncate(self.sim.tick_index),
         });
     }
+    const world: ?*const snapshot.WorldSnapshot = if (self.sim.initialised) snapshot.renderClaim(self.snapshots).latest else null;
+    if (world) |latest| self.combat_hud.listen(latest, now_ns);
     gfx_combat_hud.append(&self.combat_hud, &self.hud, &.{
         .now_ns = now_ns,
         .width_px = @floatCast(self.renderer.drawable_pixels.width),
@@ -1133,6 +1142,8 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
         .match = if (client == null) &self.sim.match else null,
         .teams = self.sim.teams,
         .grenades = self.sim.weapon.grenades,
+        .world = world,
+        .show_stats = self.input_state.held_stats,
         .letters = &self.glyph_atlas.letters,
     });
     assert(self.hud.instance_count > 0);

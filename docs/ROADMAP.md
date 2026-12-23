@@ -21,7 +21,7 @@ These rules hold the vision together:
 
 Players can fight bots offline on the default arena and on Skyline, a rooftop with an exposed bridge, an underpass and a service block with a vaulted tunnel carved through it. The rifle, the bots and their hit effects are all generated shapes. VOPR explores each map, then plays seeded online matches along every kind of route on it.
 
-Skyline is four against four: you and three orange bots start in the west, four blue bots in the east. Bots fight as a squad: at most two shoot at the same player, and they tell their own side where an enemy was. The screen shows the score, who killed whom, your shield and body, and where each hit came from. `F` lunges and strikes: it breaks a full shield, or kills if none is left. `G` throws one of two grenades per life: it bounces, goes off a second after it first lands, and walls block the blast. Bots throw them too.
+Skyline is four against four: you and three orange bots start in the west, four blue bots in the east. Bots fight as a squad: at most two shoot at the same player, and they tell their own side where an enemy was. The screen stays nearly empty: one bar for shield and body, a radar, and an arc towards whoever hit you. The rifle shows its own rounds, 36 to a magazine, and `R` reloads. Holding `Tab` shows the score, everyone's kills and deaths, and who killed whom. `F` lunges and strikes: it breaks a full shield, or kills if none is left. `G` throws one of two grenades per life: it bounces, goes off a second after it first lands, and walls block the blast. Bots throw them too.
 
 With `--director`, something watches how you play. Settle in one place and it pins you and sends a flanker; stay on the bridge and the bridge splits.
 
@@ -46,8 +46,8 @@ Online match state (stage 2) can proceed alongside these. Avatars (stage 9) can 
 
 ## 2. Make every client agree about the match
 
-- [ ] Replicate phase, scores, winner and respawn timing from the server. Read the local player's assigned slot on clients. Agree on wire compatibility before changing packets.
-- [ ] Send grenades to clients. Today a client sees only its own throw, and other people's grenades hurt it unseen. The server already decides every blast and tells each client how many grenades it has left.
+- [ ] Replicate phase, teams, scores, winner and respawn timing from the server. Read the local player's assigned slot on clients. Agree on wire compatibility before changing packets.
+- [ ] Send grenades to clients. Today a client sees only its own throw, and other people's grenades hurt it unseen. The server already decides every blast and tells each client how many grenades and rounds it has left.
 - [ ] Pick spawns deterministically. Reject occupied positions, prefer hidden candidates, then rank distance and recent use. Test simultaneous spawns and the case where every point is exposed.
 - [ ] Add a scripted fight to the loopback soak. Require shield recharge, kills, respawns, victory and reset with 0% and 5% loss. Check both client views against the server. The current random-input soak passed both runs with zero respawns.
 - [ ] Teach VOPR the parts of a match it never reaches: victory and round reset, late joins, disconnects, reconnects and long outages. Test up to 32 clients and corrupt packets. Matches average about 8 deaths today, while a win takes 30 kills by one player.
@@ -163,6 +163,8 @@ Next to try: a different arena each round, and prepared walls that break. Ranked
 Six of the 14 were built before the bots learned cover and scored once, after bots and limits were final; four of those were caught. Two harmless changes were not marked down. Skyline itself scored 0.62 and 0.76 on two seeds, so a gap smaller than about 0.15 means nothing.
 
 That table is from before melee. With melee, and bots that stay in a fight until their shield is gone, 12 of 14 are caught on one seed; the older bots catch 11 on the same seed. The misses move to the camped arena and its dead end. All three perches are caught, but by less than 0.15, so do not count on it. Pacing fell on every sound map, from 0.73 to 0.43 on the arena, because fewer hurt bots get away: 61% against 68%. The healing limits were chosen for the older bots and need a fresh look, with new broken maps.
+
+With magazines and reloading, 13 of 14 are caught on that seed, all but the watched door, and pacing on the arena is back to 0.50. The dead end passes by less than 0.01, so read this as no worse, not as progress.
 
 Use the score to reject maps with no cover or a useless lane. It cannot yet judge high ground: bots gain little from a perch, and nobody has checked whether people would gain more. Playtest the three perch maps before changing the bots or the limits for them. All 14 maps have now been seen, so new limits need new broken maps.
 

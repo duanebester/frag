@@ -75,6 +75,8 @@ const KEY_D: u16 = 0x02;
 const KEY_F: u16 = 0x03;
 const KEY_G: u16 = 0x05;
 const KEY_W: u16 = 0x0D;
+const KEY_R: u16 = 0x0F;
+const KEY_TAB: u16 = 0x30;
 const KEY_SPACE: u16 = 0x31;
 const KEY_ESC: u16 = 0x35;
 
@@ -100,6 +102,13 @@ pub const InputState = struct {
     /// The same for a throw. Holding the key throws once, because running
     /// out of grenades by accident costs more than a second press.
     grenade_tapped: bool,
+    /// Held counts too, so that one lost packet does not lose a reload. A
+    /// full rifle ignores the key.
+    held_reload: bool,
+    reload_tapped: bool,
+    /// Shows the score and the players. Drawn by `gfx/combat_hud.zig`; the
+    /// sim never sees it.
+    held_stats: bool,
 
     // Mouse buttons. `held_mouse_left` drives the fire input:
     // `takeFrame` maps it onto `FrameCommand.fire`, which the weapon
@@ -146,6 +155,9 @@ pub fn initInPlace(self: *InputState) void {
     self.held_melee = false;
     self.melee_tapped = false;
     self.grenade_tapped = false;
+    self.held_reload = false;
+    self.reload_tapped = false;
+    self.held_stats = false;
     self.held_mouse_left = false;
     self.mouse_delta_x = 0;
     self.mouse_delta_y = 0;
@@ -241,6 +253,11 @@ fn applyKeyDown(self: *InputState, ke: input.KeyEvent) void {
             self.melee_tapped = true;
         },
         KEY_G => self.grenade_tapped = true,
+        KEY_R => {
+            self.held_reload = true;
+            self.reload_tapped = true;
+        },
+        KEY_TAB => self.held_stats = true,
         KEY_ESC => applyEscape(self),
         else => {},
     }
@@ -274,6 +291,8 @@ fn applyKeyUp(self: *InputState, ke: input.KeyEvent) void {
         KEY_D => self.held_d = false,
         KEY_SPACE => self.held_space = false,
         KEY_F => self.held_melee = false,
+        KEY_R => self.held_reload = false,
+        KEY_TAB => self.held_stats = false,
         else => {},
     }
     // A recognised movement key must now read as released.
@@ -292,7 +311,7 @@ fn applyKeyUp(self: *InputState, ke: input.KeyEvent) void {
 /// it ends up running.
 ///
 /// `extern struct` with explicit `_pad`: pinned for Phase 8's wire
-/// format. Total 32 B = 6 × f32 + u32 + 2 × u16. The
+/// format. Total 32 B = 6 × f32 + u32 + u16 + 2 × u8. The
 /// alignment is 4 (every field is 4-aligned); a future SIMD
 /// broadcast that wanted to consume `move_*` and `mouse_*` as
 /// two `@Vector(4, f32)` lanes still works because the first 24
@@ -337,7 +356,9 @@ pub const FrameCommand = extern struct {
     /// Melee button: 0 or 1. `game/player.zig` starts a swing with it.
     melee: u16 = 0,
     /// Throw button: 0 or 1. Read by `sim/systems/grenade.zig`.
-    grenade: u16 = 0,
+    grenade: u8 = 0,
+    /// Reload button: 0 or 1. Read by `sim/weapons.zig`.
+    reload: u8 = 0,
 };
 
 comptime {
@@ -350,6 +371,7 @@ comptime {
     assert(@offsetOf(FrameCommand, "view_tick") == 24);
     assert(@offsetOf(FrameCommand, "melee") == 28);
     assert(@offsetOf(FrameCommand, "grenade") == 30);
+    assert(@offsetOf(FrameCommand, "reload") == 31);
 }
 
 /// All-zero frame command. Used by tests + the replay determinism
@@ -386,9 +408,11 @@ pub fn takeFrame(self: *InputState) FrameCommand {
         .mouse_delta_y = self.mouse_delta_y,
         .melee = @intFromBool(self.held_melee or self.melee_tapped),
         .grenade = @intFromBool(self.grenade_tapped),
+        .reload = @intFromBool(self.held_reload or self.reload_tapped),
     };
     self.melee_tapped = false;
     self.grenade_tapped = false;
+    self.reload_tapped = false;
     self.mouse_delta_x = 0;
     self.mouse_delta_y = 0;
     assert(cmd.move_forward >= -1.0);
@@ -636,6 +660,20 @@ test "holding the grenade key throws once" {
     applyEvent(&s, keyDown(KEY_G));
     try testing.expectEqual(1, takeFrame(&s).grenade);
     try testing.expectEqual(0, takeFrame(&s).grenade);
+}
+
+test "a reload tap is sent once, and holding the key keeps asking" {
+    var s: InputState = undefined;
+    initInPlace(&s);
+    applyEvent(&s, keyDown(KEY_R));
+    try testing.expectEqual(1, takeFrame(&s).reload);
+    try testing.expectEqual(1, takeFrame(&s).reload);
+    applyEvent(&s, keyUp(KEY_R));
+    try testing.expectEqual(0, takeFrame(&s).reload);
+    applyEvent(&s, keyDown(KEY_R));
+    applyEvent(&s, keyUp(KEY_R));
+    try testing.expectEqual(1, takeFrame(&s).reload);
+    try testing.expectEqual(0, takeFrame(&s).reload);
 }
 
 test "FrameCommand size and alignment are wire-format-stable" {

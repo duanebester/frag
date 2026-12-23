@@ -205,6 +205,15 @@ const clink_pcm: [synth.samplesFor(0.070)]i16 = synth.envelope(
 
 const blast_pcm = synth.explosion(0x424C_5354, 1.10); // seed "BLST"
 
+/// A magazine latch: a short dry click over a small thud.
+const reload_pcm: [synth.samplesFor(0.090)]i16 = synth.envelope(
+    synth.mix(
+        synth.mix(synth.sine(190.0, 0.090, 0.34), synth.square(1240.0, 0.090, 0.08)),
+        synth.noise(0x4D41_474E, 0.090, 0.30), // seed "MAGN"
+    ),
+    .{ .attack_ms = 0, .decay_ms = 80, .peak_gain = 1.0, .sustain_gain = 1.0 },
+);
+
 // =============================================================================
 // Sound metadata
 // =============================================================================
@@ -269,6 +278,7 @@ const sounds: [limits.MAX_SOUND_IDS]Sound = .{
     .{ .pcm_ptr = &punch_pcm, .pcm_len = punch_pcm.len, .gain = 1.0 }, // 10 punch
     .{ .pcm_ptr = &clink_pcm, .pcm_len = clink_pcm.len, .gain = 0.5 }, // 11 clink
     .{ .pcm_ptr = &blast_pcm, .pcm_len = blast_pcm.len, .gain = 1.0 }, // 12 blast
+    .{ .pcm_ptr = &reload_pcm, .pcm_len = reload_pcm.len, .gain = 0.6 }, // 13 reload
 };
 
 /// Look up a sound by `sound_id`. Returns the silence sentinel for
@@ -379,7 +389,8 @@ test "totalBytes: sums all PCM lengths" {
         @as(u32, swing_pcm.len * @sizeOf(i16)) + // slot 9
         @as(u32, punch_pcm.len * @sizeOf(i16)) + // slot 10
         @as(u32, clink_pcm.len * @sizeOf(i16)) + // slot 11
-        @as(u32, blast_pcm.len * @sizeOf(i16)); // slot 12
+        @as(u32, blast_pcm.len * @sizeOf(i16)) + // slot 12
+        @as(u32, reload_pcm.len * @sizeOf(i16)); // slot 13
     try testing.expectEqual(expected, totalBytes());
 }
 

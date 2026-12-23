@@ -11,11 +11,12 @@ const std = @import("std");
 const plates = @import("plates.zig");
 
 /// Written to `normal.w`; `viewmodel.metal` repeats the values.
-const Material = enum(u8) { metal = 0, shell = 1, accent = 2, lens = 3, flash = 4 };
+const Material = enum(u8) { metal = 0, shell = 1, accent = 2, display = 3, flash = 4 };
 
 /// Written to `position.w`. The bolt slides back on each shot. Flash
-/// pieces grow out of the muzzle and vanish within a few frames.
-const Joint = enum(u8) { none = 0, bolt = 1, flash = 2 };
+/// pieces grow out of the muzzle and vanish within a few frames. The
+/// magazine drops out and comes back during a reload.
+const Joint = enum(u8) { none = 0, bolt = 1, flash = 2, magazine = 3 };
 
 const Piece = plates.Piece(Material, Joint);
 
@@ -31,6 +32,12 @@ pub const MUZZLE_DOWN_M: f32 = 0.135;
 
 /// The same muzzle in model space, at the end of the bore line.
 pub const MUZZLE_X: f32 = 0.58;
+
+/// The ammo display: the back of the block on top of the rifle. The
+/// fragment shader lights the digits on it, so they cost no geometry.
+pub const DISPLAY_Z: f32 = 0.060;
+pub const DISPLAY_HALF_WIDTH_M: f32 = 0.0205;
+pub const DISPLAY_HALF_HEIGHT_M: f32 = 0.0155;
 
 const gun_pieces = [_]Piece{
     // Receiver: a dark body under a white shell that stops short of the
@@ -48,12 +55,12 @@ const gun_pieces = [_]Piece{
     // Stock, grip and magazine.
     .{ .from = .{ -0.34, 0, -0.050 }, .to = .{ -0.15, 0, -0.016 }, .from_half = .{ 0.045, 0.014 }, .to_half = .{ 0.017, 0.013 } },
     .{ .from = .{ -0.085, 0, -0.135 }, .to = .{ -0.045, 0, -0.040 }, .from_half = .{ 0.018, 0.014 }, .to_half = .{ 0.022, 0.016 } },
-    .{ .from = .{ 0.115, 0, -0.150 }, .to = .{ 0.080, 0, -0.040 }, .from_half = .{ 0.022, 0.012 }, .to_half = .{ 0.026, 0.014 } },
-    .{ .from = .{ 0.120, 0, -0.164 }, .to = .{ 0.115, 0, -0.149 }, .from_half = .{ 0.026, 0.015 }, .to_half = .{ 0.025, 0.015 }, .material = .accent },
-    // Low sight: a foot, a hood and a lit lens facing the shooter.
+    .{ .from = .{ 0.115, 0, -0.150 }, .to = .{ 0.080, 0, -0.040 }, .from_half = .{ 0.022, 0.012 }, .to_half = .{ 0.026, 0.014 }, .joint = .magazine },
+    .{ .from = .{ 0.120, 0, -0.164 }, .to = .{ 0.115, 0, -0.149 }, .from_half = .{ 0.026, 0.015 }, .to_half = .{ 0.025, 0.015 }, .material = .accent, .joint = .magazine },
+    // Ammo display: a foot, a hood and the lit face towards the shooter.
     .{ .from = .{ 0.055, 0, 0.037 }, .to = .{ 0.135, 0, 0.039 }, .from_half = .{ 0.007, 0.011 }, .to_half = .{ 0.007, 0.011 } },
-    .{ .from = .{ 0.065, 0, 0.056 }, .to = .{ 0.130, 0, 0.056 }, .from_half = .{ 0.015, 0.015 }, .to_half = .{ 0.012, 0.012 } },
-    .{ .from = .{ 0.0635, 0, 0.056 }, .to = .{ 0.066, 0, 0.056 }, .from_half = .{ 0.009, 0.009 }, .to_half = .{ 0.009, 0.009 }, .material = .lens },
+    .{ .from = .{ 0.065, 0, DISPLAY_Z }, .to = .{ 0.130, 0, DISPLAY_Z - 0.004 }, .from_half = .{ DISPLAY_HALF_HEIGHT_M + 0.003, DISPLAY_HALF_WIDTH_M + 0.003 }, .to_half = .{ 0.012, 0.014 } },
+    .{ .from = .{ 0.0635, 0, DISPLAY_Z }, .to = .{ 0.066, 0, DISPLAY_Z }, .from_half = .{ DISPLAY_HALF_HEIGHT_M, DISPLAY_HALF_WIDTH_M }, .to_half = .{ DISPLAY_HALF_HEIGHT_M, DISPLAY_HALF_WIDTH_M }, .material = .display },
     // Bolt handle on the left, the side the shooter sees.
     .{ .from = .{ 0.095, 0.026, 0.010 }, .to = .{ 0.145, 0.026, 0.010 }, .from_half = .{ 0.005, 0.007 }, .to_half = .{ 0.005, 0.005 }, .material = .accent, .joint = .bolt },
 };

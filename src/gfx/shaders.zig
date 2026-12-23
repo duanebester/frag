@@ -311,6 +311,10 @@ pub const HudShape = extern struct {
         arc = 2,
         /// Clear in the middle, full colour in the corners.
         edges = 3,
+        disc = 4,
+        /// The outer edge of a disc. `angle` is its thickness instead, as a
+        /// share of the radius.
+        ring = 5,
     };
 };
 
@@ -449,6 +453,14 @@ pub const hud_msl: [:0]const u8 =
     \\        return letters.sample(smooth, origin + uv * size, level(0)).r;
     \\    }
     \\    float2 p = uv * 2.0 - 1.0;
+    \\    if (shape.x >= 4) {
+    \\        float away = length(p);
+    \\        float soft = 2.0 * fwidth(p.x);
+    \\        float disc = 1.0 - smoothstep(1.0 - soft, 1.0, away);
+    \\        if (shape.x == 4) return disc;
+    \\        float inner = 1.0 - as_type<float>(shape.w);
+    \\        return disc * smoothstep(inner - soft, inner, away);
+    \\    }
     \\    if (shape.x == 2) {
     \\        // Angle clockwise from up; y grows down in the rectangle.
     \\        float off = atan2(p.x, -p.y) - as_type<float>(shape.w);
@@ -743,12 +755,12 @@ pub const ViewmodelUniforms = extern struct {
     clip: math.Mat4,
     /// `xyz` = unit direction from the sun. `.w` = ambient floor in [0,1].
     sun: math.Vec4,
-    /// `xyz` = world up; `.w` unused.
+    /// `xyz` = world up; `.w` = how far the magazine is out, in metres.
     up: math.Vec4,
     /// `xyz` = camera position; `.w` unused.
     eye: math.Vec4,
     /// Flash size in `[0, 1]`, flash roll in radians, bolt travel in
-    /// metres; `.w` unused.
+    /// metres, rounds to show on the display.
     state: math.Vec4,
 };
 
@@ -758,8 +770,12 @@ comptime {
 }
 
 pub const viewmodel_msl: [:0]const u8 = std.fmt.comptimePrint(
-    "constant float MUZZLE_X = {d};\n",
-    .{rifle.MUZZLE_X},
+    \\constant float MUZZLE_X = {d};
+    \\constant float DISPLAY_Z = {d};
+    \\constant float2 DISPLAY_HALF = float2({d}, {d});
+    \\
+,
+    .{ rifle.MUZZLE_X, rifle.DISPLAY_Z, rifle.DISPLAY_HALF_WIDTH_M, rifle.DISPLAY_HALF_HEIGHT_M },
 ) ++ @embedFile("viewmodel.metal");
 
 pub const viewmodel_vertex_fn_name: [:0]const u8 = "viewmodel_vertex";

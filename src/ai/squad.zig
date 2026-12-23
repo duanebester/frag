@@ -27,6 +27,7 @@ const rng = @import("../core/rng.zig");
 const tactics = @import("tactics.zig");
 const teams = @import("../sim/teams.zig");
 const vitals = @import("../sim/health.zig");
+const weapons = @import("../sim/weapons.zig");
 
 const HZ = limits.SIM_HZ;
 pub const MAX_MEMBERS: u32 = limits.MAX_NET_PLAYERS;
@@ -192,6 +193,12 @@ pub const Squad = struct {
         return &self.peer_players.players[self.first_slot + index];
     }
 
+    fn reloading(self: *const Squad, index: u32) bool {
+        assert(index < self.count);
+        assert(self.first_slot + index < limits.MAX_NET_PLAYERS);
+        return weapons.reloadAge(&self.peer_players.weapons[self.first_slot + index]) != null;
+    }
+
     pub fn botHealth(self: *const Squad, index: u32) u16 {
         assert(index < self.count);
         return self.health.hp[self.first_slot + index];
@@ -281,6 +288,7 @@ pub fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.Fram
         .foe = foe,
         .foe_alive = self.hunts(index, member.foe),
         .foe_lagged = self.trails[member.foe][(t + 1) % tactics.AIM_LAG_TICKS],
+        .rounds = self.peer_players.weapons[slot].rounds,
         .t = t,
     });
     if (member.mind.seen_since) |since| {
@@ -427,9 +435,11 @@ fn beginTick(self: *Squad, t: u32) void {
         if (someone) |player| trail[t % tactics.AIM_LAG_TICKS] = player.position;
     }
     var shooting: [MAX_FIGHTERS]u32 = @splat(0);
-    for (self.members[0..self.count]) |*member| {
-        // Losing sight of someone gives the turn to another bot.
-        if (!member.alive or member.mind.seen_since == null) member.turn_until = 0;
+    for (self.members[0..self.count], 0..) |*member, index| {
+        // Losing sight of someone, or running dry, gives the turn to
+        // another bot.
+        const armed = !self.reloading(@intCast(index));
+        if (!member.alive or !armed or member.mind.seen_since == null) member.turn_until = 0;
         shooting[member.foe] += @intFromBool(member.turn_until > t);
     }
     for (&shooting, self.here, 0..) |*turns, here, who| {
@@ -450,7 +460,7 @@ fn longestWaiting(self: *const Squad, who: u32, t: u32) ?u32 {
     var best: ?u32 = null;
     for (self.members[0..self.count], 0..) |*member, index| {
         if (member.foe != who or !member.alive or member.mind.seen_since == null) continue;
-        if (member.turn_until > t) continue;
+        if (member.turn_until > t or self.reloading(@intCast(index))) continue;
         if (best) |known| if (member.next_burst >= self.members[known].next_burst) continue;
         best = @intCast(index);
     }

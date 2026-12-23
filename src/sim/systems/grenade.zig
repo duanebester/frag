@@ -120,10 +120,10 @@ pub fn handle(self: *SimState, id: u8, cmd: *input_state.FrameCommand) void {
             damage.play(self, sounds.SOUND_ID_SWING, weapons.IMPACT_VOICE_PRIORITY, player.position);
         }
     }
-    if (weapons.throwAge(weapon)) |age| if (age < weapons.THROW_NO_FIRE_TICKS) {
+    if (weapons.throwBlocksFire(weapon)) {
         cmd.fire = 0;
         weapon.burst_remaining = 0;
-    };
+    }
 }
 
 /// Take over the server's count of what this client carries. The client

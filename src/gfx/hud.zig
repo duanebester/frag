@@ -68,9 +68,9 @@ const glyphs = @import("glyphs.zig");
 pub const HUD_INSTANCE_CAPACITY: u32 = 1 + HUD_BAR_CAPACITY + HUD_FLASH_INSTANCES +
     HUD_DEATH_INSTANCES + HUD_CROSSHAIR_INSTANCES + HUD_HITMARKER_INSTANCES + HUD_COMBAT_INSTANCES;
 
-/// Room for score, health, kill feed and hit direction, nearly all of it
-/// letters. `combat_hud.zig` proves its worst frame fits.
-pub const HUD_COMBAT_INSTANCES: u32 = 256;
+/// Room for the health bar, radar, hit direction and stats, nearly all of
+/// it letters. `combat_hud.zig` proves its worst frame fits.
+pub const HUD_COMBAT_INSTANCES: u32 = 448;
 
 /// Muzzle-flash instance budget (Pass 7.4). Exactly one fullscreen
 /// rect blended on top of the world + FX output.
@@ -393,6 +393,8 @@ pub const UpdateInputs = struct {
     hitmarker_headshot: bool,
     /// Selects the red kill marker over either hit variant.
     hitmarker_kill: bool = false,
+    /// Draw the frame-time histogram. The engine shows it with the stats.
+    histogram: bool = true,
     /// Gates the death overlay: when true, a fullscreen dim + a
     /// draining respawn bar are appended last (topmost). The engine
     /// derives it from sim's health table.
@@ -443,7 +445,7 @@ pub fn update(self: *HudFrame, inputs: UpdateInputs) void {
 
     // Frame-time histogram: the translucent panel (instance 0) plus
     // one coloured bar per recent frame sample.
-    appendHistogram(self, inputs.stats, inputs.display_refresh_hz);
+    if (inputs.histogram) appendHistogram(self, inputs.stats, inputs.display_refresh_hz);
 
     // Crosshair after the panel + bars so it sits on top of them in
     // submission order. Metal honours submission order for

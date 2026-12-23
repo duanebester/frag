@@ -129,6 +129,7 @@ fn applyOnePeerInput(
         cmd.fire = 0;
         cmd.melee = 0;
         cmd.grenade = 0;
+        cmd.reload = 0;
         pp.weapons[slot].burst_remaining = 0;
     }
     pawn.update(&pp.players[slot], &cmd, dt_seconds, self.bvh);

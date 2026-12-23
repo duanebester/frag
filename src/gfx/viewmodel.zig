@@ -80,6 +80,19 @@ const TOSS_MOVE_M: math.Vec3 = math.Vec3.init(-0.06, -0.07, -0.13);
 const TOSS_ROLL_RAD: f32 = 0.55;
 const TOSS_DROP_RAD: f32 = 0.30;
 
+/// A reload tips the rifle to show its magazine well and keeps the ammo
+/// display in view. It is level again when the simulation lets it fire.
+const RELOAD_TIPPED_S: f32 = 1.25;
+const RELOAD_SETTLE: f32 = 13.0;
+const RELOAD_MOVE_M: math.Vec3 = math.Vec3.init(-0.02, 0.03, 0.01);
+const RELOAD_ROLL_RAD: f32 = 0.42;
+const RELOAD_RAISE_RAD: f32 = 0.16;
+/// Far enough to leave the screen.
+const MAGAZINE_DROP_M: f32 = 0.35;
+const MAGAZINE_OUT_S: f32 = 0.38;
+const MAGAZINE_BACK_FROM_S: f32 = 0.75;
+const MAGAZINE_BACK_BY_S: f32 = 1.15;
+
 /// Lowered pose the rifle comes up from at spawn.
 const LOWER_M: f32 = 0.22;
 const LOWER_RAD: f32 = 0.7;
@@ -104,6 +117,11 @@ pub const Viewmodel = struct {
     swing: f32,
     /// 0 held ready, 1 out of the throwing hand's way.
     toss: f32,
+    /// 0 held level, 1 tipped for a reload.
+    tipped: f32,
+    /// 0 in the rifle, 1 out of sight.
+    magazine_out: f32,
+    rounds: u8,
 };
 
 pub fn initInPlace(self: *Viewmodel) void {
@@ -135,6 +153,10 @@ pub const UpdateInputs = struct {
     swing_s: ?f32,
     /// The same for a throw.
     throw_s: ?f32,
+    /// The same for a reload.
+    reload_s: ?f32,
+    /// Shown on the rifle.
+    rounds: u8,
 };
 
 /// Step the motion by one rendered frame.
@@ -171,6 +193,11 @@ pub fn update(self: *Viewmodel, inputs: UpdateInputs) void {
 
     self.swing = outAndBack(inputs.swing_s, .{ .out = SWING_OUT_S, .back_from = SWING_BACK_FROM_S, .back_by = SWING_BACK_BY_S });
     self.toss = outAndBack(inputs.throw_s, .{ .out = TOSS_OUT_S, .back_from = TOSS_BACK_FROM_S, .back_by = TOSS_BACK_BY_S });
+    self.magazine_out = outAndBack(inputs.reload_s, .{ .out = MAGAZINE_OUT_S, .back_from = MAGAZINE_BACK_FROM_S, .back_by = MAGAZINE_BACK_BY_S });
+    // Eased and not timed, because a swing or a throw can end it at any moment.
+    const tip_target: f32 = if (inputs.reload_s) |age| (if (age < RELOAD_TIPPED_S) 1 else 0) else 0;
+    self.tipped += (tip_target - self.tipped) * settled(RELOAD_SETTLE, step_s);
+    self.rounds = inputs.rounds;
 
     // Dropped at once on death, so a respawn always raises it again.
     self.raised = if (inputs.dead) 0.0 else self.raised + (1.0 - self.raised) * settled(RAISE_SETTLE, step_s);
@@ -207,10 +234,10 @@ pub fn uniforms(self: *const Viewmodel, camera: *const gfx_camera.Camera, aspect
     return .{
         .clip = projection.mul(view_from_rifle).mul(place),
         .sun = math.Vec4.fromVec3(back.rotate(sun), shaders.default_ambient),
-        .up = math.Vec4.fromVec3(back.rotate(world_up), 0),
+        .up = math.Vec4.fromVec3(back.rotate(world_up), self.magazine_out * MAGAZINE_DROP_M),
         .eye = math.Vec4.fromVec3(back.rotate(pose.offset.neg()), 0),
         // A new roll each shot, by the golden angle so no two look alike.
-        .state = math.Vec4.init(@sqrt(flash), @as(f32, @floatFromInt(self.shots % 64)) * 2.4, @min(self.kick, 1.0) * BOLT_TRAVEL_M, 0),
+        .state = math.Vec4.init(@sqrt(flash), @as(f32, @floatFromInt(self.shots % 64)) * 2.4, @min(self.kick, 1.0) * BOLT_TRAVEL_M, @floatFromInt(self.rounds)),
     };
 }
 
@@ -276,12 +303,12 @@ fn currentPose(self: *const Viewmodel) Pose {
         -self.kick * KICK_BACK_M,
         bob_side,
         bob_drop + self.float_m - lowered * LOWER_M,
-    )).add(SWING_MOVE_M.scale(self.swing)).add(TOSS_MOVE_M.scale(self.toss));
+    )).add(SWING_MOVE_M.scale(self.swing)).add(TOSS_MOVE_M.scale(self.toss)).add(RELOAD_MOVE_M.scale(self.tipped));
     // Turning about +Y by a positive angle points the barrel down.
-    const climb = self.kick * KICK_CLIMB_RAD + self.sway_pitch - lowered * LOWER_RAD - self.toss * TOSS_DROP_RAD;
+    const climb = self.kick * KICK_CLIMB_RAD + self.sway_pitch - lowered * LOWER_RAD - self.toss * TOSS_DROP_RAD + self.tipped * RELOAD_RAISE_RAD;
     // Rolls to alternate sides, so a burst rattles instead of leaning.
     const side: f32 = if (self.shots % 2 == 0) 1.0 else -1.0;
-    const roll = self.kick * KICK_ROLL_RAD * side + self.sway_yaw * 0.8 + self.swing * SWING_ROLL_RAD + self.toss * TOSS_ROLL_RAD;
+    const roll = self.kick * KICK_ROLL_RAD * side + self.sway_yaw * 0.8 + self.swing * SWING_ROLL_RAD + self.toss * TOSS_ROLL_RAD + self.tipped * RELOAD_ROLL_RAD;
     const turn = math.Quat.fromAxisAngle(math.Vec3.z_axis, self.sway_yaw + self.swing * SWING_TURN_RAD)
         .mul(math.Quat.fromAxisAngle(math.Vec3.y_axis, -climb))
         .mul(math.Quat.fromAxisAngle(math.Vec3.x_axis, roll));
@@ -305,6 +332,8 @@ fn testInputs(now_ms: u64) UpdateInputs {
         .dead = false,
         .swing_s = null,
         .throw_s = null,
+        .reload_s = null,
+        .rounds = 36,
     };
 }
 

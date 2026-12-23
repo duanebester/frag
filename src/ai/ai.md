@@ -49,7 +49,8 @@ dependent rename deferred).
 > - `routes.zig`: explores a map with the real movement code, then plans and
 >   walks routes over the result.
 > - `tactics.zig`: one bot's mind. The offline game and the map scoring share
->   it, so maps are scored by the bots people meet.
+>   it, so maps are scored by the bots people meet. With half a magazine or
+>   less and nobody in view, it reloads.
 > - `squad.zig`: the bots as a group, offline or on a server, with limited
 >   shooters per person. Bots share sightings only with their own side, and
 >   sides come from `sim/teams.zig`. Each side throws a grenade about every

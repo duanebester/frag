@@ -29,8 +29,8 @@ module below is **CLEANED** (audited, with actions done or deliberately triaged)
 
 ## `sim/weapons.zig` (2064 lines, rank 3)
 
-- **Does:** Fires three-round hitscan bursts against the arena and live or rewound players, with a tracer, audio event, and applicable impact feedback per round. A trigger release leaves the current burst running; death cancels it. Tick-based cadence keeps replays deterministic.
-- **Interface:** `Weapon` (16 B), `CapsuleTarget` (32 B), `UpdateInputs`/`UpdateRings`/`UpdateOutputs`, `willFire`, `update`, `traceShot`, `traceShotWithCapsules`, and FX/audio helpers.
+- **Does:** Fires three-round hitscan bursts against the arena and live or rewound players, with a tracer, audio event, and applicable impact feedback per round. A trigger release leaves the current burst running; death cancels it. The magazine holds 36 rounds; `update` also runs the 1.5 s reload, which a swing or a throw cancels. Tick-based cadence keeps replays deterministic.
+- **Interface:** `Weapon` (20 B), `reloadAge`, `adoptRounds`, `CapsuleTarget` (32 B), `UpdateInputs`/`UpdateRings`/`UpdateOutputs`, `willFire`, `update`, `traceShot`, `traceShotWithCapsules`, and FX/audio helpers.
 - **Used by:** Imported as `weapons` by `sim/tick.zig`, `sim/systems/{peer_input,damage,lagcomp}.zig`, `engine/diagnostics.zig`; as `guns` by `sim/peer_players.zig` and `geom/figure.zig`/`geom/bot_proxy.zig`; named in `main.zig`'s test aggregator. `core/snapshot.zig` and `audio/sounds.zig` reference its consts. Hot symbols: `CapsuleTarget`, `UpdateOutputs`, `traceShotWithCapsules`, `Weapon`.
 - **Cleanup:**
   - [ ] (rule 24, L) **Genuine oversized-file split candidate** — ~1130 _production_ lines (the test block starts at L1131), over the ~1000 threshold. Extract the capsule-intersection math (`intersectTarget`, `capsuleHitNormal`, `cylinderHitNormal`, `TargetHit`) or the `traceShot*` family into a sibling `weapons_trace.zig`; the public `Weapon`/`update` surface stays put. — deferred: whole-FILE split (rule 24) is deliberately out of scope for this pass.

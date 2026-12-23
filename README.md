@@ -114,6 +114,8 @@ A bad flag prints a usage hint and exits before touching Metal or AppKit.
 | Left mouse       | Fire (hitscan)                  |
 | `F`              | Melee, with a short lunge       |
 | `G`              | Throw a grenade, two per life   |
+| `R`              | Reload; an empty rifle reloads by itself |
+| `Tab` (hold)     | Score, players, kill feed and frame times |
 | `Esc` / `Cmd+Q`  | Quit                            |
 
 Key codes are keyed to physical key position (`[NSEvent keyCode]`), so they

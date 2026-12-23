@@ -1,5 +1,8 @@
-//! Tells the player how the fight is going: the score, their health, who
-//! killed whom, and where the shots that hit them came from.
+//! Tells the player how the fight is going.
+//!
+//! In play that is one long bar for body and shield, a radar, and an arc
+//! towards whoever hits them. Rounds are on the rifle itself. The score, the
+//! players and the kill feed show only while the stats key is held.
 //!
 //! `observe` catches up with the simulation's combat log once per frame and
 //! keeps what has to fade. `append` draws it on top of `gfx/hud.zig`'s
@@ -19,6 +22,7 @@ const match = @import("../game/match.zig");
 const math = @import("../core/math.zig");
 const limits = @import("../limits.zig");
 const peers = @import("peers.zig");
+const snapshot = @import("../core/snapshot.zig");
 const teams = @import("../sim/teams.zig");
 const vitals = @import("../sim/health.zig");
 const weapons = @import("../sim/weapons.zig");
@@ -37,7 +41,27 @@ const WHITE = [3]f32{ 0.92, 0.95, 1.0 };
 const DIM = [3]f32{ 0.55, 0.60, 0.66 };
 const YELLOW = [3]f32{ 1.0, 0.78, 0.18 };
 const RED = [3]f32{ 1.0, 0.13, 0.08 };
-const SHIELD = [3]f32{ 0.23, 0.77, 0.95 };
+const BONE = [3]f32{ 0.90, 0.91, 0.88 };
+const PLATE = [3]f32{ 0.02, 0.03, 0.04 };
+const FRIEND = [3]f32{ 0.02, 0.50, 0.12 };
+const ENEMY = [3]f32{ 0.85, 0.03, 0.02 };
+
+/// The bottom bar, in HUD units. Its middle is the middle of the screen.
+const BAR_WIDTH: f32 = 720;
+const BAR_HEIGHT: f32 = 10;
+const BAR_BOTTOM: f32 = 40;
+
+const RADAR_RADIUS: f32 = 84;
+const RADAR_MARGIN: f32 = 30;
+const RADAR_RANGE_M: f32 = 25;
+/// Enemies show while they run or shoot, and this long afterwards. Standing
+/// still hides them, so the radar warns without giving away every ambush.
+const RADAR_LINGER_NS: u64 = 1_000 * std.time.ns_per_ms;
+const RADAR_SPEED_M_S: f32 = 1.5;
+
+/// Players listed per side.
+const TABLE_ROWS: u32 = 8;
+const TABLE_WIDTH: f32 = 430;
 
 /// One per health table slot below the player's own.
 const callsigns = [_][]const u8{
@@ -60,6 +84,8 @@ fn nameOf(slot: u8) []const u8 {
 
 const Kill = struct { attacker: u8, victim: u8, kind: combat_log.Kind, at_ns: u64 };
 const Arc = struct { attacker: u8, from: math.Vec3, at_ns: u64 };
+/// When a fighter last ran or shot, and their shot count then.
+const Noise = struct { at_ns: u64, shots: u32 };
 
 pub const CombatHud = struct {
     /// Place in the simulation's log.
@@ -71,6 +97,7 @@ pub const CombatHud = struct {
     hurt_ns: u64,
     health: u16,
     killer: u8,
+    noises: [vitals.HEALTH_TABLE_SIZE]Noise,
 
     pub fn initInPlace(self: *CombatHud) void {
         self.seen = 0;
@@ -80,7 +107,25 @@ pub const CombatHud = struct {
         self.hurt_ns = 0;
         self.health = 0;
         self.killer = NOBODY;
+        self.noises = @splat(.{ .at_ns = 0, .shots = 0 });
         assert(self.feed_count == 0);
+    }
+
+    /// Note who runs or shoots, for the radar.
+    pub fn listen(self: *CombatHud, world: *const snapshot.WorldSnapshot, now_ns: u64) void {
+        assert(now_ns > 0);
+        assert(world.player_count <= limits.MAX_PLAYERS);
+        // Entry 0 is the player at this machine.
+        for (1..@max(world.player_count, 1)) |index| {
+            const id = world.player_ids[index];
+            if (id == snapshot.PLAYER_ID_NONE) continue;
+            const player = &world.players[index];
+            const noise = &self.noises[vitals.healthIndexForId(id)];
+            // A respawn sets the count back to 0, which is no shot.
+            const shot = player.shots_fired > noise.shots;
+            noise.shots = player.shots_fired;
+            if (shot or player.velocity.linear.length() > RADAR_SPEED_M_S) noise.at_ns = now_ns;
+        }
     }
 
     /// Catch up with the fight. Returns whether the player was hurt since
@@ -137,6 +182,9 @@ pub const View = struct {
     teams: ?*const teams.Teams,
     /// Left to throw.
     grenades: u8,
+    /// Null before the first tick.
+    world: ?*const snapshot.WorldSnapshot,
+    show_stats: bool,
     letters: *const glyphs.Letters,
 };
 
@@ -154,6 +202,17 @@ const Canvas = struct {
 
     fn centred(self: *const Canvas, style: glyphs.Style, words: []const u8, x: f32, y: f32, color: math.Vec4) void {
         self.text(style, words, x - self.letters.widthOf(style, words) * 0.5, y, color);
+    }
+
+    fn disc(self: *const Canvas, x: f32, y: f32, radius: f32, color: math.Vec4) void {
+        assert(radius > 0);
+        hud.appendShape(self.frame, .{ .x = x - radius, .y = y - radius, .width = radius * 2, .height = radius * 2 }, color, .{ .kind = .disc });
+    }
+
+    fn ring(self: *const Canvas, x: f32, y: f32, radius: f32, thickness: f32, color: math.Vec4) void {
+        assert(thickness > 0);
+        assert(thickness < radius);
+        hud.appendShape(self.frame, .{ .x = x - radius, .y = y - radius, .width = radius * 2, .height = radius * 2 }, color, .{ .kind = .ring, .angle = thickness / radius });
     }
 };
 
@@ -182,12 +241,19 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
     if (self.health > 0) {
         appendHealth(self.health, &canvas);
         appendGrenades(view.grenades, &canvas);
+        if (view.world) |world| appendRadar(self, &canvas, view, world);
     } else if (self.killer != NOBODY) {
         appendKiller(self.killer, &canvas, view.teams);
     }
-    appendFeed(self, &canvas, view);
-    const state = view.match orelse return;
-    appendScore(state, &canvas, view.teams);
+    if (view.show_stats) appendFeed(self, &canvas, view);
+    const state = view.match orelse {
+        if (view.show_stats) canvas.centred(.small, "THE SERVER DOES NOT SEND THE SCORE YET", canvas.width * 0.5, 40 * canvas.unit, paint(WHITE, 1));
+        return;
+    };
+    if (view.show_stats or state.phase == .over) {
+        appendScore(state, &canvas, view.teams);
+        if (view.world) |world| appendTable(state, &canvas, view.teams, world);
+    }
     switch (state.phase) {
         .live => {},
         .warmup => appendWarmup(state, &canvas, view.tick),
@@ -229,54 +295,68 @@ fn screenAngle(eye: math.Vec3, yaw: f32, target: math.Vec3) f32 {
     return angle;
 }
 
-/// Body on the left, shield on the right, each as long as the damage it
-/// takes. The body turns red once nothing covers it.
+/// One off-white bar that empties from the right, the shield first. A notch
+/// marks where the shield ends and the body begins. What is left turns red
+/// once nothing covers the body.
 fn appendHealth(health: u16, canvas: *const Canvas) void {
     assert(health > 0);
     assert(health <= vitals.MAX_HP);
-    const point = 3 * canvas.unit;
-    const gap = 4 * canvas.unit;
-    const height = 12 * canvas.unit;
-    const body_width = point * vitals.BODY_HP;
-    const left = (canvas.width - point * vitals.MAX_HP - gap) * 0.5;
-    const top = canvas.height - 48 * canvas.unit;
-    const shield = health -| vitals.BODY_HP;
-    const body = health - shield;
-    const track = paint(.{ 0.02, 0.03, 0.04 }, 0.7);
-    const body_rgb = if (shield > 0) WHITE else RED;
-    for ([_]struct { x: f32, full: u16, now: u16, rgb: [3]f32 }{
-        .{ .x = left, .full = vitals.BODY_HP, .now = body, .rgb = body_rgb },
-        .{ .x = left + body_width + gap, .full = vitals.SHIELD_HP, .now = shield, .rgb = SHIELD },
-    }) |bar| {
-        assert(bar.now <= bar.full);
-        const full: f32 = @floatFromInt(bar.full);
-        const now: f32 = @floatFromInt(bar.now);
-        hud.appendRect(canvas.frame, .{ .x = bar.x, .y = top, .width = point * full, .height = height }, track);
-        if (bar.now > 0) hud.appendRect(canvas.frame, .{ .x = bar.x, .y = top, .width = point * now, .height = height }, paint(bar.rgb, 1));
+    const unit = canvas.unit;
+    const width = BAR_WIDTH * unit;
+    const height = BAR_HEIGHT * unit;
+    const left = (canvas.width - width) * 0.5;
+    const top = canvas.height - BAR_BOTTOM * unit;
+    assert(left > 0);
+    // The dark edge keeps a white bar visible on a white roof.
+    const edge = 2 * unit;
+    hud.appendRect(canvas.frame, .{ .x = left - edge, .y = top - edge, .width = width + 2 * edge, .height = height + 2 * edge }, paint(PLATE, 0.55));
+    const share = @as(f32, @floatFromInt(health)) / vitals.MAX_HP;
+    const rgb = if (health > vitals.BODY_HP) BONE else RED;
+    hud.appendRect(canvas.frame, .{ .x = left, .y = top, .width = width * share, .height = height }, paint(rgb, 1));
+    const notch = left + width * vitals.BODY_HP / vitals.MAX_HP;
+    hud.appendRect(canvas.frame, .{ .x = notch - unit, .y = top, .width = 2 * unit, .height = height }, paint(PLATE, 1));
+}
+
+/// A dot for each grenade left, at the right end of the bar.
+fn appendGrenades(count: u8, canvas: *const Canvas) void {
+    assert(count <= weapons.GRENADES_CARRIED);
+    const radius = 6 * canvas.unit;
+    const y = canvas.height - (BAR_BOTTOM - BAR_HEIGHT * 0.5) * canvas.unit;
+    assert(y > 0);
+    for (0..weapons.GRENADES_CARRIED) |index| {
+        const x = canvas.width * 0.5 + (BAR_WIDTH * 0.5 + 18 + 19 * @as(f32, @floatFromInt(index))) * canvas.unit;
+        canvas.disc(x, y, radius + 2 * canvas.unit, paint(PLATE, 0.55));
+        if (index < count) canvas.disc(x, y, radius, paint(BONE, 1));
     }
 }
 
-/// One round mark for each grenade left, beside the shield bar.
-fn appendGrenades(count: u8, canvas: *const Canvas) void {
-    assert(count <= weapons.GRENADES_CARRIED);
-    const cap = canvas.letters.capHeight(.body);
-    const icon = [_]u8{glyphs.GRENADE};
-    const step = canvas.letters.widthOf(.body, &icon) + cap * 0.1;
-    const pad = cap * 0.4;
-    const bars_right = canvas.width * 0.5 + 1.5 * canvas.unit * vitals.MAX_HP;
-    const top = canvas.height - 42 * canvas.unit - cap * 0.5;
-    assert(top > 0);
-    // Pale floors and the pale rifle both pass behind these.
-    const plate: hud.Box = .{
-        .x = bars_right + 12 * canvas.unit,
-        .y = top - pad,
-        .width = step * weapons.GRENADES_CARRIED + pad * 2,
-        .height = cap + pad * 2,
-    };
-    hud.appendRect(canvas.frame, plate, paint(.{ 0.02, 0.03, 0.04 }, 0.7));
-    for (0..weapons.GRENADES_CARRIED) |index| {
-        const left = plate.x + pad + @as(f32, @floatFromInt(index)) * step;
-        canvas.text(.body, &icon, left, top, if (index < count) paint(WHITE, 1) else paint(DIM, 0.35));
+/// A white dial in the bottom left corner. The player is in the middle and
+/// ahead is up.
+fn appendRadar(self: *const CombatHud, canvas: *const Canvas, view: *const View, world: *const snapshot.WorldSnapshot) void {
+    assert(world.player_count <= limits.MAX_PLAYERS);
+    const unit = canvas.unit;
+    const radius = RADAR_RADIUS * unit;
+    const x = RADAR_MARGIN * unit + radius;
+    const y = canvas.height - RADAR_MARGIN * unit - radius;
+    assert(y > radius);
+    canvas.disc(x, y, radius + 2 * unit, paint(PLATE, 0.45));
+    canvas.disc(x, y, radius, paint(BONE, 0.88));
+    canvas.ring(x, y, radius * 0.5, 1.5 * unit, paint(PLATE, 0.22));
+    canvas.disc(x, y, 4 * unit, paint(PLATE, 0.9));
+    for (1..@max(world.player_count, 1)) |index| {
+        const id = world.player_ids[index];
+        const player = &world.players[index];
+        if (id == snapshot.PLAYER_ID_NONE or player.health == 0) continue;
+        const slot = vitals.healthIndexForId(id);
+        const friend = teams.allied(view.teams, slot, vitals.HOST_INDEX);
+        const strength = if (friend) 1 else fade(self.noises[slot].at_ns, view.now_ns, RADAR_LINGER_NS);
+        const way = player.transform.position.sub(view.eye);
+        const flat = @sqrt(way.x() * way.x() + way.y() * way.y());
+        if (strength == 0 or flat >= RADAR_RANGE_M) continue;
+        const angle = screenAngle(view.eye, view.yaw, player.transform.position);
+        // Dots stay whole at the rim.
+        const reach = flat / RADAR_RANGE_M * (radius - 7 * unit);
+        canvas.disc(x + @sin(angle) * reach, y - @cos(angle) * reach, 6 * unit, paint(if (friend) FRIEND else ENEMY, strength));
     }
 }
 
@@ -328,7 +408,7 @@ fn appendKill(kill: *const Kill, canvas: *const Canvas, table: ?*const teams.Tea
     for (&parts) |*part| width += canvas.letters.widthOf(.feed, part.words) + pad;
     const left = canvas.width - 20 * canvas.unit - width;
     assert(left > 0);
-    hud.appendRect(canvas.frame, .{ .x = left, .y = row.top, .width = width, .height = height }, paint(.{ 0.02, 0.03, 0.04 }, 0.85 * row.alpha));
+    hud.appendRect(canvas.frame, .{ .x = left, .y = row.top, .width = width, .height = height }, paint(PLATE, 0.85 * row.alpha));
     const yours = kill.attacker == vitals.HOST_INDEX or kill.victim == vitals.HOST_INDEX;
     if (yours) hud.appendRect(canvas.frame, .{ .x = left + width, .y = row.top, .width = row.cap * 0.25, .height = height }, paint(YELLOW, row.alpha));
     var x = left + pad;
@@ -384,15 +464,14 @@ fn scoreOf(state: *const match.MatchState, table: ?*const teams.Teams) Score {
     };
 }
 
-/// A plate at the top: both scores, the limit between them, and the
-/// player's own count below.
+/// A plate at the top: both scores, and the limit between them.
 fn appendScore(state: *const match.MatchState, canvas: *const Canvas, table: ?*const teams.Teams) void {
     const score = scoreOf(state, table);
     const unit = canvas.unit;
     const middle = canvas.width * 0.5;
     const top = 14 * unit;
     assert(middle > 210 * unit);
-    hud.appendRect(canvas.frame, .{ .x = middle - 210 * unit, .y = top, .width = 420 * unit, .height = 82 * unit }, paint(.{ 0.02, 0.03, 0.04 }, 0.68));
+    hud.appendRect(canvas.frame, .{ .x = middle - 210 * unit, .y = top, .width = 420 * unit, .height = 58 * unit }, paint(PLATE, 0.68));
 
     var buffer: [48]u8 = undefined;
     const digits_top = top + 11 * unit;
@@ -404,11 +483,94 @@ fn appendScore(state: *const match.MatchState, canvas: *const Canvas, table: ?*c
     canvas.text(.small, score.their_name, middle + 196 * unit - canvas.letters.widthOf(.small, score.their_name), digits_top, paint(score.their_rgb, 1));
 
     canvas.centred(.small, print(&buffer, "TO {d}", .{@min(state.frag_limit, SCORE_MAX)}), middle, digits_top + 11 * unit, paint(DIM, 1));
-    const kills = @min(state.frags[vitals.HOST_INDEX], SCORE_MAX);
-    const deaths = @min(state.deaths[vitals.HOST_INDEX], SCORE_MAX);
-    canvas.centred(.small, print(&buffer, "{d} KILL{s}     {d} DEATH{s}", .{
-        kills, plural(kills), deaths, plural(deaths),
-    }), middle, top + 58 * unit, paint(WHITE, 1));
+}
+
+/// Everyone's kills and deaths: a column per team, or one for all.
+fn appendTable(state: *const match.MatchState, canvas: *const Canvas, table: ?*const teams.Teams, world: *const snapshot.WorldSnapshot) void {
+    assert(world.player_count <= limits.MAX_PLAYERS);
+    const middle = canvas.width * 0.5;
+    // Below the result, or below the score and the warmup notice.
+    const top = if (state.phase == .over) canvas.height * 0.24 + 226 * canvas.unit else 200 * canvas.unit;
+    const width = TABLE_WIDTH * canvas.unit;
+    assert(middle > width);
+    var roster: Roster = .{};
+    if (table) |sides| {
+        const side = sides.sides[vitals.HOST_INDEX];
+        const other: teams.Side = if (side == .west) .east else .west;
+        roster.gather(state, sides, side, world);
+        appendColumn(state, canvas, table, &roster, middle - width - 6 * canvas.unit, top);
+        roster.gather(state, sides, other, world);
+        appendColumn(state, canvas, table, &roster, middle + 6 * canvas.unit, top);
+    } else {
+        roster.gather(state, null, .west, world);
+        appendColumn(state, canvas, table, &roster, middle - width * 0.5, top);
+    }
+}
+
+/// The best fighters of one side, most kills first.
+const Roster = struct {
+    slots: [TABLE_ROWS]u8 = undefined,
+    count: u32 = 0,
+
+    /// `side` counts only with teams.
+    fn gather(self: *Roster, state: *const match.MatchState, table: ?*const teams.Teams, side: teams.Side, world: *const snapshot.WorldSnapshot) void {
+        assert(world.player_count <= limits.MAX_PLAYERS);
+        self.count = 0;
+        for (1..@max(world.player_count, 1)) |index| {
+            const id = world.player_ids[index];
+            if (id == snapshot.PLAYER_ID_NONE) continue;
+            const slot: u8 = @intCast(vitals.healthIndexForId(id));
+            if (table) |sides| if (sides.sides[slot] != side) continue;
+            self.insert(state, slot);
+        }
+        // Last, so that nobody can push the player off a full table.
+        if (table == null or table.?.sides[vitals.HOST_INDEX] == side) self.insert(state, vitals.HOST_INDEX);
+        assert(self.count <= TABLE_ROWS);
+    }
+
+    fn insert(self: *Roster, state: *const match.MatchState, slot: u8) void {
+        assert(slot < vitals.HEALTH_TABLE_SIZE);
+        var place = self.count;
+        while (place > 0 and ahead(state, slot, self.slots[place - 1])) place -= 1;
+        // The player always has a row, if only the last.
+        if (slot == vitals.HOST_INDEX) place = @min(place, TABLE_ROWS - 1);
+        if (place == TABLE_ROWS) return;
+        const last: u32 = @min(self.count, TABLE_ROWS - 1);
+        var move = last;
+        while (move > place) : (move -= 1) self.slots[move] = self.slots[move - 1];
+        self.slots[place] = slot;
+        self.count = last + 1;
+    }
+
+    fn ahead(state: *const match.MatchState, slot: u8, other: u8) bool {
+        assert(slot != other);
+        if (state.frags[slot] != state.frags[other]) return state.frags[slot] > state.frags[other];
+        return state.deaths[slot] < state.deaths[other];
+    }
+};
+
+fn appendColumn(state: *const match.MatchState, canvas: *const Canvas, table: ?*const teams.Teams, roster: *const Roster, left: f32, top: f32) void {
+    assert(roster.count <= TABLE_ROWS);
+    assert(left > 0);
+    const unit = canvas.unit;
+    const row = 38 * unit;
+    const kills_right = left + (TABLE_WIDTH - 130) * unit;
+    const deaths_right = left + (TABLE_WIDTH - 20) * unit;
+    hud.appendRect(canvas.frame, .{ .x = left, .y = top, .width = TABLE_WIDTH * unit, .height = 48 * unit + row * @as(f32, @floatFromInt(roster.count)) }, paint(PLATE, 0.78));
+    for ([_][]const u8{ "KILLS", "DEATHS" }, [_]f32{ kills_right, deaths_right }) |label, right| {
+        canvas.text(.small, label, right - canvas.letters.widthOf(.small, label), top + 14 * unit, paint(DIM, 1));
+    }
+    var buffer: [48]u8 = undefined;
+    var y = top + 44 * unit;
+    for (roster.slots[0..roster.count]) |slot| {
+        if (slot == vitals.HOST_INDEX) hud.appendRect(canvas.frame, .{ .x = left, .y = y - 8 * unit, .width = 4 * unit, .height = row }, paint(YELLOW, 1));
+        canvas.text(.body, nameOf(slot), left + 20 * unit, y, paint(fighterColor(slot, table), 1));
+        for ([_]u32{ state.frags[slot], state.deaths[slot] }, [_]f32{ kills_right, deaths_right }) |value, right| {
+            const digits = print(&buffer, "{d}", .{@min(value, SCORE_MAX)});
+            canvas.text(.body, digits, right - canvas.letters.widthOf(.body, digits), y, paint(WHITE, 1));
+        }
+        y += row;
+    }
 }
 
 fn appendWarmup(state: *const match.MatchState, canvas: *const Canvas, tick: u32) void {
@@ -418,7 +580,7 @@ fn appendWarmup(state: *const match.MatchState, canvas: *const Canvas, tick: u32
     var buffer: [48]u8 = undefined;
     const middle = canvas.width * 0.5;
     const plate = 240 * canvas.unit;
-    hud.appendRect(canvas.frame, .{ .x = middle - plate, .y = 108 * canvas.unit, .width = plate * 2, .height = 76 * canvas.unit }, paint(.{ 0.02, 0.03, 0.04 }, 0.68));
+    hud.appendRect(canvas.frame, .{ .x = middle - plate, .y = 108 * canvas.unit, .width = plate * 2, .height = 76 * canvas.unit }, paint(PLATE, 0.68));
     canvas.centred(.heading, print(&buffer, "WARMUP {d}", .{seconds}), middle, 118 * canvas.unit, paint(YELLOW, 1));
     canvas.centred(.small, "KILLS DO NOT COUNT YET", middle, 160 * canvas.unit, paint(WHITE, 1));
     assert(seconds <= limits.MATCH_WARMUP_TICKS);
@@ -431,7 +593,7 @@ fn appendResult(state: *const match.MatchState, canvas: *const Canvas, table: ?*
     const won = best == vitals.HOST_INDEX or teams.allied(table, best, vitals.HOST_INDEX);
     const middle = canvas.width * 0.5;
     const top = canvas.height * 0.24;
-    hud.appendRect(canvas.frame, .{ .x = 0, .y = top, .width = canvas.width, .height = 210 * canvas.unit }, paint(.{ 0.02, 0.03, 0.04 }, 0.78));
+    hud.appendRect(canvas.frame, .{ .x = 0, .y = top, .width = canvas.width, .height = 210 * canvas.unit }, paint(PLATE, 0.78));
     canvas.centred(.title, if (won) "VICTORY" else "DEFEAT", middle, top + 36 * canvas.unit, paint(if (won) YELLOW else RED, 1));
     var buffer: [48]u8 = undefined;
     const kills = @min(state.frags[best], SCORE_MAX);
@@ -487,6 +649,8 @@ const Rig = struct {
             .match = null,
             .teams = null,
             .grenades = weapons.GRENADES_CARRIED,
+            .world = null,
+            .show_stats = false,
             .letters = &self.letters,
         };
     }
@@ -581,13 +745,110 @@ test "everything at once fits the instances set aside for it" {
     @memset(&state.frags, 9_999);
     @memset(&state.deaths, 9_999);
     state.leader_slot = 8;
+    const world = try crowd();
+    defer testing.allocator.destroy(world);
     var view = rig.view();
     view.match = &state;
     view.teams = &sides;
+    view.world = world;
+    view.show_stats = true;
     for ([_]match.MatchPhase{ .warmup, .live, .over }) |phase| {
         state.phase = phase;
-        hud.initInPlace(&rig.frame);
-        append(&rig.combat, &rig.frame, &view);
-        try testing.expect(rig.frame.instance_count <= hud.HUD_COMBAT_INSTANCES);
+        // Dead shows the killer, alive the radar with everyone on it.
+        for ([_]u16{ 0, vitals.MAX_HP }) |health| {
+            rig.combat.health = health;
+            hud.initInPlace(&rig.frame);
+            append(&rig.combat, &rig.frame, &view);
+            try testing.expect(rig.frame.instance_count <= hud.HUD_COMBAT_INSTANCES);
+        }
     }
+}
+
+/// A full server with everyone running, a metre away.
+fn crowd() !*snapshot.WorldSnapshot {
+    const world = try testing.allocator.create(snapshot.WorldSnapshot);
+    world.* = std.mem.zeroes(snapshot.WorldSnapshot);
+    world.player_count = limits.MAX_PLAYERS;
+    for (&world.players, 0..) |*player, index| {
+        player.health = vitals.MAX_HP;
+        player.velocity.linear = math.Vec3.init(5, 0, 0);
+        player.transform.position = math.Vec3.init(1, 0, 0);
+        world.player_ids[index] = if (index == 0) snapshot.PLAYER_ID_HOST else @intCast(index - 1);
+    }
+    return world;
+}
+
+/// Centres of the radar's dots of one colour, from the middle of the dial.
+fn dots(frame: *const hud.HudFrame, rgb: [3]f32, out: *[4][2]f32) u32 {
+    var count: u32 = 0;
+    for (hud.instanceBytes(frame)) |instance| {
+        if (instance.shape.kind != .disc) continue;
+        const shade = paint(rgb, 1);
+        if (instance.color.x() != shade.x() or instance.color.y() != shade.y()) continue;
+        const middle = instance.rect.z() * 0.5;
+        out[count] = .{ instance.rect.x() + middle - (RADAR_MARGIN + RADAR_RADIUS), instance.rect.y() + middle - (1080 - RADAR_MARGIN - RADAR_RADIUS) };
+        count += 1;
+    }
+    return count;
+}
+
+test "radar: friends green and always there, enemies red and only when they run or shoot" {
+    const rig = try Rig.create();
+    defer testing.allocator.destroy(rig);
+    const world = try crowd();
+    defer testing.allocator.destroy(world);
+    // Slot 0 is an enemy and slot 1 a teammate.
+    var sides: teams.Teams = undefined;
+    sides.initInPlace(1, 1);
+    world.player_count = 3;
+    world.players[1].transform.position = math.Vec3.init(10, 0, 0); // ahead
+    world.players[2].transform.position = math.Vec3.init(0, -10, 0); // right
+    for (world.players[1..3]) |*player| player.velocity.linear = math.Vec3.zero;
+    rig.combat.health = vitals.MAX_HP;
+    var view = rig.view();
+    view.world = world;
+    view.teams = &sides;
+
+    var found: [4][2]f32 = undefined;
+    rig.combat.listen(world, view.now_ns);
+    append(&rig.combat, &rig.frame, &view);
+    try testing.expectEqual(0, dots(&rig.frame, ENEMY, &found));
+    try testing.expectEqual(1, dots(&rig.frame, FRIEND, &found));
+    try testing.expect(found[0][0] > 20);
+    try testing.expectApproxEqAbs(0, found[0][1], 1e-2);
+
+    world.players[1].shots_fired = 1;
+    rig.combat.listen(world, view.now_ns);
+    hud.initInPlace(&rig.frame);
+    append(&rig.combat, &rig.frame, &view);
+    try testing.expectEqual(1, dots(&rig.frame, ENEMY, &found));
+    try testing.expectApproxEqAbs(0, found[0][0], 1e-2);
+    try testing.expect(found[0][1] < -20);
+
+    // Gone once quiet for a while, dead, or out of range.
+    world.players[1].transform.position = math.Vec3.init(RADAR_RANGE_M + 1, 0, 0);
+    world.players[2].health = 0;
+    hud.initInPlace(&rig.frame);
+    append(&rig.combat, &rig.frame, &view);
+    try testing.expectEqual(0, dots(&rig.frame, ENEMY, &found) + dots(&rig.frame, FRIEND, &found));
+    world.players[1].transform.position = math.Vec3.init(5, 0, 0);
+    view.now_ns += RADAR_LINGER_NS;
+    hud.initInPlace(&rig.frame);
+    append(&rig.combat, &rig.frame, &view);
+    try testing.expectEqual(0, dots(&rig.frame, ENEMY, &found));
+}
+
+test "the table lists the best first and always the player" {
+    const world = try crowd();
+    defer testing.allocator.destroy(world);
+    var state: match.MatchState = undefined;
+    state.initInPlace(50, 0);
+    // Everyone beats the player, and slot 20 beats everyone.
+    for (state.frags[0..vitals.HOST_INDEX], 0..) |*frags, slot| frags.* = @intCast(if (slot == 20) 40 else 1 + slot % 7);
+    var roster: Roster = .{};
+    roster.gather(&state, null, .west, world);
+    try testing.expectEqual(TABLE_ROWS, roster.count);
+    try testing.expectEqual(20, roster.slots[0]);
+    for (roster.slots[1 .. TABLE_ROWS - 1]) |slot| try testing.expect(state.frags[slot] >= 6);
+    try testing.expectEqual(vitals.HOST_INDEX, roster.slots[TABLE_ROWS - 1]);
 }

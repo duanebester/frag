@@ -174,6 +174,8 @@ pub const SOUND_ID_HIT_BODY: u8 = 3;
 pub const SOUND_ID_HIT_HEAD: u8 = 4;
 /// Replaces the hit confirm on the shot that kills.
 pub const SOUND_ID_KILL: u8 = 5;
+/// Played where the reloading player stands, so others can hear their chance.
+pub const SOUND_ID_RELOAD: u8 = 13;
 
 /// Voice priority for the gunshot, on the 0..255 scale used by
 /// `AudioEvent.voice_priority`. The mixer (Phase 7.5) will evict
@@ -230,8 +232,22 @@ pub const Weapon = extern struct {
     /// `systems/grenade.zig`; here so that a respawn refills them.
     grenades: u8 = GRENADES_CARRIED,
     throw_ticks: u8 = 0,
-    _pad: u16 = 0,
+
+    /// Rounds in the magazine. Spare magazines never run out.
+    rounds: u8 = MAGAZINE_ROUNDS,
+    /// Counts down from `RELOAD_TICKS`. The new magazine is in, and the
+    /// rifle fires again, once this is at `RELOAD_SETTLE_TICKS`.
+    reload_ticks: u8 = 0,
 };
+
+/// Twelve whole bursts, enough for two kills with some misses.
+pub const MAGAZINE_ROUNDS: u8 = 36;
+/// After a reload, a client trusts its own count for this long. The server
+/// finishes the same reload up to a round trip later, and its older count
+/// would empty the new magazine again.
+const RELOAD_SETTLE_TICKS: u8 = 60;
+/// 1.5 s without a shot, then the settling time.
+const RELOAD_TICKS: u8 = limits.SIM_HZ * 3 / 2 + RELOAD_SETTLE_TICKS;
 
 pub const GRENADES_CARRIED: u8 = 2;
 /// Between two throws: 0.75 s. The rifle is back up after 0.3 s.
@@ -242,6 +258,9 @@ comptime {
     assert(@sizeOf(Weapon) == 20);
     assert(THROW_NO_FIRE_TICKS < THROW_TICKS);
     assert(@alignOf(Weapon) == 4);
+    // Or the last burst of every magazine would be cut short.
+    assert(MAGAZINE_ROUNDS % BURST_ROUNDS == 0);
+    assert(MAGAZINE_ROUNDS <= snapshot.PLAYER_ROUNDS_MAX);
 }
 
 /// Bit values for `Weapon.event_flags`. Set by `update`, read by the
@@ -264,7 +283,8 @@ pub fn initInPlace(self: *Weapon) void {
     self.burst_remaining = 0;
     self.grenades = GRENADES_CARRIED;
     self.throw_ticks = 0;
-    self._pad = 0;
+    self.rounds = MAGAZINE_ROUNDS;
+    self.reload_ticks = 0;
     assert(self.fire_cooldown_ticks == 0);
     assert(self.shots_fired == 0);
 }
@@ -857,9 +877,12 @@ pub fn update(
     out.last_shot_region = .body;
     out.last_shot_distance_m = 0;
 
-    if (!fires) return;
+    if (!fires) return stepReload(weapon, inputs, out);
     if (weapon.burst_remaining == 0) weapon.burst_remaining = BURST_ROUNDS;
     weapon.burst_remaining -= 1;
+    weapon.rounds -= 1;
+    // A swing can cut a burst short, so a magazine need not end on a whole one.
+    if (weapon.rounds == 0) weapon.burst_remaining = 0;
 
     tryFireShot(weapon, inputs, rings, out);
 }
@@ -868,12 +891,73 @@ pub fn update(
 pub fn willFire(weapon: *const Weapon, trigger: f32) bool {
     assert(weapon.burst_remaining < BURST_ROUNDS);
     assert(weapon.fire_cooldown_ticks <= BURST_RECOVERY_TICKS);
+    if (weapon.rounds == 0 or reloadAge(weapon) != null) return false;
     return weapon.fire_cooldown_ticks <= 1 and (weapon.burst_remaining > 0 or trigger > 0.5);
+}
+
+/// Ticks since the running reload began, or null while the rifle is loaded.
+pub fn reloadAge(weapon: *const Weapon) ?u8 {
+    assert(weapon.rounds <= MAGAZINE_ROUNDS);
+    assert(weapon.reload_ticks <= RELOAD_TICKS);
+    if (weapon.reload_ticks <= RELOAD_SETTLE_TICKS) return null;
+    return RELOAD_TICKS - weapon.reload_ticks;
+}
+
+/// Whether the hand that throws is still off the rifle.
+pub fn throwBlocksFire(weapon: *const Weapon) bool {
+    const age = throwAge(weapon) orelse return false;
+    assert(age <= THROW_TICKS);
+    return age < THROW_NO_FIRE_TICKS;
+}
+
+/// Take over the server's count of rounds. The client predicts its own
+/// shots and reloads, so the server's older count waits until both are over.
+/// Nearly every round trip is shorter than the pause after a burst.
+pub fn adoptRounds(weapon: *Weapon, player: *const snapshot.PlayerSnapshot) void {
+    assert(weapon.rounds <= MAGAZINE_ROUNDS);
+    if (player.health == 0) {
+        // The next life starts loaded.
+        weapon.rounds = MAGAZINE_ROUNDS;
+        weapon.reload_ticks = 0;
+        return;
+    }
+    if (weapon.reload_ticks > 0 or weapon.fire_cooldown_ticks > 0) return;
+    // The packet decides this number, so it is bounded and not asserted.
+    weapon.rounds = @min(snapshot.unpackRounds(player.flags), MAGAZINE_ROUNDS);
+    assert(weapon.rounds <= MAGAZINE_ROUNDS);
 }
 
 // =============================================================================
 // Internals
 // =============================================================================
+
+/// Run on every tick without a shot: finish, cancel or start a reload. An
+/// empty rifle reloads by itself. A swing or a throw cancels, because both
+/// need the hand that holds the magazine.
+fn stepReload(weapon: *Weapon, inputs: UpdateInputs, out: *UpdateOutputs) void {
+    assert(out.audio_event_count == 0);
+    const hand_busy = pawn.swingBlocksFire(inputs.player) or throwBlocksFire(weapon);
+    if (reloadAge(weapon) != null) {
+        weapon.reload_ticks = if (hand_busy) 0 else weapon.reload_ticks - 1;
+        if (weapon.reload_ticks != RELOAD_SETTLE_TICKS) return;
+        weapon.rounds = MAGAZINE_ROUNDS;
+        return emitReloadClick(inputs, out);
+    }
+    weapon.reload_ticks -|= 1;
+    const wanted = weapon.rounds == 0 or (inputs.cmd.reload != 0 and weapon.rounds < MAGAZINE_ROUNDS);
+    if (!wanted or hand_busy or weapon.burst_remaining > 0) return;
+    weapon.reload_ticks = RELOAD_TICKS;
+    emitReloadClick(inputs, out);
+    assert(reloadAge(weapon) == 0);
+}
+
+/// Heard as the old magazine comes out and again as the new one goes in.
+fn emitReloadClick(inputs: UpdateInputs, out: *UpdateOutputs) void {
+    assert(out.audio_event_count == 0);
+    out.audio_events_out[0] = makeAudioEvent(SOUND_ID_RELOAD, IMPACT_VOICE_PRIORITY, inputs.player.position, inputs.tick_index);
+    out.audio_event_count = 1;
+    assert(out.last_shot_kind == .miss);
+}
 
 /// Inner shot-firing helper, split per CLAUDE rule 5 so `update`
 /// stays readable. Mutates `weapon` (cooldown + event_flags +
@@ -1336,6 +1420,96 @@ test "tapping fire completes three rounds and recovery blocks a second burst" {
         try testing.expectEqual(shots, w.shots_fired);
         try testing.expectEqual(fired, w.event_flags & EVENT_FIRED_THIS_TICK != 0);
     }
+}
+
+/// Drives one rifle on an empty map.
+const Range = struct {
+    bvh: *accel.Bvh,
+    decals: decal.DecalRing,
+    tracers: tracer.TracerRing,
+    weapon: Weapon,
+    player: pawn.Player,
+    cmd: input_state.FrameCommand,
+    tick: u32,
+
+    fn initInPlace(self: *Range) !void {
+        self.bvh = try emptyBvh();
+        decal.initInPlace(&self.decals);
+        tracer.initInPlace(&self.tracers);
+        self.weapon = freshWeapon();
+        self.player = freshPlayer();
+        self.cmd = input_state.zero_command;
+        self.tick = 0;
+    }
+
+    fn step(self: *Range) void {
+        var out: UpdateOutputs = undefined;
+        update(&self.weapon, .{ .player = &self.player, .cmd = &self.cmd, .bvh = self.bvh, .tick_index = self.tick }, .{ .decals = &self.decals, .tracers = &self.tracers }, &out);
+        self.tick += 1;
+    }
+};
+
+test "a held trigger empties the magazine, waits 1.5 s and goes on" {
+    var range: Range = undefined;
+    try range.initInPlace();
+    defer testing.allocator.destroy(range.bvh);
+    range.cmd.fire = 1;
+    while (range.weapon.shots_fired < 36) range.step();
+    const last_shot = range.tick;
+    try testing.expectEqual(0, range.weapon.rounds);
+    while (range.weapon.shots_fired < 37) range.step();
+    // One tick to start the reload, 192 to finish it, and then the shot.
+    try testing.expectEqual(194, range.tick - last_shot);
+    try testing.expectEqual(35, range.weapon.rounds);
+}
+
+test "the reload key: ignored when full, waits for the burst, and a throw cancels it" {
+    var range: Range = undefined;
+    try range.initInPlace();
+    defer testing.allocator.destroy(range.bvh);
+    range.cmd.reload = 1;
+    range.step();
+    try testing.expectEqual(null, reloadAge(&range.weapon));
+
+    // Pressed during a burst, which still fires all its rounds.
+    range.cmd.fire = 1;
+    range.step();
+    range.cmd.fire = 0;
+    while (reloadAge(&range.weapon) == null) range.step();
+    try testing.expectEqual(3, range.weapon.shots_fired);
+    try testing.expectEqual(33, range.weapon.rounds);
+
+    range.cmd.reload = 0;
+    for (0..100) |_| range.step();
+    range.weapon.throw_ticks = THROW_TICKS;
+    range.step();
+    try testing.expectEqual(null, reloadAge(&range.weapon));
+    range.weapon.throw_ticks = 0;
+    for (0..300) |_| range.step();
+    try testing.expectEqual(33, range.weapon.rounds);
+}
+
+test "a client keeps its own round count until the server has caught up" {
+    var range: Range = undefined;
+    try range.initInPlace();
+    defer testing.allocator.destroy(range.bvh);
+    var player = std.mem.zeroes(snapshot.PlayerSnapshot);
+    player.health = 100;
+    // The server still shows the empty rifle from before the reload.
+    player.flags = snapshot.packRounds(0) | snapshot.packGrenades(2) | snapshot.PLAYER_FLAG_FIRING;
+    range.weapon.rounds = 0;
+    range.step();
+    while (reloadAge(&range.weapon) != null) range.step();
+    adoptRounds(&range.weapon, &player);
+    try testing.expectEqual(MAGAZINE_ROUNDS, range.weapon.rounds);
+    for (0..RELOAD_SETTLE_TICKS) |_| range.step();
+    player.flags = snapshot.packRounds(21) | snapshot.packGrenades(2) | snapshot.PLAYER_FLAG_FIRING;
+    adoptRounds(&range.weapon, &player);
+    try testing.expectEqual(21, range.weapon.rounds);
+    // More than any rifle holds.
+    player.flags = snapshot.packRounds(63);
+    adoptRounds(&range.weapon, &player);
+    try testing.expectEqual(MAGAZINE_ROUNDS, range.weapon.rounds);
 }
 
 test "update with cmd.fire=1 on box-map BVH hits + pushes a decal + tracer + emits both audio events" {
