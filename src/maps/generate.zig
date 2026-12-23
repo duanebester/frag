@@ -8,12 +8,15 @@
 //! Rules that make a layout playable before anyone has tested it:
 //!
 //!   * Everything is mirrored across x = 0, so neither side has a better map.
-//!   * The three lanes are always of different kinds, so a match has an
-//!     open, a covered or a high route to choose between.
+//!   * One lane is always the bridge, so every map has a fast high route.
+//!     The other two are of different kinds.
+//!   * One landmark with a yellow top stands in the middle: in the plaza, or
+//!     else on the roof of the tunnel block. `docs/MAP_DESIGN.md` has the
+//!     rules for colour and height, and a test below checks them.
 //!   * Nobody climbs out. A jump gains about 1.65 m when the body slides up
-//!     over an edge, so tall things stand `CLIMB_M` above low ones. From a
-//!     bridge players can hop along the tops of the cover, so on a map with
-//!     one, every wall and the long edges stand that far above the deck.
+//!     over an edge, so tall things stand `CLIMB_M` above low ones. From the
+//!     bridge players can hop along the tops of the cover, so every wall and
+//!     the long edges stand that far above the deck.
 //!
 //! They do not prove a map sound. `ai/drafts.zig` explores each layout and
 //! asks for the next attempt when a player could leave it or get stuck.
@@ -42,7 +45,7 @@ const Brush = bake.BrushDesc;
 
 /// Part of every map's identity. Raise it with any change that gives an old
 /// seed a different map.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 pub const LANES: u32 = 3;
 const SPAWNS: u32 = 4;
@@ -59,8 +62,7 @@ const CLIMB_M: f32 = 1.9;
 /// Low enough to shoot over, and high enough to hide behind when hurt.
 const LOW_COVER_M: f32 = 1.1;
 const TALL_COVER_M: f32 = LOW_COVER_M + CLIMB_M;
-const LOW_EDGE_M: f32 = 1.8;
-/// Solid part of a tall edge, below its posts.
+/// Solid part of a long edge, below its posts.
 const RAIL_M: f32 = 1;
 
 pub const Kind = enum {
@@ -87,7 +89,7 @@ pub const Lane = struct {
     high_y: f32,
     /// Half the length of what fills the lane.
     half_length: f32,
-    /// Height of the deck, block or wall.
+    /// Height of the bridge deck, block or wall.
     height: f32,
     /// Picks between versions of the same kind.
     variant: u32,
@@ -129,15 +131,10 @@ pub const Plan = struct {
 /// The layout of attempt number `attempt` for `seed`.
 pub fn planFrom(seed: u64, attempt: u32) Plan {
     assert(attempt < limits.MAX_MAP_ATTEMPTS);
-    comptime assert(KINDS > LANES);
     var state = seed ^ (@as(u64, VERSION) << 56) ^ (@as(u64, attempt) << 40);
     var random = rng.init(rng.splitMix64(&state));
-    var kinds: [KINDS]Kind = undefined;
-    for (&kinds, 0..) |*kind, index| kind.* = @fromBackingInt(@intCast(index));
-    for (0..LANES) |index| {
-        const other = index + rng.next_u32_below(&random, @intCast(KINDS - index));
-        std.mem.swap(Kind, &kinds[index], &kinds[other]);
-    }
+    const kinds = pickKinds(&random);
+    const deck = pick(&random, 3.25, 3.75);
     var plan: Plan = .{
         .seed = seed,
         .attempt = attempt,
@@ -145,11 +142,9 @@ pub fn planFrom(seed: u64, attempt: u32) Plan {
         .half_y = 0,
         .lanes = undefined,
         .dividers = undefined,
-        .safe_height = TALL_COVER_M,
+        .safe_height = deck + CLIMB_M,
         .sun_angle = rng.next_range_f32(&random, 0, 2 * std.math.pi),
     };
-    const deck = pick(&random, 3.25, 3.75);
-    if (std.mem.findScalar(Kind, kinds[0..LANES], .bridge) != null) plan.safe_height = deck + CLIMB_M;
     var y: f32 = 0;
     for (&plan.lanes, 0..) |*lane, index| {
         const kind = kinds[index];
@@ -173,11 +168,24 @@ pub fn planFrom(seed: u64, attempt: u32) Plan {
         const shift = spare * @as(f32, @floatFromInt(index)) / (LANES - 1) - plan.half_y;
         lane.low_y += shift;
         lane.high_y += shift;
-        setSize(lane, &random, plan.reach(), deck, plan.safe_height);
+        setSize(lane, &random, plan.reach(), plan.safe_height);
     }
     for (&plan.dividers) |*divider| divider.* = @fromBackingInt(@intCast(rng.next_u32_below(&random, 3)));
     assert(plan.lanes[LANES - 1].high_y <= plan.half_y + 1e-3);
     return plan;
+}
+
+/// The bridge and two of the other kinds, in any order.
+fn pickKinds(random: *rng.Rng) [LANES]Kind {
+    comptime assert(KINDS == LANES + 1);
+    var kinds = [LANES]Kind{ .plaza, .tunnel, .arcade };
+    kinds[rng.next_u32_below(random, LANES)] = .bridge;
+    for (0..LANES) |index| {
+        const other = index + rng.next_u32_below(random, @intCast(LANES - index));
+        std.mem.swap(Kind, &kinds[index], &kinds[other]);
+    }
+    assert(std.mem.findScalar(Kind, &kinds, .bridge) != null);
+    return kinds;
 }
 
 /// Quarter metres keep edges lined up and numbers readable in a map file.
@@ -188,23 +196,18 @@ fn pick(random: *rng.Rng, low: f32, high: f32) f32 {
     return low + @as(f32, @floatFromInt(rng.next_u32_below(random, steps + 1))) / 4;
 }
 
-fn setSize(lane: *Lane, random: *rng.Rng, reach: f32, deck: f32, safe_height: f32) void {
+fn setSize(lane: *Lane, random: *rng.Rng, reach: f32, safe_height: f32) void {
     assert(reach > 12);
-    assert(deck >= 3);
+    assert(safe_height > TALL_COVER_M);
+    lane.height = safe_height;
     switch (lane.kind) {
         .plaza => lane.half_length = reach,
         .bridge => {
-            lane.height = deck;
-            lane.half_length = reach - deck / RAMP_SLOPE;
+            lane.height = safe_height - CLIMB_M;
+            lane.half_length = reach - lane.height / RAMP_SLOPE;
         },
-        .tunnel => {
-            lane.height = @max(safe_height, pick(random, 3.25, 4));
-            lane.half_length = pick(random, 6, @min(9.5, reach - 4.5));
-        },
-        .arcade => {
-            lane.height = @max(safe_height, pick(random, 3, 3.75));
-            lane.half_length = pick(random, 10, reach - 1.5);
-        },
+        .tunnel => lane.half_length = pick(random, 6, @min(9.5, reach - 4.5)),
+        .arcade => lane.half_length = pick(random, 10, reach - 1.5),
     }
     assert(lane.half_length > 5);
 }
@@ -328,35 +331,24 @@ fn addEdges(self: *Draft) void {
     const y = self.plan.half_y;
     assert(x > y);
     const top = self.plan.safe_height;
-    const open = top > TALL_COVER_M;
     for ([_]f32{ -1, 1 }) |side| {
         const inner = side * (y - 0.5);
         const outer = side * y;
         const low = @min(inner, outer);
         const high = @max(inner, outer);
         const lip = side * (y - 0.62);
-        const wall_top = if (open) RAIL_M else top;
-        self.box(v(-x, low, 0), v(x, high, wall_top), .plain);
+        self.box(v(-x, low, 0), v(x, high, RAIL_M), .plain);
         self.box(v(-x, @min(lip, outer), top), v(x, @max(lip, outer), top + 0.18), .plain);
-        if (open) {
-            addPosts(self, .{ side * (y - 0.5), side * (y - 0.1) }, wall_top);
-            continue;
-        }
-        const face = side * (y - 0.64);
-        for (0..6) |index| {
-            const pier = 2.5 + 5 * @as(f32, @floatFromInt(index));
-            if (pier + 0.3 > x - 0.5) break;
-            self.pair(v(pier - 0.3, @min(face, inner), 0), v(pier + 0.3, @max(face, inner), top), .plain);
-        }
+        addPosts(self, .{ side * (y - 0.5), side * (y - 0.1) }, RAIL_M);
     }
     // Players can wedge themselves between two posts, so next to those the
     // short edges must clear a jump from the rail.
-    const end = if (open) RAIL_M + CLIMB_M else LOW_EDGE_M;
+    const end = RAIL_M + CLIMB_M;
     self.pair(v(x - 0.5, 0.5 - y, 0), v(x, y - 0.5, end), .plain);
     self.pair(v(x - 0.62, 0.62 - y, end), v(x, y - 0.62, end + 0.18), .plain);
 }
 
-/// Posts too close together for a body, so that a tall edge still shows the
+/// Posts too close together for a body, so that a long edge still shows the
 /// city.
 fn addPosts(self: *Draft, faces: [2]f32, from: f32) void {
     const pitch = 1.1;
@@ -412,9 +404,6 @@ fn addDivider(self: *Draft, divider: Divider, index: u32) void {
     }
 }
 
-/// Low enough that jumping off it does not clear the edge either.
-const LANDMARK_M: f32 = 3.15;
-
 /// Open ground. The landmark breaks the view from gate to gate, and every
 /// piece of cover has a gap around it.
 fn addPlaza(self: *Draft, lane: *const Lane) void {
@@ -422,29 +411,7 @@ fn addPlaza(self: *Draft, lane: *const Lane) void {
     const spread = (lane.high_y - lane.low_y) / 2;
     assert(spread > 4);
     assert(lane.half_length > 11);
-    switch (lane.variant % 4) {
-        0 => {
-            self.column(v(0, y, 0), 2.25, LANDMARK_M - 0.2, .plain);
-            self.column(v(0, y, LANDMARK_M - 0.2), 2.45, 0.2, .runner);
-        },
-        1 => {
-            // Two overlapping slabs, offset so neither end shows the other.
-            self.box(v(-0.4, y - 2.75, 0), v(0.4, y + 2.75, 2.9), .plain);
-            self.box(v(-2.5, y - 0.4, 0), v(2.5, y + 0.4, 2.9), .plain);
-            self.box(v(-2.7, y - 0.6, 2.9), v(2.7, y + 0.6, 3.1), .runner);
-        },
-        2 => {
-            const first = self.cut_count;
-            self.cut(.{ .min = v(-4, y - 1, -1), .max = v(4, y + 1, 2.6), .along = .x, .rise = 1 });
-            self.wall(v(-1.1, y - 3, 0), v(1.1, y + 3, LANDMARK_M - 0.2), first);
-            self.box(v(-1.4, y - 3.3, LANDMARK_M - 0.2), v(1.4, y + 3.3, LANDMARK_M), .runner);
-        },
-        else => {
-            for ([_]f32{ -1.9, 1.9 }) |x| for ([_]f32{ -1.9, 1.9 }) |offset| self.column(v(x, y + offset, 0), 0.6, LANDMARK_M - 0.2, .plain);
-            self.box(v(-2.7, y - 2.7, LANDMARK_M - 0.2), v(2.7, y + 2.7, LANDMARK_M), .runner);
-            self.box(v(-0.9, y - 0.9, 0), v(0.9, y + 0.9, LOW_COVER_M), .plain);
-        },
-    }
+    addLandmark(self, y, lane.variant % 4);
     const near: f32 = if (lane.variant < 6) 1 else -1;
     const inside = spread - 2.1;
     const tall: f32 = if (lane.variant % 3 == 0) TALL_COVER_M else LOW_COVER_M;
@@ -454,12 +421,56 @@ fn addPlaza(self: *Draft, lane: *const Lane) void {
     self.zone("plaza", v(-lane.half_length * 0.7, lane.low_y, 0), v(lane.half_length * 0.7, lane.high_y, 3));
 }
 
+/// What people name when they say where they are. Nobody can climb it, and it
+/// is the only thing in the middle with a yellow top.
+fn addLandmark(self: *Draft, y: f32, style: u32) void {
+    const top = self.plan.safe_height;
+    const under = top - 0.2;
+    assert(top > TALL_COVER_M + 1);
+    assert(style < 4);
+    switch (style) {
+        0 => {
+            self.column(v(0, y, 0), 2.25, under, .plain);
+            self.column(v(0, y, under), 2.45, 0.2, .runner);
+        },
+        1 => {
+            // Two overlapping slabs, offset so neither end shows the other.
+            self.box(v(-0.4, y - 2.75, 0), v(0.4, y + 2.75, under), .plain);
+            self.box(v(-2.5, y - 0.4, 0), v(2.5, y + 0.4, under), .plain);
+            self.box(v(-2.7, y - 0.6, under), v(2.7, y + 0.6, top), .runner);
+        },
+        2 => {
+            const first = self.cut_count;
+            self.cut(.{ .min = v(-4, y - 1.3, -1), .max = v(4, y + 1.3, 3.6), .along = .x, .rise = 1.3 });
+            self.wall(v(-1.1, y - 3, 0), v(1.1, y + 3, under), first);
+            self.box(v(-1.4, y - 3.3, under), v(1.4, y + 3.3, top), .runner);
+        },
+        else => {
+            for ([_]f32{ -1.9, 1.9 }) |x| for ([_]f32{ -1.9, 1.9 }) |offset| self.column(v(x, y + offset, 0), 0.6, under, .plain);
+            self.box(v(-2.7, y - 2.7, under), v(2.7, y + 2.7, top), .runner);
+            self.box(v(-0.9, y - 0.9, 0), v(0.9, y + 0.9, LOW_COVER_M), .plain);
+        },
+    }
+}
+
+/// The landmark of a map without a plaza: a water tower on the block's roof.
+/// It stands on legs, so light still falls through the shaft below.
+fn addWaterTower(self: *Draft, y: f32, roof: f32) void {
+    assert(roof > self.plan.safe_height);
+    assert(std.math.isFinite(y));
+    for ([_]f32{ -1, 1 }) |side| {
+        self.pair(v(1.1, y + side - 0.1, roof), v(1.3, y + side + 0.1, roof + 1.5), .plain);
+    }
+    self.column(v(0, y, roof + 1.5), 1.7, 1.6, .plain);
+    self.column(v(0, y, roof + 3.1), 1.85, 0.2, .runner);
+}
+
 fn addCover(self: *Draft, x: f32, y: f32, size: struct { half_x: f32, half_y: f32, height: f32, colored: bool }) void {
     assert(x > size.half_x);
     assert(size.height > 0.5);
     const cap: f32 = if (size.height > 2) 0.16 else 0;
     self.pair(v(x - size.half_x, y - size.half_y, 0), v(x + size.half_x, y + size.half_y, size.height - cap), if (size.colored) null else .plain);
-    if (cap > 0) self.pair(v(x - size.half_x - 0.1, y - size.half_y - 0.1, size.height - cap), v(x + size.half_x + 0.1, y + size.half_y + 0.1, size.height), .runner);
+    if (cap > 0) self.pair(v(x - size.half_x - 0.1, y - size.half_y - 0.1, size.height - cap), v(x + size.half_x + 0.1, y + size.half_y + 0.1, size.height), .plain);
 }
 
 /// The high route, and under it a dark low one entered beside the ramps.
@@ -557,7 +568,11 @@ fn addTunnel(self: *Draft, lane: *const Lane) void {
     if (!two_doors) self.cut(shaft);
     self.wall(v(-end - 0.4, low - 0.4, lane.height), v(end + 0.4, high + 0.4, lane.height + 0.25), roof);
     self.pair(v(1.5, y - 0.9, lane.height + 0.25), v(2.7, y + 0.9, lane.height + 1), .plain);
-    for ([_]f32{ -1, 1 }) |side| self.column(v(side * 3.9, y, lane.height + 0.25), 0.45, 1.4, .runner);
+    for ([_]f32{ -1, 1 }) |side| self.column(v(side * 3.9, y, lane.height + 0.25), 0.45, 1.4, .plain);
+    const has_plaza = for (self.plan.lanes) |other| {
+        if (other.kind == .plaza) break true;
+    } else false;
+    if (!has_plaza) addWaterTower(self, y, lane.height + 0.25);
 
     // Something to fight around between the block and the gate.
     const kiosk = (end + self.plan.reach()) / 2 + 0.5;
@@ -615,7 +630,7 @@ fn addArchways(self: *Draft, lane: *const Lane, low: f32, high: f32) void {
     // A window between the two middle archways.
     self.cut(.{ .min = v(-0.6, low - 1, 1), .max = v(0.6, high + 1, 1.95) });
     self.wall(v(-end, low, 0), v(end, high, lane.height), first);
-    self.box(v(-end - 0.12, low - 0.12, lane.height), v(end + 0.12, high + 0.12, lane.height + 0.18), .runner);
+    self.box(v(-end - 0.12, low - 0.12, lane.height), v(end + 0.12, high + 0.12, lane.height + 0.18), .plain);
 }
 
 // =============================================================================
@@ -643,12 +658,13 @@ test "generate: a seed always gives the same valid, mirrored map" {
         try testing.expectEqual(first.brush_count, second.brush_count);
         for (first.desc.brushes, second.desc.brushes) |*a, *b| try testing.expectEqualDeep(a.*, b.*);
         for (first.desc.brushes) |*brush| try expectMirrored(first.desc.brushes, brush);
+        try expectDesignRules(first.desc.brushes);
         var layout: usize = 0;
         for (plan.lanes) |lane| layout = layout * KINDS + @backingInt(lane.kind);
         layouts[layout] = true;
     }
-    // Four kinds in three places: every one of the 24 orders comes up.
-    try testing.expectEqual(24, std.mem.count(bool, &layouts, &.{true}));
+    // A bridge and two of three other kinds: all 18 orders come up.
+    try testing.expectEqual(18, std.mem.count(bool, &layouts, &.{true}));
 }
 
 /// The box around a brush, which is all a mirror image has to match.
@@ -670,4 +686,40 @@ fn expectMirrored(brushes: []const Brush, brush: *const Brush) !void {
         if (there[0].sub(wanted[0]).length() < 1e-3 and there[1].sub(wanted[1]).length() < 1e-3) return;
     }
     return error.NoMirrorImage;
+}
+
+/// The rules of `docs/MAP_DESIGN.md` that a brush list can break.
+fn expectDesignRules(brushes: []const Brush) !void {
+    var yellow: u32 = 0;
+    for (brushes[1..]) |*brush| {
+        const low, const high = extent(brush);
+        const material = switch (brush.*) {
+            inline else => |shape| shape.material,
+        };
+        switch (material) {
+            .plain => {},
+            .runner => yellow += 1,
+            .west => try testing.expect(high.x() <= 0),
+            .east => try testing.expect(low.x() >= 0),
+        }
+        // Whatever stands on the ground is clearly low or clearly tall.
+        if (low.z() > 0) continue;
+        const top = stackTop(brushes, high, low.add(high).scale(0.5));
+        try testing.expect(top <= 1.2 or top >= RAIL_M + CLIMB_M - 1e-3);
+    }
+    // The bridge's rail and the landmark's top.
+    try testing.expectEqual(2, yellow);
+}
+
+/// How high it goes above `middle`, counting what rests on that brush.
+fn stackTop(brushes: []const Brush, high: Vec3, middle: Vec3) f32 {
+    var top = high.z();
+    for (0..4) |_| for (brushes) |*brush| {
+        const low, const above = extent(brush);
+        if (@abs(low.z() - top) > 1e-3) continue;
+        if (middle.x() < low.x() or middle.x() > above.x()) continue;
+        if (middle.y() < low.y() or middle.y() > above.y()) continue;
+        top = above.z();
+    };
+    return top;
 }

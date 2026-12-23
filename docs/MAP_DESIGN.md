@@ -52,7 +52,7 @@ An alarm sounds for 1.5 seconds before anything moves, then the piece slides for
 
 ## The rules can check themselves
 
-Generated maps are already rejected if a player can escape, get stuck or see an enemy spawn. Color and height can be checked the same way: one yellow landmark, team color only on its own half, nothing on the ground between 1.2 and 3 m.
+Generated maps are already rejected if a player can escape, get stuck or see an enemy spawn. The generator's own test checks color and height the same way: one yellow landmark, team color only on its own half, nothing on the ground between 1.2 and 2.9 m.
 
 ## Every map is a white rooftop by day, for now
 
