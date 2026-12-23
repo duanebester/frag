@@ -55,7 +55,6 @@ pub fn advance(self: *SimState) void {
         now_tick,
         winner != null,
         .{
-            .warmup_ticks = limits.MATCH_WARMUP_TICKS,
             .over_ticks = limits.MATCH_OVER_TICKS,
             .time_limit_ticks = limits.MATCH_TIME_LIMIT_TICKS,
         },
@@ -80,15 +79,12 @@ fn applyTransition(self: *SimState, next: match.MatchPhase, winner: ?u32, now_ti
     // edge asserts the only legal source phase and runs its entry
     // effect. The phase + start-tick stamp below is common to all.
     switch (next) {
-        .warmup => {
+        .live => {
             // Reached only from `.over`: the scoreboard hold elapsed,
-            // so start a fresh round.
+            // so start a fresh round. The reset must come before the
+            // next `advance`, or the old winning score would end it.
             assert(self.match.phase == .over);
             roundReset(self);
-        },
-        .live => {
-            // Reached only from `.warmup`: the countdown elapsed.
-            assert(self.match.phase == .warmup);
         },
         .over => {
             // Reached only from `.live`. v1 disables the time limit
@@ -109,7 +105,7 @@ fn applyTransition(self: *SimState, next: match.MatchPhase, winner: ?u32, now_ti
     assert(self.match.phase == next);
 }
 
-/// Round reset on the `.over → .warmup` edge: re-pose + re-arm every
+/// Round reset on the `.over → .live` edge: re-pose + re-arm every
 /// slot at full HP (via the respawn machinery) and zero the frag/death
 /// table so the next round starts clean.
 ///
@@ -133,7 +129,7 @@ fn roundReset(self: *SimState) void {
 // =============================================================================
 //
 // Goal: prove the `SimState`-aware referee drives the full phase walk
-// (warmup → live → over → warmup) at the right ticks, stamps the
+// (live → over → live) at the right ticks, stamps the
 // winner on entry to `.over`, and clears the table + restores HP on the
 // round reset. We build a *minimal* `SimState` — only the fields the
 // referee and `respawnAllSlots` touch (player, weapon, health, match,
@@ -168,18 +164,12 @@ fn initRefereeRig(frag_limit: u16) !*SimState {
     return self;
 }
 
-/// Drive one referee scenario into `self`: warmup → live, score
-/// `winner_slot` to exactly the frag limit, → over, → warmup (reset).
+/// Drive one referee scenario into `self`: live, score `winner_slot` to
+/// exactly the frag limit, → over, → live (reset).
 /// Returns nothing; the caller inspects `self.match` afterwards. Keeps
 /// the two tests (behaviour + determinism) running the identical path.
 fn runRefereeScenario(self: *SimState, winner_slot: u32) void {
-    // Warmup holds while the countdown runs.
     self.tick_index = 0;
-    advance(self);
-    assert(self.match.phase == .warmup);
-
-    // Countdown elapsed → live.
-    self.tick_index = limits.MATCH_WARMUP_TICKS;
     advance(self);
     assert(self.match.phase == .live);
 
@@ -190,63 +180,47 @@ fn runRefereeScenario(self: *SimState, winner_slot: u32) void {
     }
 
     // Next advance sees the victory → over.
-    self.tick_index = limits.MATCH_WARMUP_TICKS + 100;
+    self.tick_index = 100;
     advance(self);
     assert(self.match.phase == .over);
 
-    // Scoreboard hold elapsed → warmup (round reset).
-    self.tick_index = limits.MATCH_WARMUP_TICKS + 100 + limits.MATCH_OVER_TICKS;
+    // One tick short of the scoreboard hold: the board still stands.
+    self.tick_index = 100 + limits.MATCH_OVER_TICKS - 1;
     advance(self);
-    assert(self.match.phase == .warmup);
-}
+    assert(self.match.phase == .over);
 
-test "referee: warmup holds until the countdown elapses, then flips to live" {
-    const self = try initRefereeRig(limits.MATCH_FRAG_LIMIT_DEFAULT);
-    defer testing.allocator.destroy(self);
-
-    // One tick in: still warming up.
-    self.tick_index = 1;
+    // Scoreboard hold elapsed → live (round reset).
+    self.tick_index = 100 + limits.MATCH_OVER_TICKS;
     advance(self);
-    try testing.expectEqual(match.MatchPhase.warmup, self.match.phase);
+    assert(self.match.phase == .live);
 
-    // One tick before the boundary: still warmup (positive space).
-    self.tick_index = limits.MATCH_WARMUP_TICKS - 1;
+    // The old winning score is gone, so the new round keeps going.
+    self.tick_index += 1;
     advance(self);
-    try testing.expectEqual(match.MatchPhase.warmup, self.match.phase);
-
-    // Exactly at the boundary: live, with the start tick re-stamped.
-    self.tick_index = limits.MATCH_WARMUP_TICKS;
-    advance(self);
-    try testing.expectEqual(match.MatchPhase.live, self.match.phase);
-    try testing.expectEqual(limits.MATCH_WARMUP_TICKS, self.match.phase_started_tick);
+    assert(self.match.phase == .live);
 }
 
 test "referee: a frag-limit victory flips live to over and stamps the leader" {
     const self = try initRefereeRig(5);
     defer testing.allocator.destroy(self);
 
-    // Walk into live.
-    self.tick_index = limits.MATCH_WARMUP_TICKS;
-    advance(self);
-    try testing.expectEqual(match.MatchPhase.live, self.match.phase);
-
     // Slot 7 reaches limit-1: no victory yet (positive space, rule 11).
     var k: u16 = 0;
     while (k < 4) : (k += 1) self.match.recordFrag(7, 0);
-    self.tick_index = limits.MATCH_WARMUP_TICKS + 10;
+    self.tick_index = 10;
     advance(self);
     try testing.expectEqual(match.MatchPhase.live, self.match.phase);
 
     // The fifth frag puts slot 7 at the limit; the next advance ends it.
     self.match.recordFrag(7, 0);
-    self.tick_index = limits.MATCH_WARMUP_TICKS + 11;
+    self.tick_index = 11;
     advance(self);
     try testing.expectEqual(match.MatchPhase.over, self.match.phase);
     try testing.expectEqual(@as(u32, 7), self.match.leader_slot);
-    try testing.expectEqual(limits.MATCH_WARMUP_TICKS + 11, self.match.phase_started_tick);
+    try testing.expectEqual(11, self.match.phase_started_tick);
 }
 
-test "referee: round reset re-warms, zeroes the table, and restores HP" {
+test "referee: round reset goes live again, zeroes the table, and restores HP" {
     const self = try initRefereeRig(3);
     defer testing.allocator.destroy(self);
 
@@ -260,8 +234,8 @@ test "referee: round reset re-warms, zeroes the table, and restores HP" {
 
     runRefereeScenario(self, 2);
 
-    // Back in warmup with a clean table (rule 21: every row zeroed).
-    try testing.expectEqual(match.MatchPhase.warmup, self.match.phase);
+    // Live again with a clean table (rule 21: every row zeroed).
+    try testing.expectEqual(match.MatchPhase.live, self.match.phase);
     for (self.match.frags) |f| try testing.expectEqual(@as(u16, 0), f);
     for (self.match.deaths) |d| try testing.expectEqual(@as(u16, 0), d);
     try testing.expectEqual(@as(u32, 0), self.match.leader_slot);

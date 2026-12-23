@@ -1125,7 +1125,6 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
         .height_px = @floatCast(self.renderer.drawable_pixels.height),
         .eye = self.sim.player.position,
         .yaw = self.view_yaw,
-        .tick = @truncate(self.sim.tick_index),
         .match = if (client == null) &self.sim.match else null,
         .teams = self.sim.teams,
         .grenades = self.sim.weapon.grenades,

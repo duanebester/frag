@@ -27,9 +27,8 @@ const limits = @import("../limits.zig");
 pub const FRAG_TABLE_SIZE: u32 = limits.MAX_NET_PLAYERS + 1;
 
 pub const MatchPhase = enum(u8) {
-    warmup = 0, // pre-match countdown; input live, scoring frozen
-    live = 1, // frags count; victory check armed
-    over = 2, // winner decided; scoreboard frozen, then round reset
+    live = 0, // frags count; victory check armed
+    over = 1, // winner decided; scoreboard frozen, then round reset
 };
 
 /// Fixed-cap, fully inline. No allocation, ever (rule 2).
@@ -42,18 +41,19 @@ pub const MatchState = struct {
     leader_slot: u32, // valid iff phase == .over
     frag_limit: u16,
 
-    /// Out-pointer init (rule 13). Starts in `.warmup` with a zeroed
-    /// frag/death table — no uninitialised rows (rule 21).
+    /// Out-pointer init (rule 13). Starts in `.live`, so a kill on the
+    /// first tick counts, with a zeroed frag/death table — no
+    /// uninitialised rows (rule 21).
     pub fn initInPlace(self: *MatchState, frag_limit: u16, now_tick: u32) void {
         assert(frag_limit > 0); // a 0 limit would "win" before any kill.
         assert(FRAG_TABLE_SIZE > 0);
-        self.phase = .warmup;
+        self.phase = .live;
         self.phase_started_tick = now_tick;
         @memset(self.frags[0..], 0);
         @memset(self.deaths[0..], 0);
         self.leader_slot = 0;
         self.frag_limit = frag_limit;
-        assert(self.phase == .warmup); // positive-form post-condition (rule 11).
+        assert(self.phase == .live); // positive-form post-condition (rule 11).
     }
 
     /// Record one kill. Called only on a `.killed` DamageOutcome, with
@@ -104,17 +104,13 @@ pub fn nextPhase(
     victory_reached: bool,
     options: PhaseDurations,
 ) MatchPhase {
-    assert(options.warmup_ticks > 0);
     assert(options.over_ticks > 0);
+    assert(options.over_ticks < 1 << 31); // the wrapping span below must not lap it
     // Wrapping subtraction: `tick_index` is taken modulo 2^32 at the
     // call site, so a phase that straddles the wrap still measures the
     // right elapsed span.
     const elapsed_ticks = now_tick -% phase_started_tick;
     switch (phase) {
-        .warmup => {
-            if (elapsed_ticks >= options.warmup_ticks) return .live;
-            return .warmup;
-        },
         .live => {
             if (victory_reached) return .over;
             const time_limited = options.time_limit_ticks > 0;
@@ -122,14 +118,13 @@ pub fn nextPhase(
             return .live;
         },
         .over => {
-            if (elapsed_ticks >= options.over_ticks) return .warmup;
+            if (elapsed_ticks >= options.over_ticks) return .live;
             return .over;
         },
     }
 }
 
-pub const PhaseDurations = struct { // named args (rule 9): three u32s, easy to swap
-    warmup_ticks: u32,
+pub const PhaseDurations = struct { // named args (rule 9): two u32s, easy to swap
     over_ticks: u32,
     time_limit_ticks: u32, // 0 = no time limit
 };
@@ -150,7 +145,7 @@ comptime {
 //
 // Goal: prove the pure state machine in isolation, with zero sim setup
 // (the whole point of the rank-2 leaf split, §3). We cover the phase
-// walk (warmup → live → over → reset), the frag-limit edge exactly at
+// walk (live → over → live), the frag-limit edge exactly at
 // limit-1 vs limit, the suicide/self-hit negative space, and the table
 // size pin. Each test names a slot literally rather than going through
 // the id→slot map, since that map lives a layer up.
@@ -158,15 +153,14 @@ comptime {
 const testing = std.testing;
 
 const test_durations: PhaseDurations = .{
-    .warmup_ticks = 10,
     .over_ticks = 20,
     .time_limit_ticks = 0,
 };
 
-test "initInPlace starts in warmup with a zeroed table" {
+test "initInPlace starts live with a zeroed table" {
     var match: MatchState = undefined;
     match.initInPlace(30, 1000);
-    try testing.expectEqual(MatchPhase.warmup, match.phase);
+    try testing.expectEqual(MatchPhase.live, match.phase);
     try testing.expectEqual(@as(u32, 1000), match.phase_started_tick);
     try testing.expectEqual(@as(u16, 30), match.frag_limit);
     for (match.frags) |f| try testing.expectEqual(@as(u16, 0), f);
@@ -211,33 +205,30 @@ test "victorySlot is null at limit-1 and the slot exactly at limit" {
     try testing.expectEqual(@as(?u32, 2), match.victorySlot());
 }
 
-test "nextPhase walks warmup -> live -> over -> warmup" {
-    // Warmup holds until its duration elapses, then flips to live.
-    try testing.expectEqual(MatchPhase.warmup, nextPhase(.warmup, 100, 105, false, test_durations));
-    try testing.expectEqual(MatchPhase.live, nextPhase(.warmup, 100, 110, false, test_durations));
-
+test "nextPhase walks live -> over -> live" {
     // Live stays live without a victory and (time limit disabled) never
     // times out; a victory flips it to over immediately.
     try testing.expectEqual(MatchPhase.live, nextPhase(.live, 200, 999_999, false, test_durations));
     try testing.expectEqual(MatchPhase.over, nextPhase(.live, 200, 201, true, test_durations));
 
-    // Over holds for the scoreboard, then resets to warmup.
-    try testing.expectEqual(MatchPhase.over, nextPhase(.over, 300, 315, false, test_durations));
-    try testing.expectEqual(MatchPhase.warmup, nextPhase(.over, 300, 320, false, test_durations));
+    // Over holds for the scoreboard, then the next round starts. The
+    // winner's row still stands until the reset, so victory stays true.
+    try testing.expectEqual(MatchPhase.over, nextPhase(.over, 300, 319, true, test_durations));
+    try testing.expectEqual(MatchPhase.live, nextPhase(.over, 300, 320, true, test_durations));
 }
 
 test "nextPhase honours a non-zero time limit in live" {
-    const timed: PhaseDurations = .{ .warmup_ticks = 10, .over_ticks = 20, .time_limit_ticks = 50 };
+    const timed: PhaseDurations = .{ .over_ticks = 20, .time_limit_ticks = 50 };
     try testing.expectEqual(MatchPhase.live, nextPhase(.live, 0, 49, false, timed));
     try testing.expectEqual(MatchPhase.over, nextPhase(.live, 0, 50, false, timed));
 }
 
 test "nextPhase measures elapsed across a tick-index wrap" {
     // Phase started near u32 max; now-tick has wrapped past 0. Wrapping
-    // subtraction must still see the warmup duration as elapsed.
-    const near_max: u32 = 0xFFFF_FFFF - 3;
-    const after_wrap: u32 = 8; // 4 ticks before the wrap + 8 after = 12 elapsed
-    try testing.expectEqual(MatchPhase.live, nextPhase(.warmup, near_max, after_wrap, false, test_durations));
+    // subtraction must still see exactly the scoreboard hold elapse.
+    const near_max: u32 = 0xFFFF_FFFF - 3; // 4 ticks before the wrap
+    try testing.expectEqual(MatchPhase.over, nextPhase(.over, near_max, 15, true, test_durations));
+    try testing.expectEqual(MatchPhase.live, nextPhase(.over, near_max, 16, true, test_durations));
 }
 
 test "frag table covers every health slot (size pin)" {

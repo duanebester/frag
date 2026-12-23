@@ -111,7 +111,7 @@ pub const Strike = struct {
 /// Hurt the target, tell the combat log, and score a kill. Every hit in
 /// the game ends here, by bullet, melee or grenade.
 ///
-/// Scoring is frozen in warmup and after the victory (`phase != .live`): a
+/// Scoring is frozen after the victory (`phase == .over`): a
 /// kill then still takes the target down, but moves no score.
 pub fn strike(self: *SimState, hit: Strike) vitals.DamageOutcome {
     const attacker_slot = vitals.healthIndexForId(hit.attacker);

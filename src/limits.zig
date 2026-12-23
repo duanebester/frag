@@ -300,14 +300,9 @@ pub const MAX_SUBSTEPS_PER_FRAME: u32 = 4;
 /// change (rule 4): it sets round length and therefore session pacing.
 pub const MATCH_FRAG_LIMIT_DEFAULT: u16 = 30;
 
-/// Pre-match countdown, in ticks. Input is live (players can move and
-/// look) but scoring is frozen, so everyone loads in before frags
-/// count. 5 s @ SIM_HZ.
-pub const MATCH_WARMUP_TICKS: u32 = SIM_HZ * 5;
-
 /// Post-victory scoreboard hold, in ticks. The winner is decided and
-/// the board is frozen for this long before the round resets to
-/// warmup. 8 s @ SIM_HZ.
+/// the board is frozen for this long before the next round starts.
+/// 8 s @ SIM_HZ.
 pub const MATCH_OVER_TICKS: u32 = SIM_HZ * 8;
 
 /// Wall-clock round cap, in ticks. 0 disables it (v1 default): a round
@@ -321,10 +316,8 @@ comptime {
     // anyone has scored — the round would never be playable. Split from
     // the duration checks (rule 3) so a bad bump lights the right line.
     assert(MATCH_FRAG_LIMIT_DEFAULT > 0);
-    // Warmup and over phases must have real duration; a zero-tick phase
-    // would transition the same tick it was entered and the player would
-    // never see it.
-    assert(MATCH_WARMUP_TICKS > 0);
+    // The over phase must have real duration; a zero-tick phase would
+    // end as soon as it began and the player would never see the result.
     assert(MATCH_OVER_TICKS > 0);
     // MATCH_TIME_LIMIT_TICKS is intentionally allowed to be 0 (disabled),
     // so it gets no `> 0` assert — the negative space is the feature.

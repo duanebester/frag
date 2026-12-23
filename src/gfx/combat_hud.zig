@@ -176,7 +176,6 @@ pub const View = struct {
     /// Where the camera is and which way it looks this frame.
     eye: math.Vec3,
     yaw: f32,
-    tick: u32,
     /// Null on a network client: the server does not send the score.
     match: ?*const match.MatchState,
     teams: ?*const teams.Teams,
@@ -256,7 +255,6 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
     }
     switch (state.phase) {
         .live => {},
-        .warmup => appendWarmup(state, &canvas, view.tick),
         .over => appendResult(state, &canvas, view.teams),
     }
 }
@@ -489,8 +487,8 @@ fn appendScore(state: *const match.MatchState, canvas: *const Canvas, table: ?*c
 fn appendTable(state: *const match.MatchState, canvas: *const Canvas, table: ?*const teams.Teams, world: *const snapshot.WorldSnapshot) void {
     assert(world.player_count <= limits.MAX_PLAYERS);
     const middle = canvas.width * 0.5;
-    // Below the result, or below the score and the warmup notice.
-    const top = if (state.phase == .over) canvas.height * 0.24 + 226 * canvas.unit else 200 * canvas.unit;
+    // Below the result, or below the score.
+    const top = if (state.phase == .over) canvas.height * 0.24 + 226 * canvas.unit else 84 * canvas.unit;
     const width = TABLE_WIDTH * canvas.unit;
     assert(middle > width);
     var roster: Roster = .{};
@@ -573,19 +571,6 @@ fn appendColumn(state: *const match.MatchState, canvas: *const Canvas, table: ?*
     }
 }
 
-fn appendWarmup(state: *const match.MatchState, canvas: *const Canvas, tick: u32) void {
-    assert(state.phase == .warmup);
-    const left_ticks = limits.MATCH_WARMUP_TICKS -| (tick -% state.phase_started_tick);
-    const seconds = std.math.divCeil(u32, left_ticks, limits.SIM_HZ) catch unreachable; // the divisor is a constant
-    var buffer: [48]u8 = undefined;
-    const middle = canvas.width * 0.5;
-    const plate = 240 * canvas.unit;
-    hud.appendRect(canvas.frame, .{ .x = middle - plate, .y = 108 * canvas.unit, .width = plate * 2, .height = 76 * canvas.unit }, paint(PLATE, 0.68));
-    canvas.centred(.heading, print(&buffer, "WARMUP {d}", .{seconds}), middle, 118 * canvas.unit, paint(YELLOW, 1));
-    canvas.centred(.small, "KILLS DO NOT COUNT YET", middle, 160 * canvas.unit, paint(WHITE, 1));
-    assert(seconds <= limits.MATCH_WARMUP_TICKS);
-}
-
 fn appendResult(state: *const match.MatchState, canvas: *const Canvas, table: ?*const teams.Teams) void {
     assert(state.phase == .over);
     assert(state.leader_slot < vitals.HEALTH_TABLE_SIZE);
@@ -645,7 +630,6 @@ const Rig = struct {
             .height_px = 1080,
             .eye = math.Vec3.zero,
             .yaw = 0,
-            .tick = 0,
             .match = null,
             .teams = null,
             .grenades = weapons.GRENADES_CARRIED,
@@ -752,7 +736,7 @@ test "everything at once fits the instances set aside for it" {
     view.teams = &sides;
     view.world = world;
     view.show_stats = true;
-    for ([_]match.MatchPhase{ .warmup, .live, .over }) |phase| {
+    for ([_]match.MatchPhase{ .live, .over }) |phase| {
         state.phase = phase;
         // Dead shows the killer, alive the radar with everyone on it.
         for ([_]u16{ 0, vitals.MAX_HP }) |health| {

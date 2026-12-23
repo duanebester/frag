@@ -64,7 +64,7 @@ pub fn applyRespawns(self: *SimState) void {
 
 /// Milestone 1 round reset — unconditionally re-pose + re-arm every
 /// slot and restore full HP, regardless of current alive/dead state.
-/// The match referee calls this on the `.over → .warmup` edge to start
+/// The match referee calls this on the `.over → .live` edge to start
 /// a fresh round; it is the same per-slot machinery `applyRespawns`
 /// uses, applied to *all* slots at once instead of only the
 /// delay-elapsed dead ones.

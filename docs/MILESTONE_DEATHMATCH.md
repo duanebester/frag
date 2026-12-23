@@ -18,6 +18,10 @@
 -Doptimize=ReleaseFast` PASSes all rows (8-bot `sim` p99 ≈ 5 µs, budget 5 ms —
 > no regression). Task-order steps 1–6 + 8 done; **step 7 (HUD scoreboard)
 > remains** — see the note in §7 and §11.
+>
+> **Changed since:** the warmup phase is gone. A match starts `.live`, and
+> `.over` resets the round straight back to `.live`. Mentions of warmup below
+> record the original design.
 
 This doc is the design source of truth for the milestone. It obeys the 24
 rules in [`../CLAUDE.md`](../CLAUDE.md); rule citations below use the rule

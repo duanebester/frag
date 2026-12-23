@@ -178,7 +178,7 @@ pub const SimState = struct {
     health: vitals.HealthState,
 
     /// Milestone 1 — frag-limit deathmatch state: per-slot frag/death
-    /// table, the phase clock (`warmup`/`live`/`over`), and the frag
+    /// table, the phase clock (`live`/`over`), and the frag
     /// limit. Inlined (~140 B) beside `health` because the two are
     /// touched together on the kill chokepoint: a `.killed`
     /// `DamageOutcome` from `health` feeds `match.recordFrag` in the
@@ -446,13 +446,13 @@ pub fn simInitInPlace(
     // writer's `health` field bit-for-bit identical to the pre-
     // 8.7.10 hardcoded `100`.
     vitals.healthInitInPlace(&self.health);
-    // Milestone 1 — start the match in `.warmup` at tick 0 with a
-    // zeroed frag/death table and the default frag limit. `tick_index`
-    // is also 0 here, so the warmup clock measures from the first
-    // tick. Headless callers advance the clock but never score (no
-    // `.capsule` kill ever lands under `cmd.fire = 0`), so the match
-    // stays in warmup→live with an all-zero table — the snapshot
-    // writer never reads `match`, keeping the replay gate byte-stable.
+    // Milestone 1 — start the match in `.live` at tick 0 with a
+    // zeroed frag/death table and the default frag limit, so the
+    // first kill counts whenever it lands. Headless callers advance
+    // the clock but never score (no `.capsule` kill ever lands under
+    // `cmd.fire = 0`), so the match stays live with an all-zero
+    // table — the snapshot writer never reads `match`, keeping the
+    // replay gate byte-stable.
     self.match.initInPlace(limits.MATCH_FRAG_LIMIT_DEFAULT, 0);
     // Pass 8.7.2 fields default to "no peer players" — the engine
     // attaches the trio explicitly in server mode. Null trio is
@@ -728,19 +728,12 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // ("alive drives input").
     //
     // Milestone 1 — the freeze now also covers the post-victory
-    // scoreboard. While the round is in play (`.warmup` countdown or
-    // `.live`) input drives the pawn exactly as before; during `.over`
-    // the host is frozen the same way a corpse is, so the player can't
-    // run around behind the scoreboard. Warmup deliberately stays
-    // live — players load in and move during the countdown, only
-    // *scoring* is frozen (gated separately at the kill chokepoint in
-    // `sim/systems/damage.zig`). Stated positively over a `!= .over`
-    // negation via a total switch (CLAUDE rule 11).
+    // scoreboard. While the round is `.live` input drives the pawn
+    // exactly as before; during `.over` the host is frozen the same
+    // way a corpse is, so the player can't run around behind the
+    // scoreboard.
     const host_alive = vitals.isAlive(&self.health, vitals.HOST_INDEX);
-    const round_in_play = switch (self.match.phase) {
-        .warmup, .live => true,
-        .over => false,
-    };
+    const round_in_play = self.match.phase == .live;
     const host_drives_input = host_alive and round_in_play;
     var host_cmd = hostCommandForLiveness(cmd, host_drives_input);
 
@@ -860,7 +853,7 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // snapshot reflects this tick's match state, and after damage so a
     // limit-reaching kill flips `.live → .over` on the same tick it
     // landed. O(1) bookkeeping on the common tick; the round reset on
-    // the `.over → .warmup` edge is the only heavier path (re-poses
+    // the `.over → .live` edge is the only heavier path (re-poses
     // every slot, rare). No-op for the snapshot bytes — `match` is
     // never serialised — so the replay determinism gate is untouched.
     referee.advance(self);

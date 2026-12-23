@@ -2846,7 +2846,6 @@ test "grenade: hurts the enemy it lands by, not a teammate, and scores the kill 
         sides.initInPlace(0, 4);
         if (allies) rig.sim.teams = &sides;
         rig.sim.health.hp[3] = 10;
-        rig.sim.match.phase = .live;
         throwAndWait(&rig);
         try testing.expectEqual(0, rig.sim.grenades.count);
         try testing.expectEqual(1, rig.sim.weapon.grenades);
@@ -2868,7 +2867,6 @@ test "grenade: hurts the enemy it lands by, not a teammate, and scores the kill 
 test "grenade: dropped at the thrower's own feet it kills them and costs a point" {
     var rig = try TestRig.init(testing.allocator);
     defer rig.deinit(testing.allocator);
-    rig.sim.match.phase = .live;
     rig.sim.match.frags[vitals.HOST_INDEX] = 4;
     rig.sim.player.pitch = -pawn.MAX_PITCH_RAD;
     var cmd = input_state.zero_command;
