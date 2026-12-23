@@ -315,6 +315,10 @@ pub const HudShape = extern struct {
         /// The outer edge of a disc. `angle` is its thickness instead, as a
         /// share of the radius.
         ring = 5,
+        /// Everything outside a circle in the middle. The rectangle covers
+        /// the screen, and `angle` is the circle's radius instead, as a
+        /// share of the rectangle's half height.
+        scope = 6,
     };
 };
 
@@ -453,6 +457,13 @@ pub const hud_msl: [:0]const u8 =
     \\        return letters.sample(smooth, origin + uv * size, level(0)).r;
     \\    }
     \\    float2 p = uv * 2.0 - 1.0;
+    \\    if (shape.x == 6) {
+    \\        // Pixels are square, so their steps give the screen's shape.
+    \\        float step_y = fwidth(p.y);
+    \\        float away = length(float2(p.x * step_y / fwidth(p.x), p.y));
+    \\        float radius = as_type<float>(shape.w);
+    \\        return smoothstep(radius - step_y, radius + step_y, away);
+    \\    }
     \\    if (shape.x >= 4) {
     \\        float away = length(p);
     \\        float soft = 2.0 * fwidth(p.x);

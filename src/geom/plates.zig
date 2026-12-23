@@ -28,9 +28,27 @@ pub fn Piece(comptime Material: type, comptime Joint: type) type {
         to: [3]f32,
         from_half: [2]f32,
         to_half: [2]f32,
+        /// Turns the box about its own length.
+        roll: f32 = 0,
         material: Material = @fromBackingInt(0),
         joint: Joint = @fromBackingInt(0),
     };
+}
+
+/// An eight-sided rod in the place of `core`, whose halves are the radii
+/// to its flat sides. Four boxes through one axis, each as wide as one
+/// side, fill the octagon exactly, so round parts need no new shape.
+pub fn rod(comptime core: anytype) [4]@TypeOf(core) {
+    assert(core.from_half[0] == core.from_half[1]);
+    assert(core.to_half[0] == core.to_half[1]);
+    const side = @tan(std.math.pi / 8.0);
+    var boxes: [4]@TypeOf(core) = @splat(core);
+    for (&boxes, 0..) |*box, index| {
+        box.from_half[1] *= side;
+        box.to_half[1] *= side;
+        box.roll = @as(f32, @floatFromInt(index)) * std.math.pi / 4.0;
+    }
+    return boxes;
 }
 
 /// Slices into `.rodata` after evaluation.
@@ -42,7 +60,7 @@ pub const Mesh = struct {
 /// Build a mesh at comptime. Triangles wind CCW seen from outside, to
 /// match the back-face culling of the passes that draw them.
 pub inline fn bake(comptime pieces: anytype) Mesh {
-    @setEvalBranchQuota(200_000);
+    @setEvalBranchQuota(400_000);
     var vertices: [pieces.len * PIECE_VERTS]mesh.Vertex = undefined;
     var indices: [pieces.len * PIECE_INDICES]u32 = undefined;
     for (pieces, 0..) |piece, index| {
@@ -66,7 +84,8 @@ fn boxVertices(piece: anytype) [PIECE_VERTS]mesh.Vertex {
     const along = to.sub(from).normalize();
     // No piece runs straight sideways, so this cross never vanishes.
     assert(@abs(along.y()) < 0.95);
-    const across = math.Vec3.y_axis.cross(along).normalize();
+    const level = math.Vec3.y_axis.cross(along).normalize();
+    const across = level.scale(@cos(piece.roll)).add(along.cross(level).scale(@sin(piece.roll)));
     const sideways = along.cross(across);
 
     const a = ring(from, across, sideways, piece.from_half);

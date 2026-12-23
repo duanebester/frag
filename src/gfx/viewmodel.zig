@@ -102,8 +102,9 @@ const TOSS_MOVE_M: math.Vec3 = math.Vec3.init(-0.06, -0.07, -0.13);
 const TOSS_ROLL_RAD: f32 = 0.55;
 const TOSS_DROP_RAD: f32 = 0.30;
 
-/// A reload tips the rifle to show its magazine well and keeps the ammo
-/// display in view. It is level again when the simulation lets it fire.
+/// A reload tips the rifle and keeps the ammo display in view. The magazine
+/// changes below the screen, because holding the rifle high enough to show
+/// it covers the crosshair. It is level again when the simulation lets it fire.
 const RELOAD_TIPPED_S: f32 = 1.25;
 const RELOAD_SETTLE: f32 = 13.0;
 const RELOAD_MOVE_M: math.Vec3 = math.Vec3.init(-0.02, 0.03, 0.01);
@@ -115,15 +116,17 @@ const MAGAZINE_OUT_S: f32 = 0.38;
 const MAGAZINE_BACK_FROM_S: f32 = 0.75;
 const MAGAZINE_BACK_BY_S: f32 = 1.15;
 
-/// Aiming brings the sight level with the eye, straight ahead.
+/// Zooming lifts the scope to the eye, straight ahead.
 const AIM_MOVE_M: math.Vec3 = math.Vec3.init(0, rifle.MUZZLE_RIGHT_M, rifle.MUZZLE_DOWN_M - rifle.SIGHT_Z);
-const AIM_SECONDS: f32 = 0.16;
-/// Size of the picture's half height against the unaimed view: 75 degrees
-/// becomes 49, which magnifies 1.7 times.
-const AIM_LENS: f32 = 0.6;
+const AIM_SECONDS: f32 = 0.12;
+/// How far up the rifle is when the view through the scope takes over. It
+/// is no longer drawn from there, or its own scope would fill the screen.
+const SCOPE_FROM: f32 = 0.6;
+/// Size of the picture's half height against the unzoomed view: 2x, like the
+/// battle rifle's.
+const AIM_LENS: f32 = 0.5;
 /// Share of the lean, the jolt of a shot and the rifle's own motion left
-/// while aiming. The crosshair does not move with the rifle, so a loose
-/// sight would seem to miss it.
+/// while zoomed, because the scope magnifies all of it.
 const AIM_LOOSE: f32 = 0.2;
 
 /// Lowered pose the rifle comes up from at spawn.
@@ -198,7 +201,7 @@ pub const UpdateInputs = struct {
     throw_s: ?f32,
     /// The same for a reload.
     reload_s: ?f32,
-    /// The aim button is held.
+    /// The player wants the scope. See `canAim`.
     aiming: bool,
     /// Shown on the rifle.
     rounds: u8,
@@ -242,11 +245,8 @@ pub fn update(self: *Viewmodel, inputs: UpdateInputs) void {
     self.tipped += (tip_target - self.tipped) * settled(RELOAD_SETTLE, step_s);
     self.rounds = inputs.rounds;
 
-    // Anything that takes the rifle off the shoulder ends the aim. Holding
-    // the button through it aims again afterwards.
-    const busy = inputs.dead or inputs.swing_s != null or inputs.throw_s != null or inputs.reload_s != null;
     const aim_step = step_s / AIM_SECONDS;
-    self.aim = std.math.clamp(if (inputs.aiming and !busy) self.aim + aim_step else self.aim - aim_step, 0, 1);
+    self.aim = std.math.clamp(if (inputs.aiming and canAim(&inputs)) self.aim + aim_step else self.aim - aim_step, 0, 1);
 
     // Dropped at once on death, so a respawn always raises it again.
     self.raised = if (inputs.dead) 0.0 else self.raised + (1.0 - self.raised) * settled(RAISE_SETTLE, step_s);
@@ -254,7 +254,24 @@ pub fn update(self: *Viewmodel, inputs: UpdateInputs) void {
     assert(self.raised <= 1);
 }
 
-/// Size of the picture's half height against the unaimed view, for
+/// Whether the rifle is on the shoulder. A swing, a throw, a reload or a
+/// death takes it off.
+pub fn canAim(inputs: *const UpdateInputs) bool {
+    if (inputs.swing_s) |age| assert(age >= 0);
+    if (inputs.reload_s) |age| assert(age >= 0);
+    return !inputs.dead and inputs.swing_s == null and inputs.throw_s == null and inputs.reload_s == null;
+}
+
+/// How much of the view through the scope to show, 0 to 1. Above 0 the
+/// rifle itself is not drawn.
+pub fn scopeShare(self: *const Viewmodel) f32 {
+    const share = std.math.clamp((ramp(self.aim) - SCOPE_FROM) / (1.0 - SCOPE_FROM), 0, 1);
+    assert(share >= 0);
+    assert(share <= 1);
+    return share;
+}
+
+/// Size of the picture's half height against the unzoomed view, for
 /// `Camera.zoom` and the mouse. Exactly 1 when not aiming.
 pub fn lensScale(self: *const Viewmodel) f32 {
     const scale = 1.0 - (1.0 - AIM_LENS) * ramp(self.aim);
@@ -517,7 +534,7 @@ test "the resting barrel is drawn where the sim starts tracers" {
     try testing.expect(barrel[1] < -0.10);
 }
 
-test "aiming centres the sight, and tracers still leave the drawn barrel" {
+test "zooming centres the scope, and tracers still leave the barrel" {
     // The same projection check as above, for the raised rifle and the
     // zoomed lens. The tracer gets the shift that `gfx/fx.zig` gives it.
     const weapons = @import("../sim/weapons.zig");
@@ -543,7 +560,7 @@ test "aiming centres the sight, and tracers still leave the drawn barrel" {
     try testing.expectApproxEqAbs(tracer[1], barrel[1], 1e-3);
 }
 
-test "a reload lowers the sight, and holding the button raises it after" {
+test "a reload takes the scope off the eye, and both ends are exact" {
     // Also that both ends are reached exactly: a lens stuck at 0.999 would
     // leave the mouse slowed for the rest of the match.
     var self = restingViewmodel();
@@ -557,6 +574,7 @@ test "a reload lowers the sight, and holding the button raises it after" {
             update(&self, inputs);
         }
         try testing.expectApproxEqAbs(lens, lensScale(&self), 1e-6);
+        try testing.expectEqual(@as(f32, if (reload_s == null) 1 else 0), scopeShare(&self));
     }
     inputs.aiming = false;
     for (0..30) |_| {

@@ -51,6 +51,11 @@ const BAR_WIDTH: f32 = 720;
 const BAR_HEIGHT: f32 = 10;
 const BAR_BOTTOM: f32 = 40;
 
+/// The scope's circle, and the last rounds that turn its count red: two
+/// bursts, as on the rifle's own display.
+const SCOPE_RADIUS: f32 = 410;
+const SCOPE_LOW_ROUNDS: u8 = 2 * weapons.BURST_ROUNDS;
+
 const RADAR_RADIUS: f32 = 84;
 const RADAR_MARGIN: f32 = 30;
 const RADAR_RANGE_M: f32 = 25;
@@ -181,6 +186,11 @@ pub const View = struct {
     teams: ?*const teams.Teams,
     /// Left to throw.
     grenades: u8,
+    /// Left in the rifle. Shown only with the scope, which hides the
+    /// rifle's own display.
+    rounds: u8,
+    /// How much of the scope to show, 0 to 1.
+    scope: f32,
     /// Null before the first tick.
     world: ?*const snapshot.WorldSnapshot,
     show_stats: bool,
@@ -236,6 +246,8 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
     assert(view.height_px > 0);
     assert(view.eye.isFinite());
     const canvas: Canvas = .{ .frame = frame, .letters = view.letters, .unit = view.height_px / 1080.0, .width = view.width_px, .height = view.height_px };
+    // First, so that nothing else is darkened by it.
+    if (view.scope > 0 and self.health > 0) appendScope(view.rounds, view.scope, &canvas);
     appendHurt(self, &canvas, view);
     if (self.health > 0) {
         appendHealth(self.health, &canvas);
@@ -257,6 +269,26 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
         .live => {},
         .over => appendResult(state, &canvas, view.teams),
     }
+}
+
+/// The view through the scope: a clear circle in a darkened screen, which
+/// still shows somebody coming from the side, and the rounds left below it.
+fn appendScope(rounds: u8, share: f32, canvas: *const Canvas) void {
+    assert(share > 0);
+    assert(share <= 1);
+    const unit = canvas.unit;
+    const middle = canvas.width * 0.5;
+    const radius = SCOPE_RADIUS * unit;
+    hud.appendShape(
+        canvas.frame,
+        .{ .x = 0, .y = 0, .width = canvas.width, .height = canvas.height },
+        paint(PLATE, 0.62 * share),
+        .{ .kind = .scope, .angle = radius / (canvas.height * 0.5) },
+    );
+    canvas.ring(middle, canvas.height * 0.5, radius + 2 * unit, 4 * unit, paint(PLATE, 0.9 * share));
+    var buffer: [48]u8 = undefined;
+    const rgb = if (rounds > SCOPE_LOW_ROUNDS) WHITE else RED;
+    canvas.centred(.body, print(&buffer, "{d}", .{rounds}), middle, canvas.height * 0.5 + radius + 22 * unit, paint(rgb, share));
 }
 
 /// Red screen edges, and an arc around the crosshair towards each attacker.
@@ -633,6 +665,8 @@ const Rig = struct {
             .match = null,
             .teams = null,
             .grenades = weapons.GRENADES_CARRIED,
+            .rounds = weapons.MAGAZINE_ROUNDS,
+            .scope = 0,
             .world = null,
             .show_stats = false,
             .letters = &self.letters,
@@ -736,6 +770,7 @@ test "everything at once fits the instances set aside for it" {
     view.teams = &sides;
     view.world = world;
     view.show_stats = true;
+    view.scope = 1;
     for ([_]match.MatchPhase{ .live, .over }) |phase| {
         state.phase = phase;
         // Dead shows the killer, alive the radar with everyone on it.

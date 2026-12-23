@@ -101,7 +101,7 @@ pub const InputState = struct {
     /// Pressed since the last `takeFrame`. A quick tap can go down and up
     /// between two frames, which `held_melee` alone would miss.
     melee_tapped: bool,
-    /// The same for a throw. Holding the key throws once, because running
+    /// The same for a throw. Holding the button throws once, because running
     /// out of grenades by accident costs more than a second press.
     grenade_tapped: bool,
     /// Held counts too, so that one lost packet does not lose a reload. A
@@ -116,9 +116,11 @@ pub const InputState = struct {
     // `takeFrame` maps it onto `FrameCommand.fire`, which the weapon
     // sim reads as the trigger-pull each tick.
     held_mouse_left: bool,
-    /// Right button: aim down the sight. The sim never sees it, because
-    /// aiming only changes the view and how far the mouse turns it.
-    held_aim: bool,
+    /// Looking through the scope. A click of the wheel turns it on or off,
+    /// and the engine turns it off when the rifle leaves the shoulder. The
+    /// sim never sees it, because zooming only changes the view and how far
+    /// the mouse turns it.
+    zoomed: bool,
 
     /// Accumulated mouse delta since the last `takeFrame`, in points
     /// (Cocoa's `[NSEvent deltaX/Y]`). Sim integrates `delta * sens`
@@ -171,7 +173,7 @@ pub fn initInPlace(self: *InputState) void {
     self.reload_tapped = false;
     self.held_stats = false;
     self.held_mouse_left = false;
-    self.held_aim = false;
+    self.zoomed = false;
     self.mouse_delta_x = 0;
     self.mouse_delta_y = 0;
     self.look_scale = 1;
@@ -238,13 +240,15 @@ pub fn applyEvent(self: *InputState, ev: input.Event) void {
                 self.look_captured = true;
             },
             .right => if (self.look_captured) {
-                self.held_aim = true;
+                self.grenade_tapped = true;
+            },
+            .middle => if (self.look_captured) {
+                self.zoomed = !self.zoomed;
             },
             else => {},
         },
         .mouse_button_up => switch (ev.data.mouse_button.button) {
             .left => self.held_mouse_left = false,
-            .right => self.held_aim = false,
             else => {},
         },
         // Scroll is unused for FPS movement.
@@ -297,7 +301,7 @@ fn applyEscape(self: *InputState) void {
     if (self.look_captured) {
         self.look_captured = false;
         self.held_mouse_left = false;
-        self.held_aim = false;
+        self.zoomed = false;
     } else {
         self.quit_requested = true;
     }
@@ -577,25 +581,28 @@ test "a freed mouse neither aims nor fires, and a click recaptures without firin
     try testing.expectEqual(@as(f32, 3.0), s.mouse_delta_x);
 }
 
-test "the right button aims while held, and never on a free mouse" {
+test "the wheel toggles the zoom and the right button throws, never on a free mouse" {
     var s: InputState = undefined;
     initInPlace(&s);
+    applyEvent(&s, mouseButton(.middle, .mouse_button_down));
     applyEvent(&s, mouseButton(.right, .mouse_button_down));
-    try testing.expect(!s.held_aim);
+    try testing.expect(!s.zoomed);
     try testing.expect(!s.look_captured);
+    try testing.expectEqual(0, takeFrame(&s).grenade);
     s.look_captured = true;
+    // Letting go changes nothing: only the next click zooms out.
+    for ([_]bool{ true, false, true }) |zoomed| {
+        applyEvent(&s, mouseButton(.middle, .mouse_button_down));
+        try testing.expectEqual(zoomed, s.zoomed);
+        applyEvent(&s, mouseButton(.middle, .mouse_button_up));
+        try testing.expectEqual(zoomed, s.zoomed);
+    }
     applyEvent(&s, mouseButton(.right, .mouse_button_down));
-    try testing.expect(s.held_aim);
-    try testing.expect(!s.held_mouse_left);
-    // The two buttons are independent: letting go of fire keeps the aim.
-    applyEvent(&s, leftButton(.mouse_button_down));
-    applyEvent(&s, leftButton(.mouse_button_up));
-    try testing.expect(s.held_aim);
-    applyEvent(&s, mouseButton(.right, .mouse_button_up));
-    try testing.expect(!s.held_aim);
-    applyEvent(&s, mouseButton(.right, .mouse_button_down));
+    try testing.expectEqual(1, takeFrame(&s).grenade);
+    try testing.expectEqual(0, takeFrame(&s).grenade);
+    try testing.expect(s.zoomed);
     applyEvent(&s, keyDown(KEY_ESC));
-    try testing.expect(!s.held_aim);
+    try testing.expect(!s.zoomed);
 }
 
 test "zoom slows only motion that arrives during it, and only once" {

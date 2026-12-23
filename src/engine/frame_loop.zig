@@ -751,7 +751,7 @@ fn runRenderPhase(
         .pso = &self.viewmodel_pso,
         .mesh = &self.viewmodel_mesh,
         .uniforms = &viewmodel_uniforms,
-        .visible = !host_dead,
+        .visible = !host_dead and gfx_viewmodel.scopeShare(&self.viewmodel) == 0,
     };
 
     const hud_ctx = gfx_frame.HudContext{
@@ -858,7 +858,7 @@ fn updateViewmodel(self: *Engine, now_ns: u64, host_dead: bool) void {
     const view = snapshot.renderClaim(self.snapshots);
     const ready = self.sim.initialised and view.latest.player_count > 0;
     const player = &view.latest.players[0];
-    gfx_viewmodel.update(&self.viewmodel, .{
+    var inputs: gfx_viewmodel.UpdateInputs = .{
         .now_ns = now_ns,
         .last_fire_ns = self.last_fire_ns,
         .view_yaw = self.view_yaw,
@@ -869,9 +869,14 @@ fn updateViewmodel(self: *Engine, now_ns: u64, host_dead: bool) void {
         .swing_s = secondsInto(self, pawn.swingAge(&self.sim.player), now_ns),
         .throw_s = secondsInto(self, weapons.throwAge(&self.sim.weapon), now_ns),
         .reload_s = secondsInto(self, weapons.reloadAge(&self.sim.weapon), now_ns),
-        .aiming = self.input_state.held_aim,
+        .aiming = false,
         .rounds = self.sim.weapon.rounds,
-    });
+    };
+    // It stays off after a reload or a throw until the next click, so the
+    // view never jumps closer by itself.
+    if (!gfx_viewmodel.canAim(&inputs)) self.input_state.zoomed = false;
+    inputs.aiming = self.input_state.zoomed;
+    gfx_viewmodel.update(&self.viewmodel, inputs);
     self.input_state.look_scale = gfx_viewmodel.lensScale(&self.viewmodel);
     assert(self.viewmodel.last_ns == now_ns);
 }
@@ -1128,6 +1133,8 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
         .match = if (client == null) &self.sim.match else null,
         .teams = self.sim.teams,
         .grenades = self.sim.weapon.grenades,
+        .rounds = self.sim.weapon.rounds,
+        .scope = gfx_viewmodel.scopeShare(&self.viewmodel),
         .world = world,
         .show_stats = self.input_state.held_stats,
         .letters = &self.glyph_atlas.letters,

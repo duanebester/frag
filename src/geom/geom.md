@@ -162,8 +162,9 @@ module below is **CLEANED** (audited, with actions done or deliberately triaged)
 
 - **Does:** `plates.zig` bakes lists of tapered boxes into flat-shaded meshes,
   24 vertices per box. `bot_proxy.zig` and `rifle.zig` are its two users.
-  `rifle.zig` holds the first-person rifle, its hands and its muzzle flash.
-- **Interface:** `plates.Piece`, `plates.bake`; `rifle.bake`, `MUZZLE_X`, and
+  `rifle.zig` holds the first-person rifle, laid out like Halo 2's battle rifle, its hands and its muzzle flash.
+  Its scope and barrel are eight-sided: `plates.rod` builds each part from four boxes turned about one axis.
+- **Interface:** `plates.Piece`, `plates.bake`, `plates.rod`; `rifle.bake`, `MUZZLE_X`, and
   the `MUZZLE_*_M` offsets that `sim/weapons.zig` starts tracers from.
 
 ## `geom/figure.zig` (149 lines, rank 1)
