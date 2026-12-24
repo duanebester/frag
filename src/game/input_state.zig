@@ -41,9 +41,9 @@
 //! ------------------------------
 //! The 8-byte trailing pad of the v1 wire format had two `f32`
 //! slots (`_pad0`, `_pad1`). Pass 8.7.7 repurposes the first
-//! into `view_tick: u32` — the client's report of the most
-//! recent server snapshot tick it has decoded at the moment the
-//! input is produced. The server's lag-comp rewind (Pass 8.7.8)
+//! into `view_tick: u32` — the server tick at which the client
+//! was drawing the other players (`net/playback.zig`) when the
+//! input was produced. The server's lag-comp rewind (Pass 8.7.8)
 //! consumes this field to know which tick of its capsule history
 //! ring to replay the firer's hitscan against. The wire byte
 //! count stays at 32; only the type at offset 24 changes (f32 →
@@ -368,10 +368,10 @@ pub const FrameCommand = extern struct {
     mouse_delta_x: f32,
     mouse_delta_y: f32,
 
-    /// Pass 8.7.7 — the most recent server snapshot tick the
-    /// client had decoded at the moment this command was
-    /// produced. The client stamps this in `engine.runOneFrame`
-    /// right before calling `clientSendInput`; sim never reads
+    /// Pass 8.7.7 — the server tick at which the client was drawing
+    /// the other players (`net/playback.zig`) when this command was
+    /// produced. The client stamps this in
+    /// `net/client.zig:clientSendRecentInputs`; sim never reads
     /// it on the local player path (the value rides along
     /// through `takeFrame` → `tickAdvance` → `input_history`
     /// without affecting any integration step). The server
@@ -432,8 +432,8 @@ pub const zero_command: FrameCommand = .{
 /// for the next frame. Held-key bits are not cleared; held means held.
 pub fn takeFrame(self: *InputState) FrameCommand {
     // `view_tick` defaults to 0 here — the engine's client path
-    // overwrites it with `ns.counters.latest_decoded_tick`
-    // before calling `clientSendInput` (see `engine.runOneFrame`).
+    // overwrites it with the tick it was drawing before calling
+    // `clientSendInput` (see `net/client.zig:clientSendRecentInputs`).
     // Server / offline modes leave it at 0 (the "no rewind
     // requested" sentinel). CLAUDE rule 10: the stamp lives at
     // the smallest scope that knows the answer, not here.

@@ -321,14 +321,18 @@ pub fn clientSendInput(
 /// compares the prediction recorded at T with the server's snapshot T,
 /// so the label must be the tick the command drove. A frame that ran
 /// several ticks sends several inputs. `sim_tick_index` is sim's next
-/// tick, so the newest simulated tick is one below it.
+/// tick, so the newest simulated tick is one below it. `view_tick` is the
+/// server tick the player was looking at, where the server checks shots.
 pub fn clientSendRecentInputs(
     self: *NetState,
     history: *const input_log.InputHistory,
     sim_tick_index: u64,
+    view_tick: u32,
 ) void {
     assert(self.mode != .offline);
     if (self.mode != .client) return;
+    // What was shown may be from before the connection was forgotten.
+    const seen_tick = @min(view_tick, self.counters.latest_decoded_tick);
     if (self.input_timing.pending_rewind_tick > 0) return; // Numbered for no server.
     if (sim_tick_index < 2) return; // Tick 0 is never recorded.
     assert(sim_tick_index - 1 <= std.math.maxInt(u32));
@@ -340,7 +344,7 @@ pub fn clientSendRecentInputs(
         // Ticks skipped by a jump were never simulated: no entry.
         const slot = input_log.inputHistoryLookup(history, tick_label) orelse continue;
         var cmd = slot.cmd;
-        cmd.view_tick = self.counters.latest_decoded_tick;
+        cmd.view_tick = seen_tick;
         clientSendInput(self, tick_label, cmd);
     }
 }

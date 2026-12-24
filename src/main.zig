@@ -481,6 +481,7 @@ comptime {
     // calls `netTick` from inside the sim driver loop.
     _ = @import("net/cli.zig");
     _ = @import("net/net.zig");
+    _ = @import("net/playback.zig");
 
     // Phase 8 Pass 8.7.1 — client input packet flow. `net/input_packet.zig`
     // owns the 32-byte wire format for `FrameCommand`; `net/input_ring.zig`

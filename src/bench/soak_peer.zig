@@ -451,7 +451,7 @@ pub fn soakPeerClientStep(client: *SoakPeer, command: *const input_state.FrameCo
     }
     const now_tick: u32 = @intCast(client.sim.tick_index);
     network.netTick(client.net, now_tick, soakPeerLatestPublished(client));
-    network.clientSendRecentInputs(client.net, client.input_history.?, client.sim.tick_index);
+    network.clientSendRecentInputs(client.net, client.input_history.?, client.sim.tick_index, client.net.counters.latest_decoded_tick);
 }
 
 /// Drain the audio event ring inline so it doesn't overrun

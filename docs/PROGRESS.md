@@ -356,5 +356,8 @@ Non-obvious rules learned the hard way. Read before touching these areas.
   `player_ids`, never by slot index.
 - The view tick is stamped on a copy of the frame command after
   `tickAdvance`, so prediction history keeps the unstamped value.
+- A client draws the others from `net/playback.zig`, two ticks behind the
+  newest snapshot, and sends that tick as its view tick. Change one and the
+  other must follow, or shots miss what the player sees.
 - A ray starting inside a capsule returns `t = 0`; callers treat
   `max_t == 0` as no hit.

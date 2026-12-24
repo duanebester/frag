@@ -367,6 +367,22 @@ comptime {
     assert(SIM_HZ % SNAPSHOT_SEND_INTERVAL_TICKS == 0);
 }
 
+/// How far behind the newest snapshot a client shows the other players
+/// (`net/playback.zig`). Two ticks, 16 ms, hide jitter of about that size
+/// and single lost packets. More would hide more but age what is seen.
+pub const PLAYBACK_DELAY_TICKS: u32 = 2;
+/// Farther than this from where it should be, playback jumps instead of
+/// catching up: a quarter second.
+pub const PLAYBACK_SNAP_TICKS: u32 = 32;
+
+comptime {
+    assert(PLAYBACK_DELAY_TICKS < PLAYBACK_SNAP_TICKS);
+    // What is shown must still be in the client's history, and in the one
+    // that the server rewinds.
+    assert(PLAYBACK_DELAY_TICKS + PLAYBACK_SNAP_TICKS < SNAPSHOT_DELTA_HISTORY_SLOTS);
+    assert(PLAYBACK_DELAY_TICKS + PLAYBACK_SNAP_TICKS < SNAPSHOT_HISTORY_TICKS);
+}
+
 /// IPv4 + UDP overhead per datagram, in bytes. Pinned for the
 /// `MAX_PACKET_PAYLOAD_BYTES` derivation below: subtracting it
 /// from `NETWORK_MTU` gives the application payload budget per

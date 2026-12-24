@@ -103,6 +103,7 @@ const objc = @import("platform/objc.zig");
 const limits = @import("limits.zig");
 const net_cli = @import("net/cli.zig");
 const network = @import("net/net.zig");
+const playback = @import("net/playback.zig");
 const peers = @import("sim/peer_players.zig");
 const vitals = @import("sim/health.zig");
 const input_log = @import("sim/input_history.zig");
@@ -256,6 +257,10 @@ pub const Engine = struct {
     /// without an engine) needs a clean "no history" path to
     /// keep its byte-identical replay invariant intact.
     input_history: ?*input_log.InputHistory,
+
+    /// The other players as an online client draws them. Null for a server
+    /// and offline, where the simulation already has everyone.
+    others: ?*playback.Playback,
 
     /// Pass 8.7.6 — server-side per-tick player capsule history.
     /// `null` outside server mode (client, offline). ~262 KiB;
@@ -932,11 +937,17 @@ fn initHistories(self: *Engine, gpa: std.mem.Allocator, mode: net_cli.Mode) !voi
     // "forgot to attach" failure mode where the pointer is
     // allocated but sim never sees it).
     self.input_history = null;
+    self.others = null;
     if (mode == .client) {
         const h = try gpa.create(input_log.InputHistory);
         errdefer gpa.destroy(h);
         input_log.inputHistoryInitInPlace(h);
+
+        const others = try gpa.create(playback.Playback);
+        others.initInPlace();
+
         self.input_history = h;
+        self.others = others;
     }
 
     // 8.4f. Pass 8.7.6 — server-side player capsule history ring.
@@ -964,6 +975,7 @@ fn initHistories(self: *Engine, gpa: std.mem.Allocator, mode: net_cli.Mode) !voi
 fn freeHistories(self: *Engine, gpa: std.mem.Allocator) void {
     if (self.player_history) |h| gpa.destroy(h);
     if (self.input_history) |h| gpa.destroy(h);
+    if (self.others) |others| gpa.destroy(others);
 }
 
 /// Start the sim on the baked map and attach its rings.

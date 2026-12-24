@@ -31,8 +31,8 @@
 //!     fire           : f32   (0 or 1)
 //!     mouse_delta_x  : f32   (points; sim multiplies by sensitivity)
 //!     mouse_delta_y  : f32   (points)
-//!     view_tick      : u32   (Pass 8.7.7 — most recent server snapshot tick
-//!                              the client had decoded when the input was
+//!     view_tick      : u32   (Pass 8.7.7 — the server tick at which the client
+//!                              was drawing the others when the input was
 //!                              produced; 0 → "no rewind requested")
 //!     melee          : u8    (0 or 1)
 //!     weapon         : u8    (`WeaponKind`)

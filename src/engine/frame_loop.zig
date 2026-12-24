@@ -453,7 +453,7 @@ fn driveClient(self: *Engine, ns: *network.NetState, history: *input_log.InputHi
     // tick it ran on, read back from the input history: the server
     // simulates tick T with input T, and a multi-tick frame needs
     // one input per tick.
-    network.clientSendRecentInputs(ns, history, self.sim.tick_index);
+    network.clientSendRecentInputs(ns, history, self.sim.tick_index, self.others.?.viewTick());
 
     // Pass 8.7.3 — client-side prediction reconciliation. The
     // server's latest snapshot is in `ns.latest_decoded`; sim's
@@ -506,9 +506,10 @@ fn runRenderPhase(
     assert(drawable != null);
     // Sim ran this frame's ticks on this same thread, so the read is current.
     const host_dead = self.sim.health.hp[vitals.HOST_INDEX] == 0;
+    advanceOthers(self, now_ns);
     updateHud(self, now_ns, host_dead);
     updateCombatHud(self, now_ns);
-    if (self.sim.initialised) self.steps.listen(snapshot.renderClaim(self.snapshots).latest, self.sim.audio_events);
+    if (self.sim.initialised) self.steps.listen(everyone(self, now_ns).latest, self.sim.audio_events);
 
     // 6. The pass contexts live on this stack; the graph keeps their
     // addresses. `now_ns` predates `tickAdvance`, so interpolation agrees
@@ -562,6 +563,43 @@ fn runRenderPhase(
         // Count it as a dropped frame and keep going.
         self.frames_dropped += 1;
     }
+}
+
+/// Everybody there is to see, with the player at this machine first.
+const Crowd = struct {
+    prev: *const snapshot.WorldSnapshot,
+    latest: *const snapshot.WorldSnapshot,
+    /// Blend from `prev` to `latest`.
+    alpha: f32,
+};
+
+/// A client's own simulation holds nobody else, so there the others come
+/// from the server's snapshots, on their own clock. Only the players do:
+/// tracers, bullet holes and grenades are read from the simulation.
+fn everyone(self: *const Engine, now_ns: u64) Crowd {
+    assert(self.sim.initialised);
+    if (self.net != null) if (self.others) |others| {
+        assert(others.last_ns == now_ns);
+        return .{ .prev = &others.before, .latest = &others.after, .alpha = others.alpha };
+    };
+    const view = snapshot.renderClaim(self.snapshots);
+    return .{ .prev = view.prev, .latest = view.latest, .alpha = renderInterpAlpha(self, now_ns) };
+}
+
+/// Bring the other players on an online client up to this frame.
+fn advanceOthers(self: *Engine, now_ns: u64) void {
+    assert(now_ns > 0);
+    const others = self.others orelse return;
+    // Null if the socket failed to open and the game went on offline.
+    const ns = self.net orelse return;
+    assert(ns.mode == .client);
+    others.advance(.{
+        .own = snapshot.renderClaim(self.snapshots),
+        .history = ns.history,
+        .newest_tick = ns.counters.latest_decoded_tick,
+        .own_id = ns.client_handshake.response.client_id,
+        .now_ns = now_ns,
+    });
 }
 
 fn levelContext(
@@ -949,8 +987,8 @@ fn produceFxFrame(self: *Engine, now_ns: u64, camera: *const gfx_camera.Camera) 
 /// initialised) or empty-snapshot frames produce an empty list,
 /// which the render graph uses to skip the peer pass entirely.
 ///
-/// Peer poses blend `prev` -> `latest` with the camera's alpha (see
-/// `gfx_peers.produce`), so bots move smoothly at any refresh rate.
+/// Peer poses blend between two snapshots (see `everyone` and
+/// `gfx_peers.produce`), so they move smoothly at any refresh rate.
 fn producePeerFrame(self: *Engine, now_ns: u64) void {
     if (!self.sim.initialised) {
         self.peer_frame.instance_count = 0;
@@ -962,10 +1000,11 @@ fn producePeerFrame(self: *Engine, now_ns: u64) void {
         return;
     }
     const alpha = renderInterpAlpha(self, now_ns);
+    const crowd = everyone(self, now_ns);
     gfx_peers.produce(&self.peer_frame, .{
-        .prev = view.prev,
-        .snap = view.latest,
-        .alpha = alpha,
+        .prev = crowd.prev,
+        .snap = crowd.latest,
+        .alpha = crowd.alpha,
         .now_ns = now_ns,
         .eye = gfx_camera.fromPlayerSnapshots(&view.prev.players[0], &view.latest.players[0], alpha).eye,
         .body_hp = vitals.BODY_HP,
@@ -1106,7 +1145,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
             .tick_emitted = @truncate(self.sim.tick_index),
         });
     }
-    const world: ?*const snapshot.WorldSnapshot = if (self.sim.initialised) snapshot.renderClaim(self.snapshots).latest else null;
+    const world: ?*const snapshot.WorldSnapshot = if (self.sim.initialised) everyone(self, now_ns).latest else null;
     if (world) |latest| self.combat_hud.listen(latest, now_ns);
     gfx_combat_hud.append(&self.combat_hud, &self.hud, &.{
         .now_ns = now_ns,
