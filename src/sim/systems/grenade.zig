@@ -280,7 +280,9 @@ fn touch(bvh: *const accel.Bvh, from: math.Vec3, way: math.Vec3, travel: f32) ?C
 }
 
 fn bounced(velocity: math.Vec3, normal: math.Vec3) math.Vec3 {
-    const into = velocity.dot(normal);
+    // `touch` turned the normal against the flight. Along a surface both are
+    // at right angles, and rounding may put this a hair above zero.
+    const into = @min(velocity.dot(normal), 0);
     assert(into <= 0);
     assert(@abs(normal.lengthSquared() - 1) < 1e-2);
     const along = velocity.sub(normal.scale(into));
@@ -395,6 +397,15 @@ test "grenade: bounces lower each time, comes to rest on the floor, and never si
     try testing.expect(knocks >= 2);
     try testing.expectApproxEqAbs(RADIUS_M, grenade.position.z(), 0.02);
     try testing.expect(grenade.velocity.length() < 0.2);
+}
+
+test "grenade: skimming along a surface is no bounce, whatever the rounding" {
+    // From a VOPR match: at right angles, yet the product is 2.4e-7.
+    const velocity = math.Vec3.init(7.2662015e0, -4.1951427e0, -2.9973961e-2);
+    const normal = math.Vec3.init(4.9999997e-1, 8.6602545e-1, 0);
+    try testing.expect(velocity.dot(normal) > 0);
+    const after = bounced(velocity, normal);
+    try testing.expectApproxEqAbs(velocity.length() * 0.97, after.length(), 1e-3);
 }
 
 test "grenade: a fast one cannot pass through a wall" {
