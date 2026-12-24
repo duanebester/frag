@@ -475,7 +475,7 @@ pub fn simInitInPlace(
     self.hit_spark_ring = null;
     self.hit_log = null;
     self.combat.initInPlace();
-    self.grenades.clear();
+    self.grenades.initInPlace();
     self.stage = null;
     self.teams = null;
     // Hit-feedback #1 — local-player connect counter starts at 0 so

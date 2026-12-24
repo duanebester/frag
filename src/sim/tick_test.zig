@@ -2955,6 +2955,58 @@ test "grenade: a client shows its own throw but decides nothing" {
     try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[vitals.HOST_INDEX]);
 }
 
+test "grenade: a client shows another player's throw exactly as the server flies it" {
+    // The server's player throws while running and turning. The client hears
+    // of it nine ticks late, as after a lost packet.
+    var server = try TestRig.init(testing.allocator);
+    defer server.deinit(testing.allocator);
+    var client = try TestRig.init(testing.allocator);
+    defer client.deinit(testing.allocator);
+    const history = try testing.allocator.create(input_log.InputHistory);
+    defer testing.allocator.destroy(history);
+    input_log.inputHistoryInitInPlace(history);
+    driver.simAttachInputHistory(&client.sim, history);
+
+    var cmd = input_state.zero_command;
+    cmd.move_forward = 1;
+    cmd.mouse_delta_x = 3.7;
+    for (0..20) |_| tickOnce(&server.sim, TICK_PERIOD_S, &cmd);
+    cmd.grenade = 1;
+    tickOnce(&server.sim, TICK_PERIOD_S, &cmd);
+    var seen: u64 = 0;
+    var throw = server.sim.grenades.throws.next(&seen).?;
+    try testing.expectEqual(null, server.sim.grenades.throws.next(&seen));
+    try testing.expectEqual(vitals.HOST_INDEX, throw.owner);
+    for (0..8) |_| tickOnce(&server.sim, TICK_PERIOD_S, &input_state.zero_command);
+
+    throw.owner = 5;
+    grenade.showThrow(&client.sim, &throw, 8);
+    var blasts: u32 = 0;
+    for (0..4 * limits.SIM_HZ) |index| {
+        // The client makes up the tick that the server has already run.
+        tickOnce(&client.sim, TICK_PERIOD_S, &input_state.zero_command);
+        const real = &server.sim.grenades;
+        const copy = &client.sim.grenades;
+        try testing.expectEqual(real.count, copy.count);
+        if (real.count == 1) {
+            try testing.expectEqual(real.live[0].position, copy.live[0].position);
+            try testing.expectEqual(real.live[0].left, copy.live[0].left);
+            try testing.expectEqual(5, copy.live[0].owner);
+            blasts += @intFromBool(real.live[0].burst and copy.live[0].burst);
+        }
+        // Long before the end, both blasts are over.
+        if (index == 4 * limits.SIM_HZ - 1) try testing.expectEqual(0, real.count);
+        tickOnce(&server.sim, TICK_PERIOD_S, &input_state.zero_command);
+    }
+    try testing.expectEqual(grenade.BURST_TICKS, blasts);
+    try testing.expectEqual(vitals.MAX_HP, client.sim.health.hp[vitals.HOST_INDEX]);
+
+    // News that comes after the blast shows nothing, however late.
+    grenade.showThrow(&client.sim, &throw, 600);
+    grenade.showThrow(&client.sim, &throw, std.math.maxInt(u32));
+    try testing.expectEqual(0, client.sim.grenades.count);
+}
+
 test "grenade: a client follows the server's count, except during its own throw" {
     var server = try TestRig.init(testing.allocator);
     defer server.deinit(testing.allocator);

@@ -73,6 +73,7 @@ const baseline_ring = @import("baseline_ring.zig");
 const cli = @import("cli.zig");
 const combat_log = @import("../sim/combat_log.zig");
 const handshake = @import("handshake.zig");
+const grenade = @import("../sim/systems/grenade.zig");
 const hit_feed = @import("hit_feed.zig");
 const input_ring = @import("input_ring.zig");
 const snapshot_delta = @import("snapshot_delta.zig");
@@ -270,10 +271,11 @@ pub const InputTiming = struct {
 ///   * `baseline_rings[32]`   ≈ 16 KiB (32 × 524 B)
 ///   * handshake context      ≈ 96 B (server) or 80 B (client)
 ///   * `wire_buf`             ≈ 1.3 KiB
-///   * `hit_feeds[32]`        ≈ 17 KiB, `hits_heard` ≈ 8 KiB
+///   * `hit_feeds[32]`        ≈ 41 KiB, `hits_heard` ≈ 8 KiB
+///   * `throws_heard`         ≈ 3 KiB
 ///   * counters + bookkeeping ≈ 128 B
 ///
-/// Total: ~44 KiB inline. The `SnapshotHistory` (≈ 4.8 MiB) and
+/// Total: ~71 KiB inline, so it lives on the heap itself. The `SnapshotHistory` (≈ 4.8 MiB) and
 /// the client's `latest_decoded` (≈ 75 KiB) live behind heap
 /// pointers; CLAUDE rule 14 (no >50 KiB structs on the stack).
 pub const NetState = struct {
@@ -312,11 +314,15 @@ pub const NetState = struct {
     /// how far into the simulation's combat log they reach.
     hit_feeds: [limits.MAX_NET_CONNECTIONS]hit_feed.HitFeed,
     fight_seen: u64,
+    throws_seen: u64,
     /// Client: the hits received, by the server's slots, and how many of
     /// them the simulation has taken in.
     hits_heard: combat_log.CombatLog,
     hits_taken: u64,
-    /// Client: the number of the first hit not received yet.
+    /// Client: the same for everybody else's grenades.
+    throws_heard: grenade.ThrowLog,
+    throws_taken: u64,
+    /// Client: the number of the first event not received yet.
     hit_next: u32,
 
     // -- Heap-allocated payloads ----------------------------------------
@@ -487,8 +493,11 @@ noinline fn initInPlaceOn(
         self.hit_feeds[i].init();
     }
     self.fight_seen = 0;
+    self.throws_seen = 0;
     self.hits_heard.initInPlace();
     self.hits_taken = 0;
+    self.throws_heard.initInPlace();
+    self.throws_taken = 0;
 
     // 3. SnapshotHistory — heap-allocated on both server and client
     //    (see field doc).
@@ -712,7 +721,7 @@ pub fn netTick(
 // bot-soak harness) and the test suite — they keep importing a single
 // `net` module and calling `net.<fn>`.
 
-pub const serverNoteHits = server.serverNoteHits;
+pub const serverNoteFight = server.serverNoteFight;
 pub const serverPublishToPeers = server.serverPublishToPeers;
 pub const netLookupInputForSim = server.netLookupInputForSim;
 
@@ -721,6 +730,7 @@ pub const clientSendRecentInputs = client.clientSendRecentInputs;
 pub const clientTakeTickCorrection = client.clientTakeTickCorrection;
 pub const clientPlayer = client.clientPlayer;
 pub const clientNextHit = client.clientNextHit;
+pub const clientNextThrow = client.clientNextThrow;
 pub const Link = client.Link;
 pub const clientLink = client.clientLink;
 pub const netReconcileLocal = client.netReconcileLocal;

@@ -106,6 +106,25 @@ pub fn blastCouldLand(sim: *const tick.SimState, hit: *const combat_log.Hit) boo
     return false;
 }
 
+/// Whether a client shows a blast at `at`, or has a grenade about to go off
+/// there. Its copy can trail the news by the unevenness of the network.
+pub fn blastIsShown(client: *const tick.SimState, at: math.Vec3) bool {
+    assert(!damage.mayHurt(client));
+    assert(at.isFinite());
+    const trail_ticks_max: u32 = limits.SIM_HZ / 4;
+    for (client.grenades.live[0..client.grenades.count]) |copy| {
+        if (!copy.burst and copy.left > trail_ticks_max) continue;
+        var ahead = copy;
+        // `left` counts the tick of the blast, in which it still flies.
+        if (!copy.burst) for (0..copy.left) |_| {
+            _ = grenade.fly(&ahead, client.bvh, tick.TICK_PERIOD_S);
+        };
+        // The report rounds to 1/64 m on each axis.
+        if (ahead.position.sub(at).length() < 0.02) return true;
+    }
+    return false;
+}
+
 /// Whether `distance_m` is where `ray` enters the target's `region`
 /// volume: the contact lies on that cylinder's surface and the ray is
 /// moving inward there. Checked in position space on purpose: along a

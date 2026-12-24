@@ -220,8 +220,8 @@ module below is **CLEANED** (audited, with actions done or deliberately triaged)
 
 ## `sim/systems/grenade.zig` (rank 3)
 
-- **Does:** Throws, bounces and sets off grenades, and decides who a blast hurts. Walls block it and teammates are safe, but the thrower is not. A client shows its own throw and hurts nobody.
-- **Interface:** `Grenades`, `handle`, `step`, `harmTo`, `copyLive`, `adoptCount` (a client takes the server's count, which travels in `PlayerSnapshot.flags`), `BLAST_RADIUS_M`, `BURST_TICKS`.
+- **Does:** Throws, bounces and sets off grenades, and decides who a blast hurts. Walls block it and teammates are safe, but the thrower is not. A client shows its own throws and those the server reports, and hurts nobody.
+- **Interface:** `Grenades`, `Throw`, `ThrowLog`, `handle`, `showThrow` (a client flies another player's throw), `step`, `harmTo`, `copyLive`, `adoptCount` (a client takes the server's count, which travels in `PlayerSnapshot.flags`), `BLAST_RADIUS_M`, `BURST_TICKS`.
 - **Used by:** `sim/tick.zig`, `sim/systems/peer_input.zig`, `sim/systems/snapshot_write.zig`, `gfx/fx.zig`, `engine/frame_loop.zig` and VOPR.
 
 ## `sim/combat_log.zig` (rank 3)

@@ -9,8 +9,11 @@
 //! What a fighter carries and how soon they can throw again live in
 //! `weapons.Weapon`, so a respawn refills them along with the rifle.
 //!
-//! Snapshots on the wire do not carry grenades yet. A client runs its own
-//! throw to show it, and `damage.mayHurt` keeps that copy from hurting anybody.
+//! The network carries throws, not grenades. A throw starts on a grid that
+//! fits in a packet, so a client that is told of it repeats the whole flight,
+//! bounce for bounce, and shows the blast where the server has it. Its own
+//! throws it shows at once. `damage.mayHurt` keeps a client's grenades from
+//! hurting anybody.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -72,7 +75,64 @@ const EDGE_DAMAGE: f32 = 15;
 const SCORCH_RADIUS_M: f32 = 1.4;
 const SCORCH_RGBA: u32 = 0x101010_B0;
 
-const Grenade = struct {
+/// Steps per metre and per metre a second at which a throw starts. Powers
+/// of two, so that no float rounding creeps in on the way to a client.
+pub const POSITION_STEPS: f32 = 64;
+pub const VELOCITY_STEPS: f32 = 1024;
+
+/// All there is to know about a grenade's flight.
+pub const Throw = struct {
+    /// On the grid of `POSITION_STEPS` and `VELOCITY_STEPS`.
+    position: math.Vec3,
+    velocity: math.Vec3,
+    /// Health table slot of the thrower.
+    owner: u8,
+    /// The tick in which it left the hand, and flew for the first time.
+    tick: u32,
+};
+
+/// The last throws, for a reader that keeps its own place, like
+/// `combat_log.CombatLog`.
+pub const ThrowLog = struct {
+    throws: [CAPACITY]Throw,
+    /// Throws ever written. Throw number `n` is at `n % CAPACITY`.
+    total: u64,
+
+    /// Nobody can throw twice within a frame.
+    const CAPACITY: u32 = 64;
+
+    comptime {
+        assert(CAPACITY >= vitals.HEALTH_TABLE_SIZE);
+        assert(weapons.THROW_TICKS > limits.MAX_SUBSTEPS_PER_FRAME);
+    }
+
+    pub fn initInPlace(self: *ThrowLog) void {
+        // Slots are only read below `total`.
+        self.total = 0;
+        assert(self.total == 0);
+    }
+
+    pub fn push(self: *ThrowLog, throw: Throw) void {
+        assert(throw.owner < vitals.HEALTH_TABLE_SIZE);
+        assert(throw.velocity.isFinite());
+        self.throws[@intCast(self.total % CAPACITY)] = throw;
+        self.total += 1;
+    }
+
+    /// The next throw for a reader that has seen `seen` of them, or null. A
+    /// reader too far behind skips what was overwritten.
+    pub fn next(self: *const ThrowLog, seen: *u64) ?Throw {
+        assert(seen.* <= self.total);
+        if (seen.* == self.total) return null;
+        seen.* = @max(seen.*, self.total -| CAPACITY);
+        const throw = self.throws[@intCast(seen.* % CAPACITY)];
+        seen.* += 1;
+        assert(seen.* <= self.total);
+        return throw;
+    }
+};
+
+pub const Grenade = struct {
     position: math.Vec3,
     velocity: math.Vec3,
     /// Wire id of the thrower.
@@ -87,7 +147,15 @@ const Grenade = struct {
 pub const Grenades = struct {
     live: [limits.MAX_PROJECTILES]Grenade,
     count: u32,
+    /// What the server tells its clients.
+    throws: ThrowLog,
 
+    pub fn initInPlace(self: *Grenades) void {
+        self.throws.initInPlace();
+        self.clear();
+    }
+
+    /// The log stays, because its readers count on.
     pub fn clear(self: *Grenades) void {
         // Slots are only read below `count`.
         self.count = 0;
@@ -116,15 +184,14 @@ pub fn handle(self: *SimState, id: u8, cmd: *input_state.FrameCommand) void {
     remember(self, id, cmd.grenade != 0);
     const ready = weapon.throw_ticks == 0 and weapon.grenades > 0 and !pawn.swingBlocksFire(player);
     if (weapon.throw_queued > 0 and ready) {
-        const thrown = self.grenades.add(.{
-            .position = handPosition(player, self.bvh),
-            .velocity = throwVelocity(player),
-            .owner = id,
-            .lit = false,
-            .left = FLIGHT_TICKS_MAX,
-            .burst = false,
-        });
-        if (thrown) {
+        const throw: Throw = .{
+            .position = onGrid(handPosition(player, self.bvh), POSITION_STEPS),
+            .velocity = onGrid(throwVelocity(player), VELOCITY_STEPS),
+            .owner = @intCast(vitals.healthIndexForId(id)),
+            .tick = @truncate(self.tick_index),
+        };
+        if (self.grenades.add(leavingHand(&throw))) {
+            self.grenades.throws.push(throw);
             weapon.grenades -= 1;
             weapon.throw_ticks = weapons.THROW_TICKS;
             weapon.throw_queued = 0;
@@ -135,6 +202,42 @@ pub fn handle(self: *SimState, id: u8, cmd: *input_state.FrameCommand) void {
         cmd.fire = 0;
         weapon.burst_remaining = 0;
     }
+}
+
+fn onGrid(vector: math.Vec3, steps_per_unit: f32) math.Vec3 {
+    return snapshot.fromSteps(snapshot.toSteps(vector, steps_per_unit), steps_per_unit);
+}
+
+fn leavingHand(throw: *const Throw) Grenade {
+    assert(throw.owner < vitals.HEALTH_TABLE_SIZE);
+    assert(throw.position.isFinite());
+    return .{
+        .position = throw.position,
+        .velocity = throw.velocity,
+        .owner = if (throw.owner == vitals.HOST_INDEX) snapshot.PLAYER_ID_HOST else throw.owner,
+        .lit = false,
+        .left = FLIGHT_TICKS_MAX,
+        .burst = false,
+    };
+}
+
+/// Show another player's throw that the server reports to this client.
+/// `late_ticks` is how long ago it was, at the moment the client draws. A
+/// grenade that has gone off by then is old news and stays away.
+pub fn showThrow(self: *SimState, throw: *const Throw, late_ticks: u32) void {
+    assert(!damage.mayHurt(self));
+    // Its own are in the air already. Only a damaged packet says this.
+    if (throw.owner == vitals.HOST_INDEX) return;
+    var grenade = leavingHand(throw);
+    for (0..@min(late_ticks, FLIGHT_TICKS_MAX + FUSE_TICKS)) |_| {
+        _ = fly(&grenade, self.bvh, tick.TICK_PERIOD_S);
+        grenade.left -= 1;
+        if (grenade.left == 0) return;
+    }
+    assert(!grenade.burst);
+    // A full table drops it. The server's is as large, so that is rare.
+    if (!self.grenades.add(grenade)) return;
+    damage.play(self, sounds.SOUND_ID_SWING, weapons.IMPACT_VOICE_PRIORITY, throw.position);
 }
 
 /// Keep a press for a moment, so one made during a swing or just before the
@@ -227,12 +330,15 @@ fn finished(grenade: Grenade) Grenade {
 fn isPresent(self: *const SimState, id: u8) bool {
     if (id == snapshot.PLAYER_ID_HOST) return true;
     assert(id < limits.MAX_NET_PLAYERS);
+    // A client is not told who left. Their last grenade still goes off
+    // there, and hurts nobody.
+    if (!damage.mayHurt(self)) return true;
     const peer_players = self.peer_players orelse return false;
     return peer_players.state[id] == .active;
 }
 
 /// Returns the speed of the hardest knock against the map.
-fn fly(grenade: *Grenade, bvh: *const accel.Bvh, dt_seconds: f32) f32 {
+pub fn fly(grenade: *Grenade, bvh: *const accel.Bvh, dt_seconds: f32) f32 {
     assert(grenade.position.isFinite());
     assert(!grenade.burst);
     grenade.velocity = grenade.velocity.add(math.Vec3.init(0, 0, -GRAVITY_M_S2 * dt_seconds));

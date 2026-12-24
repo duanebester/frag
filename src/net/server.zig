@@ -33,6 +33,7 @@ const socket = @import("../platform/socket.zig");
 const baseline_ring = @import("baseline_ring.zig");
 const combat_log = @import("../sim/combat_log.zig");
 const handshake = @import("handshake.zig");
+const grenade = @import("../sim/systems/grenade.zig");
 const hit_feed = @import("hit_feed.zig");
 const input_packet = @import("input_packet.zig");
 const input_ring = @import("input_ring.zig");
@@ -162,15 +163,21 @@ fn serverRecordInput(
     }
 }
 
-/// Queue the simulation's newest hits for the peers they matter to. Call
-/// before publishing the tick they landed in.
-pub fn serverNoteHits(self: *NetState, fight: *const combat_log.CombatLog) void {
+/// Queue the simulation's newest hits and throws for the peers they matter
+/// to. Call before publishing the tick they happened in.
+pub fn serverNoteFight(self: *NetState, fight: *const combat_log.CombatLog, throws: *const grenade.ThrowLog) void {
     assert(self.mode == .server);
     assert(self.transport.connection_high_water <= limits.MAX_NET_CONNECTIONS);
     while (fight.next(&self.fight_seen)) |hit| {
         for (self.transport.connections[0..self.transport.connection_high_water], 0..) |*peer, slot| {
             if (peer.state != .connected) continue;
-            if (hit.attacker == slot or hit.victim == slot or hit.killed) self.hit_feeds[slot].push(&hit);
+            if (hit.attacker == slot or hit.victim == slot or hit.killed) self.hit_feeds[slot].push(&.{ .hit = hit });
+        }
+    }
+    while (throws.next(&self.throws_seen)) |throw| {
+        for (self.transport.connections[0..self.transport.connection_high_water], 0..) |*peer, slot| {
+            // Whoever threw it shows it already.
+            if (peer.state == .connected and throw.owner != slot) self.hit_feeds[slot].push(&.{ .throw = throw });
         }
     }
 }

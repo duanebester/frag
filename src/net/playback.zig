@@ -36,8 +36,8 @@ comptime {
 
 /// About 150 KiB, so it lives on the heap.
 pub const Playback = struct {
-    /// The snapshots around the moment shown. Only the players are filled
-    /// in: the server sends nothing else.
+    /// The snapshots around the moment shown. Only the players and the
+    /// grenades are filled in.
     before: snapshot.WorldSnapshot,
     after: snapshot.WorldSnapshot,
     /// Blend from `before` to `after`.
@@ -148,11 +148,17 @@ fn fill(out: *snapshot.WorldSnapshot, own: *const snapshot.WorldSnapshot, theirs
     assert(own_id < limits.MAX_NET_PLAYERS);
     out.tick = own.tick;
     out.player_count = 0;
+    out.projectile_count = 0;
     @memset(&out.player_ids, snapshot.PLAYER_ID_NONE);
     if (own.player_count == 0) return;
     out.players[0] = own.players[0];
     out.player_ids[0] = snapshot.PLAYER_ID_HOST;
     out.player_count = 1;
+    // The client's simulation flies everybody's grenades. Bodies look here
+    // for the blast that throws them.
+    assert(own.projectile_count <= limits.MAX_PROJECTILES);
+    out.projectile_count = own.projectile_count;
+    @memcpy(out.projectiles[0..own.projectile_count], own.projectiles[0..own.projectile_count]);
 
     const world = theirs orelse return;
     assert(world.player_count <= limits.MAX_PLAYERS);

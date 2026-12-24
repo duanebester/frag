@@ -432,10 +432,11 @@ comptime {
 /// branching on role.
 pub const MAX_NET_CONNECTIONS: u32 = MAX_NET_PLAYERS;
 
-/// Hits a server remembers for one client until it confirms them
-/// (`net/hit_feed.zig`). A round trip of 100 ms holds two bursts from each
-/// of four attackers, 24 hits. Past the cap the oldest are given up.
-pub const HITS_PENDING_MAX: u32 = 32;
+/// Hits and throws a server remembers for one client until it confirms
+/// them (`net/hit_feed.zig`). A round trip of 100 ms holds two bursts from
+/// each of four attackers, 24 hits, and a grenade from everybody else in a
+/// full match, 31. Past the cap the oldest are given up.
+pub const HITS_PENDING_MAX: u32 = 64;
 
 /// Datagrams the deterministic simulated network (`net/sim_network.zig`)
 /// can hold in flight across all endpoints. Sketch: 32 peers each send

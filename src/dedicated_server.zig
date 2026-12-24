@@ -127,7 +127,7 @@ fn serverStep(server: *soak_peer.SoakPeer, t: u32) void {
     tick.tickOnce(&server.sim, tick.TICK_PERIOD_S, &input_state.zero_command);
     const now_tick: u32 = @intCast(server.sim.tick_index);
     network.netTick(server.net, now_tick, null);
-    network.serverNoteHits(server.net, &server.sim.combat);
+    network.serverNoteFight(server.net, &server.sim.combat, &server.sim.grenades.throws);
     if (soak_peer.soakPeerLatestPublished(server)) |latest| {
         network.serverPublishToPeers(server.net, latest, now_tick);
     }

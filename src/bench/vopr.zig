@@ -38,6 +38,7 @@ const combat_log = @import("../sim/combat_log.zig");
 const crowds = @import("crowd.zig");
 const damage = @import("../sim/systems/damage.zig");
 const geom = @import("../geom/comptime.zig");
+const grenade = @import("../sim/systems/grenade.zig");
 const hit_check = @import("hit_check.zig");
 const input_log = @import("../sim/input_history.zig");
 const input_state = @import("../game/input_state.zig");
@@ -189,6 +190,9 @@ pub const Outcome = struct {
     clients_undead: u32,
     /// Hits compared for that.
     hits_heard: u64,
+    /// See `Judge`.
+    blasts_felt: u64,
+    blasts_unseen: u64,
     /// Accepted hits the checker rebuilt, and those it could not
     /// justify from the firer's eye and the target's rewound pose.
     hits: HitTally,
@@ -406,6 +410,10 @@ const Judge = struct {
     dealt: [limits.MAX_NET_PLAYERS]Account,
     /// The clients' side by crowd seat, since the client last joined.
     heard: [MAX_CLIENTS]Account,
+    /// Blasts that hurt a client's player, and those of them that the client
+    /// had no grenade for in that place.
+    blasts_felt: u64 = 0,
+    blasts_unseen: u64 = 0,
 
     /// Take in what the clients heard this tick.
     fn listen(self: *Judge, crowd: *const crowds.Crowd) void {
@@ -417,7 +425,13 @@ const Judge = struct {
             };
             const reconnects = client.net.counters.reconnects_total;
             if (account.reconnects != reconnects) account.* = .{ .reconnects = reconnects, .deaths_before = client.sim.health.deaths_total };
-            while (network.clientNextHit(client.net)) |hit| account.add(&hit, vitals.HOST_INDEX);
+            while (network.clientNextHit(client.net)) |hit| {
+                account.add(&hit, vitals.HOST_INDEX);
+                // Its own grenades it predicts, from where it thinks it is.
+                if (hit.kind != .grenade or hit.victim != vitals.HOST_INDEX or hit.attacker == vitals.HOST_INDEX) continue;
+                self.blasts_felt += 1;
+                self.blasts_unseen += @intFromBool(!hit_check.blastIsShown(&client.sim, hit.from));
+            }
         }
     }
 
@@ -429,6 +443,8 @@ const Judge = struct {
             if (id == snapshot.PLAYER_ID_NONE) continue;
             // The server gives up on hits a long outage kept back.
             if (crowd.server.net.hit_feeds[id].dropped_total > 0) continue;
+            // Throws are in no account, but every event has a number.
+            const missed = person.client.?.net.hit_next != crowd.server.net.hit_feeds[id].next;
             const dealt = &self.dealt[id];
             const health = &person.client.?.sim.health;
             const died = health.deaths_total - heard.deaths_before;
@@ -439,8 +455,10 @@ const Judge = struct {
             const alive_there = vitals.isAlive(&crowd.server.sim.health, id);
             outcome.clients_undead += @intFromBool(!agrees or alive != alive_there);
             outcome.hits_heard += heard.count;
-            outcome.clients_misled += @intFromBool(dealt.count != heard.count or dealt.sum != heard.sum);
+            outcome.clients_misled += @intFromBool(missed or dealt.count != heard.count or dealt.sum != heard.sum);
         }
+        outcome.blasts_felt = self.blasts_felt;
+        outcome.blasts_unseen = self.blasts_unseen;
         assert(outcome.clients_misled <= crowd.count);
     }
 
@@ -597,6 +615,8 @@ fn stepTick(
             client.sim.tick_index,
             client.bvh,
         );
+        const view_tick = client.net.counters.latest_decoded_tick;
+        while (network.clientNextThrow(client.net, view_tick)) |throw| grenade.showThrow(&client.sim, &throw, view_tick - throw.tick);
         if (network.clientPlayer(client.net)) |player| respawn.adoptOwnPlayer(&client.sim, player, client.net.counters.latest_decoded_tick);
         _ = soak_peer.soakPeerDrainAudio(client);
     }
@@ -611,7 +631,7 @@ fn stepTick(
     tick.tickOnce(&server.sim, tick.TICK_PERIOD_S, &command);
     judge.look(&server.sim);
     network.netTick(server.net, t, null);
-    network.serverNoteHits(server.net, &server.sim.combat);
+    network.serverNoteFight(server.net, &server.sim.combat, &server.sim.grenades.throws);
     if (soak_peer.soakPeerLatestPublished(server)) |snap| network.serverPublishToPeers(server.net, snap, t);
     soak_peer.reconcilePeerPlayersHarness(server);
     _ = soak_peer.soakPeerDrainAudio(server);
@@ -760,6 +780,8 @@ fn outcomeOf(crowd: *const crowds.Crowd, server_fingerprint: u64) Outcome {
         .clients_misled = 0,
         .clients_undead = 0,
         .hits_heard = 0,
+        .blasts_felt = 0,
+        .blasts_unseen = 0,
         .hits = .{ .checked = 0, .invalid = 0, .swings = 0, .blasts = 0 },
         .places = .{ .off_map = 0, .in_wall = 0, .first = null },
         .zones_visited = 0,
@@ -837,6 +859,9 @@ pub fn violation(outcome: *const Outcome, conditions: *const Conditions) ?[]cons
     if (outcome.step_unfinished != null) return "a player never reached the zone it was sent to";
     if (outcome.clients_misled != 0) return "a client did not hear of exactly the hits it dealt and took";
     if (outcome.clients_undead != 0) return "a client disagrees with the server about its own death";
+    // News of a grenade can come after its blast when the line was cut, and
+    // whoever joins hears nothing of those already in the air.
+    if (!conditions.messy and outcome.blasts_unseen != 0) return "a client was hurt by a grenade it did not show";
     if (outcome.hits.invalid != 0) return "the server accepted a hit the target's rewound hitbox does not justify";
     return null;
 }

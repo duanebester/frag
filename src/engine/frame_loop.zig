@@ -47,6 +47,7 @@ const gfx_peers = @import("../gfx/peers.zig");
 const gfx_viewmodel = @import("../gfx/viewmodel.zig");
 const gfx_shaders = @import("../gfx/shaders.zig");
 const damage = @import("../sim/systems/damage.zig");
+const grenade = @import("../sim/systems/grenade.zig");
 const respawn = @import("../sim/systems/respawn.zig");
 const vitals = @import("../sim/health.zig");
 const weapons = @import("../sim/weapons.zig");
@@ -307,7 +308,7 @@ fn runTicks(self: *Engine, now_ns: u64, frame_cmd: *const commands.FrameCommand)
         const ns = self.net orelse continue;
         if (ns.mode != .server) continue;
         const latest = snapshot.renderClaim(self.snapshots).latest;
-        network.serverNoteHits(ns, &self.sim.combat);
+        network.serverNoteFight(ns, &self.sim.combat, &self.sim.grenades.throws);
         network.netTick(ns, @intCast(self.sim.tick_index), latest);
     }
     tick.tickFinish(&self.sim, now_ns, ticks_run);
@@ -482,6 +483,8 @@ fn driveClient(self: *Engine, ns: *network.NetState, history: *input_log.InputHi
         self.bvh,
     );
     while (network.clientNextHit(ns)) |hit| damage.hearOfHit(&self.sim, &hit);
+    const view_tick = self.others.?.viewTick();
+    while (network.clientNextThrow(ns, view_tick)) |throw| grenade.showThrow(&self.sim, &throw, view_tick - throw.tick);
     if (network.clientPlayer(ns)) |player| respawn.adoptOwnPlayer(&self.sim, player, ns.counters.latest_decoded_tick);
 }
 
@@ -576,7 +579,8 @@ const Crowd = struct {
 /// A client's own simulation holds nobody else, so there the others come
 /// from the server's snapshots, on their own clock. Only the players do:
 /// tracers, bullet holes and grenades are read from the simulation, where
-/// `advanceOthers` leaves the marks of other people's shots.
+/// `advanceOthers` leaves the marks of other people's shots and
+/// `driveClient` puts their grenades.
 fn everyone(self: *const Engine, now_ns: u64) Crowd {
     assert(self.sim.initialised);
     if (self.net != null) if (self.others) |others| {

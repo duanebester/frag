@@ -211,8 +211,8 @@ Grouped by area, most game-relevant first. None blocks Milestone 2.
 
 - Reconcile snaps look angles along with position; it should keep local
   angles and snap only position and velocity. Open since Pass 8.7.3.
-- Decals, tracers, and projectiles have no wire format; clients see only
-  player state.
+- Decals and tracers have no wire format; clients make their own from the
+  shots and throws they hear of.
 - Server sends one delta per render frame; PLAN budgets 64 Hz.
 - No `pong`, no handshake flood limiting, no `lagcomp_clamps_total` counter.
 - Peer poses snap to the latest snapshot without interpolation.
@@ -365,7 +365,11 @@ Non-obvious rules learned the hard way. Read before touching these areas.
   hit at the end of every snapshot until the client confirms one. The client
   must read those hits even from a snapshot it cannot decode, because the
   server takes the packet itself as proof. The largest snapshot plus the feed
-  leaves 3 bytes of the packet free.
+  fills the packet to the last byte.
+- Grenades are not sent, throws are, in the same feed. A throw starts on a
+  grid that fits in the packet, so client and server fly it alike to the last
+  bit. Anything that changes `grenade.fly` or the map on one side only breaks
+  that, and VOPR then finds people hurt by grenades their client did not show.
 - A client's own health, death and return are the server's word
   (`respawn.adoptOwnPlayer`). It never heals or revives itself. A blast can
   kill someone in the tick they return, so no snapshot shows them alive:

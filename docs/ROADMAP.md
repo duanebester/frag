@@ -27,7 +27,7 @@ Skyline is four against four: you and three blue bots start in the west, four re
 
 With `--director`, the red bots play as one team. They gather, then push through one lane or pin you from the front while others come round, and they fall back together after losses. Settle in one place and you get the pincer; stay on the bridge and the bridge splits. With `--adviser`, a language model on this machine commands them: it picks the plays and decides when the ground moves.
 
-Three gaps matter most. Online, you see the other players and their shots, but not their grenades. Online play has only Skyline, without teams, because the server does not yet tell clients which map it runs or who is on which side. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
+Two gaps matter most. Online play has only Skyline, without teams, because the server does not yet tell clients which map it runs or who is on which side. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
 
 ## Build order
 
@@ -49,7 +49,7 @@ Online match state (stage 2) can proceed alongside these. Avatars (stage 9) can 
 ## 2. Make every client agree about the match
 
 - [ ] Replicate phase, teams, scores, winner and respawn timing from the server. Read the local player's assigned slot on clients. Agree on wire compatibility before changing packets.
-- [ ] Send grenades to clients. Today a client sees only its own throw, and other people's grenades hurt it unseen. The server already decides every blast and tells each client how many grenades and rounds it has left.
+- [x] Show other people's grenades on a client. The server reports each throw in 15 bytes, repeated until it is confirmed, and the client flies it bounce for bounce to the same blast. VOPR checks that nobody is hurt by a grenade they were not shown.
 - [ ] Pick spawns deterministically. Reject occupied positions, prefer hidden candidates, then rank distance and recent use. Test simultaneous spawns and the case where every point is exposed.
 - [ ] Add a scripted fight to the loopback soak. Require shield recharge, kills, respawns, victory and reset with 0% and 5% loss. Check both client views against the server. The current random-input soak passed both runs with zero respawns.
 - [x] Teach VOPR the offline game: teams, the director, the moving map, victory and round reset (`--match teams`).

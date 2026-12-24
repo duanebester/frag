@@ -145,6 +145,30 @@ pub fn quantizePos(p: f32) i16 {
     return @intFromFloat(scaled);
 }
 
+/// A vector as whole steps of `1 / steps_per_unit`, clamped to what fits.
+pub fn toSteps(vector: math.Vec3, steps_per_unit: f32) [3]i16 {
+    assert(vector.isFinite());
+    assert(steps_per_unit > 0);
+    var steps: [3]i16 = undefined;
+    for (&steps, [_]f32{ vector.x(), vector.y(), vector.z() }) |*step, value| {
+        const clamped = std.math.clamp(@round(value * steps_per_unit), std.math.minInt(i16), std.math.maxInt(i16));
+        step.* = @intFromFloat(clamped);
+    }
+    return steps;
+}
+
+/// Exact for a power of two, so `toSteps` gives the same steps again.
+pub fn fromSteps(steps: [3]i16, steps_per_unit: f32) math.Vec3 {
+    assert(steps_per_unit > 0);
+    const vector = math.Vec3.init(
+        @as(f32, @floatFromInt(steps[0])) / steps_per_unit,
+        @as(f32, @floatFromInt(steps[1])) / steps_per_unit,
+        @as(f32, @floatFromInt(steps[2])) / steps_per_unit,
+    );
+    assert(vector.isFinite());
+    return vector;
+}
+
 // =============================================================================
 // Per-entity render snapshots
 // =============================================================================

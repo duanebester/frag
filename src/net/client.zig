@@ -33,6 +33,7 @@ const socket = @import("../platform/socket.zig");
 
 const combat_log = @import("../sim/combat_log.zig");
 const handshake = @import("handshake.zig");
+const grenade = @import("../sim/systems/grenade.zig");
 const hit_feed = @import("hit_feed.zig");
 const input_packet = @import("input_packet.zig");
 const input_state = @import("../game/input_state.zig");
@@ -148,6 +149,7 @@ pub fn forgetConnection(self: *NetState) void {
     self.hit_next = 0;
     // They name slots of the old connection.
     self.hits_taken = self.hits_heard.total;
+    self.throws_taken = self.throws_heard.total;
     self.input_timing = std.mem.zeroes(net.InputTiming);
     self.input_timing.slack_min_ticks = std.math.maxInt(i32);
 
@@ -203,7 +205,7 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
     }
     assert(delta_tick != 0);
     var feed: hit_feed.Received = undefined;
-    hit_feed.read(payload, &feed) catch {
+    hit_feed.read(payload, delta_tick, &feed) catch {
         self.counters.delta_decode_errors_total += 1;
         return;
     };
@@ -244,14 +246,17 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
     }
 }
 
-/// Keep the hits of a feed that have not arrived before.
+/// Keep the events of a feed that have not arrived before.
 fn hearHits(self: *NetState, feed: *const hit_feed.Received) void {
     assert(self.mode == .client);
-    assert(feed.count <= feed.hits.len);
-    for (feed.hits[0..feed.count], feed.first..) |hit, number| {
+    assert(feed.count <= feed.events.len);
+    for (feed.events[0..feed.count], feed.first..) |event, number| {
         if (number < self.hit_next) continue;
         self.hit_next = @intCast(number + 1);
-        self.hits_heard.push(hit);
+        switch (event) {
+            .hit => |hit| self.hits_heard.push(hit),
+            .throw => |throw| self.throws_heard.push(throw),
+        }
     }
 }
 
@@ -277,6 +282,21 @@ pub fn clientNextHit(self: *NetState) ?combat_log.Hit {
     hit.attacker = ownView(hit.attacker, own_id);
     hit.victim = ownView(hit.victim, own_id);
     return hit;
+}
+
+/// The next throw that the client has not shown yet, once the moment it
+/// shows, `view_tick`, has come to it. A grenade then leaves the hand of the
+/// thrower as they are drawn. Slots are as in `clientNextHit`.
+pub fn clientNextThrow(self: *NetState, view_tick: u32) ?grenade.Throw {
+    assert(self.mode == .client);
+    assert(self.throws_taken <= self.throws_heard.total);
+    if (!self.client_handshake.response_received) return null;
+    var taken = self.throws_taken;
+    var throw = self.throws_heard.next(&taken) orelse return null;
+    if (throw.tick > view_tick) return null;
+    self.throws_taken = taken;
+    throw.owner = ownView(throw.owner, @intCast(self.client_handshake.response.client_id));
+    return throw;
 }
 
 // =============================================================================
