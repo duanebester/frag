@@ -47,7 +47,7 @@ const gfx_peers = @import("../gfx/peers.zig");
 const gfx_viewmodel = @import("../gfx/viewmodel.zig");
 const gfx_shaders = @import("../gfx/shaders.zig");
 const damage = @import("../sim/systems/damage.zig");
-const grenade = @import("../sim/systems/grenade.zig");
+const respawn = @import("../sim/systems/respawn.zig");
 const vitals = @import("../sim/health.zig");
 const weapons = @import("../sim/weapons.zig");
 const input = @import("../platform/input.zig");
@@ -482,10 +482,7 @@ fn driveClient(self: *Engine, ns: *network.NetState, history: *input_log.InputHi
         self.bvh,
     );
     while (network.clientNextHit(ns)) |hit| damage.hearOfHit(&self.sim, &hit);
-    if (network.clientPlayer(ns)) |player| {
-        grenade.adoptCount(&self.sim.weapon, player);
-        weapons.adoptRounds(&self.sim.weapon, player);
-    }
+    if (network.clientPlayer(ns)) |player| respawn.adoptOwnPlayer(&self.sim, player, ns.counters.latest_decoded_tick);
 }
 
 /// Frame phase 3 — render. Builds the HUD + per-pass contexts from the
@@ -719,10 +716,8 @@ fn updateHud(self: *Engine, now_ns: u64, host_dead: bool) void {
     // this frame's ticks above on this same (main) thread, so the
     // read is current and race-free. `hp == 0` is the dead state;
     // `hostRespawnRemaining` turns the host's death tick into the
-    // `[0, 1]` drain fraction. Offline / server modes drive this
-    // honestly; a client's local host slot never dies in its own
-    // health table (the server is authoritative), so the overlay
-    // there awaits the networked-death seam — documented, not wired.
+    // `[0, 1]` drain fraction. A client's row in the table is the
+    // server's word (`respawn.adoptOwnPlayer`).
     const respawn_remaining = hostRespawnRemaining(self, host_dead);
 
     gfx_hud.update(&self.hud, .{
@@ -1139,12 +1134,7 @@ fn hostRespawnRemaining(self: *const Engine, host_dead: bool) f32 {
 fn updateCombatHud(self: *Engine, now_ns: u64) void {
     assert(now_ns > 0);
     const client: ?*const network.NetState = if (self.net) |ns| (if (ns.mode == .client) ns else null) else null;
-    const health = if (client) |ns|
-        // Without news, the last we knew: losing the server is not a wound.
-        if (network.clientPlayer(ns)) |player| player.health else self.combat_hud.health
-    else
-        self.sim.health.hp[vitals.HOST_INDEX];
-    if (self.combat_hud.observe(&self.sim.combat, @min(health, vitals.MAX_HP), now_ns)) {
+    if (self.combat_hud.observe(&self.sim.combat, self.sim.health.hp[vitals.HOST_INDEX], now_ns)) {
         const at = self.sim.player.position;
         _ = audio_event_ring.push(self.sim.audio_events, .{
             .sound_id = sounds.SOUND_ID_HURT,

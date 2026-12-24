@@ -10,14 +10,20 @@
 //! Spawn picker: round-robins over `maps.active.spawns` keyed by
 //! `slot + respawn_count[slot]` so two players dying at the same
 //! instant don't pile up on one spawn (CLAUDE rule 16: say why).
+//!
+//! A network client never runs that walk: the server decides when its
+//! player dies and returns, and `adoptOwnPlayer` takes that in.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
 const vitals = @import("../health.zig");
+const damage = @import("damage.zig");
+const grenade = @import("grenade.zig");
 const limits = @import("../../limits.zig");
 const peers = @import("../peer_players.zig");
 const pawn = @import("../../game/player.zig");
+const snapshot = @import("../../core/snapshot.zig");
 const tick = @import("../tick.zig");
 const weapons = @import("../weapons.zig");
 
@@ -37,6 +43,7 @@ const SimState = tick.SimState;
 ///
 /// CLAUDE rule 5: 32 lines.
 pub fn applyRespawns(self: *SimState) void {
+    assert(damage.mayHurt(self));
     const tick_u32: u32 = @intCast(self.tick_index & 0xFFFF_FFFF);
 
     // Walk peer slots first, then the host slot. Order matters
@@ -62,6 +69,41 @@ pub fn applyRespawns(self: *SimState) void {
         vitals.completeRespawn(&self.health, vitals.HOST_INDEX);
         assert(vitals.isAlive(&self.health, vitals.HOST_INDEX));
     }
+}
+
+/// Take over what the server says about this client's own player: health,
+/// death, return, grenades and rounds. Death goes into the health table,
+/// where the simulation and the screen look for it, so a client's death
+/// works like one offline. Where the player stands is the reconciler's job.
+/// `server_tick` is the tick of the snapshot that `player` comes from.
+pub fn adoptOwnPlayer(self: *SimState, player: *const snapshot.PlayerSnapshot, server_tick: u32) void {
+    assert(server_tick >= 1);
+    assert(!damage.mayHurt(self));
+    const health = &self.health;
+    const was_alive = vitals.isAlive(health, vitals.HOST_INDEX);
+    // The packet decides this number, so it is bounded and not asserted.
+    const hp = @min(player.health, vitals.MAX_HP);
+    // The server revives after a fixed wait. Whoever is still dead then was
+    // killed on the spot, by a grenade say, before any snapshot showed them
+    // alive. That is a new death with a new wait.
+    const died_again = !was_alive and hp == 0 and
+        vitals.isRespawnReady(health, vitals.HOST_INDEX, server_tick);
+    if (died_again or (was_alive and hp == 0)) {
+        health.death_tick[vitals.HOST_INDEX] = server_tick;
+        health.deaths_total += 1;
+    }
+    if (!was_alive and hp > 0) {
+        vitals.completeRespawn(health, vitals.HOST_INDEX);
+        // The server handed out a fresh weapon. Keep the chosen kind, or the
+        // rifle would show until the next tick.
+        const kind = self.weapon.kind;
+        weapons.initInPlace(&self.weapon);
+        weapons.equip(&self.weapon, kind);
+    }
+    health.hp[vitals.HOST_INDEX] = hp;
+    grenade.adoptCount(&self.weapon, player);
+    weapons.adoptRounds(&self.weapon, player);
+    if (hp == 0) assert(health.death_tick[vitals.HOST_INDEX] >= 1);
 }
 
 /// Milestone 1 round reset — unconditionally re-pose + re-arm every

@@ -503,7 +503,8 @@ pub fn simRewind(self: *SimState, tick_index: u32) void {
     decal.initInPlace(self.decal_ring);
     tracer.initInPlace(self.tracer_ring);
     if (self.hit_spark_ring) |ring| hit_spark.initInPlace(ring);
-    vitals.healthInitInPlace(&self.health);
+    // Only the player's own row is ever touched on a client.
+    vitals.healthResetSlot(&self.health, vitals.HOST_INDEX);
 }
 
 /// Attach the per-peer simulation surface. Called by the engine
@@ -763,14 +764,16 @@ fn prepareTick(self: *SimState) void {
     // and respawn any slot whose death-tick + delay has elapsed.
     // Done first so this tick's player / peer input applies to
     // the freshly-respawned pose (and so the snapshot writer sees
-    // the post-respawn state on the same tick). No-op in offline
-    // / client / test modes where the health table stays at full
-    // HP across every slot.
-    respawn.applyRespawns(self);
-    // Shields and body refill once a slot has gone undamaged for
-    // `REGEN_DELAY_TICKS`. Before this tick's fire, so a hit landing
-    // this tick resets the clock from the regenerated value.
-    vitals.regenerate(&self.health, @intCast(self.tick_index & 0xFFFF_FFFF));
+    // the post-respawn state on the same tick). A client does neither
+    // this nor the healing below: its health is the server's word
+    // (`respawn.adoptOwnPlayer`), and a guess would revive it too early.
+    if (damage.mayHurt(self)) {
+        respawn.applyRespawns(self);
+        // Shields and body refill once a slot has gone undamaged for
+        // `REGEN_DELAY_TICKS`. Before this tick's fire, so a hit landing
+        // this tick resets the clock from the regenerated value.
+        vitals.regenerate(&self.health, @intCast(self.tick_index & 0xFFFF_FFFF));
+    }
 
     // The map moves before anyone does, so this tick's steps and shots all
     // meet the same shape.

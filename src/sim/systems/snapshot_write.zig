@@ -135,10 +135,9 @@ fn writePlayerZero(self: *const SimState, buf: *snapshot.WorldSnapshot) void {
         },
         .velocity = .{ .linear = p.velocity },
         // Pass 8.7.10 — read from the live HP table instead of
-        // the hardcoded 100. The host's slot is `HOST_INDEX`; in
-        // offline / client / replay modes nothing damages it so
-        // it stays at `MAX_HP` forever, keeping the output
-        // byte-identical to the pre-8.7.10 path.
+        // the hardcoded 100. The host's slot is `HOST_INDEX`; on
+        // a client it is the server's word, and in a replay nothing
+        // damages it.
         .health = self.health.hp[vitals.HOST_INDEX],
         .flags = flags,
         .look_yaw = p.yaw,

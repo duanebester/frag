@@ -49,6 +49,7 @@ const network = @import("../net/net.zig");
 const pathing = @import("../ai/routes.zig");
 const peers = @import("../sim/peer_players.zig");
 const pawn = @import("../game/player.zig");
+const respawn = @import("../sim/systems/respawn.zig");
 const rng = @import("../core/rng.zig");
 const script = @import("scenario.zig");
 const sim_network = @import("../net/sim_network.zig");
@@ -184,6 +185,8 @@ pub const Outcome = struct {
     clients_unseen: u32,
     /// Clients whose hits, dealt and taken, differ from the server's.
     clients_misled: u32,
+    /// Clients whose own deaths, or being alive now, differ from the server's.
+    clients_undead: u32,
     /// Hits compared for that.
     hits_heard: u64,
     /// Accepted hits the checker rebuilt, and those it could not
@@ -361,7 +364,7 @@ fn play(
     outcome.calm_hit = calm_to[0] - calm_from[0];
     outcome.calm_missed = calm_to[1] - calm_from[1];
     outcome.hits = judge.tally;
-    judge.compare(crowd, &outcome);
+    judge.compare(crowd, messy, &outcome);
     outcome.places = places;
     outcome.zones_visited = zones_visited;
     outcome.step_unfinished = director.failed;
@@ -375,6 +378,10 @@ const Account = struct {
     sum: u64 = 0,
     /// Reconnects of the client when it began.
     reconnects: u64 = 0,
+    /// How often the player died, by the hits.
+    deaths: u64 = 0,
+    /// How often the client's simulation had died when this began.
+    deaths_before: u64 = 0,
 
     /// `own` is the player's slot in the numbering that `hit` uses.
     fn add(self: *Account, hit: *const combat_log.Hit, own: u32) void {
@@ -385,7 +392,8 @@ const Account = struct {
         const what = [_]u8{ @intFromBool(dealt), @intFromBool(taken), @backingInt(hit.kind), @intFromBool(hit.killed) };
         self.sum +%= std.hash.XxHash3.hash(1, &what);
         self.count += 1;
-        assert(self.count > 0);
+        self.deaths += @intFromBool(taken and hit.killed);
+        assert(self.deaths <= self.count);
     }
 };
 
@@ -408,13 +416,13 @@ const Judge = struct {
                 continue;
             };
             const reconnects = client.net.counters.reconnects_total;
-            if (account.reconnects != reconnects) account.* = .{ .reconnects = reconnects };
+            if (account.reconnects != reconnects) account.* = .{ .reconnects = reconnects, .deaths_before = client.sim.health.deaths_total };
             while (network.clientNextHit(client.net)) |hit| account.add(&hit, vitals.HOST_INDEX);
         }
     }
 
     /// At the end, when nothing is under way any more.
-    fn compare(self: *const Judge, crowd: *const crowds.Crowd, outcome: *Outcome) void {
+    fn compare(self: *const Judge, crowd: *const crowds.Crowd, messy: bool, outcome: *Outcome) void {
         assert(crowd.server.is_host);
         for (crowd.seats[0..crowd.count], self.heard[0..crowd.count]) |*person, *heard| {
             const id = clientPlayerId(person.client orelse continue);
@@ -422,6 +430,14 @@ const Judge = struct {
             // The server gives up on hits a long outage kept back.
             if (crowd.server.net.hit_feeds[id].dropped_total > 0) continue;
             const dealt = &self.dealt[id];
+            const health = &person.client.?.sim.health;
+            const died = health.deaths_total - heard.deaths_before;
+            // A cut line can hide a whole death, return included. Nothing
+            // may ever invent one.
+            const agrees = if (messy) died <= dealt.deaths else died == dealt.deaths;
+            const alive = vitals.isAlive(health, vitals.HOST_INDEX);
+            const alive_there = vitals.isAlive(&crowd.server.sim.health, id);
+            outcome.clients_undead += @intFromBool(!agrees or alive != alive_there);
             outcome.hits_heard += heard.count;
             outcome.clients_misled += @intFromBool(dealt.count != heard.count or dealt.sum != heard.sum);
         }
@@ -581,6 +597,7 @@ fn stepTick(
             client.sim.tick_index,
             client.bvh,
         );
+        if (network.clientPlayer(client.net)) |player| respawn.adoptOwnPlayer(&client.sim, player, client.net.counters.latest_decoded_tick);
         _ = soak_peer.soakPeerDrainAudio(client);
     }
 
@@ -741,6 +758,7 @@ fn outcomeOf(crowd: *const crowds.Crowd, server_fingerprint: u64) Outcome {
         .prediction_error_m_max = 0,
         .clients_unseen = 0,
         .clients_misled = 0,
+        .clients_undead = 0,
         .hits_heard = 0,
         .hits = .{ .checked = 0, .invalid = 0, .swings = 0, .blasts = 0 },
         .places = .{ .off_map = 0, .in_wall = 0, .first = null },
@@ -818,6 +836,7 @@ pub fn violation(outcome: *const Outcome, conditions: *const Conditions) ?[]cons
     if (outcome.places.in_wall != 0) return "a player was inside something solid";
     if (outcome.step_unfinished != null) return "a player never reached the zone it was sent to";
     if (outcome.clients_misled != 0) return "a client did not hear of exactly the hits it dealt and took";
+    if (outcome.clients_undead != 0) return "a client disagrees with the server about its own death";
     if (outcome.hits.invalid != 0) return "the server accepted a hit the target's rewound hitbox does not justify";
     return null;
 }

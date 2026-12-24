@@ -2975,3 +2975,60 @@ test "grenade: a client follows the server's count, except during its own throw"
     grenade.adoptCount(&weapon, &player);
     try testing.expectEqual(0, weapon.grenades);
 }
+
+test "respawn: a client dies and returns when the server says so, and not by itself" {
+    var rig = try TestRig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    const history = try testing.allocator.create(input_log.InputHistory);
+    defer testing.allocator.destroy(history);
+    input_log.inputHistoryInitInPlace(history);
+    driver.simAttachInputHistory(&rig.sim, history);
+    const sim = &rig.sim;
+
+    var cmd = input_state.zero_command;
+    cmd.fire = 1;
+    cmd.move_forward = 1;
+    cmd.weapon = .sniper;
+    tickOnce(sim, TICK_PERIOD_S, &cmd);
+    try testing.expectEqual(1, sim.weapon.shots_fired);
+    var player = snapshot.renderClaim(rig.snapshots).latest.players[0];
+
+    // A wound stays as the server reports it, without healing here.
+    player.health = 30;
+    respawn.adoptOwnPlayer(sim, &player, 1);
+    for (0..vitals.REGEN_DELAY_TICKS + 100) |_| tickOnce(sim, TICK_PERIOD_S, &input_state.zero_command);
+    try testing.expectEqual(30, sim.health.hp[vitals.HOST_INDEX]);
+
+    // Dead, and the news stops just before the return: no shot, no step,
+    // no return, however long it takes.
+    player.health = 0;
+    const died_at: u32 = @intCast(sim.tick_index);
+    const shots = sim.weapon.shots_fired;
+    for (0..vitals.RESPAWN_DELAY_TICKS + 100) |age| {
+        const news_age: u32 = @intCast(@min(age, vitals.RESPAWN_DELAY_TICKS - 1));
+        respawn.adoptOwnPlayer(sim, &player, died_at + news_age);
+        tickOnce(sim, TICK_PERIOD_S, &cmd);
+        try testing.expectEqual(0, input_log.inputHistoryLookup(history, @intCast(sim.tick_index - 1)).?.cmd.move_forward);
+    }
+    try testing.expectEqual(0, sim.health.hp[vitals.HOST_INDEX]);
+    try testing.expectEqual(died_at, sim.health.death_tick[vitals.HOST_INDEX]);
+    try testing.expectEqual(1, sim.health.deaths_total);
+    try testing.expectEqual(shots, sim.weapon.shots_fired);
+
+    // Still dead when the wait is over: killed again on the spot.
+    const again_at = died_at + vitals.RESPAWN_DELAY_TICKS;
+    for (0..3) |later| respawn.adoptOwnPlayer(sim, &player, again_at + @as(u32, @intCast(later)));
+    try testing.expectEqual(again_at, sim.health.death_tick[vitals.HOST_INDEX]);
+    try testing.expectEqual(2, sim.health.deaths_total);
+
+    // Back with a loaded weapon of the same kind, which fires at once.
+    player.health = vitals.MAX_HP;
+    player.flags = snapshot.packRounds(4) | snapshot.packGrenades(2);
+    respawn.adoptOwnPlayer(sim, &player, again_at + vitals.RESPAWN_DELAY_TICKS);
+    try testing.expectEqual(vitals.MAX_HP, sim.health.hp[vitals.HOST_INDEX]);
+    try testing.expectEqual(.sniper, sim.weapon.kind);
+    try testing.expectEqual(4, sim.weapon.rounds);
+    try testing.expectEqual(2, sim.weapon.grenades);
+    tickOnce(sim, TICK_PERIOD_S, &cmd);
+    try testing.expectEqual(1, sim.weapon.shots_fired);
+}
