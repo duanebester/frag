@@ -35,8 +35,9 @@
 //!      `MAX_DRAIN_PER_POLL`; dispatches via the role-appropriate
 //!      packet handler that decodes handshake / snapshot payloads).
 //!   2. Runs `serverTick` or `clientTick` — promotions, heartbeats,
-//!      handshake retransmits, give-up logic on the client.
-//!   3. Runs `transportTimeoutSweep` to disconnect silent peers.
+//!      handshake retransmits.
+//!   3. Runs `transportTimeoutSweep` to disconnect silent peers. A
+//!      client whose server went silent joins again from a new socket.
 //!   4. Server only: records the latest `WorldSnapshot` into the
 //!      history, then for every connected peer encodes a delta
 //!      (using `pickBaseline` to choose between full and delta),
@@ -205,6 +206,10 @@ pub const Counters = struct {
     /// and forward jumps. A steady link settles to a few of each.
     tick_corrections_total: u64,
     tick_jumps_total: u64,
+    /// Client: times the server went silent and we set out to rejoin.
+    reconnects_total: u64,
+    /// Client: a rejoin found no socket to use. Tried again next tick.
+    reopen_errors_total: u64,
 };
 
 /// One sent input: the transport sequence it went out under and the
@@ -224,6 +229,9 @@ pub const TickCorrection = union(enum) {
     stall,
     /// Renumber: add this many to the tick index without simulating.
     jump: u32,
+    /// Renumber: go back to this tick (`tick.simRewind`). The server's
+    /// clock is far behind, because it started after this client did.
+    rewind: u32,
 };
 
 /// Client input-timing state (see `limits.INPUT_SLACK_*`).
@@ -239,6 +247,8 @@ pub const InputTiming = struct {
     /// Corrections still to hand out: > 0 extra ticks, < 0 stalls.
     pending_ticks: i32,
     pending_jump_ticks: u32,
+    /// Tick to go back to, or 0. No input is sent until that is done.
+    pending_rewind_tick: u32,
     /// First packet sent after the last jump. Inputs before it carry the
     /// old numbering, so they say nothing about the new lead.
     jump_sequence: u32,
@@ -465,8 +475,7 @@ noinline fn initInPlaceOn(
     // 3. SnapshotHistory — heap-allocated on both server and client
     //    (see field doc).
     self.history = try gpa.create(snapshot_history.SnapshotHistory);
-    errdefer gpa.destroy(self.history);
-    snapshot_history.initInPlace(self.history);
+    errdefer gpa.destroy(self.history); // `forgetConnection` empties it below.
 
     // 4. Client only: the decoded snapshot and its decode scratch.
     self.latest_decoded = null;
@@ -485,14 +494,7 @@ noinline fn initInPlaceOn(
     while (ring_i < limits.MAX_NET_CONNECTIONS) : (ring_i += 1) {
         input_ring.inputRingInitInPlace(&self.input_rings[ring_i]);
     }
-    self.last_input_send_tick = 0;
-    self.input_timing = std.mem.zeroes(InputTiming);
-    self.input_timing.slack_min_ticks = std.math.maxInt(i32);
-
-    // `MAX_PLAYERS` means "slot never located"; 0 would name the server's
-    // own player. Diagnostics only: the reconciler rescans every snapshot.
-    self.client_my_slot = limits.MAX_PLAYERS;
-    self.client_last_reconciled_tick = 0;
+    client.forgetConnection(self);
     self.reconcile_counters = .{};
 
     // 5. Handshake: pin the server config, or allocate the server
@@ -672,6 +674,7 @@ pub fn netTick(
         now_tick,
         handshake.DEFAULT_CONFIG.timeout_ticks,
     );
+    if (self.mode == .client) client.clientRejoinIfLost(self, now_tick);
 
     // 4. Server: ship the latest snapshot to every connected peer.
     if (self.mode == .server) {
@@ -698,6 +701,8 @@ pub const clientSendInput = client.clientSendInput;
 pub const clientSendRecentInputs = client.clientSendRecentInputs;
 pub const clientTakeTickCorrection = client.clientTakeTickCorrection;
 pub const clientPlayer = client.clientPlayer;
+pub const Link = client.Link;
+pub const clientLink = client.clientLink;
 pub const netReconcileLocal = client.netReconcileLocal;
 
 // =============================================================================

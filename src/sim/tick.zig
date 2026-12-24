@@ -485,6 +485,22 @@ pub fn simInitInPlace(
     self.initialised = false;
 }
 
+/// Go back to an earlier tick number, for a network client that joins a
+/// server whose clock is behind its own. Whatever carries a tick from the
+/// old numbering would now lie in the future, so it goes. The player
+/// stays: the server's first snapshot moves them.
+pub fn simRewind(self: *SimState, tick_index: u32) void {
+    assert(tick_index > 0);
+    assert(tick_index < self.tick_index);
+    assert(self.peer_players == null); // Only a client follows another clock.
+    self.tick_index = tick_index;
+    input_log.inputHistoryInitInPlace(self.input_history.?);
+    decal.initInPlace(self.decal_ring);
+    tracer.initInPlace(self.tracer_ring);
+    if (self.hit_spark_ring) |ring| hit_spark.initInPlace(ring);
+    vitals.healthInitInPlace(&self.health);
+}
+
 /// Attach the per-peer simulation surface. Called by the engine
 /// once after `simInitInPlace`, only in server mode. Detach by
 /// passing `null` for both `ctx` and `lookup` (the engine never

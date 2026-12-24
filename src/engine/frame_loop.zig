@@ -343,6 +343,7 @@ fn applyTickCorrection(sim: *tick.SimState, ns: *network.NetState, now_ns: u64) 
         .run_extra => sim.last_tick_ns -= tick.TICK_PERIOD_NS,
         .stall => sim.last_tick_ns += tick.TICK_PERIOD_NS,
         .jump => |jump_ticks| sim.tick_index += jump_ticks,
+        .rewind => |tick_index| tick.simRewind(sim, tick_index),
     }
     assert(now_ns >= sim.last_tick_ns);
 }
@@ -1089,7 +1090,8 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
     assert(now_ns > 0);
     const client: ?*const network.NetState = if (self.net) |ns| (if (ns.mode == .client) ns else null) else null;
     const health = if (client) |ns|
-        if (network.clientPlayer(ns)) |player| player.health else 0
+        // Without news, the last we knew: losing the server is not a wound.
+        if (network.clientPlayer(ns)) |player| player.health else self.combat_hud.health
     else
         self.sim.health.hp[vitals.HOST_INDEX];
     if (self.combat_hud.observe(&self.sim.combat, @min(health, vitals.MAX_HP), now_ns)) {
@@ -1120,6 +1122,11 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
         .scope = gfx_viewmodel.scopeShare(&self.viewmodel),
         .world = world,
         .show_stats = self.input_state.held_stats,
+        .notice = if (client) |ns| switch (network.clientLink(ns)) {
+            .joining => "CONNECTING TO THE SERVER",
+            .playing => null,
+            .rejoining => "CONNECTION LOST. RECONNECTING",
+        } else null,
         .letters = &self.glyph_atlas.letters,
     });
     assert(self.hud.instance_count > 0);

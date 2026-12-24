@@ -105,7 +105,8 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
   --windowed           stay in a window instead of going fullscreen
   --offline            single-player (default)
   --server [PORT]      listen on UDP/IPv4 (default port)
-  --client HOST:PORT   connect to a server (IPv4 dotted-decimal)
+  --client HOST:PORT   connect to a server (IPv4 dotted-decimal). Waits for
+                       one that is not up yet, and reconnects by itself
   --loss FRACTION      synthetic send-side packet loss in [0.0, 1.0]
   --bots N             spawn N AI bots, offline (0–32) or on a server
                        (0–30, taken from the client slots). A client never

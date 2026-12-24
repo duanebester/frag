@@ -27,7 +27,7 @@ Skyline is four against four: you and three blue bots start in the west, four re
 
 With `--director`, the red bots play as one team. They gather, then push through one lane or pin you from the front while others come round, and they fall back together after losses. Settle in one place and you get the pincer; stay on the bridge and the bridge splits. With `--adviser`, a language model on this machine commands them: it picks the plays and decides when the ground moves.
 
-Two gaps matter most. Online play has only Skyline, without teams, because the server does not yet tell clients which map it runs or who is on which side. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
+Three gaps matter most. A client does not draw the other players yet. Online play has only Skyline, without teams, because the server does not yet tell clients which map it runs or who is on which side. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
 
 ## Build order
 
@@ -54,7 +54,9 @@ Online match state (stage 2) can proceed alongside these. Avatars (stage 9) can 
 - [ ] Add a scripted fight to the loopback soak. Require shield recharge, kills, respawns, victory and reset with 0% and 5% loss. Check both client views against the server. The current random-input soak passed both runs with zero respawns.
 - [x] Teach VOPR the offline game: teams, the director, the moving map, victory and round reset (`--match teams`).
 - [x] Teach VOPR messy connections: late joins, crashes, outages, returns, damaged and forged packets, up to 31 clients (`--connections messy`).
-- [ ] Reconnect by itself after an outage. Today a player who loses the server for 5 s has to start the game again.
+- [x] Reconnect by itself. After 5 s of silence the game says so, asks for a new place until it gets one, and joins as a new player: fresh spawn, full health. It also waits for a server that is restarting or not started yet.
+- [ ] Draw the other players on a client. The server sends them and the client decodes them, but the renderer and the radar only read the client's own simulation, so online opponents are invisible.
+- [ ] Keep a returning player's place. The server cannot tell who came back, so kills and deaths start over, and after a one-way outage the old body stands there until it times out.
 
 ## 3. Compile a playable map and prove it with VOPR
 

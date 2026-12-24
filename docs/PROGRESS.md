@@ -264,15 +264,16 @@ Grouped by area, most game-relevant first. None blocks Milestone 2.
   corner of Skyline stopped the bridge from moving; the stage now only waits for people its
   pieces can reach.
 - `zig build vopr -- --connections messy` (`bench/crowd.zig`) plays online
-  matches in which people come late, crash, lose their line in one or both
-  directions, and start the game again. Up to 31 play, packets arrive damaged,
-  and in half the seeds one client sends forged packets. Only an outage of
-  about 5 s or a full server may cost somebody the connection. Everyone must be
-  back and in step at the end. It found a server crash from one forged input,
+  matches in which people come late, crash and start the game again, or lose
+  their line in one or both directions. A client that lost the server must find
+  its own way back. One in four had the game open before the server started, so
+  its clock is ahead. Up to 31 play, packets arrive damaged, and in half the
+  seeds one client sends forged packets. Only an outage of about 5 s may cost
+  somebody the connection. Everyone must be back and in step at the end. It found a server crash from one forged input,
   a client crash from one damaged snapshot, and a client that jumped twice to
   the server's clock and ended 36 s ahead because its line failed just after it
-  joined. It does not cover a client that starts before its server, or reconnecting
-  without a restart: the game cannot do that yet.
+  joined. It does not restart the server in the middle of a match; a test in
+  `net_test.zig` does.
 - `net_test` and `handshake.zig` tests run on the seeded simulated network
   (`net/sim_network.zig`) and no longer flake. `transport.zig` tests still
   use loopback UDP on purpose: they are the real socket path's coverage.

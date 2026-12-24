@@ -193,6 +193,8 @@ pub const View = struct {
     /// Null before the first tick.
     world: ?*const snapshot.WorldSnapshot,
     show_stats: bool,
+    /// Something the player must know now, such as a lost server.
+    notice: ?[]const u8,
     letters: *const glyphs.Letters,
 };
 
@@ -256,6 +258,7 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
         appendKiller(self.killer, &canvas, view.teams);
     }
     if (view.show_stats) appendFeed(self, &canvas, view);
+    if (view.notice) |words| appendNotice(words, &canvas);
     const state = view.match orelse {
         if (view.show_stats) canvas.centred(.small, "THE SERVER DOES NOT SEND THE SCORE YET", canvas.width * 0.5, 40 * canvas.unit, paint(WHITE, 1));
         return;
@@ -268,6 +271,17 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
         .live => {},
         .over => appendResult(state, &canvas, view.teams),
     }
+}
+
+/// Above the crosshair, on a plate that keeps it readable against white.
+fn appendNotice(words: []const u8, canvas: *const Canvas) void {
+    assert(words.len > 0);
+    const unit = canvas.unit;
+    const width = canvas.letters.widthOf(.body, words) + 56 * unit;
+    assert(width < canvas.width);
+    const top = canvas.height * 0.24;
+    hud.appendRect(canvas.frame, .{ .x = (canvas.width - width) * 0.5, .y = top, .width = width, .height = 58 * unit }, paint(PLATE, 0.78));
+    canvas.centred(.body, words, canvas.width * 0.5, top + 17 * unit, paint(WHITE, 1));
 }
 
 /// The view through the scope: a clear circle in a darkened screen, which
@@ -670,6 +684,7 @@ const Rig = struct {
             .scope = 0,
             .world = null,
             .show_stats = false,
+            .notice = null,
             .letters = &self.letters,
         };
     }

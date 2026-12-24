@@ -301,14 +301,13 @@ fn logNetStartupBanner(self: *const Engine) void {
             const cfg = self.net_config;
             const addr = cfg.connect_endpoint.host_addr;
             std.debug.print(
-                "frag phase 8.7.2: net=client target={d}.{d}.{d}.{d}:{d} handshake_retries={d}\n",
+                "frag phase 8.7.2: net=client target={d}.{d}.{d}.{d}:{d}\n",
                 .{
                     (addr >> 24) & 0xFF,
                     (addr >> 16) & 0xFF,
                     (addr >> 8) & 0xFF,
                     addr & 0xFF,
                     cfg.connect_endpoint.host_port,
-                    @import("../net/handshake.zig").DEFAULT_CONFIG.max_handshake_attempts,
                 },
             );
         },
@@ -498,7 +497,7 @@ fn logClientLine(ns: *const network.NetState) void {
     // running both ends sees symmetric loss accounting.
     const loss_send_total = ns.transport.synthetic_send_drops_total;
     std.debug.print(
-        "[net] client {s} decoded={d} errors={d} latest_tick={d} handshake_reqs={d} bad_responses={d} inputs_out={d} send_err={d} my_slot={d} reconcile invocs={d} in_sync={d} snapped={d} replay_ticks={d} too_long={d} loss_send={d} tick_corrections={d} tick_jumps={d}\n",
+        "[net] client {s} decoded={d} errors={d} latest_tick={d} handshake_reqs={d} bad_responses={d} inputs_out={d} send_err={d} my_slot={d} reconcile invocs={d} in_sync={d} snapped={d} replay_ticks={d} too_long={d} loss_send={d} tick_corrections={d} tick_jumps={d} reconnects={d} reopen_err={d}\n",
         .{
             state_str,
             c.deltas_decoded_total,
@@ -517,6 +516,8 @@ fn logClientLine(ns: *const network.NetState) void {
             loss_send_total,
             c.tick_corrections_total,
             c.tick_jumps_total,
+            c.reconnects_total,
+            c.reopen_errors_total,
         },
     );
 }

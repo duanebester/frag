@@ -194,6 +194,18 @@ pub fn unbind(self: *SimNetwork, endpoint: socket.Endpoint) void {
     assert(endpointIndex(self, endpoint) == null);
 }
 
+/// Trade an endpoint for a new one on the same machine. A cut link stays
+/// cut: a new socket does not mend the line it goes out on.
+pub fn rebind(self: *SimNetwork, endpoint: socket.Endpoint) socket.Endpoint {
+    assert(endpoint.host_port != 0);
+    const link = self.links[endpointIndex(self, endpoint).?];
+    unbind(self, endpoint);
+    const fresh = bind(self, 0);
+    setLink(self, fresh, link);
+    assert(fresh.host_port != endpoint.host_port);
+    return fresh;
+}
+
 /// Cut or restore an endpoint's link. Datagrams already queued arrive.
 pub fn setLink(self: *SimNetwork, endpoint: socket.Endpoint, link: Link) void {
     assert(endpoint.host_port != 0);

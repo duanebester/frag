@@ -2,12 +2,13 @@
 //!
 //! In a steady match everyone joins at the start and stays. In a messy one
 //! the seed decides who joins late, whose game crashes, whose line goes
-//! dead (both ways, or only one), and when they come back. A game never
-//! reconnects by itself, so a person who loses the server starts it again.
-//! That gives a new address, while the server still holds the old one.
+//! dead (both ways, or only one), and when it comes back. A crashed game is
+//! started again. A game that lost the server has to find its own way back:
+//! nobody here helps it. Some people had the game open long before the
+//! server started, so their clocks are ahead of it.
 //!
-//! The crowd also judges every lost connection: only a long outage or a
-//! full server may cost somebody their place.
+//! The crowd also judges every lost connection: only a long outage may cost
+//! somebody their place.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -47,15 +48,17 @@ pub const Seat = struct {
     link_back_tick: ?u32,
     /// A lost connection is explained up to here.
     excused_until: u32,
-    /// Joins the server had turned away for lack of room when they joined.
-    turned_away_before: u64,
+    /// Lost connections of this client judged so far.
+    losses_judged: u64,
 };
 
 pub const Tally = struct {
     joins: u32 = 0,
+    /// Joins with a clock ahead of the server's.
+    early: u32 = 0,
     crashes: u32 = 0,
     outages: u32 = 0,
-    /// Connections lost to a long outage or a full server.
+    /// Connections lost to a long outage.
     losses: u32 = 0,
     /// And those nothing explains.
     losses_unexplained: u32 = 0,
@@ -95,7 +98,7 @@ pub const Crowd = struct {
         // Its own stream, so comings and goings do not shift the routes.
         rng.initInPlace(&self.random, seed ^ 0xC203_DC20_3DC2_03DC);
         self.count = count;
-        self.seats = @splat(.{ .client = null, .next_tick = 0, .link_back_tick = null, .excused_until = 0, .turned_away_before = 0 });
+        self.seats = @splat(.{ .client = null, .next_tick = 0, .link_back_tick = null, .excused_until = 0, .losses_judged = 0 });
         self.vandal = null;
         self.tally = .{};
     }
@@ -109,8 +112,8 @@ pub const Crowd = struct {
         self.vandal = null;
     }
 
-    /// Start this person's game and connect.
-    pub fn join(self: *Crowd, index: u32) !void {
+    /// Start this person's game and connect. Its clock reads `start_tick`.
+    pub fn join(self: *Crowd, index: u32, start_tick: u32) !void {
         assert(index < self.count);
         const seat = &self.seats[index];
         assert(seat.client == null);
@@ -120,12 +123,23 @@ pub const Crowd = struct {
             .mode = .client,
             .listen_endpoint = std.mem.zeroes(socket.Endpoint),
             .connect_endpoint = try transport.transportLocalEndpoint(&self.server.net.transport),
-        }, index + 1, self.seed, self.sim_net);
+        }, index + 1, self.seed, self.sim_net, start_tick);
         seat.client = client;
         seat.link_back_tick = null;
         seat.excused_until = 0;
-        seat.turned_away_before = self.server.net.server_handshake.handshake_requests_table_full_total;
+        seat.losses_judged = 0;
         self.tally.joins += 1;
+        self.tally.early += @intFromBool(start_tick > self.server.sim.tick_index);
+    }
+
+    /// Most start the game to join. One in four had it open, up to a
+    /// minute longer than the server has been up.
+    fn startTick(self: *Crowd) u32 {
+        assert(self.server.is_host);
+        if (rng.next_u32_below(&self.random, 4) > 0) return 0;
+        const tick = @as(u32, @intCast(self.server.sim.tick_index)) + self.secondsBelow(60);
+        assert(tick > self.server.sim.tick_index);
+        return tick;
     }
 
     /// End their game without a word to the server, as a crash does.
@@ -145,7 +159,7 @@ pub const Crowd = struct {
         assert(self.tally.joins == 0);
         for (0..self.count) |index| {
             const late = rng.next_u32_below(&self.random, 2) == 0;
-            if (!late) try self.join(@intCast(index));
+            if (!late) try self.join(@intCast(index), self.startTick());
             self.seats[index].next_tick = 1 + if (late) self.secondsBelow(15) else self.calmTicks();
         }
         if (with_vandal) self.vandal = .{ .endpoint = sim_network.bind(self.sim_net, 0), .random = rng.init(self.seed ^ 0xBAD) };
@@ -159,7 +173,7 @@ pub const Crowd = struct {
             self.mend(seat, t);
             if (t < seat.next_tick) continue;
             if (seat.client == null) {
-                try self.join(@intCast(index));
+                try self.join(@intCast(index), self.startTick());
                 seat.next_tick = t + self.calmTicks();
             } else {
                 self.trouble(seat, t);
@@ -175,7 +189,7 @@ pub const Crowd = struct {
         for (self.seats[0..self.count], 0..) |*seat, index| {
             if (seat.link_back_tick) |back| seat.link_back_tick = @min(back, t);
             self.mend(seat, t);
-            if (seat.client == null) try self.join(@intCast(index));
+            if (seat.client == null) try self.join(@intCast(index), self.startTick());
         }
     }
 
@@ -190,17 +204,15 @@ pub const Crowd = struct {
                 seat.excused_until = @min(seat.excused_until, t + EXCUSE_TICKS);
             }
         }
-        const link = &client.net.client_handshake;
-        if (client.net.transport.connections[link.server_conn_index].state != .disconnected) return;
-        const turned_away = self.server.net.server_handshake.handshake_requests_table_full_total;
-        const no_room = !link.response_received and turned_away > seat.turned_away_before;
-        if (no_room or t <= seat.excused_until) {
+        const lost = client.net.counters.reconnects_total;
+        if (lost == seat.losses_judged) return;
+        assert(lost == seat.losses_judged + 1);
+        seat.losses_judged = lost;
+        if (t <= seat.excused_until) {
             self.tally.losses += 1;
         } else {
             self.tally.losses_unexplained += 1;
         }
-        self.leave(seat);
-        seat.next_tick = t + self.secondsBelow(4);
     }
 
     /// A crash, or an outage that is usually short enough to survive.
@@ -225,9 +237,7 @@ pub const Crowd = struct {
         sim_network.setLink(self.sim_net, client.net.transport.sim_endpoint, cut);
         seat.link_back_tick = t + length;
         seat.next_tick = t + length + self.secondsBelow(8);
-        // Asking to join takes only 2.5 s of tries, so any outage may end it.
-        const joining = !client.net.client_handshake.response_received;
-        if (joining or length >= COSTLY_OUTAGE_TICKS) seat.excused_until = t + length + EXCUSE_TICKS;
+        if (length >= COSTLY_OUTAGE_TICKS) seat.excused_until = t + length + EXCUSE_TICKS;
     }
 
     /// How long someone who just joined is left alone. Often not long: while

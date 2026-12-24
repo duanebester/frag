@@ -158,24 +158,12 @@ pub const HandshakeConfig = struct {
     /// don't kill an active session, tight enough that a crashed
     /// peer doesn't squat on a slot for minutes.
     timeout_ticks: u32,
-
-    /// Hard cap on `handshake_request` retransmits. Once a client
-    /// has sent this many requests without a response, the next
-    /// `clientTick` gives up and disconnects locally. The peer's
-    /// own `transportTimeoutSweep` will eventually clear the
-    /// orphaned slot on the server side.
-    ///
-    /// Default 10 — at 250 ms intervals that's 2.5 s of probing,
-    /// which lines up roughly with the timeout. A future tuning
-    /// pass may want this to be a function of the timeout.
-    max_handshake_attempts: u32,
 };
 
 pub const DEFAULT_CONFIG: HandshakeConfig = .{
     .handshake_resend_interval_ticks = limits.SIM_HZ / 4, // ~250 ms
     .heartbeat_interval_ticks = limits.SIM_HZ * 2, //        ~2 s
     .timeout_ticks = limits.SIM_HZ * 5, //                   ~5 s
-    .max_handshake_attempts = 10,
 };
 
 comptime {
@@ -193,7 +181,6 @@ comptime {
     assert(DEFAULT_CONFIG.handshake_resend_interval_ticks > 0);
     assert(DEFAULT_CONFIG.heartbeat_interval_ticks > 0);
     assert(DEFAULT_CONFIG.timeout_ticks > 0);
-    assert(DEFAULT_CONFIG.max_handshake_attempts > 0);
 }
 
 // =============================================================================
@@ -302,12 +289,6 @@ pub const ServerHandshake = struct {
     /// `ping` heartbeats emitted from `serverTick` because sim
     /// hadn't otherwise sent the peer anything recently.
     pings_sent_total: u64,
-    /// `disconnect` outcomes triggered by `serverTick` because a
-    /// pending client hit `max_handshake_attempts` without
-    /// completing. Distinct from `transportTimeoutSweep`'s sweep
-    /// (those go via the transport's own counter, which we don't
-    /// duplicate here).
-    pending_aborts_total: u64,
     /// `handshake_response` send failures (kernel buffer full or
     /// similar `SendError`). On a healthy LAN this stays at 0.
     response_send_errors_total: u64,
@@ -336,7 +317,6 @@ pub fn serverInit(
     self.handshake_responses_sent_total = 0;
     self.promotions_total = 0;
     self.pings_sent_total = 0;
-    self.pending_aborts_total = 0;
     self.response_send_errors_total = 0;
     self.ping_send_errors_total = 0;
 }
@@ -554,16 +534,8 @@ pub const ClientHandshake = struct {
     /// send by `clientInit`.
     last_handshake_request_tick: u32,
     /// Count of `handshake_request` packets we've actually sent
-    /// (initial + retransmits). Compared against
-    /// `config.max_handshake_attempts` in `clientTick`.
+    /// (initial + retransmits) since the last `clientInit`.
     handshake_requests_sent_total: u32,
-    /// Has `clientTick` given up and called `transportDisconnect`?
-    /// Sticky — once true, all subsequent `clientTick` calls are
-    /// no-ops. Distinct from `state == .disconnected` because the
-    /// transport-level disconnect could also be triggered by
-    /// `transportTimeoutSweep`; this flag lets a debug HUD
-    /// distinguish the two causes.
-    aborted: bool,
 
     // Diagnostic counters.
 
@@ -635,7 +607,6 @@ pub fn clientInit(
     self.last_tick = now_tick;
     self.last_handshake_request_tick = 0;
     self.handshake_requests_sent_total = 0;
-    self.aborted = false;
     self.handshake_responses_received_total = 0;
     self.handshake_responses_malformed_total = 0;
     self.pings_sent_total = 0;
@@ -704,25 +675,19 @@ pub fn clientHandlePacket(
 }
 
 /// Called once per sim tick. Drives the retransmit + heartbeat
-/// scheduler. `aborted` clients are no-ops.
-///
-/// CLAUDE rule 5: 38 lines.
+/// scheduler.
 pub fn clientTick(self: *ClientHandshake, now_tick: u32) void {
     self.last_tick = now_tick;
-    if (self.aborted) return;
     assert(self.server_conn_index < self.transport.connection_high_water);
 
     const c = &self.transport.connections[self.server_conn_index];
 
     if (c.state == .pending) {
-        // Hit the cap → give up. The transport-level disconnect
-        // signals to the rest of the engine that net is dead;
-        // sim can fall back to single-player or shut down.
-        if (self.handshake_requests_sent_total >= self.config.max_handshake_attempts) {
-            transport.transportDisconnect(self.transport, self.server_conn_index);
-            self.aborted = true;
-            return;
-        }
+        // Ask for as long as it takes: the server may be full, restarting
+        // or not started yet. Always from the same port, because each new
+        // one would take another slot on a server that hears us and that
+        // we cannot hear. So the timeout sweep must not count this silence.
+        c.last_recv_tick = now_tick;
 
         // Retransmit when the most recent send is stale. Wrap-aware
         // subtract for the same reason as transportTimeoutSweep.
@@ -754,9 +719,8 @@ pub fn clientTick(self: *ClientHandshake, now_tick: u32) void {
         return;
     }
 
-    // invalid / disconnected: nothing to do. A future caller may
-    // want to surface "connection lost" via a return value here;
-    // for v1 we assume Engine inspects `c.state` directly.
+    // Disconnected: `client.clientRejoin` starts over.
+    assert(c.state == .disconnected);
 }
 
 // =============================================================================
@@ -888,7 +852,6 @@ test "DEFAULT_CONFIG values are positive and the heartbeat fits the timeout" {
     try testing.expect(DEFAULT_CONFIG.handshake_resend_interval_ticks > 0);
     try testing.expect(DEFAULT_CONFIG.heartbeat_interval_ticks > 0);
     try testing.expect(DEFAULT_CONFIG.timeout_ticks > 0);
-    try testing.expect(DEFAULT_CONFIG.max_handshake_attempts > 0);
     // Two heartbeats fit in one timeout window.
     try testing.expect(DEFAULT_CONFIG.heartbeat_interval_ticks * 2 <= DEFAULT_CONFIG.timeout_ticks);
 }
@@ -931,7 +894,6 @@ test "clientInit allocates server slot, sends first handshake_request" {
     try testing.expectEqual(@as(u32, 1), ch.handshake_requests_sent_total);
     try testing.expectEqual(@as(u32, 100), ch.last_handshake_request_tick);
     try testing.expectEqual(false, ch.response_received);
-    try testing.expectEqual(false, ch.aborted);
 
     // The client's connection slot for the server is in pending.
     const c = &client.connections[ch.server_conn_index];
@@ -1139,7 +1101,7 @@ test "serverTick does not emit a ping when last_send_tick is fresh" {
 }
 
 // -----------------------------------------------------------------------------
-// Client retransmit + give-up on too many attempts
+// Client retransmit, for as long as it takes
 // -----------------------------------------------------------------------------
 
 test "clientTick retransmits handshake_request when the resend interval elapses" {
@@ -1170,7 +1132,7 @@ test "clientTick retransmits handshake_request when the resend interval elapses"
     try testing.expectEqual(@as(u32, 3), ch.handshake_requests_sent_total);
 }
 
-test "clientTick aborts after max_handshake_attempts and disconnects the slot" {
+test "clientTick keeps asking an absent server, past the timeout and from one port" {
     resetNetwork();
     var server: transport.Transport = undefined;
     const server_ep = try bindSimulatedServer(&server);
@@ -1179,33 +1141,18 @@ test "clientTick aborts after max_handshake_attempts and disconnects the slot" {
     var client: transport.Transport = undefined;
     bindSimulatedClient(&client);
     defer transport.transportDeinit(&client);
-
-    var local_config = DEFAULT_CONFIG;
-    local_config.max_handshake_attempts = 3;
-    local_config.handshake_resend_interval_ticks = 1;
+    const port = client.sim_endpoint.host_port;
 
     var ch: ClientHandshake = undefined;
-    try clientInit(&ch, &client, server_ep, local_config, 0);
-    // After init: 1 request sent.
-
-    // Tick twice more; each tick triggers a resend (since interval = 1).
-    clientTick(&ch, 1);
-    clientTick(&ch, 2);
-    try testing.expectEqual(@as(u32, 3), ch.handshake_requests_sent_total);
-    try testing.expectEqual(false, ch.aborted);
-
-    // Next tick: cap reached → abort + disconnect the slot.
-    clientTick(&ch, 3);
-    try testing.expectEqual(true, ch.aborted);
-    try testing.expectEqual(
-        connection.ConnectionState.disconnected,
-        client.connections[ch.server_conn_index].state,
-    );
-
-    // Subsequent ticks are no-ops.
-    const counter_before = ch.handshake_requests_sent_total;
-    clientTick(&ch, 4);
-    try testing.expectEqual(counter_before, ch.handshake_requests_sent_total);
+    try clientInit(&ch, &client, server_ep, DEFAULT_CONFIG, 0);
+    const wait = DEFAULT_CONFIG.timeout_ticks * 3;
+    for (1..wait + 1) |now_tick| {
+        clientTick(&ch, @intCast(now_tick));
+        try testing.expectEqual(0, transport.transportTimeoutSweep(&client, @intCast(now_tick), DEFAULT_CONFIG.timeout_ticks));
+    }
+    try testing.expectEqual(1 + wait / DEFAULT_CONFIG.handshake_resend_interval_ticks, ch.handshake_requests_sent_total);
+    try testing.expectEqual(connection.ConnectionState.pending, client.connections[ch.server_conn_index].state);
+    try testing.expectEqual(port, client.sim_endpoint.host_port);
 }
 
 test "clientTick emits a ping when connected and last_send_tick is stale" {

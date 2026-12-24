@@ -185,11 +185,12 @@ pub fn soakPeerInitInPlace(
     bot_seed: u64,
 ) !void {
     assert(cfg.mode != .offline);
-    return soakPeerInitInPlaceOn(self, gpa, bvh, cfg, slot, bot_seed, null);
+    return soakPeerInitInPlaceOn(self, gpa, bvh, cfg, slot, bot_seed, null, 0);
 }
 
 /// `soakPeerInitInPlace` over a deterministic simulated network instead
 /// of a UDP socket. The VOPR (`vopr.zig`) builds every peer this way.
+/// `start_tick` is how long the game has already been open.
 pub fn soakPeerInitInPlaceSimulated(
     self: *SoakPeer,
     gpa: std.mem.Allocator,
@@ -198,9 +199,10 @@ pub fn soakPeerInitInPlaceSimulated(
     slot: u32,
     bot_seed: u64,
     simulated: *sim_network.SimNetwork,
+    start_tick: u32,
 ) !void {
     assert(cfg.mode != .offline);
-    return soakPeerInitInPlaceOn(self, gpa, bvh, cfg, slot, bot_seed, simulated);
+    return soakPeerInitInPlaceOn(self, gpa, bvh, cfg, slot, bot_seed, simulated, start_tick);
 }
 
 noinline fn soakPeerInitInPlaceOn(
@@ -211,6 +213,7 @@ noinline fn soakPeerInitInPlaceOn(
     slot: u32,
     bot_seed: u64,
     simulated: ?*sim_network.SimNetwork,
+    start_tick: u32,
 ) !void {
     assert(cfg.mode != .offline);
     assert(slot < limits.MAX_NET_PLAYERS);
@@ -249,11 +252,12 @@ noinline fn soakPeerInitInPlaceOn(
         spawn.xy,
         spawn.yaw,
     );
+    self.sim.tick_index = start_tick;
 
     // 6. Net + bot driver. Driver seeding is mixed with the slot
     // so each peer in the run produces an independent command
     // stream from the same global seed (see `ai/bot.zig`).
-    try soakPeerInitNet(self, gpa, cfg, simulated);
+    try soakPeerInitNet(self, gpa, cfg, simulated, start_tick);
     errdefer network.deinit(self.net);
 
     // 7. Wire sim's peer-apply / history attaches based on role.
@@ -341,13 +345,14 @@ fn soakPeerInitNet(
     gpa: std.mem.Allocator,
     cfg: net_cli.Config,
     simulated: ?*sim_network.SimNetwork,
+    start_tick: u32,
 ) !void {
     self.net = try gpa.create(network.NetState);
     errdefer gpa.destroy(self.net);
     if (simulated) |sim_net| {
-        try network.initInPlaceSimulated(self.net, gpa, cfg, 0, sim_net);
+        try network.initInPlaceSimulated(self.net, gpa, cfg, start_tick, sim_net);
     } else {
-        try network.initInPlace(self.net, gpa, cfg, 0);
+        try network.initInPlace(self.net, gpa, cfg, start_tick);
     }
 }
 
@@ -437,6 +442,10 @@ pub fn soakPeerClientStep(client: *SoakPeer, command: *const input_state.FrameCo
         .stall => {},
         .jump => |jump_ticks| {
             client.sim.tick_index += jump_ticks;
+            tick.tickOnce(&client.sim, tick.TICK_PERIOD_S, command);
+        },
+        .rewind => |tick_index| {
+            tick.simRewind(&client.sim, tick_index);
             tick.tickOnce(&client.sim, tick.TICK_PERIOD_S, command);
         },
     }

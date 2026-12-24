@@ -70,6 +70,7 @@ pub fn clientHandler(
 
     switch (ptype) {
         .handshake_response => {
+            const waiting = !self.client_handshake.response_received;
             handshake.clientHandlePacket(
                 @ptrCast(&self.client_handshake),
                 source,
@@ -77,6 +78,7 @@ pub fn clientHandler(
                 header,
                 payload,
             );
+            if (waiting and self.client_handshake.response_received) planRewind(self);
         },
         .snapshot => {
             clientDecodeSnapshot(self, payload);
@@ -90,6 +92,76 @@ pub fn clientHandler(
             // would never send these in v1.
         },
     }
+}
+
+// =============================================================================
+// Client — losing the server and joining again
+// =============================================================================
+
+pub const Link = enum {
+    /// Asking for the first time.
+    joining,
+    playing,
+    /// Asking again, after the server went silent.
+    rejoining,
+};
+
+/// Where this client stands with its server.
+pub fn clientLink(self: *const NetState) Link {
+    assert(self.mode == .client);
+    const c = &self.transport.connections[self.client_handshake.server_conn_index];
+    if (c.state == .connected) return .playing;
+    return if (self.counters.reconnects_total == 0) .joining else .rejoining;
+}
+
+/// When the timeout has given the server up, ask it for a place again, as
+/// a new player. The old connection cannot be picked up where it broke
+/// off: the server may have dropped it, or may itself be a new process.
+/// If it still holds the old place, that times out there.
+pub fn clientRejoinIfLost(self: *NetState, now_tick: u32) void {
+    assert(self.mode == .client);
+    const c = &self.transport.connections[self.client_handshake.server_conn_index];
+    if (c.state != .disconnected) return;
+    const server_endpoint = c.endpoint;
+    transport.transportReopen(&self.transport) catch {
+        self.counters.reopen_errors_total += 1;
+        return;
+    };
+    forgetConnection(self);
+    self.counters.reconnects_total += 1;
+    const config = self.client_handshake.config;
+    // The table was emptied just now, so it has room and no duplicate.
+    handshake.clientInit(&self.client_handshake, &self.transport, server_endpoint, config, now_tick) catch unreachable;
+    assert(self.transport.connections[self.client_handshake.server_conn_index].state == .pending);
+}
+
+/// Start with nothing learned from a server. The next one may count its
+/// ticks from zero, and would then look older than all we remember.
+pub fn forgetConnection(self: *NetState) void {
+    snapshot_history.initInPlace(self.history);
+    if (self.latest_decoded) |decoded| decoded.* = std.mem.zeroes(snapshot.WorldSnapshot);
+    self.counters.latest_decoded_tick = 0;
+    self.last_input_send_tick = 0;
+    self.input_timing = std.mem.zeroes(net.InputTiming);
+    self.input_timing.slack_min_ticks = std.math.maxInt(i32);
+
+    // `MAX_PLAYERS` means "slot never located"; 0 would name the server's
+    // own player. Diagnostics only: the reconciler rescans every snapshot.
+    self.client_my_slot = limits.MAX_PLAYERS;
+    self.client_last_reconciled_tick = 0;
+    assert(self.input_timing.pending_rewind_tick == 0);
+    assert(self.client_my_slot == limits.MAX_PLAYERS);
+}
+
+/// The server just let us in. Stalls and jumps close any gap but this one:
+/// a clock so far ahead that the server refuses our inputs as too early.
+fn planRewind(self: *NetState) void {
+    assert(self.client_handshake.response_received);
+    assert(self.input_timing.pending_rewind_tick == 0);
+    const server_tick = self.client_handshake.response.server_start_tick;
+    if (self.last_tick <= server_tick +| limits.INPUT_RING_TICKS_PER_PEER) return;
+    // Tick 0 marks empty slots everywhere.
+    self.input_timing.pending_rewind_tick = @max(server_tick, 1);
 }
 
 /// Decode a snapshot delta payload from the server. Picks the
@@ -257,6 +329,7 @@ pub fn clientSendRecentInputs(
 ) void {
     assert(self.mode != .offline);
     if (self.mode != .client) return;
+    if (self.input_timing.pending_rewind_tick > 0) return; // Numbered for no server.
     if (sim_tick_index < 2) return; // Tick 0 is never recorded.
     assert(sim_tick_index - 1 <= std.math.maxInt(u32));
 
@@ -279,6 +352,17 @@ pub fn clientTakeTickCorrection(self: *NetState, can_stall: bool) net.TickCorrec
     if (self.mode != .client) return .none;
     const timing = &self.input_timing;
     assert(timing.samples <= limits.INPUT_SLACK_WINDOW_SAMPLES);
+    if (timing.pending_rewind_tick > 0) {
+        const tick = timing.pending_rewind_tick;
+        timing.pending_rewind_tick = 0;
+        assert(tick < self.last_tick);
+        self.last_tick = tick;
+        // As below, the timestamps move with the clock they were read from.
+        const c = &self.transport.connections[self.client_handshake.server_conn_index];
+        c.last_recv_tick = tick;
+        c.last_send_tick = tick;
+        return .{ .rewind = tick };
+    }
     if (timing.pending_jump_ticks > 0) {
         const jump_ticks = timing.pending_jump_ticks;
         timing.pending_jump_ticks = 0;

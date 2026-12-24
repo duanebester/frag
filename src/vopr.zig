@@ -275,15 +275,15 @@ fn reportCoverage(course: *const vopr.Course, scenario: *const script.Scenario, 
 }
 
 /// Fails a large enough batch in which nobody crashed, had an outage, lost
-/// the server or met forged packets.
+/// the server, met forged packets or was there before the server.
 fn reportCrowdCoverage(crowd: *const crowds.Tally, seed_count: u32) bool {
     assert(seed_count > 0);
     assert(crowd.losses_unexplained == 0);
-    std.debug.print("people: {d} joins, {d} crashes, {d} outages, {d} lost connections, {d} forged packets\n", .{
-        crowd.joins, crowd.crashes, crowd.outages, crowd.losses, crowd.forged,
+    std.debug.print("people: {d} joins, {d} of them before the server, {d} crashes, {d} outages, {d} lost connections, {d} forged packets\n", .{
+        crowd.joins, crowd.early, crowd.crashes, crowd.outages, crowd.losses, crowd.forged,
     });
     if (seed_count < COVERAGE_SEED_COUNT) return true;
-    if (crowd.crashes > 0 and crowd.outages > 0 and crowd.losses > 0 and crowd.forged > 0) return true;
+    if (crowd.early > 0 and crowd.crashes > 0 and crowd.outages > 0 and crowd.losses > 0 and crowd.forged > 0) return true;
     std.debug.print("  FAIL: the batch never saw one of these\n", .{});
     return false;
 }
@@ -333,6 +333,7 @@ fn runAndCheck(gpa: std.mem.Allocator, course: *vopr.Course, scenario: *const sc
     );
     if (conditions.messy) printCrowd(&first);
     people.joins += first.crowd.joins;
+    people.early += first.crowd.early;
     people.crashes += first.crowd.crashes;
     people.outages += first.crowd.outages;
     people.losses += first.crowd.losses;
@@ -343,8 +344,8 @@ fn runAndCheck(gpa: std.mem.Allocator, course: *vopr.Course, scenario: *const sc
 fn printCrowd(outcome: *const vopr.Outcome) void {
     const crowd = &outcome.crowd;
     assert(crowd.joins > 0);
-    std.debug.print("    joins={d} crashes={d} outages={d} lost={d} damaged={d} forged={d} refused_inputs={d}\n", .{
-        crowd.joins, crowd.crashes, crowd.outages, crowd.losses, outcome.corrupted, crowd.forged, outcome.refused_inputs,
+    std.debug.print("    joins={d} early={d} crashes={d} outages={d} lost={d} damaged={d} forged={d} refused_inputs={d}\n", .{
+        crowd.joins, crowd.early, crowd.crashes, crowd.outages, crowd.losses, outcome.corrupted, crowd.forged, outcome.refused_inputs,
     });
 }
 

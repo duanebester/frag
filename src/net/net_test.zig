@@ -819,6 +819,7 @@ test "NetState timing: a line that fails right after the first jump does not cau
                 client_tick += ticks + 1;
                 if (jumped_at == null) jumped_at = server_tick;
             },
+            .rewind => unreachable, // This client starts behind.
         }
         // Down for 0.4 s: longer than the samples skipped after a jump,
         // shorter than the client remembers its sends.
@@ -831,6 +832,77 @@ test "NetState timing: a line that fails right after the first jump does not cau
     try testing.expectEqual(1, client.counters.tick_jumps_total);
     try testing.expect(client_tick >= start + 399);
     try testing.expect(client_tick < start + 399 + limits.INPUT_RING_TICKS_PER_PEER);
+}
+
+test "NetState rejoin: a restarted server gets its client back, clock and all" {
+    // The first server is at tick 5000 when it dies. The one started in its
+    // place counts from 0, so the client must notice the silence, ask again,
+    // turn its clock back and drop what the first server told it.
+    resetNetwork();
+    const gpa = testing.allocator;
+    const server_config: cli.Config = .{
+        .mode = .server,
+        .listen_endpoint = std.mem.zeroes(socket.Endpoint),
+        .connect_endpoint = std.mem.zeroes(socket.Endpoint),
+    };
+    const server = try gpa.create(NetState);
+    defer gpa.destroy(server);
+    try initInPlace(server, gpa, server_config, 5000);
+    defer deinit(server);
+    netTick(server, 5000, null);
+    const address = server.transport.sim_endpoint;
+    const client = try gpa.create(NetState);
+    defer gpa.destroy(client);
+    try initInPlace(client, gpa, .{
+        .mode = .client,
+        .listen_endpoint = std.mem.zeroes(socket.Endpoint),
+        .connect_endpoint = address,
+    }, 0);
+    defer deinit(client);
+    const old_port = client.transport.sim_endpoint.host_port;
+    const world = try makeServerSnapshot(gpa, 5000);
+    defer gpa.destroy(world);
+
+    var server_tick: u32 = 5000;
+    var client_tick: u32 = 0;
+    var rewinds: u32 = 0;
+    const restart_step = 400;
+    for (1..restart_step + 3 * handshake.DEFAULT_CONFIG.timeout_ticks) |step| {
+        if (step == restart_step) {
+            try testing.expect(client.counters.latest_decoded_tick > 5000);
+            deinit(server);
+            try initInPlace(server, gpa, server_config, 0);
+            // The network hands out new addresses; a restart keeps its own.
+            for (&test_network.endpoints) |*endpoint| {
+                if (std.meta.eql(endpoint.*, server.transport.sim_endpoint)) endpoint.* = address;
+            }
+            server.transport.sim_endpoint = address;
+            server_tick = 0;
+        }
+        server_tick += 1;
+        world.tick = server_tick;
+        netTick(server, server_tick, world);
+        switch (net.clientTakeTickCorrection(client, true)) {
+            .none => client_tick += 1,
+            .run_extra => client_tick += 2,
+            .stall => {},
+            .jump => |ticks| client_tick += ticks + 1,
+            .rewind => |tick| {
+                rewinds += 1;
+                client_tick = tick + 1;
+            },
+        }
+        netTick(client, client_tick, null);
+        clientSendInput(client, client_tick, makeInput(1, 0, 0));
+    }
+    try testing.expectEqual(1, rewinds);
+    try testing.expectEqual(1, client.counters.reconnects_total);
+    try testing.expectEqual(net.Link.playing, net.clientLink(client));
+    try testing.expect(client.transport.sim_endpoint.host_port != old_port);
+    try testing.expect(client.counters.latest_decoded_tick + limits.SNAPSHOT_SEND_INTERVAL_TICKS >= server_tick);
+    try testing.expectEqual(0, client.counters.delta_decode_errors_total);
+    // In step again: the server has this client's input for its next tick.
+    try testing.expect(netLookupInputForSim(server, 0, server_tick + 1) != null);
 }
 
 test "NetState input: duplicate send for same tick is a no-op on the client" {

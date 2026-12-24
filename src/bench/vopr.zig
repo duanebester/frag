@@ -67,9 +67,8 @@ pub const MAX_SEATS = limits.MAX_NET_PLAYERS + 1;
 /// Settle phase length: 6 s, longer than the 4 s respawn so a player who
 /// died at the bell is back on its feet and reconciled before the check.
 const SETTLE_TICKS: u32 = 6 * limits.SIM_HZ;
-/// After a messy match it also covers a cut line found out late (6 s), the
-/// wait before starting the game again, and tries at a server still full of
-/// people who left (5 s).
+/// After a messy match it also covers a cut line found out late (6 s) and
+/// waiting for a server still full of people who left (5 s).
 const MESSY_SETTLE_TICKS: u32 = 24 * limits.SIM_HZ;
 /// The end of the settle phase, when every input must arrive on time.
 const CALM_TICKS: u32 = 3 * limits.SIM_HZ;
@@ -278,7 +277,7 @@ pub fn run(gpa: std.mem.Allocator, course: *Course, scenario: *const script.Scen
         .mode = .server,
         .listen_endpoint = .{ .host_addr = 0, .host_port = 0, ._pad = 0 },
         .connect_endpoint = std.mem.zeroes(socket.Endpoint),
-    }, 0, seed, sim_net);
+    }, 0, seed, sim_net, 0);
     defer soak_peer.soakPeerDeinit(server);
 
     const crowd = try gpa.create(crowds.Crowd);
@@ -288,7 +287,7 @@ pub fn run(gpa: std.mem.Allocator, course: *Course, scenario: *const script.Scen
     if (conditions.messy) {
         try crowd.arrive(conditions.vandal);
     } else {
-        for (0..crowd.count) |index| try crowd.join(@intCast(index));
+        for (0..crowd.count) |index| try crowd.join(@intCast(index), 0);
     }
 
     const cast = try gpa.create(Cast);
@@ -727,7 +726,7 @@ pub fn violation(outcome: *const Outcome, conditions: *const Conditions) ?[]cons
     const client_count = conditions.client_count;
     assert(client_count >= 1);
     assert(client_count <= MAX_CLIENTS);
-    if (outcome.clients_connected != client_count) return "a client lost its connection to the server";
+    if (outcome.clients_connected != client_count) return "a client did not get back to the server";
     if (outcome.clients_unseen != 0) return "a client never found itself in a decoded snapshot";
     if (outcome.prediction_error_m_max > PREDICTION_TOLERANCE_M) {
         return "a settled client's prediction did not converge on the server's position";
@@ -781,9 +780,10 @@ test "vopr: one faulty seed walks, fights, replays, and holds every invariant" {
     try testing.expect(course.zoneShare(script.zoneIndex(course.map, "catwalk").?) > 0);
 
     // The same map with people coming and going. In this seed somebody
-    // crashes, somebody loses the server, and there is a vandal.
+    // crashes, somebody loses the server and finds it again, somebody was
+    // there before the server, and there is a vandal.
     const messy: script.Scenario = .{ .steps = &.{.{ .fight = .{ .seconds = 12 } }}, .clients = .{ .min = 2, .max = 3 }, .connections = .messy };
-    const messy_seed: u64 = 10;
+    const messy_seed: u64 = 30;
     const chaos = conditionsFrom(&messy, messy_seed);
     try testing.expect(chaos.vandal);
     const wild = try run(testing.allocator, &course, &messy, messy_seed);
@@ -792,6 +792,7 @@ test "vopr: one faulty seed walks, fights, replays, and holds every invariant" {
     try testing.expectEqual(@as(?[]const u8, null), violation(&wild, &chaos));
     try testing.expect(wild.crowd.crashes > 0);
     try testing.expect(wild.crowd.losses > 0);
+    try testing.expect(wild.crowd.early > 0);
     try testing.expect(wild.crowd.joins > chaos.client_count);
 
     // The same map played by two teams of bots with a director.

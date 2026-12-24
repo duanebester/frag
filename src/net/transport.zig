@@ -389,14 +389,40 @@ pub fn transportInitServer(
 /// CLAUDE rule 5: 11 lines.
 pub fn transportInitClient(self: *Transport) InitError!void {
     initInPlace(self, .client);
-    self.socket = try socket.open();
-    errdefer socket.close_(&self.socket);
-
-    try socket.bindAny(&self.socket, 0);
-    try socket.setNonBlocking(&self.socket);
+    self.socket = try openClientSocket();
 
     assert(self.socket.fd != socket.Socket.invalid_fd);
     assert(self.connection_high_water == 0);
+}
+
+fn openClientSocket() InitError!socket.Socket {
+    var opened = try socket.open();
+    errdefer socket.close_(&opened);
+
+    try socket.bindAny(&opened, 0);
+    try socket.setNonBlocking(&opened);
+    assert(opened.fd != socket.Socket.invalid_fd);
+    return opened;
+}
+
+/// Move a client to a new socket, and so to a new port, with an empty
+/// connection table. To the server it is then a stranger, and nothing
+/// either side still remembers of the old connection can reach the new
+/// one. Keeps the counters and the synthetic loss. On an error the old
+/// socket stays, so the caller can try again.
+pub fn transportReopen(self: *Transport) InitError!void {
+    assert(self.role == .client);
+    assert(isBound(self));
+    if (self.simulated) |network| {
+        self.sim_endpoint = sim_network.rebind(network, self.sim_endpoint);
+    } else {
+        const opened = try openClientSocket();
+        socket.close_(&self.socket);
+        self.socket = opened;
+    }
+    for (&self.connections) |*c| connection.connectionReset(c);
+    self.connection_high_water = 0;
+    assert(isBound(self));
 }
 
 /// Bind a transport to a simulated network instead of a UDP socket.

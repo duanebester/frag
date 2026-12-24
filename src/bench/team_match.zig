@@ -257,7 +257,7 @@ pub fn run(gpa: std.mem.Allocator, yard: *Yard, seed: u64, ticks: u32) !Outcome 
         .mode = .server,
         .listen_endpoint = .{ .host_addr = 0, .host_port = 0, ._pad = 0 },
         .connect_endpoint = std.mem.zeroes(socket.Endpoint),
-    }, 0, seed, sim_net);
+    }, 0, seed, sim_net, 0);
     defer soak_peer.soakPeerDeinit(server);
 
     const self = try gpa.create(Match);
