@@ -38,6 +38,9 @@ pub const SOUND_ID_GRIND: u8 = 7;
 const SOUND_PRIORITY: u8 = 255;
 /// How far under the feet a piece still carries someone.
 const FOOTING_M: f32 = 0.12;
+/// A piece this close to someone may touch them. More than any piece moves
+/// in a tick.
+const REACH_MARGIN_M: f32 = 0.2;
 
 /// Everyone and everything that moves with the map.
 pub const Riders = struct {
@@ -53,6 +56,8 @@ pub const Stage = struct {
     /// The moving vertices, inside the map's own.
     vertices: []geom.Vertex,
     rest: [limits.MAX_PIECE_VERTICES]math.Vec3,
+    /// Each piece's two far corners at rest.
+    corners: [limits.MAX_MAP_PIECES][2]math.Vec3,
     /// 0 with every piece at rest, 1 with all of them slid out.
     phase: f32,
     /// The phase one tick earlier, for drawing between ticks.
@@ -74,6 +79,12 @@ pub const Stage = struct {
         self.vertices = vertices[first..map.vertices.len];
         assert(self.vertices.len <= self.rest.len);
         for (self.rest[0..self.vertices.len], self.vertices) |*rest, vertex| rest.* = vertex.position;
+        assert(map.pieces.len <= self.corners.len);
+        for (map.pieces, self.corners[0..map.pieces.len]) |piece, *corners| {
+            const own = self.rest[piece.first_vertex - first ..][0..piece.vertex_count];
+            corners.* = .{ own[0], own[0] };
+            for (own) |position| corners.* = .{ corners[0].min(position), corners[1].max(position) };
+        }
         self.phase = 0;
         self.phase_before = 0;
         self.out = false;
@@ -133,7 +144,7 @@ pub const Stage = struct {
         }
 
         self.place(next);
-        if (!crew.settle(next - before, self.bvh)) {
+        if (!crew.settle(self, next - before)) {
             self.place(before);
             crew.restore();
             self.waited += 1;
@@ -142,6 +153,23 @@ pub const Stage = struct {
         for (marks, carried[0..marks.len]) |*mark, motion| mark.position = mark.position.add(motion);
         self.elapsed += 1;
         return self.sound();
+    }
+
+    /// Whether a piece, where it is now, is near enough to touch someone at
+    /// `position`.
+    fn reaches(self: *const Stage, position: math.Vec3) bool {
+        assert(position.isFinite());
+        assert(self.map.pieces.len > 0);
+        const wide = pawn.PLAYER_RADIUS + REACH_MARGIN_M;
+        const size = math.Vec3.init(wide, wide, pawn.PLAYER_HEIGHT * 0.5 + REACH_MARGIN_M);
+        for (self.map.pieces, self.corners[0..self.map.pieces.len]) |piece, corners| {
+            const offset = piece.shift.scale(self.phase);
+            const low = corners[0].add(offset).sub(size);
+            const high = corners[1].add(offset).add(size);
+            const across = position.x() >= low.x() and position.x() <= high.x() and position.y() >= low.y() and position.y() <= high.y();
+            if (across and position.z() >= low.z() and position.z() <= high.z()) return true;
+        }
+        return false;
     }
 
     fn sound(self: *const Stage) ?snapshot.AudioEvent {
@@ -195,11 +223,16 @@ const Crew = struct {
     }
 
     /// Carry and push everyone. False when someone has nowhere to go.
-    fn settle(self: *Crew, progress: f32, bvh: *const accel.Bvh) bool {
+    fn settle(self: *Crew, stage: *const Stage, progress: f32) bool {
+        const bvh = stage.bvh;
         assert(@abs(progress) <= 1);
         assert(self.count > 0);
         for (self.members[0..self.count]) |*member| {
             const ride = if (member.carrier) |piece| piece.shift.scale(progress) else math.Vec3.zero;
+            // A tight corner of the map can wedge someone just as two
+            // pieces would. Out of reach of them, that is no reason to
+            // wait: one person there used to stop the map for good.
+            if (member.carrier == null and !stage.reaches(member.position)) continue;
             const settled = push(member.position, ride, bvh);
             // Two walls closing in push back and forth and never let go.
             if (push(settled.position, math.Vec3.zero, bvh).iterations_used == capsule.MAX_PUSH_ITERATIONS) return false;
@@ -256,6 +289,9 @@ const yard: bake.MapDesc = .{
     .brushes = &.{
         .{ .box = .{ .min = v(-10, -10, -0.5), .max = v(10, 10, 0) } },
         .{ .box = .{ .min = v(6.5, -10, 0), .max = v(7, 10, 4) } },
+        // A gap far from the pieces, narrower than a player.
+        .{ .box = .{ .min = v(-10, -6, 0), .max = v(-9.5, -3, 4) } },
+        .{ .box = .{ .min = v(-8.8, -6, 0), .max = v(-8.3, -3, 4) } },
     },
     .spawns = &.{v(-8, -8, 1)},
     .sun_dir = v(0, 0.6, -0.8),
@@ -343,4 +379,16 @@ test "stage: a move waits rather than crush someone, then finishes" {
     for (0..MOVE_TICKS) |_| rig.step();
     try testing.expect(!rig.stage.moving());
     try testing.expectEqual(@as(f32, 1), rig.stage.phase);
+}
+
+test "stage: someone wedged far from every piece does not hold it up" {
+    const rig = try Rig.init();
+    defer testing.allocator.destroy(rig);
+    rig.host.position = v(-9.15, -4.5, 0.95);
+    // The gap does wedge them, or this would prove nothing.
+    try testing.expectEqual(capsule.MAX_PUSH_ITERATIONS, push(rig.host.position, math.Vec3.zero, &rig.bvh).iterations_used);
+    rig.stage.send(true);
+    for (0..MOVE_TICKS) |_| rig.step();
+    try testing.expect(!rig.stage.moving());
+    try testing.expectEqual(0, rig.stage.waited);
 }
