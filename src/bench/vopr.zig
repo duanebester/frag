@@ -20,8 +20,12 @@
 //! and fires when the aim settles. A client aims at where it *sees* a
 //! target, so its hits depend on lag-comp rewinding to that view.
 //!
-//! After the last step comes a settle phase: the network heals and every
-//! bot stands still for `SETTLE_TICKS`, longer than a respawn. Then each
+//! In a messy scenario people also come and go, lines go dead and packets
+//! arrive damaged (`bench/crowd.zig`).
+//!
+//! After the last step comes a settle phase: the network heals, everyone
+//! who is missing comes back, and every bot stands still for
+//! `SETTLE_TICKS`, longer than a respawn. Then each
 //! client's prediction must match its own entry in the server's latest
 //! snapshot, tick for tick.
 
@@ -30,6 +34,7 @@ const assert = std.debug.assert;
 
 const accel = @import("../core/bvh.zig");
 const ai_bot = @import("../ai/bot.zig");
+const crowds = @import("crowd.zig");
 const damage = @import("../sim/systems/damage.zig");
 const geom = @import("../geom/comptime.zig");
 const hit_check = @import("hit_check.zig");
@@ -41,6 +46,7 @@ const maps = @import("../maps/maps.zig");
 const math = @import("../core/math.zig");
 const network = @import("../net/net.zig");
 const pathing = @import("../ai/routes.zig");
+const peers = @import("../sim/peer_players.zig");
 const pawn = @import("../game/player.zig");
 const rng = @import("../core/rng.zig");
 const script = @import("scenario.zig");
@@ -51,15 +57,22 @@ const socket = @import("../platform/socket.zig");
 const team_match = @import("team_match.zig");
 const teams = @import("../sim/teams.zig");
 const tick = @import("../sim/tick.zig");
-const transport = @import("../net/transport.zig");
 const vitals = @import("../sim/health.zig");
 
 const MAX_CLIENTS = script.MAX_CLIENTS;
-pub const MAX_SEATS = MAX_CLIENTS + 1;
+/// The host, and every slot a connection can hold. People who left hold
+/// theirs until the server gives up on them.
+pub const MAX_SEATS = limits.MAX_NET_PLAYERS + 1;
 
 /// Settle phase length: 6 s, longer than the 4 s respawn so a player who
 /// died at the bell is back on its feet and reconciled before the check.
 const SETTLE_TICKS: u32 = 6 * limits.SIM_HZ;
+/// After a messy match it also covers a cut line found out late (6 s), the
+/// wait before starting the game again, and tries at a server still full of
+/// people who left (5 s).
+const MESSY_SETTLE_TICKS: u32 = 24 * limits.SIM_HZ;
+/// The end of the settle phase, when every input must arrive on time.
+const CALM_TICKS: u32 = 3 * limits.SIM_HZ;
 
 /// How far a settled client's prediction may sit from the server's
 /// position. 1 cm is 40 wire quanta (1/4096 m), far above rounding
@@ -79,6 +92,8 @@ const WALL_CLEARANCE_M: f32 = 0.2;
 
 comptime {
     assert(SETTLE_TICKS > limits.SIM_HZ * 5);
+    assert(MESSY_SETTLE_TICKS > SETTLE_TICKS);
+    assert(CALM_TICKS < SETTLE_TICKS);
     assert(MAX_SEATS <= limits.SIM_NETWORK_MAX_ENDPOINTS);
     assert(MAX_CLIENTS < limits.MAX_NET_PLAYERS);
     assert(WALL_CLEARANCE_M < pawn.PLAYER_RADIUS);
@@ -145,12 +160,17 @@ pub const Course = struct {
 pub const Conditions = struct {
     client_count: u32,
     faults: sim_network.Faults,
+    messy: bool,
+    /// Someone sends the server forged packets.
+    vandal: bool,
 };
 
 pub const Outcome = struct {
     fingerprint: u64,
     clients_connected: u32,
     server_peers_connected: u32,
+    /// Clients' players standing in the server's world.
+    server_bodies: u32,
     decode_errors: u64,
     queue_full: u64,
     damage_total: u64,
@@ -169,6 +189,13 @@ pub const Outcome = struct {
     /// those it had to carry the last command forward for.
     input_lookups_hit: u64,
     input_lookups_missed: u64,
+    /// The same at the end of the settle phase, on a perfect network.
+    calm_hit: u64,
+    calm_missed: u64,
+    corrupted: u64,
+    /// Inputs the server could not read.
+    refused_inputs: u64,
+    crowd: crowds.Tally,
     /// Player-ticks spent off the map or inside something solid.
     places: PlaceTally,
     /// Bit i is set when someone entered the map's zone i.
@@ -178,7 +205,8 @@ pub const Outcome = struct {
 };
 
 pub const HitTally = struct { checked: u64, invalid: u64, swings: u64, blasts: u64 };
-pub const PlaceTally = struct { off_map: u64, in_wall: u64, first: ?math.Vec3 };
+/// `unseen` counts ticks with more players than a snapshot can show.
+pub const PlaceTally = struct { off_map: u64, in_wall: u64, unseen: u64 = 0, first: ?math.Vec3 };
 
 /// What each player is doing. Seat 0 is the host, seat i + 1 client i.
 const Cast = struct {
@@ -195,7 +223,7 @@ const Director = struct {
     index: u32,
     step_ticks: u32,
     /// Seats that have reached the current `go_to` zone.
-    arrived: u32,
+    arrived: u64,
     failed: ?u32,
 
     fn playing(self: *const Director) bool {
@@ -210,7 +238,12 @@ pub fn conditionsFrom(scenario: *const script.Scenario, seed: u64) Conditions {
     var random: rng.Rng = undefined;
     rng.initInPlace(&random, seed ^ 0x5CE7_A210_5CE7_A210);
     const spread = scenario.clients.max - scenario.clients.min;
-    const client_count = scenario.clients.min + rng.next_u32_below(&random, spread + 1);
+    const messy = scenario.connections == .messy;
+    var extra = rng.next_u32_below(&random, spread + 1);
+    // Big matches are slow to play, so a second draw makes messy ones rarer.
+    // One in eight fills the server, which is where people get turned away.
+    if (messy) extra = if (rng.next_u32_below(&random, 8) == 0) spread else rng.next_u32_below(&random, extra + 1);
+    const client_count = scenario.clients.min + extra;
     const latency_ms_min: u64 = rng.next_u32_below(&random, 40);
     const jitter_ms: u64 = rng.next_u32_below(&random, 60);
     assert(client_count >= 1);
@@ -222,8 +255,10 @@ pub fn conditionsFrom(scenario: *const script.Scenario, seed: u64) Conditions {
             .latency_ns_max = (latency_ms_min + jitter_ms) * std.time.ns_per_ms,
             .drop_u16 = @intCast(rng.next_u32_below(&random, 6554)), // < 10%
             .duplicate_u16 = @intCast(rng.next_u32_below(&random, 3277)), // < 5%
-            .corrupt_u16 = 0,
+            .corrupt_u16 = if (messy) @intCast(rng.next_u32_below(&random, 3277)) else 0, // < 5%
         },
+        .messy = messy,
+        .vandal = messy and rng.next_u32_below(&random, 2) == 0,
     };
 }
 
@@ -246,24 +281,20 @@ pub fn run(gpa: std.mem.Allocator, course: *Course, scenario: *const script.Scen
     }, 0, seed, sim_net);
     defer soak_peer.soakPeerDeinit(server);
 
-    var client_slots: [MAX_CLIENTS]*soak_peer.SoakPeer = undefined;
-    var built: u32 = 0;
-    defer freeClients(gpa, client_slots[0..built]);
-    while (built < conditions.client_count) : (built += 1) {
-        const client = try gpa.create(soak_peer.SoakPeer);
-        errdefer gpa.destroy(client);
-        try soak_peer.soakPeerInitInPlaceSimulated(client, gpa, course.bvh, .{
-            .mode = .client,
-            .listen_endpoint = std.mem.zeroes(socket.Endpoint),
-            .connect_endpoint = try transport.transportLocalEndpoint(&server.net.transport),
-        }, built + 1, seed, sim_net);
-        client_slots[built] = client;
+    const crowd = try gpa.create(crowds.Crowd);
+    defer gpa.destroy(crowd);
+    crowd.initInPlace(gpa, server, sim_net, conditions.client_count, seed);
+    defer crowd.deinit();
+    if (conditions.messy) {
+        try crowd.arrive(conditions.vandal);
+    } else {
+        for (0..crowd.count) |index| try crowd.join(@intCast(index));
     }
 
     const cast = try gpa.create(Cast);
     defer gpa.destroy(cast);
     castInitInPlace(cast, seed);
-    return play(course, scenario, cast, server, client_slots[0..built], sim_net, seed);
+    return play(course, scenario, cast, crowd, seed);
 }
 
 noinline fn castInitInPlace(self: *Cast, seed: u64) void {
@@ -283,18 +314,18 @@ fn play(
     course: *Course,
     scenario: *const script.Scenario,
     cast: *Cast,
-    server: *soak_peer.SoakPeer,
-    clients: []*soak_peer.SoakPeer,
-    sim_net: *sim_network.SimNetwork,
+    crowd: *crowds.Crowd,
     seed: u64,
-) Outcome {
+) !Outcome {
     assert(scenario.steps.len > 0);
-    assert(clients.len > 0);
-    var hit_log: damage.HitLog = undefined;
-    hit_log.count = 0;
-    tick.simAttachHitLog(&server.sim, &hit_log);
-    var hits: HitTally = .{ .checked = 0, .invalid = 0, .swings = 0, .blasts = 0 };
-    var combat_seen: u64 = 0;
+    assert(crowd.count > 0);
+    const server = crowd.server;
+    const messy = scenario.connections == .messy;
+    const settle_ticks: u32 = if (messy) MESSY_SETTLE_TICKS else SETTLE_TICKS;
+    var calm_from: [2]u64 = undefined;
+    var judge: Judge = .{ .log = undefined, .combat_seen = 0, .tally = .{ .checked = 0, .invalid = 0, .swings = 0, .blasts = 0 } };
+    judge.log.count = 0;
+    tick.simAttachHitLog(&server.sim, &judge.log);
     var places: PlaceTally = .{ .off_map = 0, .in_wall = 0, .first = null };
     var zones_visited: u64 = 0;
     var director: Director = .{ .steps = scenario.steps, .index = 0, .step_ticks = 0, .arrived = 0, .failed = null };
@@ -302,47 +333,74 @@ fn play(
     var fingerprint: u64 = seed;
     var settled: u32 = 0;
     var t: u32 = 1;
-    while (settled < SETTLE_TICKS) : (t += 1) {
+    while (settled < settle_ticks) : (t += 1) {
         const playing = director.playing();
         if (!playing) {
-            if (settled == 0) sim_network.setFaults(sim_net, sim_network.FAULTS_NONE);
+            if (settled == 0) sim_network.setFaults(crowd.sim_net, sim_network.FAULTS_NONE);
+            if (settled == settle_ticks - CALM_TICKS) calm_from = inputLookups(server);
             settled += 1;
         }
-        sim_network.advance(sim_net, @as(u64, t) * tick.TICK_PERIOD_NS);
-        stepTick(course, cast, server, clients, t, if (playing) &director else null);
-        hits.checked += hit_log.count;
-        hits.invalid += hit_check.countInvalid(&server.sim, &hit_log, null);
-        hit_log.count = 0;
-        while (server.sim.combat.next(&combat_seen)) |hit| {
-            switch (hit.kind) {
-                .body, .head => {},
-                .melee => {
-                    hits.swings += 1;
-                    hits.invalid += @intFromBool(!hit_check.swingCouldLand(&server.sim, &hit));
-                },
-                .grenade => {
-                    hits.blasts += 1;
-                    hits.invalid += @intFromBool(!hit_check.blastCouldLand(&server.sim, &hit));
-                },
-            }
+        sim_network.advance(crowd.sim_net, @as(u64, t) * tick.TICK_PERIOD_NS);
+        if (messy) {
+            if (playing) try crowd.step(t) else try crowd.settle(t);
         }
+        stepTick(course, cast, crowd, &judge, t, if (playing) &director else null);
         const seen = checkPlaces(course, &cast.positions, &server.sim, &places);
         zones_visited |= seen.zones;
-        if (playing) advance(course, cast, &director, seen.seats_by_zone[0..], @intCast(clients.len + 1));
+        if (playing) advance(course, cast, &director, seen.seats_by_zone[0..], crowd.count + 1);
         if (soak_peer.soakPeerLatestPublished(server)) |snap| {
             fingerprint = std.hash.XxHash3.hash(fingerprint, std.mem.asBytes(snap));
         }
     }
-    var outcome = outcomeOf(server, clients, sim_net, fingerprint);
-    outcome.hits = hits;
+    var outcome = outcomeOf(crowd, fingerprint);
+    const calm_to = inputLookups(server);
+    outcome.calm_hit = calm_to[0] - calm_from[0];
+    outcome.calm_missed = calm_to[1] - calm_from[1];
+    outcome.hits = judge.tally;
     outcome.places = places;
     outcome.zones_visited = zones_visited;
     outcome.step_unfinished = director.failed;
     return outcome;
 }
 
+/// Checks every hit the server accepts.
+const Judge = struct {
+    log: damage.HitLog,
+    combat_seen: u64,
+    tally: HitTally,
+
+    /// Call between the server's tick and its network poll, which may
+    /// remove somebody who was hit in that very tick.
+    fn look(self: *Judge, sim: *const tick.SimState) void {
+        assert(self.log.count <= self.log.records.len);
+        assert(self.combat_seen <= sim.combat.total);
+        self.tally.checked += self.log.count;
+        self.tally.invalid += hit_check.countInvalid(sim, &self.log, null);
+        self.log.count = 0;
+        while (sim.combat.next(&self.combat_seen)) |hit| {
+            switch (hit.kind) {
+                .body, .head => {},
+                .melee => {
+                    self.tally.swings += 1;
+                    self.tally.invalid += @intFromBool(!hit_check.swingCouldLand(sim, &hit));
+                },
+                .grenade => {
+                    self.tally.blasts += 1;
+                    self.tally.invalid += @intFromBool(!hit_check.blastCouldLand(sim, &hit));
+                },
+            }
+        }
+    }
+};
+
+/// Peer-ticks simulated with their own input, and without it.
+fn inputLookups(server: *const soak_peer.SoakPeer) [2]u64 {
+    assert(server.is_host);
+    return .{ server.net.counters.input_lookups_hit_total, server.net.counters.input_lookups_missed_total };
+}
+
 /// Count a tick against the current step and move on when it is done.
-fn advance(course: *const Course, cast: *Cast, director: *Director, seats_by_zone: []const u32, seat_count: u32) void {
+fn advance(course: *const Course, cast: *Cast, director: *Director, seats_by_zone: []const u64, seat_count: u32) void {
     assert(director.playing());
     assert(seat_count <= MAX_SEATS);
     director.step_ticks += 1;
@@ -350,7 +408,7 @@ fn advance(course: *const Course, cast: *Cast, director: *Director, seats_by_zon
         .go_to => |name| done: {
             // Validated against this map, so the zone exists.
             director.arrived |= seats_by_zone[script.zoneIndex(course.map, name).?];
-            const all = (@as(u32, 1) << @intCast(seat_count)) - 1;
+            const all = (@as(u64, 1) << @intCast(seat_count)) - 1;
             if (director.arrived == all) break :done true;
             if (director.step_ticks >= GO_TO_TICKS_MAX) director.failed = director.index;
             break :done false;
@@ -365,19 +423,21 @@ fn advance(course: *const Course, cast: *Cast, director: *Director, seats_by_zon
     for (&cast.walkers) |*walker| walker.goal = null;
 }
 
-const Seen = struct { zones: u64, seats_by_zone: [limits.MAX_MAP_ZONES]u32 };
+const Seen = struct { zones: u64, seats_by_zone: [limits.MAX_MAP_ZONES]u64 };
 
 /// Where the server says everyone is. Tallies players who are somewhere
 /// they cannot be and marks the places and zones they reached.
 pub fn checkPlaces(course: *Course, positions: *[MAX_SEATS]?math.Vec3, sim: *const tick.SimState, tally: *PlaceTally) Seen {
     assert(sim.bvh == course.bvh);
-    comptime assert(MAX_SEATS <= 32);
+    comptime assert(MAX_SEATS < 64);
     var seen: Seen = .{ .zones = 0, .seats_by_zone = @splat(0) };
+    var present: u32 = 0;
     for (0..MAX_SEATS) |seat| {
         const player = hit_check.seatPlayer(sim, @intCast(seat)) orelse {
             positions[seat] = null;
             continue;
         };
+        present += 1;
         const position = player.position;
         const off_map = !pathing.insideMap(course.map, position);
         const in_wall = !off_map and insideSolid(course.bvh, positions[seat], position);
@@ -394,9 +454,10 @@ pub fn checkPlaces(course: *Course, positions: *[MAX_SEATS]?math.Vec3, sim: *con
         const zones = pathing.zonesAt(course.map, position);
         seen.zones |= zones;
         for (course.map.zones, 0..) |_, zone| {
-            if ((zones >> @intCast(zone)) & 1 == 1) seen.seats_by_zone[zone] |= @as(u32, 1) << @intCast(seat);
+            if ((zones >> @intCast(zone)) & 1 == 1) seen.seats_by_zone[zone] |= @as(u64, 1) << @intCast(seat);
         }
     }
+    tally.unseen += @intFromBool(present > limits.MAX_PLAYERS);
     return seen;
 }
 
@@ -420,14 +481,6 @@ fn insideSolid(bvh: *const accel.Bvh, previous: ?math.Vec3, position: math.Vec3)
     return accel.traceRay(bvh, math.Ray.init(previous.?, moved.scale(1.0 / distance)), distance).hit;
 }
 
-fn freeClients(gpa: std.mem.Allocator, clients: []*soak_peer.SoakPeer) void {
-    assert(clients.len <= MAX_CLIENTS);
-    for (clients) |client| {
-        soak_peer.soakPeerDeinit(client);
-        gpa.destroy(client);
-    }
-}
-
 /// One tick for every peer, in the order the engine runs it: clients
 /// simulate, poll, send input, and reconcile; then the server simulates,
 /// polls, publishes, and admits or retires peers. No director means the
@@ -435,15 +488,20 @@ fn freeClients(gpa: std.mem.Allocator, clients: []*soak_peer.SoakPeer) void {
 fn stepTick(
     course: *const Course,
     cast: *Cast,
-    server: *soak_peer.SoakPeer,
-    clients: []*soak_peer.SoakPeer,
+    crowd: *crowds.Crowd,
+    judge: *Judge,
     t: u32,
     director: ?*const Director,
 ) void {
+    const server = crowd.server;
     assert(server.is_host);
     assert(t > 0);
-    for (clients, 1..) |client, seat| {
-        assert(!client.is_host);
+    for (crowd.seats[0..crowd.count], 1..) |*person, seat| {
+        const client = person.client orelse {
+            // Whoever comes back starts at a spawn.
+            cast.walkers[seat].goal = null;
+            continue;
+        };
         const command = commandFor(course, cast, @intCast(seat), director, .{
             .me = &client.sim.player,
             .world = client.net.latest_decoded,
@@ -469,6 +527,7 @@ fn stepTick(
         .my_id = snapshot.PLAYER_ID_HOST,
     });
     tick.tickOnce(&server.sim, tick.TICK_PERIOD_S, &command);
+    judge.look(&server.sim);
     network.netTick(server.net, t, null);
     if (soak_peer.soakPeerLatestPublished(server)) |snap| network.serverPublishToPeers(server.net, snap, t);
     soak_peer.reconcilePeerPlayersHarness(server);
@@ -593,18 +652,21 @@ fn clientPlayerId(client: *const soak_peer.SoakPeer) u8 {
     return @intCast(handshake.response.client_id);
 }
 
-fn outcomeOf(
-    server: *const soak_peer.SoakPeer,
-    clients: []const *soak_peer.SoakPeer,
-    sim_net: *const sim_network.SimNetwork,
-    server_fingerprint: u64,
-) Outcome {
+fn outcomeOf(crowd: *const crowds.Crowd, server_fingerprint: u64) Outcome {
+    const server = crowd.server;
+    const sim_net = crowd.sim_net;
     assert(server.is_host);
     var outcome: Outcome = .{
         .fingerprint = server_fingerprint,
         .clients_connected = 0,
         .server_peers_connected = network.connectedPeerCount(server.net),
-        .decode_errors = server.net.counters.input_decode_errors_total,
+        .server_bodies = peers.peerCount(server.peer_players),
+        .decode_errors = crowd.tally.decode_errors,
+        .refused_inputs = server.net.counters.input_decode_errors_total,
+        .corrupted = sim_net.counters.corrupted_total,
+        .crowd = crowd.tally,
+        .calm_hit = 0,
+        .calm_missed = 0,
         .queue_full = sim_net.counters.queue_full_total,
         .damage_total = server.sim.health.damage_applied_total,
         .deaths_total = server.sim.health.deaths_total,
@@ -619,7 +681,11 @@ fn outcomeOf(
         .input_lookups_hit = server.net.counters.input_lookups_hit_total,
         .input_lookups_missed = server.net.counters.input_lookups_missed_total,
     };
-    for (clients) |client| {
+    for (crowd.seats[0..crowd.count]) |*person| {
+        const client = person.client orelse {
+            outcome.clients_unseen += 1;
+            continue;
+        };
         const slot = client.net.client_handshake.server_conn_index;
         assert(slot < limits.MAX_NET_CONNECTIONS);
         if (client.net.transport.connections[slot].state == .connected) outcome.clients_connected += 1;
@@ -657,7 +723,8 @@ fn predictionErrorM(client: *const soak_peer.SoakPeer) ?f32 {
 }
 
 /// The first invariant `outcome` breaks, or null when it holds them all.
-pub fn violation(outcome: *const Outcome, client_count: u32) ?[]const u8 {
+pub fn violation(outcome: *const Outcome, conditions: *const Conditions) ?[]const u8 {
+    const client_count = conditions.client_count;
     assert(client_count >= 1);
     assert(client_count <= MAX_CLIENTS);
     if (outcome.clients_connected != client_count) return "a client lost its connection to the server";
@@ -666,13 +733,19 @@ pub fn violation(outcome: *const Outcome, client_count: u32) ?[]const u8 {
         return "a settled client's prediction did not converge on the server's position";
     }
     if (outcome.server_peers_connected != client_count) return "the server lost a client";
-    if (outcome.decode_errors != 0) return "a snapshot delta or input packet failed to decode";
+    if (outcome.server_bodies != client_count) return "someone who left is still standing in the match";
+    if (outcome.decode_errors != 0) return "a snapshot delta failed to decode";
+    if (outcome.refused_inputs != 0 and !conditions.vandal) return "the server refused an input packet";
     if (outcome.queue_full != 0) return "the simulated network ran out of datagram slots";
+    if (outcome.crowd.losses_unexplained != 0) return "a client lost its connection without a long outage";
     // Loss (< 10%) and the timing loop's settling cost a few percent;
-    // a client running behind the server costs all of it.
-    if (outcome.input_lookups_hit < outcome.input_lookups_missed * 4) {
+    // a client running behind the server costs all of it. The server also
+    // waits for people who have left, so a messy match has no such share.
+    if (!conditions.messy and outcome.input_lookups_hit < outcome.input_lookups_missed * 4) {
         return "the server simulated over a fifth of peer ticks without that tick's input";
     }
+    if (outcome.calm_missed * 50 > outcome.calm_hit) return "a settled client's input did not reach the server in time";
+    if (outcome.places.unseen != 0) return "the server let in more players than a snapshot can show";
     if (outcome.places.off_map != 0) return "a player left the map";
     if (outcome.places.in_wall != 0) return "a player was inside something solid";
     if (outcome.step_unfinished != null) return "a player never reached the zone it was sent to";
@@ -702,10 +775,24 @@ test "vopr: one faulty seed walks, fights, replays, and holds every invariant" {
     const first = try run(testing.allocator, &course, &scenario, seed);
     const second = try run(testing.allocator, &course, &scenario, seed);
     try testing.expectEqual(first.fingerprint, second.fingerprint);
-    try testing.expectEqual(@as(?[]const u8, null), violation(&first, conditions.client_count));
+    try testing.expectEqual(@as(?[]const u8, null), violation(&first, &conditions));
     try testing.expect(first.dropped > 0);
     try testing.expect(first.hits.checked > 0);
     try testing.expect(course.zoneShare(script.zoneIndex(course.map, "catwalk").?) > 0);
+
+    // The same map with people coming and going. In this seed somebody
+    // crashes, somebody loses the server, and there is a vandal.
+    const messy: script.Scenario = .{ .steps = &.{.{ .fight = .{ .seconds = 12 } }}, .clients = .{ .min = 2, .max = 3 }, .connections = .messy };
+    const messy_seed: u64 = 10;
+    const chaos = conditionsFrom(&messy, messy_seed);
+    try testing.expect(chaos.vandal);
+    const wild = try run(testing.allocator, &course, &messy, messy_seed);
+    const rerun = try run(testing.allocator, &course, &messy, messy_seed);
+    try testing.expectEqual(wild.fingerprint, rerun.fingerprint);
+    try testing.expectEqual(@as(?[]const u8, null), violation(&wild, &chaos));
+    try testing.expect(wild.crowd.crashes > 0);
+    try testing.expect(wild.crowd.losses > 0);
+    try testing.expect(wild.crowd.joins > chaos.client_count);
 
     // The same map played by two teams of bots with a director.
     var yard = try team_match.Yard.init(std.heap.page_allocator, &course, &@import("../maps/arena.zig").desc);

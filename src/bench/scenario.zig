@@ -21,9 +21,11 @@ const assert = std.debug.assert;
 const geom = @import("../geom/comptime.zig");
 const limits = @import("../limits.zig");
 
-/// Most clients one match runs: with the host, the bot soak's 8 players.
-/// Enough to exercise per-peer state without making a seed slow.
-pub const MAX_CLIENTS: u32 = 7;
+/// Most clients one match can run: a snapshot holds them and the host.
+pub const MAX_CLIENTS: u32 = limits.MAX_PLAYERS - 1;
+/// Most a match runs unless told otherwise: with the host, the bot soak's
+/// 8 players. Enough to exercise per-peer state without making a seed slow.
+const DEFAULT_CLIENTS_MAX: u32 = 7;
 pub const MAX_STEPS: u32 = 16;
 const MAX_FIGHT_SECONDS: f32 = 3600;
 
@@ -38,7 +40,10 @@ pub const Step = union(enum) {
 pub const Scenario = struct {
     /// Built-in map name or path to a map file. Null plays the caller's.
     map: ?[]const u8 = null,
-    clients: struct { min: u32, max: u32 } = .{ .min = 1, .max = MAX_CLIENTS },
+    clients: struct { min: u32, max: u32 } = .{ .min = 1, .max = DEFAULT_CLIENTS_MAX },
+    /// `messy` lets people come late, crash, drop out and return, on a
+    /// network that also damages packets (`bench/crowd.zig`).
+    connections: enum { steady, messy } = .steady,
     steps: []const Step,
     /// Zones somebody must enter during a batch. Null means all of them.
     must_visit: ?[]const []const u8 = null,
@@ -50,12 +55,17 @@ pub const Scenario = struct {
         BadStepCount,
         BadFightLength,
         UnknownZone,
+        MessyGoTo,
     }!void {
         if (self.clients.min < 1 or self.clients.max > MAX_CLIENTS) return error.BadClientCount;
         if (self.clients.min > self.clients.max) return error.BadClientCount;
         if (self.steps.len == 0 or self.steps.len > MAX_STEPS) return error.BadStepCount;
         for (self.steps) |step| switch (step) {
-            .go_to => |name| if (zoneIndex(map, name) == null) return error.UnknownZone,
+            .go_to => |name| {
+                if (zoneIndex(map, name) == null) return error.UnknownZone;
+                // It waits for everyone, and somebody is always missing.
+                if (self.connections == .messy) return error.MessyGoTo;
+            },
             .fight => |fight| {
                 // Written so that NaN fails too.
                 if (fight.seconds > 0 and fight.seconds <= MAX_FIGHT_SECONDS) {} else return error.BadFightLength;
@@ -116,6 +126,7 @@ test "scenario: parses the documented form and rejects what a map cannot play" {
     const Case = struct { anyerror, Scenario };
     const cases = [_]Case{
         .{ error.UnknownZone, Scenario{ .steps = &.{.{ .go_to = "catwolk" }} } },
+        .{ error.MessyGoTo, Scenario{ .steps = &.{.{ .go_to = "catwalk" }}, .connections = .messy } },
         .{ error.UnknownZone, Scenario{ .steps = &fight, .must_visit = &.{"nowhere"} } },
         .{ error.BadStepCount, Scenario{ .steps = &.{} } },
         .{ error.BadFightLength, Scenario{ .steps = &.{.{ .fight = .{ .seconds = 0 } }} } },

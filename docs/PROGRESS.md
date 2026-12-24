@@ -45,7 +45,8 @@ zig build vopr           # seeded simulated matches (fresh seeds each run)
 zig build vopr -- --map skyline  # another built-in map, or the path of a .zon map file
 zig build vopr -- --scenario scenarios/skyline_crossing.zon  # scripted steps instead of one long fight
 zig build vopr -- --match teams  # two teams of bots with the director and the moving map, instead of online players
-zig build perf-gate      # all of the above, VOPR on 32 pinned online and 16 pinned team seeds; non-zero exit on any [FAIL]
+zig build vopr -- --connections messy  # people join late, crash, drop out and return; add -Doptimize=ReleaseSafe to keep the assertions
+zig build perf-gate      # all of the above, VOPR on 32 pinned online, 16 messy and 16 team seeds; non-zero exit on any [FAIL]
 ```
 
 ### Zig 0.17 port notes
@@ -262,6 +263,16 @@ Grouped by area, most game-relevant first. None blocks Milestone 2.
   round, and the map moving both ways. It found that anyone standing in one tight
   corner of Skyline stopped the bridge from moving; the stage now only waits for people its
   pieces can reach.
+- `zig build vopr -- --connections messy` (`bench/crowd.zig`) plays online
+  matches in which people come late, crash, lose their line in one or both
+  directions, and start the game again. Up to 31 play, packets arrive damaged,
+  and in half the seeds one client sends forged packets. Only an outage of
+  about 5 s or a full server may cost somebody the connection. Everyone must be
+  back and in step at the end. It found a server crash from one forged input,
+  a client crash from one damaged snapshot, and a client that jumped twice to
+  the server's clock and ended 36 s ahead because its line failed just after it
+  joined. It does not cover a client that starts before its server, or reconnecting
+  without a restart: the game cannot do that yet.
 - `net_test` and `handshake.zig` tests run on the seeded simulated network
   (`net/sim_network.zig`) and no longer flake. `transport.zig` tests still
   use loopback UDP on purpose: they are the real socket path's coverage.
@@ -334,6 +345,12 @@ Non-obvious rules learned the hard way. Read before touching these areas.
 - `tick == 0` marks empty slots in the baseline and history rings.
 - Sim asserts the range of every input, so `decodeInput` must refuse what
   no client can send. A finite but huge mouse delta once stopped the server.
+- Every packet starts with a checksum of the rest, seeded with `PROTOCOL_ID`.
+  A damaged packet therefore counts as lost, before any decoder sees it.
+- After a clock jump, only an input sent since the jump may measure the
+  client's lead. An older one still carries the old numbers.
+- A server takes at most 31 clients, because a snapshot holds 32 players and
+  the host is one. A new client's slot starts with empty input and ack rings.
 - Peer slots in the snapshot are compact-packed; find players by
   `player_ids`, never by slot index.
 - The view tick is stamped on a copy of the frame command after

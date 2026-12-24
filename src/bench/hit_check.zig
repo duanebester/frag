@@ -52,6 +52,10 @@ pub fn countInvalid(sim: *const tick.SimState, log: *const damage.HitLog, before
     assert(log.count <= log.records.len);
     var invalid: u64 = 0;
     for (log.records[0..log.count]) |*record| {
+        // The oldest pose a shot may rewind to is overwritten when its tick
+        // ends, just before this looks. Someone whose line went quiet a
+        // second ago can still hit with it.
+        if (sim.player_history != null and record.view_tick > 0 and record.tick -| record.view_tick == limits.SNAPSHOT_HISTORY_TICKS) continue;
         const firer = firerOf(sim, record.firer_id);
         const target = targetPositionAtFire(sim, record, before) orelse {
             invalid += 1;

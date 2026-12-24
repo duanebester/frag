@@ -350,14 +350,29 @@ pub fn build(b: *std.Build) void {
     // The VOPR over a fixed batch: 32 seeds from one pinned base, so a
     // red gate names a seed that replays exactly. `zig build vopr` keeps
     // exploring fresh seeds; this keeps known ground from regressing.
-    const pg_vopr = b.addRunArtifact(vopr_exe);
+    // Built for speed even in a debug gate, but with every assertion: half
+    // of what it finds is an assertion that fails.
+    const pg_vopr_exe = b.addExecutable(.{
+        .name = "vopr-gate",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/vopr.zig"),
+            .target = target,
+            .optimize = .safe,
+        }),
+    });
+    pg_vopr_exe.root_module.link_libc = true;
+    const pg_vopr = b.addRunArtifact(pg_vopr_exe);
     pg_vopr.step.dependOn(b.getInstallStep());
     pg_vopr.addArgs(&.{ "--base-seed", "0xF4A6", "--seeds", "32" });
     perf_gate_step.dependOn(&pg_vopr.step);
-    const pg_teams = b.addRunArtifact(vopr_exe);
+    const pg_teams = b.addRunArtifact(pg_vopr_exe);
     pg_teams.step.dependOn(b.getInstallStep());
     pg_teams.addArgs(&.{ "--match", "teams", "--base-seed", "0xF4A6", "--seeds", "16" });
     perf_gate_step.dependOn(&pg_teams.step);
+    const pg_messy = b.addRunArtifact(pg_vopr_exe);
+    pg_messy.step.dependOn(b.getInstallStep());
+    pg_messy.addArgs(&.{ "--connections", "messy", "--base-seed", "0xF4A6", "--seeds", "16" });
+    perf_gate_step.dependOn(&pg_messy.step);
 
     // `zig build check-layers` — architectural rot insurance. Scans every
     // `@import` under `src/` and fails if a lower layer reaches up into a

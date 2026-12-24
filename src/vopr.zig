@@ -20,6 +20,8 @@
 //!   zig build vopr -- --seed 0x1234           replay one seed
 //!   zig build vopr -- --ticks 4096            longer fights (default 2048)
 //!   zig build vopr -- --base-seed 0x7         a fixed batch (perf-gate uses one)
+//!   zig build vopr -- --connections messy     people join late, crash, drop out
+//!                                             and return (bench/crowd.zig)
 //!   zig build vopr -- --match teams           bots, director and moving map
 //!                                             (bench/team_match.zig)
 
@@ -27,6 +29,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const clock = @import("platform/clock.zig");
+const crowds = @import("bench/crowd.zig");
 const drafts = @import("ai/drafts.zig");
 const limits = @import("limits.zig");
 const map_bake = @import("geom/bake.zig");
@@ -42,6 +45,8 @@ const vopr = @import("bench/vopr.zig");
 
 /// Default fight length: 16 s of sim time at 128 Hz.
 const DEFAULT_TICKS: u32 = 2048;
+/// Messy matches run longer: a lost connection takes 5 s to notice.
+const DEFAULT_MESSY_TICKS: u32 = 40 * limits.SIM_HZ;
 /// Team matches run longer, to reach a win and the round after it.
 const DEFAULT_TEAM_TICKS: u32 = 120 * limits.SIM_HZ;
 /// The game's own map for them.
@@ -67,6 +72,7 @@ const Options = struct {
     map: ?[]const u8 = null,
     scenario: ?[]const u8 = null,
     match: Match = .online,
+    messy: bool = false,
 };
 
 /// `online` is players over a bad network, everyone for themselves. `teams`
@@ -79,7 +85,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
     const options = parseOptions(args) catch |err| {
         std.debug.print(
-            "vopr: {s}\nusage: vopr [--match online|teams] [--map NAME|FILE] [--scenario FILE] [--seed N] [--base-seed N] [--seeds COUNT] [--ticks N]\n",
+            "vopr: {s}\nusage: vopr [--match online|teams] [--connections steady|messy] [--map NAME|FILE] [--scenario FILE] [--seed N] [--base-seed N] [--seeds COUNT] [--ticks N]\n",
             .{@errorName(err)},
         );
         std.process.exit(2);
@@ -87,9 +93,13 @@ pub fn main(init: std.process.Init) !void {
     clock.init();
 
     const fight = [_]script.Step{.{ .fight = .{
-        .seconds = @as(f32, @floatFromInt(options.ticks orelse DEFAULT_TICKS)) / limits.SIM_HZ,
+        .seconds = @as(f32, @floatFromInt(options.ticks orelse if (options.messy) DEFAULT_MESSY_TICKS else DEFAULT_TICKS)) / limits.SIM_HZ,
     } }};
     var scenario: script.Scenario = .{ .steps = &fight };
+    if (options.messy) {
+        scenario.connections = .messy;
+        scenario.clients.max = script.MAX_CLIENTS;
+    }
     if (options.scenario) |path| scenario = try loadScenario(init.io, gpa, arena, path);
     if (options.map != null and scenario.map != null) fail("the scenario already names its map", .{});
     const map_name = options.map orelse scenario.map orelse switch (options.match) {
@@ -111,8 +121,9 @@ pub fn main(init: std.process.Init) !void {
         if (!try runTeams(gpa, &yard, options)) std.process.exit(1);
         return;
     }
+    var people: crowds.Tally = .{};
     const passed = if (options.seed) |seed|
-        try runAndCheck(gpa, &course, &scenario, seed, options)
+        try runAndCheck(gpa, &course, &scenario, seed, options, &people)
     else
         try runBatch(gpa, &course, &scenario, options);
     if (!passed) std.process.exit(1);
@@ -173,6 +184,10 @@ fn parseOptions(args: []const []const u8) !Options {
             options.map = value;
         } else if (std.mem.eql(u8, flag, "--match")) {
             options.match = std.meta.stringToEnum(Match, value) orelse return error.UnknownMatch;
+        } else if (std.mem.eql(u8, flag, "--connections")) {
+            if (std.mem.eql(u8, value, "messy")) {
+                options.messy = true;
+            } else if (!std.mem.eql(u8, value, "steady")) return error.UnknownConnections;
         } else if (std.mem.eql(u8, flag, "--scenario")) {
             if (value.len == 0) return error.MissingArgument;
             options.scenario = value;
@@ -185,6 +200,8 @@ fn parseOptions(args: []const []const u8) !Options {
         if (options.scenario != null) return error.ScenarioSetsItsOwnLength;
     }
     if (options.match == .teams and options.scenario != null) return error.TeamsPlayNoScenario;
+    if (options.messy and options.scenario != null) return error.ScenarioSetsItsOwnConnections;
+    if (options.messy and options.match == .teams) return error.TeamsPlayOffline;
     if (options.seed_count == 0 or options.seed_count > MAX_SEED_COUNT) return error.BadSeedCount;
     return options;
 }
@@ -223,11 +240,13 @@ fn runBatch(gpa: std.mem.Allocator, course: *vopr.Course, scenario: *const scrip
     // regenerated; each failing seed also prints its own replay line.
     var state: u64 = options.base_seed orelse clock.nowNanoseconds();
     std.debug.print("vopr: {d} seeds from base 0x{X}\n", .{ options.seed_count, state });
+    var crowd: crowds.Tally = .{};
     var index: u32 = 0;
     while (index < options.seed_count) : (index += 1) {
-        if (!try runAndCheck(gpa, course, scenario, rng.splitMix64(&state), options)) return false;
+        if (!try runAndCheck(gpa, course, scenario, rng.splitMix64(&state), options, &crowd)) return false;
     }
     if (!reportCoverage(course, scenario, options.seed_count)) return false;
+    if (options.messy and !reportCrowdCoverage(&crowd, options.seed_count)) return false;
     std.debug.print("vopr: all {d} seeds passed\n", .{options.seed_count});
     return true;
 }
@@ -255,6 +274,20 @@ fn reportCoverage(course: *const vopr.Course, scenario: *const script.Scenario, 
     return covered;
 }
 
+/// Fails a large enough batch in which nobody crashed, had an outage, lost
+/// the server or met forged packets.
+fn reportCrowdCoverage(crowd: *const crowds.Tally, seed_count: u32) bool {
+    assert(seed_count > 0);
+    assert(crowd.losses_unexplained == 0);
+    std.debug.print("people: {d} joins, {d} crashes, {d} outages, {d} lost connections, {d} forged packets\n", .{
+        crowd.joins, crowd.crashes, crowd.outages, crowd.losses, crowd.forged,
+    });
+    if (seed_count < COVERAGE_SEED_COUNT) return true;
+    if (crowd.crashes > 0 and crowd.outages > 0 and crowd.losses > 0 and crowd.forged > 0) return true;
+    std.debug.print("  FAIL: the batch never saw one of these\n", .{});
+    return false;
+}
+
 fn named(names: []const []const u8, name: []const u8) bool {
     assert(name.len > 0);
     for (names) |candidate| {
@@ -266,7 +299,7 @@ fn named(names: []const []const u8, name: []const u8) bool {
 /// Run `seed` twice, compare fingerprints, check invariants, and print
 /// one line. Returns false on any failure, after printing the replay
 /// command.
-fn runAndCheck(gpa: std.mem.Allocator, course: *vopr.Course, scenario: *const script.Scenario, seed: u64, options: Options) !bool {
+fn runAndCheck(gpa: std.mem.Allocator, course: *vopr.Course, scenario: *const script.Scenario, seed: u64, options: Options, people: *crowds.Tally) !bool {
     const conditions = vopr.conditionsFrom(scenario, seed);
     assert(conditions.client_count > 0);
     // Printed before running, so an assert that kills the process still
@@ -285,11 +318,12 @@ fn runAndCheck(gpa: std.mem.Allocator, course: *vopr.Course, scenario: *const sc
     const failure: ?[]const u8 = if (first.fingerprint != second.fingerprint)
         "the same seed produced two different fingerprints"
     else
-        vopr.violation(&first, conditions.client_count);
+        vopr.violation(&first, &conditions);
 
     if (failure) |reason| {
         std.debug.print("FAIL\n  {s}\n", .{reason});
         if (first.places.first) |at| std.debug.print("  first at ({d:.2}, {d:.2}, {d:.2})\n", .{ at.x(), at.y(), at.z() });
+        std.debug.print("  {any}\n", .{first});
         printReplay(seed, options);
         return false;
     }
@@ -297,7 +331,21 @@ fn runAndCheck(gpa: std.mem.Allocator, course: *vopr.Course, scenario: *const sc
         "ok  delivered={d} dropped={d} hits={d} swings={d} blasts={d} deaths={d} prediction_error={d:.4}m\n",
         .{ first.delivered, first.dropped, first.hits.checked, first.hits.swings, first.hits.blasts, first.deaths_total, first.prediction_error_m_max },
     );
+    if (conditions.messy) printCrowd(&first);
+    people.joins += first.crowd.joins;
+    people.crashes += first.crowd.crashes;
+    people.outages += first.crowd.outages;
+    people.losses += first.crowd.losses;
+    people.forged += first.crowd.forged;
     return true;
+}
+
+fn printCrowd(outcome: *const vopr.Outcome) void {
+    const crowd = &outcome.crowd;
+    assert(crowd.joins > 0);
+    std.debug.print("    joins={d} crashes={d} outages={d} lost={d} damaged={d} forged={d} refused_inputs={d}\n", .{
+        crowd.joins, crowd.crashes, crowd.outages, crowd.losses, outcome.corrupted, crowd.forged, outcome.refused_inputs,
+    });
 }
 
 /// Play one team match, or a batch of them. A batch also has to have seen
@@ -389,6 +437,7 @@ fn printReplay(seed: u64, options: Options) void {
     if (options.map) |name| std.debug.print(" --map {s}", .{name});
     if (options.scenario) |path| std.debug.print(" --scenario {s}", .{path});
     if (options.match != .online) std.debug.print(" --match {s}", .{@tagName(options.match)});
+    if (options.messy) std.debug.print(" --connections messy", .{});
     if (options.ticks) |ticks| std.debug.print(" --ticks {d}", .{ticks});
     std.debug.print("\n", .{});
 }
@@ -413,6 +462,9 @@ test "vopr: parseOptions reads every flag and rejects bad input" {
     try testing.expectEqual(@as(u32, 3), batch.seed_count);
     try testing.expectEqual(Match.teams, (try parseOptions(&.{ "vopr", "--match", "teams" })).match);
     try testing.expectError(error.UnknownMatch, parseOptions(&.{ "vopr", "--match", "solo" }));
+    try testing.expect((try parseOptions(&.{ "vopr", "--connections", "messy" })).messy);
+    try testing.expectError(error.UnknownConnections, parseOptions(&.{ "vopr", "--connections", "bad" }));
+    try testing.expectError(error.TeamsPlayOffline, parseOptions(&.{ "vopr", "--match", "teams", "--connections", "messy" }));
     try testing.expectError(error.TeamsPlayNoScenario, parseOptions(&.{ "vopr", "--match", "teams", "--scenario", "a.zon" }));
     try testing.expectError(error.UnknownFlag, parseOptions(&.{ "vopr", "--sed", "1" }));
     try testing.expectError(error.MissingArgument, parseOptions(&.{ "vopr", "--seed" }));
