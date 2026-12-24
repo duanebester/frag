@@ -64,9 +64,9 @@
 //!   * swing:   180 ms = 8640 samples × 2 B = 16.9 KiB
 //!   * punch:   220 ms = 10560 samples × 2 B = 20.6 KiB
 //!   * clink:   70 ms = 3360 samples × 2 B = 6.6 KiB
-//!   * blast:  1.10 s = 52800 samples × 2 B = 103 KiB
+//!   * blast:  1.70 s = 81600 samples × 2 B = 159 KiB
 //!   * sniper: 800 ms = 38400 samples × 2 B = 75 KiB
-//! Total: ~389 KiB in `.rodata`. Bumping any sound to 1 s would
+//! Total: ~445 KiB in `.rodata`. Bumping any sound to 1 s would
 //! cost 96 KiB; the `MAX_SOUND_DURATION_SAMPLES` cap is the gate.
 
 const std = @import("std");
@@ -209,7 +209,7 @@ const clink_pcm: [synth.samplesFor(0.070)]i16 = synth.envelope(
     .{ .attack_ms = 0, .decay_ms = 60, .peak_gain = 1.0, .sustain_gain = 1.0 },
 );
 
-const blast_pcm = synth.explosion(0x424C_5354, 1.10); // seed "BLST"
+const blast_pcm = synth.explosion(0x424C_5354, 1.70); // seed "BLST"
 
 /// A magazine latch: a short dry click over a small thud.
 const reload_pcm: [synth.samplesFor(0.090)]i16 = synth.envelope(

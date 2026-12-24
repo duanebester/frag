@@ -550,8 +550,13 @@ pub const FxInstance = extern struct {
 };
 
 /// What the fragment shader draws inside an FX quad. The values are
-/// repeated as `HOLE`, `STREAK` and `SPARK` in `fx_msl`.
-pub const FxShape = enum(u8) { hole = 0, streak = 1, spark = 2, ball = 3, shell = 4 };
+/// repeated in `fx_msl`.
+///
+/// A `puff` is fire that cools to smoke, and reads its color as heat in x,
+/// a random number in y, the height of its center above the ground in z and
+/// opacity in w. A `glow` lights the surfaces around its center. A `chunk`
+/// is a jagged lump, and reads a random number in x and opacity in w.
+pub const FxShape = enum(u8) { hole = 0, streak = 1, spark = 2, ball = 3, shell = 4, puff = 5, glow = 6, chunk = 7 };
 
 comptime {
     assert(@sizeOf(FxInstance) == 64);
@@ -598,7 +603,7 @@ pub const fx_msl: [:0]const u8 =
     \\    float4 eye;
     \\};
     \\
-    \\constant uint HOLE = 0, STREAK = 1, BALL = 3, SHELL = 4;
+    \\constant uint HOLE = 0, STREAK = 1, BALL = 3, SHELL = 4, PUFF = 5, GLOW = 6, CHUNK = 7;
     \\
     \\struct VsFxOut {
     \\    float4 position [[position]];
@@ -635,9 +640,13 @@ pub const fx_msl: [:0]const u8 =
     \\    out.shape    = uint(inst.center.w);
     \\    out.place    = float3(uv * 2.0, 1.0);
     \\    out.hole     = float4(inst.center.xyz - U.eye.xyz, 0.5 * inst.axis_u.w);
-    \\    // Pull the quad to the near side of the hole's sphere, so the wall
-    \\    // cannot hide it but anything in front still does.
-    \\    if (out.shape == HOLE) world_pos -= normalize(out.hole.xyz) * out.hole.w;
+    \\    // Pull the quad to the near side of the sphere, so the wall cannot
+    \\    // hide it but anything in front still does. It stays ahead of an eye
+    \\    // inside the sphere, where it covers everything on that side.
+    \\    if (out.shape == HOLE || out.shape == GLOW) {
+    \\        float away = length(out.hole.xyz);
+    \\        world_pos -= out.hole.xyz / max(away, 1e-4) * min(out.hole.w, max(away - 0.2, 0.0));
+    \\    }
     \\    if (out.shape == STREAK) {
     \\        // Draw every streak as wide as it would look from 4 m. At true
     \\        // size it is a fat wedge by the muzzle and vanishes far away.
@@ -652,6 +661,20 @@ pub const fx_msl: [:0]const u8 =
     \\    out.ray      = world_pos - U.eye.xyz;
     \\    out.depth    = out.position.w;
     \\    return out;
+    \\}
+    \\
+    \\// Even-looking values for whole numbers, in two steps, because the smoke
+    \\// asks for eight in every pixel of every puff.
+    \\inline float fx_hash(float2 p) {
+    \\    return fract(52.9829 * fract(dot(p, float2(0.06711, 0.00584))));
+    \\}
+    \\
+    \\// Smooth noise in [0, 1].
+    \\inline float fx_noise(float2 p) {
+    \\    float2 i = floor(p), f = fract(p);
+    \\    f = f * f * (3.0 - 2.0 * f);
+    \\    return mix(mix(fx_hash(i), fx_hash(i + float2(1, 0)), f.x),
+    \\               mix(fx_hash(i + float2(0, 1)), fx_hash(i + float2(1, 1)), f.x), f.y);
     \\}
     \\
     \\fragment float4 fx_fragment(VsFxOut in [[stage_in]], float surface [[color(1)]]) {
@@ -695,6 +718,49 @@ pub const fx_msl: [:0]const u8 =
     \\        float rim = smoothstep(0.80, 0.97, r) * (1.0 - smoothstep(0.97, 1.0, r));
     \\        color = mix(color, float3(1.0), 0.35 * rim);
     \\        alpha *= rim + 0.10 * step(r, 0.97);
+    \\    } else if (in.shape == PUFF) {
+    \\        // Smoke fills the screen many layers deep, so leave early where
+    \\        // there is none: outside the circle and behind a wall.
+    \\        if (r >= 1.0 || (surface > 0.0 && surface <= in.depth)) return float4(0.0);
+    \\        float heat = in.color.r;
+    \\        float2 q = p * 1.7 + in.color.g * 91.0;
+    \\        // It boils as it cools.
+    \\        float n = 0.65 * fx_noise(q + 0.8 * heat) + 0.35 * fx_noise(q * 2.7 - 1.5 * heat);
+    \\        float body = 1.0 - r + 0.9 * (n - 0.5);
+    \\        float temperature = heat * (0.45 + 1.1 * body);
+    \\        color = mix(float3(0.05, 0.05, 0.06), float3(0.32, 0.32, 0.34), saturate(n + 0.35 * p.y));
+    \\        color = mix(color, float3(0.95, 0.16, 0.01), smoothstep(0.08, 0.30, temperature));
+    \\        color = mix(color, float3(1.0, 0.58, 0.08), smoothstep(0.30, 0.60, temperature));
+    \\        color = mix(color, float3(1.0, 0.96, 0.80), smoothstep(0.62, 0.95, temperature));
+    \\        alpha *= smoothstep(0.08, 0.42, body) * (1.0 - smoothstep(0.85, 1.0, r));
+    \\        // Fade where it meets a wall, or the flat quad shows. Sky is 0.
+    \\        if (surface > 0.0) alpha *= saturate((surface - in.depth) / 0.6);
+    \\        // Seen at a low angle, that fade is a hairline on the ground, so
+    \\        // thin it by height too, unevenly to leave no straight edge.
+    \\        float height = in.color.b + in.ray.z - in.hole.z;
+    \\        alpha *= smoothstep(0.0, 0.25 + 1.3 * n, height);
+    \\    } else if (in.shape == GLOW) {
+    \\        // Light the way a lamp would: near surfaces that face it.
+    \\        float3 seen = in.ray * (surface / in.depth);
+    \\        float3 from = seen - in.hole.xyz;
+    \\        float away = length(from) / in.hole.w;
+    \\        if (away >= 1.0 || surface <= 0.0) return float4(0.0);
+    \\        float3 normal = cross(dfdx(seen), dfdy(seen));
+    \\        normal *= (dot(normal, seen) > 0.0 ? -1.0 : 1.0) / max(length(normal), 1e-9);
+    \\        float facing = saturate(dot(normal, -from) / max(length(from), 1e-4));
+    \\        float near = saturate(1.0 - away);
+    \\        alpha *= surface > 0.0 ? near * near * (0.2 + 0.8 * facing) : 0.0;
+    \\    } else if (in.shape == CHUNK) {
+    \\        // Five straight cuts at uneven places leave a jagged lump, and
+    \\        // a crease splits it into a lit face and a dark one.
+    \\        float outside = -1.0;
+    \\        for (uint i = 0; i < 5; i++) {
+    \\            float2 pick = float2(in.color.r * 57.0 + float(i) * 7.0, float(i) * 13.0 + 3.0);
+    \\            float turn = 1.2566 * (float(i) + 0.6 * fx_hash(pick));
+    \\            outside = max(outside, dot(p, float2(cos(turn), sin(turn))) - 0.35 - 0.35 * fx_hash(pick + 5.0));
+    \\        }
+    \\        color = mix(float3(0.03), float3(0.16, 0.16, 0.18), step(0.0, p.x + 0.4 * p.y));
+    \\        alpha *= saturate(0.5 - outside / max(fwidth(outside), 1e-4));
     \\    } else {
     \\        // A white-hot point inside a round flash.
     \\        float flash = saturate(1.0 - r);

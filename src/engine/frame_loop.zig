@@ -858,6 +858,7 @@ fn updateViewmodel(self: *Engine, now_ns: u64, host_dead: bool) void {
     if (!gfx_viewmodel.canAim(&inputs)) self.input_state.zoomed = false;
     inputs.aiming = self.input_state.zoomed;
     gfx_viewmodel.update(&self.viewmodel, inputs);
+    if (ready) gfx_viewmodel.feelBlasts(&self.viewmodel, view.latest, pawn.eyePosition(&self.sim.player), renderInterpAlpha(self, now_ns));
     self.input_state.look_scale = gfx_viewmodel.lensScale(&self.viewmodel);
     assert(self.viewmodel.last_ns == now_ns);
 }

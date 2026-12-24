@@ -2921,6 +2921,24 @@ test "grenade: dropped at the thrower's own feet it kills them and costs a point
     try testing.expectEqual(weapons.GRENADES_CARRIED, rig.sim.weapon.grenades);
 }
 
+test "grenade: a press during a swing throws when the hand is free, but not after death" {
+    for ([_]bool{ false, true }) |dies| {
+        var rig = try TestRig.init(testing.allocator);
+        defer rig.deinit(testing.allocator);
+        var cmd = input_state.zero_command;
+        cmd.melee = 1;
+        tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+        cmd.melee = 0;
+        cmd.grenade = 1;
+        tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+        try testing.expectEqual(weapons.GRENADES_CARRIED, rig.sim.weapon.grenades);
+        if (dies) _ = vitals.applyDamage(&rig.sim.health, snapshot.PLAYER_ID_HOST, vitals.MAX_HP, @intCast(rig.sim.tick_index));
+        for (0..limits.SIM_HZ) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
+        const left: u8 = if (dies) weapons.GRENADES_CARRIED else weapons.GRENADES_CARRIED - 1;
+        try testing.expectEqual(left, rig.sim.weapon.grenades);
+    }
+}
+
 test "grenade: a client shows its own throw but decides nothing" {
     var rig = try TestRig.init(testing.allocator);
     defer rig.deinit(testing.allocator);

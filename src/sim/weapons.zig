@@ -295,6 +295,8 @@ pub const Weapon = extern struct {
     /// `systems/grenade.zig`; here so that a respawn refills them.
     grenades: u8 = GRENADES_CARRIED,
     throw_ticks: u8 = 0,
+    /// Ticks for which a press of the throw button still counts.
+    throw_queued: u8 = 0,
 
     /// Rounds in the magazine. Spare magazines never run out.
     rounds: u8 = MAGAZINE_ROUNDS,
@@ -304,7 +306,7 @@ pub const Weapon = extern struct {
 
     /// Set by `equip`.
     kind: snapshot.WeaponKind = .rifle,
-    _pad: [3]u8 = @splat(0),
+    _pad: [2]u8 = @splat(0),
 };
 
 /// Twelve whole bursts, enough for two kills with some misses.
@@ -319,6 +321,8 @@ const RELOAD_TICKS: u8 = limits.SIM_HZ * 3 / 2 + RELOAD_SETTLE_TICKS;
 pub const GRENADES_CARRIED: u8 = 2;
 /// Between two throws: 0.75 s. The rifle is back up after 0.3 s.
 pub const THROW_TICKS: u8 = limits.SIM_HZ * 3 / 4;
+/// 0.375 s: longer than a swing keeps the hand busy.
+pub const THROW_QUEUE_TICKS: u8 = limits.SIM_HZ * 3 / 8;
 pub const THROW_NO_FIRE_TICKS: u8 = limits.SIM_HZ * 3 / 10;
 
 comptime {
@@ -347,6 +351,7 @@ pub fn initInPlace(self: *Weapon) void {
     self.burst_remaining = 0;
     self.grenades = GRENADES_CARRIED;
     self.throw_ticks = 0;
+    self.throw_queued = 0;
     self.rounds = MAGAZINE_ROUNDS;
     self.reload_ticks = 0;
     self.kind = .rifle;

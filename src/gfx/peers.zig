@@ -50,6 +50,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const bot_proxy = @import("../geom/bot_proxy.zig");
+const grenade = @import("../sim/systems/grenade.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const gfx_camera = @import("camera.zig");
@@ -264,6 +265,11 @@ const WRECK_SECONDS: f32 = 1.6;
 const HIT_FLASH_SECONDS: f32 = 0.18;
 /// Speed a kill throws the pieces away from the viewer, in m/s.
 const KILL_PUSH_MPS: f32 = 4.5;
+/// A blast throws harder, and upwards.
+const BLAST_PUSH_MPS: f32 = 9;
+const BLAST_LIFT_MPS: f32 = 5;
+/// A few frames, in case one was dropped.
+const BLAST_FRESH_TICKS: u32 = limits.SIM_HZ / 20;
 /// Ground covered by one full left-right stride.
 const STRIDE_LENGTH_M: f32 = 2.6;
 /// Speed at which the legs swing fully; about a normal run.
@@ -348,11 +354,31 @@ fn observe(reaction: *Reaction, player: *const snapshot.PlayerSnapshot, inputs: 
         reaction.shielded = false;
         // The snapshot does not say who fired. Away from the viewer is
         // right for the viewer's own kills, the ones they watch closely.
+        if (blastPush(inputs.snap, reaction.pose.position)) |push| {
+            reaction.push = push;
+            return;
+        }
         const away = reaction.pose.position.sub(inputs.eye);
         const flat = math.Vec3.init(away.x(), away.y(), 0);
         const push = if (flat.length() > 0.01) flat.normalize().scale(KILL_PUSH_MPS) else math.Vec3.zero;
         reaction.push = push.add(player.velocity.linear.scale(0.5));
     }
+}
+
+/// The throw a body gets from a blast that has only just gone off next to
+/// it, or null without one. A bullet in the same moment loses to it.
+fn blastPush(snap: *const snapshot.WorldSnapshot, body: math.Vec3) ?math.Vec3 {
+    assert(body.isFinite());
+    assert(snap.projectile_count <= limits.MAX_PROJECTILES);
+    for (snap.projectiles[0..snap.projectile_count]) |*shown| {
+        if (shown.state != .burst or shown.ticks > BLAST_FRESH_TICKS) continue;
+        const away = body.sub(shown.position);
+        if (away.length() > grenade.BLAST_RADIUS_M + 1) continue;
+        const flat = math.Vec3.init(away.x(), away.y(), 0);
+        const out = if (flat.length() > 0.01) flat.normalize().scale(BLAST_PUSH_MPS) else math.Vec3.zero;
+        return out.add(math.Vec3.init(0, 0, BLAST_LIFT_MPS));
+    }
+    return null;
 }
 
 /// Advance the running stride by the ground covered this frame.

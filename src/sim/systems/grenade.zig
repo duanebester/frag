@@ -32,16 +32,25 @@ const weapons = @import("../weapons.zig");
 const SimState = tick.SimState;
 const HZ = limits.SIM_HZ;
 
-/// Along the view, plus a little upwards, so that aiming straight at
-/// someone 8 to 14 m away sets it off beside them.
-const THROW_SPEED_M_S: f32 = 13;
-const THROW_LIFT_M_S: f32 = 3;
-/// The same gravity players jump against.
-const GRAVITY_M_S2: f32 = 12;
+/// Along the view, plus a little upwards. Fast and heavy: a level throw
+/// from standing comes down about 12 m away in 0.7 s.
+const THROW_SPEED_M_S: f32 = 17;
+const THROW_LIFT_M_S: f32 = 3.5;
+/// Share of a run towards the target that the throw keeps. Nothing else the
+/// thrower does moves it, so it goes where the crosshair points. With all of
+/// the thrower's speed a strafe took it 25 degrees off, and the same aim
+/// landed 2 m away falling backwards and 20 m away jumping.
+const RUN_SHARE: f32 = 0.5;
+/// Heavier than a player, so it arcs down instead of floating.
+const GRAVITY_M_S2: f32 = 16;
+/// The throwing hand, ahead, left of and below the eye.
+const HAND_AHEAD_M: f32 = 0.35;
+const HAND_LEFT_M: f32 = 0.22;
+const HAND_BELOW_M: f32 = 0.12;
 const RADIUS_M: f32 = 0.08;
 /// Speed kept by a bounce, straight off the surface and along it.
 const BOUNCE: f32 = 0.38;
-const SLIDE: f32 = 0.36;
+const SLIDE: f32 = 0.30;
 /// Slower than this off a surface, it stops bouncing and rolls.
 const SETTLE_M_S: f32 = 0.9;
 /// Loud enough to hear bounce.
@@ -52,14 +61,15 @@ const CONTACTS_MAX: u32 = 3;
 const FUSE_TICKS: u16 = HZ;
 /// Goes off by itself after this long, if it never touches anything.
 const FLIGHT_TICKS_MAX: u16 = 3 * HZ;
-/// How long a blast stays in the snapshot for the renderer to draw.
-pub const BURST_TICKS: u16 = HZ * 7 / 10;
+/// How long a blast stays in the snapshot for the renderer to draw. The
+/// smoke is the last of it.
+pub const BURST_TICKS: u16 = HZ * 3 / 2;
 
-pub const BLAST_RADIUS_M: f32 = 5;
+pub const BLAST_RADIUS_M: f32 = 7.5;
 /// Kills a fresh player up to here, then falls off evenly to the edge.
-const LETHAL_RADIUS_M: f32 = 1.4;
-const EDGE_DAMAGE: f32 = 12;
-const SCORCH_RADIUS_M: f32 = 0.8;
+const LETHAL_RADIUS_M: f32 = 2.5;
+const EDGE_DAMAGE: f32 = 15;
+const SCORCH_RADIUS_M: f32 = 1.4;
 const SCORCH_RGBA: u32 = 0x101010_B0;
 
 const Grenade = struct {
@@ -103,12 +113,12 @@ pub fn handle(self: *SimState, id: u8, cmd: *input_state.FrameCommand) void {
     assert(weapon.grenades <= weapons.GRENADES_CARRIED);
     assert(weapon.throw_ticks <= weapons.THROW_TICKS);
     weapon.throw_ticks -|= 1;
-    const wants = cmd.grenade != 0 and weapon.grenades > 0;
-    if (wants and weapon.throw_ticks == 0 and !pawn.swingBlocksFire(player)) {
-        const aim = pawn.lookDirection(player).scale(THROW_SPEED_M_S);
+    remember(self, id, cmd.grenade != 0);
+    const ready = weapon.throw_ticks == 0 and weapon.grenades > 0 and !pawn.swingBlocksFire(player);
+    if (weapon.throw_queued > 0 and ready) {
         const thrown = self.grenades.add(.{
-            .position = pawn.eyePosition(player),
-            .velocity = aim.add(math.Vec3.init(0, 0, THROW_LIFT_M_S)).add(player.velocity),
+            .position = handPosition(player, self.bvh),
+            .velocity = throwVelocity(player),
             .owner = id,
             .lit = false,
             .left = FLIGHT_TICKS_MAX,
@@ -117,6 +127,7 @@ pub fn handle(self: *SimState, id: u8, cmd: *input_state.FrameCommand) void {
         if (thrown) {
             weapon.grenades -= 1;
             weapon.throw_ticks = weapons.THROW_TICKS;
+            weapon.throw_queued = 0;
             damage.play(self, sounds.SOUND_ID_SWING, weapons.IMPACT_VOICE_PRIORITY, player.position);
         }
     }
@@ -124,6 +135,44 @@ pub fn handle(self: *SimState, id: u8, cmd: *input_state.FrameCommand) void {
         cmd.fire = 0;
         weapon.burst_remaining = 0;
     }
+}
+
+/// Keep a press for a moment, so one made during a swing or just before the
+/// next throw is ready still throws. Death and the end of a round drop it.
+fn remember(self: *SimState, id: u8, pressed: bool) void {
+    const weapon = damage.weaponOf(self, id);
+    assert(weapon.throw_queued <= weapons.THROW_QUEUE_TICKS);
+    const playing = self.match.phase == .live and vitals.isAlive(&self.health, vitals.healthIndexForId(id));
+    if (pressed) {
+        weapon.throw_queued = weapons.THROW_QUEUE_TICKS;
+    } else {
+        weapon.throw_queued = if (playing) weapon.throw_queued -| 1 else 0;
+    }
+    assert(weapon.throw_queued <= weapons.THROW_QUEUE_TICKS);
+}
+
+fn throwVelocity(player: *const pawn.Player) math.Vec3 {
+    const aim = pawn.lookDirection(player);
+    const ahead = math.Vec3.init(@cos(player.yaw), @sin(player.yaw), 0);
+    const run = @max(player.velocity.dot(ahead), 0) * RUN_SHARE;
+    // Along the aim, so running never lifts or lowers the arc's angle.
+    const velocity = aim.scale(THROW_SPEED_M_S + run).add(math.Vec3.init(0, 0, THROW_LIFT_M_S));
+    assert(velocity.isFinite());
+    assert(velocity.length() > THROW_LIFT_M_S);
+    return velocity;
+}
+
+/// Where the grenade leaves the hand: beside the eye, or at the eye when a
+/// wall is in the way, so that nobody throws through a corner.
+fn handPosition(player: *const pawn.Player, bvh: *const accel.Bvh) math.Vec3 {
+    const eye = pawn.eyePosition(player);
+    const left = math.Vec3.init(-@sin(player.yaw), @cos(player.yaw), 0);
+    const reach = pawn.lookDirection(player).scale(HAND_AHEAD_M).add(left.scale(HAND_LEFT_M)).add(math.Vec3.init(0, 0, -HAND_BELOW_M));
+    const distance = reach.length();
+    assert(distance > 0);
+    assert(eye.isFinite());
+    const blocked = accel.traceRay(bvh, math.Ray.init(eye, reach.scale(1 / distance)), distance + 2 * RADIUS_M).hit;
+    return if (blocked) eye else eye.add(reach);
 }
 
 /// Take over the server's count of what this client carries. The client
@@ -399,14 +448,56 @@ test "blast: falls off with distance, and a wall covers unless the head shows" {
     pawn.initInPlace(&player, math.Vec3.zero, 0);
 
     const low: f32 = RADIUS_M;
-    try testing.expectEqual(vitals.MAX_HP, harmTo(&player, math.Vec3.init(-1.5, 0, low), bvh));
-    const near = harmTo(&player, math.Vec3.init(-3, 0, low), bvh);
-    const far = harmTo(&player, math.Vec3.init(-5, 0, low), bvh);
+    try testing.expectEqual(vitals.MAX_HP, harmTo(&player, math.Vec3.init(-2.5, 0, low), bvh));
+    const near = harmTo(&player, math.Vec3.init(-4, 0, low), bvh);
+    const far = harmTo(&player, math.Vec3.init(-7.5, 0, low), bvh);
     try testing.expect(near < vitals.MAX_HP);
     try testing.expect(far < near);
     try testing.expect(far > 0);
-    try testing.expectEqual(0, harmTo(&player, math.Vec3.init(-6, 0, low), bvh));
+    try testing.expectEqual(0, harmTo(&player, math.Vec3.init(-8.5, 0, low), bvh));
     // The same distances on the far side of the wall.
     try testing.expectEqual(0, harmTo(&player, math.Vec3.init(1.6, 0, low), bvh));
     try testing.expect(harmTo(&player, math.Vec3.init(3, 0, 1.5), bvh) > 0);
+}
+
+test "throw: goes where the crosshair points, however the thrower moves" {
+    // Six metres a second is a full run; 5.5 is close to a jump's take-off
+    // and to the speed of falling back down.
+    const motions = [_]math.Vec3{
+        math.Vec3.init(-6, 0, 0),
+        math.Vec3.init(0, 6, 0),
+        math.Vec3.init(0, -6, 0),
+        math.Vec3.init(0, 0, 5.5),
+        math.Vec3.init(-6, 0, -5.5),
+    };
+    for ([_]f32{ -1.2, -0.35, 0, 0.35, 1.2 }) |pitch| {
+        var player: pawn.Player = undefined;
+        pawn.initInPlace(&player, math.Vec3.zero, 0);
+        player.pitch = pitch;
+        const standing = throwVelocity(&player);
+        for (motions) |motion| {
+            player.velocity = motion;
+            try testing.expect(throwVelocity(&player).sub(standing).length() < 1e-4);
+        }
+        // A run at the target throws further, and no more to either side.
+        player.velocity = math.Vec3.init(6, 6, 0);
+        const running = throwVelocity(&player);
+        try testing.expect(running.x() > standing.x());
+        try testing.expectApproxEqAbs(@as(f32, 0), running.y(), 1e-4);
+    }
+}
+
+test "throw: never starts on the far side of a wall" {
+    const bvh = try testMap();
+    defer testing.allocator.destroy(bvh);
+    var player: pawn.Player = undefined;
+    pawn.initInPlace(&player, math.Vec3.zero, 0);
+    // Walk into the map's outer wall, then turn all the way round there.
+    var cmd = input_state.zero_command;
+    cmd.move_forward = 1;
+    for (0..20 * HZ) |_| pawn.update(&player, &cmd, 1.0 / @as(f32, HZ), bvh);
+    for (0..64) |index| {
+        player.yaw = @as(f32, @floatFromInt(index)) * std.math.tau / 64 - std.math.pi;
+        try testing.expect(open(bvh, pawn.eyePosition(&player), handPosition(&player, bvh)));
+    }
 }

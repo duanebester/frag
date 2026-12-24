@@ -83,7 +83,7 @@ const teams = @import("../sim/teams.zig");
 ///   * up to `MAX_PROJECTILES` grenades or blasts
 pub const MAX_FX_INSTANCES: u32 =
     limits.MAX_DECALS + limits.MAX_TRACERS + limits.MAX_HIT_SPARKS * (1 + HIT_SPRAY_COUNT) +
-    (limits.MAX_PLAYERS - 1) * (1 + KILL_SPRAY_COUNT) + limits.MAX_PROJECTILES * (2 + BLAST_SPRAY_COUNT);
+    (limits.MAX_PLAYERS - 1) * (1 + KILL_SPRAY_COUNT) + limits.MAX_PROJECTILES * BLAST_INSTANCES;
 
 /// Glowing streaks thrown off by one hit, and by a kill.
 const HIT_SPRAY_COUNT: u32 = 8;
@@ -94,20 +94,41 @@ const KILL_SPRAY_SECONDS: f32 = 0.60;
 const KILL_FLASH_SECONDS: f32 = 0.14;
 const KILL_FLASH_RADIUS_M: f32 = 1.1;
 
-const BLAST_SPRAY_COUNT: u32 = 40;
-const BLAST_SPRAY_SECONDS: f32 = 0.65;
-const BLAST_FLASH_SECONDS: f32 = 0.20;
-const BLAST_FLASH_RADIUS_M: f32 = 3.2;
-/// The shell grows to the exact edge of the damage, so a player can see
-/// whether they stood too close.
-const BLAST_SHELL_SECONDS: f32 = 0.30;
+const BLAST_SPRAY_COUNT: u32 = 56;
+const BLAST_SPRAY_SECONDS: f32 = 0.75;
+const BLAST_FLASH_SECONDS: f32 = 0.12;
+const BLAST_FLASH_RADIUS_M: f32 = 4.5;
+/// The light it throws on the walls and floor around it.
+const BLAST_GLOW_SECONDS: f32 = 0.50;
+const BLAST_GLOW_RADIUS_M: f32 = 11;
+/// The shell and the ring on the ground grow to the exact edge of the
+/// damage, so a player can see whether they stood too close.
+const BLAST_SHELL_SECONDS: f32 = 0.24;
+const BLAST_RING_SECONDS: f32 = 0.45;
+/// Balls of fire that cool to smoke and drift up. Each can fill the screen
+/// of a player close by, and those layers are most of what a blast costs the
+/// GPU, so a few large ones do the work of many.
+const BLAST_PUFF_COUNT: u32 = 8;
+/// A puff thins out as it nears the eye, and is gone at half this distance.
+const PUFF_NEAR_M: f32 = 2.4;
+const BLAST_PUFF_SECONDS: f32 = 1.45;
+const BLAST_FIRE_SECONDS: f32 = 0.42;
+/// Dark lumps of the roof.
+const BLAST_CHUNK_COUNT: u32 = 12;
+const BLAST_CHUNK_SECONDS: f32 = 0.90;
+/// Everything above, with one flash, glow, shell and ring.
+const BLAST_INSTANCES: u32 = 4 + BLAST_SPRAY_COUNT + BLAST_PUFF_COUNT + BLAST_CHUNK_COUNT;
 /// Larger than the ball that bounces, to be seen coming.
 const GRENADE_RADIUS_M: f32 = 0.13;
-const GRENADE_TRAIL_SECONDS: f32 = 0.10;
+const GRENADE_TRAIL_SECONDS: f32 = 0.13;
 
 comptime {
-    assert(BLAST_SPRAY_SECONDS * limits.SIM_HZ <= @as(f32, grenade.BURST_TICKS));
-    assert(BLAST_SHELL_SECONDS < BLAST_SPRAY_SECONDS);
+    const shown_s = @as(f32, grenade.BURST_TICKS) / limits.SIM_HZ;
+    assert(BLAST_PUFF_SECONDS <= shown_s);
+    assert(BLAST_CHUNK_SECONDS <= shown_s);
+    assert(BLAST_SPRAY_SECONDS <= shown_s);
+    // A ball on its way takes two, so a blast is the busier of the two.
+    assert(BLAST_INSTANCES > 2);
 }
 
 /// One GPU buffer slot per in-flight frame. Matches `MAX_DRAWABLES`
@@ -154,7 +175,7 @@ pub const FX_HIT_SPARK_LIFETIME_TICKS: u32 = 12;
 /// renderer reads `instances[0..instance_count]` and the rest of
 /// the array is undefined.
 ///
-/// About 132 KiB at the caps, inside the heap-allocated engine. Only the
+/// About 500 KiB at the caps, inside the heap-allocated engine. Only the
 /// live instances are copied to the GPU, usually a few hundred.
 pub const FxFrame = struct {
     instances: [MAX_FX_INSTANCES]shaders.FxInstance,
@@ -529,30 +550,138 @@ fn appendGrenade(frame: *FxFrame, shown: *const snapshot.ProjectileSnapshot, col
 
 const Blast = struct { at: math.Vec3, color: math.Vec4, age_s: f32, seed: u32 };
 
+/// Drawn back to front: the light on the walls, the waves, the smoke, and
+/// what flies out of it.
 fn appendBlast(frame: *FxFrame, blast: Blast, eye: math.Vec3) void {
     assert(blast.age_s >= 0);
     assert(blast.at.isFinite());
     const color = blast.color;
+    // Everything but the scorch starts knee high, or the floor would hide
+    // half of the fire and catch none of the light.
+    const heart = blast.at.add(math.Vec3.init(0, 0, 0.6));
+    if (blast.age_s < BLAST_GLOW_SECONDS) {
+        const fade = 1 - blast.age_s / BLAST_GLOW_SECONDS;
+        appendFacing(frame, .glow, heart, BLAST_GLOW_RADIUS_M, math.Vec4.init(1.0, 0.42, 0.08, 0.95 * fade * fade), eye);
+    }
+    appendWaves(frame, &blast, eye);
+    appendPuffs(frame, &blast, heart, eye);
+    appendChunks(frame, heart, blast.age_s, blast.seed, eye);
     appendSpray(frame, .{
-        .origin = blast.at,
-        .push = math.Vec3.init(0, 0, 4),
+        .origin = heart,
+        .push = math.Vec3.init(0, 0, 5),
         .color = color,
-        .speed = 13,
+        .speed = 21,
         .age_s = blast.age_s,
         .life_s = BLAST_SPRAY_SECONDS,
         .count = BLAST_SPRAY_COUNT,
         .seed = blast.seed +% 31,
     }, eye);
-    if (blast.age_s < BLAST_SHELL_SECONDS) {
-        // Fast at first, then easing out to its full size.
-        const rest = 1 - blast.age_s / BLAST_SHELL_SECONDS;
-        const size = grenade.BLAST_RADIUS_M * (1 - rest * rest * rest);
-        if (size > 0.05) appendFacing(frame, .shell, blast.at, size, math.Vec4.init(color.x(), color.y(), color.z(), 0.9 * rest), eye);
-    }
     if (blast.age_s < BLAST_FLASH_SECONDS) {
         const fade = 1 - blast.age_s / BLAST_FLASH_SECONDS;
-        appendFacing(frame, .spark, blast.at, BLAST_FLASH_RADIUS_M * (1.2 - 0.6 * fade), math.Vec4.init(1.0, 0.55, 0.12, fade), eye);
+        appendFacing(frame, .spark, heart, BLAST_FLASH_RADIUS_M * (1.2 - 0.5 * fade), math.Vec4.init(1.0, 0.75, 0.35, fade), eye);
     }
+}
+
+/// The shell in the air and the ring along the ground, both in the colour
+/// of the thrower's side.
+fn appendWaves(frame: *FxFrame, blast: *const Blast, eye: math.Vec3) void {
+    assert(eye.isFinite());
+    const color = blast.color;
+    if (blast.age_s < BLAST_SHELL_SECONDS) {
+        const rest = 1 - blast.age_s / BLAST_SHELL_SECONDS;
+        const size = grenade.BLAST_RADIUS_M * easedOut(1 - rest);
+        if (size > 0.05) appendFacing(frame, .shell, blast.at, size, math.Vec4.init(color.x(), color.y(), color.z(), 0.8 * rest), eye);
+    }
+    if (blast.age_s < BLAST_RING_SECONDS) {
+        const rest = 1 - blast.age_s / BLAST_RING_SECONDS;
+        const width = 2 * grenade.BLAST_RADIUS_M * easedOut(1 - rest);
+        appendInstance(frame, .{
+            .center = math.Vec4.fromVec3(blast.at.add(math.Vec3.init(0, 0, 0.05)), @backingInt(shaders.FxShape.shell)),
+            .axis_u = math.Vec4.fromVec3(math.Vec3.x_axis, width),
+            .axis_v = math.Vec4.fromVec3(math.Vec3.y_axis, width),
+            .color = math.Vec4.init(color.x(), color.y(), color.z(), rest),
+        });
+    }
+}
+
+/// Each puff is a formula of its number and age, like the streaks.
+fn appendPuffs(frame: *FxFrame, blast: *const Blast, from: math.Vec3, eye: math.Vec3) void {
+    const age_s = blast.age_s;
+    assert(age_s >= 0);
+    assert(from.z() >= blast.at.z());
+    for (0..BLAST_PUFF_COUNT) |index| {
+        const seed = blast.seed *% 1409 +% @as(u32, @intCast(index)) *% 6 +% 7;
+        const life = BLAST_PUFF_SECONDS * (0.55 + 0.45 * unitHash(seed));
+        if (age_s >= life) continue;
+        const share = age_s / life;
+        // Each has its own slice of the circle, so they never bunch on one side.
+        const turn = std.math.tau * (@as(f32, @floatFromInt(index)) + unitHash(seed +% 1)) / BLAST_PUFF_COUNT;
+        const rise = unitHash(seed +% 2);
+        const flat = @sqrt(1 - rise * rise);
+        const way = math.Vec3.init(@cos(turn) * flat, @sin(turn) * flat, 0.9 * rise);
+        // Thrown out at once, then stopped by the air and carried up.
+        const reach = (1.3 + 1.7 * unitHash(seed +% 3)) * easedOut(@min(age_s / 0.35, 1));
+        const at = from.add(way.scale(reach)).add(math.Vec3.init(0, 0, 1.1 * age_s));
+        const radius = (1.05 + 0.75 * unitHash(seed +% 4)) * (0.45 + 0.55 * easedOut(@min(age_s / 0.2, 1)) + 0.5 * share);
+        const heat = @max(1 - age_s / (BLAST_FIRE_SECONDS * (0.7 + 0.6 * unitHash(seed +% 5))), 0);
+        const near = std.math.clamp(2 * at.sub(eye).length() / PUFF_NEAR_M - 1, 0, 1);
+        if (near == 0) continue;
+        const axes = uprightAxes(eye, at);
+        appendInstance(frame, .{
+            .center = math.Vec4.fromVec3(at, @backingInt(shaders.FxShape.puff)),
+            .axis_u = math.Vec4.fromVec3(axes[0], radius * 2),
+            .axis_v = math.Vec4.fromVec3(axes[1], radius * 2),
+            .color = math.Vec4.init(heat, unitHash(seed), at.z() - blast.at.z(), 0.9 * near * (1 - share * share)),
+        });
+    }
+}
+
+fn appendChunks(frame: *FxFrame, from: math.Vec3, age_s: f32, blast_seed: u32, eye: math.Vec3) void {
+    assert(age_s >= 0);
+    assert(from.isFinite());
+    for (0..BLAST_CHUNK_COUNT) |index| {
+        const seed = blast_seed *% 613 +% @as(u32, @intCast(index)) *% 5 +% 3;
+        const life = BLAST_CHUNK_SECONDS * (0.6 + 0.4 * unitHash(seed));
+        if (age_s >= life) continue;
+        const turn = std.math.tau * unitHash(seed +% 1);
+        const speed = 4 + 8 * unitHash(seed +% 2);
+        const start = math.Vec3.init(@cos(turn) * speed, @sin(turn) * speed, 5 + 6 * unitHash(seed +% 3));
+        const at = from.add(start.scale(age_s)).add(math.Vec3.init(0, 0, -9 * age_s * age_s));
+        const fade = @min((1 - age_s / life) * 4, 1);
+        const size = 0.16 + 0.26 * unitHash(seed +% 4);
+        // Tumbling is a turn within the quad, up to two a second each way.
+        const spin = std.math.tau * (4 * unitHash(seed +% 1) - 2) * age_s;
+        const axes = facingAxes(eye, at);
+        const across = axes[0].scale(@cos(spin)).add(axes[1].scale(@sin(spin)));
+        const up = axes[1].scale(@cos(spin)).sub(axes[0].scale(@sin(spin)));
+        appendInstance(frame, .{
+            .center = math.Vec4.fromVec3(at, @backingInt(shaders.FxShape.chunk)),
+            .axis_u = math.Vec4.fromVec3(across, size),
+            .axis_v = math.Vec4.fromVec3(up, size),
+            .color = math.Vec4.init(unitHash(seed +% 2), 0, 0, fade),
+        });
+    }
+}
+
+/// 0 to 1, fast at first.
+fn easedOut(share: f32) f32 {
+    assert(share >= 0);
+    assert(share <= 1);
+    const rest = 1 - share;
+    return 1 - rest * rest * rest;
+}
+
+/// Like `facingAxes`, with the second axis up the screen, for smoke that is
+/// lit from above. Straight up or down there is no up, and any will do.
+fn uprightAxes(eye: math.Vec3, position: math.Vec3) [2]math.Vec3 {
+    const view = position.sub(eye);
+    assert(view.isFinite());
+    const across = view.cross(math.Vec3.z_axis);
+    if (across.length() < 1.0e-3) return facingAxes(eye, position);
+    const right = across.normalize();
+    const up = right.cross(view.normalize());
+    assert(up.z() >= 0);
+    return .{ right, up };
 }
 
 /// A square that faces the camera.

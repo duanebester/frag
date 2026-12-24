@@ -19,6 +19,7 @@ const assert = std.debug.assert;
 
 const buffers = @import("buffers.zig");
 const gfx_camera = @import("camera.zig");
+const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const objc = @import("../platform/objc.zig");
 const rifle = @import("../geom/rifle.zig");
@@ -81,6 +82,12 @@ const LEAN_SETTLE: f32 = 9.0;
 /// One unit of kick turns the picture 0.3 degrees and draws it 1.2% closer.
 const HEAD_ROLL_RAD: f32 = 0.005;
 const HEAD_PUNCH: f32 = 0.012;
+/// A blast nearby rattles the head for a moment. It only rolls and zooms,
+/// so even then the crosshair stays on what the shots will hit.
+const BLAST_FELT_M: f32 = 20;
+const BLAST_SHAKE_S: f32 = 0.50;
+const BLAST_ROLL_RAD: f32 = 0.030;
+const BLAST_PUNCH: f32 = 0.045;
 
 /// A melee swing drives the rifle across the view, barrel to the left. It
 /// is out when the simulation's hits land and back when it can fire.
@@ -149,6 +156,9 @@ pub const Viewmodel = struct {
     rise: f32,
     /// Head roll, positive to the right.
     lean: f32,
+    /// How a blast rolls the head, and how far it punches the view in.
+    shake_roll: f32,
+    shake_punch: f32,
     /// 0 lowered out of sight, 1 held ready.
     raised: f32,
     /// 0 held ready, 1 fully across the view.
@@ -295,12 +305,36 @@ pub fn lensScale(self: *const Viewmodel) f32 {
 /// strafe and the jolt of a shot.
 pub fn moveHead(self: *const Viewmodel, camera: *gfx_camera.Camera) void {
     const loose = looseness(self);
-    const roll = (self.lean + self.kick * HEAD_ROLL_RAD * shotSide(self)) * loose;
+    const roll = (self.lean + self.kick * HEAD_ROLL_RAD * shotSide(self) + self.shake_roll) * loose;
     assert(@abs(roll) < 0.1);
     const axes = viewAxes(camera);
     camera.up = axes.up.scale(@cos(roll)).sub(axes.left.scale(@sin(roll)));
-    camera.zoom(lensScale(self) * (1.0 - self.kick * HEAD_PUNCH * loose));
+    camera.zoom(lensScale(self) * (1.0 - (self.kick * HEAD_PUNCH + self.shake_punch) * loose));
     assert(camera.up.isFinite());
+}
+
+/// Shake the head for the blasts in `snap`. Each shake is a formula of the
+/// blast's age and distance, so it is the same at any frame rate. The
+/// strongest one counts, or a pile of grenades would turn the view over.
+pub fn feelBlasts(self: *Viewmodel, snap: *const snapshot.WorldSnapshot, eye: math.Vec3, alpha: f32) void {
+    assert(eye.isFinite());
+    assert(alpha >= 0);
+    var strongest: f32 = 0;
+    self.shake_roll = 0;
+    self.shake_punch = 0;
+    for (snap.projectiles[0..snap.projectile_count]) |*shown| {
+        if (shown.state != .burst) continue;
+        const age_s = (@as(f32, @floatFromInt(shown.ticks)) + alpha) / limits.SIM_HZ;
+        const near = @max(1 - shown.position.sub(eye).length() / BLAST_FELT_M, 0);
+        const fade = @max(1 - age_s / BLAST_SHAKE_S, 0);
+        const strength = near * fade * fade;
+        if (strength <= strongest) continue;
+        strongest = strength;
+        self.shake_roll = BLAST_ROLL_RAD * strength * @sin(age_s * 48);
+        self.shake_punch = BLAST_PUNCH * strength * @cos(age_s * 36);
+    }
+    assert(@abs(self.shake_roll) <= BLAST_ROLL_RAD);
+    assert(@abs(self.shake_punch) <= BLAST_PUNCH);
 }
 
 /// How far the barrel is from where the sim starts tracers, in the world.
@@ -707,6 +741,8 @@ test "leaning and shooting never move what is under the crosshair" {
     var self = restlessViewmodel(10);
     self.lean = 0.02;
     self.kick = KICK_MAX;
+    self.shake_roll = BLAST_ROLL_RAD;
+    self.shake_punch = BLAST_PUNCH;
     var camera = testCamera(0.7, -0.5);
     const before = camera.viewProj(1.6);
     const ahead = camera.eye.add(camera.target.sub(camera.eye).scale(30));

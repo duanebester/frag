@@ -309,7 +309,7 @@ pub fn gunshot(comptime seed: u64, comptime duration_s: f32, comptime heft: f32)
 /// nobody takes one for the other.
 pub fn explosion(comptime seed: u64, comptime duration_s: f32) [samplesFor(duration_s)]i16 {
     comptime assert(duration_s >= 0.5); // Shorter would cut off the roll.
-    @setEvalBranchQuota(8_000_000);
+    @setEvalBranchQuota(16_000_000);
     const n = comptime samplesFor(duration_s);
     const fs: f32 = @floatFromInt(limits.AUDIO_SAMPLE_RATE);
     var rng = std.Random.Xoshiro256.init(seed);
@@ -320,13 +320,13 @@ pub fn explosion(comptime seed: u64, comptime duration_s: f32) [samplesFor(durat
         const t: f32 = @as(f32, @floatFromInt(i)) / fs;
         const high: i32 = @bitCast(@as(u32, @truncate(rng.next() >> 32)));
         const white: f32 = @as(f32, @floatFromInt(high)) / 2147483648.0;
-        const front = white * @exp(-t / 0.010);
-        roll += (0.025 + 0.35 * @exp(-t / 0.060)) * (white - roll);
-        const wall = roll * (@exp(-t / 0.120) + 0.35 * @exp(-t / 0.400));
-        phase += 2.0 * std.math.pi * (34.0 + 95.0 * @exp(-t / 0.080)) / fs;
-        const thump = @sin(phase) * @exp(-t / 0.220);
+        const front = white * @exp(-t / 0.014);
+        roll += (0.018 + 0.38 * @exp(-t / 0.075)) * (white - roll);
+        const wall = roll * (@exp(-t / 0.150) + 0.42 * @exp(-t / 0.550));
+        phase += 2.0 * std.math.pi * (30.0 + 110.0 * @exp(-t / 0.095)) / fs;
+        const thump = @sin(phase) * @exp(-t / 0.340);
         // Driven hard, like the shot, for laptop speakers.
-        const driven = 3.5 * (0.7 * front + 5.0 * wall + 0.7 * thump);
+        const driven = 5.0 * (0.8 * front + 5.5 * wall + 1.0 * thump);
         sample.* = driven / (1.0 + @abs(driven));
     }
     return finishShot(n, wave);
@@ -335,7 +335,7 @@ pub fn explosion(comptime seed: u64, comptime duration_s: f32) [samplesFor(durat
 /// Add wall echoes, fade the end to zero so it cannot click, and scale
 /// the loudest sample to just under full range.
 fn finishShot(comptime n: u32, comptime dry: [n]f32) [n]i16 {
-    @setEvalBranchQuota(4_000_000);
+    @setEvalBranchQuota(8_000_000);
     const echoes = [_]struct { delay: u32, gain: f32 }{
         .{ .delay = 1490, .gain = 0.20 }, // 31 ms
         .{ .delay = 3260, .gain = 0.13 }, // 68 ms

@@ -537,7 +537,7 @@ fn commandFor(course: *const Course, cast: *Cast, seat: u32, director: ?*const D
         const flat = @sqrt(way.x() * way.x() + way.y() * way.y());
         if (flat < 2.5) command.melee = 1;
         // Near enough to land by the target, far enough to live.
-        if (flat > 6 and flat < 14 and aim.fire > 0.5) command.grenade = 1;
+        if (flat > 6 and flat < 17 and aim.fire > 0.5) command.grenade = 1;
     } else command.reload = 1;
     pathing.steerCommand(&command, view.me, push);
     assert(command.fire == 0.0 or command.fire == 1.0);

@@ -46,8 +46,8 @@ const BURST_PAUSE_TICKS: u32 = HZ * 9 / 10;
 const GRENADE_PAUSE_TICKS: u32 = 5 * HZ;
 /// Aiming straight at someone this far away sets it off near them, and
 /// nearer than this the thrower would be in the blast.
-const GRENADE_NEAR_M: f32 = 8;
-const GRENADE_FAR_M: f32 = 14;
+const GRENADE_NEAR_M: f32 = 9;
+const GRENADE_FAR_M: f32 = 17;
 /// A callout older than this is no longer worth following.
 const CALLOUT_TICKS: u32 = 12 * HZ;
 /// Further than anyone moves in a tick, so the bot was put somewhere.
