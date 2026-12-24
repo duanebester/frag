@@ -757,6 +757,30 @@ test "leaning and shooting never move what is under the crosshair" {
     try testing.expect(@abs(still[0] - thrown[0]) > 1e-3);
 }
 
+test "a blast at the player's feet rattles the view both ways and then stops" {
+    var self = restingViewmodel();
+    const snap = try testing.allocator.create(snapshot.WorldSnapshot);
+    defer testing.allocator.destroy(snap);
+    @memset(std.mem.asBytes(snap), 0);
+    snap.projectile_count = 1;
+    snap.projectiles[0].state = .burst;
+
+    const calm = testCamera(0, 0).fov_y_rad;
+    var narrowest = calm;
+    var widest = calm;
+    for (0..limits.SIM_HZ) |age| {
+        snap.projectiles[0].ticks = @intCast(age);
+        feelBlasts(&self, snap, math.Vec3.zero, 0);
+        var camera = testCamera(0, 0);
+        moveHead(&self, &camera);
+        narrowest = @min(narrowest, camera.fov_y_rad);
+        widest = @max(widest, camera.fov_y_rad);
+        if (age == limits.SIM_HZ - 1) try testing.expectApproxEqAbs(calm, camera.fov_y_rad, 1e-5);
+    }
+    try testing.expect(narrowest < calm * 0.98);
+    try testing.expect(widest > calm * 1.01);
+}
+
 test "a strafe leans to its own side and trails the rifle, at any frame rate" {
     const fast = restlessViewmodel(4);
     const slow = restlessViewmodel(20);

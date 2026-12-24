@@ -137,10 +137,11 @@ pub const Camera = extern struct {
 
     /// Magnify the view by `1 / scale`. The scale applies to the size of
     /// the picture and not to the angle, so the mouse can slow by the same
-    /// number.
+    /// number. A blast rattles the view both ways, so the scale may be a
+    /// little above 1.
     pub fn zoom(self: *Camera, scale: f32) void {
         assert(scale > 0);
-        assert(scale <= 1);
+        assert(scale < 1.1);
         self.fov_y_rad = 2.0 * std.math.atan(@tan(self.fov_y_rad * 0.5) * scale);
     }
 
