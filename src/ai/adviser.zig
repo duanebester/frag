@@ -9,23 +9,18 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const limits = @import("../limits.zig");
+
 const plays = @import("plays.zig");
 const tactics = @import("tactics.zig");
 const socket = @import("../platform/socket.zig");
 const stream = @import("../platform/stream.zig");
 
-pub const MAX_QUESTION_BYTES: u32 = 2048;
-const MAX_REQUEST_BYTES: u32 = 8192;
-const MAX_REPLY_BYTES: u32 = 32 * 1024;
-const MAX_NAME_BYTES: u32 = 32;
-const MAX_REASON_BYTES: u32 = 160;
 /// A thinking model on this machine takes three to eight seconds.
 const PATIENCE_S: u32 = 20;
 /// Enough thought to weigh a plan. Without a cap it took up to half a
 /// minute, and the fight had moved on.
 const THINKING_TOKENS: u32 = 256;
-/// The thoughts, and then an order of about 60 tokens.
-const MAX_TOKENS: u32 = 600;
 /// How often the thread looks for a question, in milliseconds.
 const POLL_MS: u32 = 20;
 /// Rest after a failure, so a missing server is not hammered.
@@ -46,32 +41,32 @@ pub const Answer = struct {
     kind: plays.Kind,
     place: Name,
     by: Name,
-    reason: [MAX_REASON_BYTES]u8,
+    reason: [limits.MAX_ADVISER_REASON_BYTES]u8,
     reason_len: u32,
     move_map: bool,
     /// Tick the question was about.
     asked: u32,
 
     pub fn why(self: *const Answer) []const u8 {
-        assert(self.reason_len <= MAX_REASON_BYTES);
+        assert(self.reason_len <= limits.MAX_ADVISER_REASON_BYTES);
         return self.reason[0..self.reason_len];
     }
 };
 
 const Name = struct {
-    bytes: [MAX_NAME_BYTES]u8,
+    bytes: [limits.MAX_ADVISER_NAME_BYTES]u8,
     len: u32,
 
     fn init(name: []const u8) error{Refused}!Name {
-        if (name.len > MAX_NAME_BYTES) return error.Refused;
+        if (name.len > limits.MAX_ADVISER_NAME_BYTES) return error.Refused;
         var self: Name = .{ .bytes = @splat(0), .len = @intCast(name.len) };
         @memcpy(self.bytes[0..name.len], name);
-        assert(self.len <= MAX_NAME_BYTES);
+        assert(self.len <= limits.MAX_ADVISER_NAME_BYTES);
         return self;
     }
 
     pub fn text(self: *const Name) []const u8 {
-        assert(self.len <= MAX_NAME_BYTES);
+        assert(self.len <= limits.MAX_ADVISER_NAME_BYTES);
         return self.bytes[0..self.len];
     }
 };
@@ -86,15 +81,15 @@ pub const Adviser = struct {
     state: std.atomic.Value(State),
     stopping: std.atomic.Value(bool),
     thread: std.Thread,
-    question: [MAX_QUESTION_BYTES]u8,
+    question: [limits.MAX_ADVISER_QUESTION_BYTES]u8,
     question_len: u32,
     /// The lanes the answer may name. The map owns the names.
-    places: [tactics.MAX_LANES][]const u8,
+    places: [limits.MAX_LANES][]const u8,
     place_count: u32,
     answer: Answer,
-    request: [MAX_REQUEST_BYTES]u8,
-    reply: [MAX_REPLY_BYTES]u8,
-    scratch: [MAX_REPLY_BYTES]u8,
+    request: [limits.MAX_ADVISER_REQUEST_BYTES]u8,
+    reply: [limits.MAX_ADVISER_REPLY_BYTES]u8,
+    scratch: [limits.MAX_ADVISER_REPLY_BYTES]u8,
 
     pub fn start(self: *Adviser, endpoint: socket.Endpoint) !void {
         assert(endpoint.host_port != 0);
@@ -182,14 +177,14 @@ fn consult(self: *Adviser) !void {
     assert(self.state.raw == .asked);
     assert(self.question_len > 0);
     const places: []const []const u8 = self.places[0..self.place_count];
-    var body: [MAX_REQUEST_BYTES - 512]u8 = undefined;
+    var body: [limits.MAX_ADVISER_REQUEST_BYTES - 512]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&body);
     try std.json.Stringify.value(.{
         .messages = .{
             .{ .role = "system", .content = @as([]const u8, RULES) },
             .{ .role = "user", .content = @as([]const u8, self.question[0..self.question_len]) },
         },
-        .max_tokens = MAX_TOKENS,
+        .max_tokens = limits.MAX_ADVISER_TOKENS,
         .temperature = 0.7,
         .chat_template_kwargs = .{ .enable_thinking = true },
         .thinking_budget_tokens = THINKING_TOKENS,
@@ -228,11 +223,11 @@ fn read(reply: []const u8, scratch: []u8, answer: *Answer) !void {
     answer.place = try .init(order.place);
     answer.by = try .init(order.by);
     // The reason is only printed. Anything but plain text could garble it.
-    const length = @min(order.why.len, MAX_REASON_BYTES);
+    const length = @min(order.why.len, limits.MAX_ADVISER_REASON_BYTES);
     for (answer.reason[0..length], order.why[0..length]) |*out, char| out.* = if (std.ascii.isPrint(char)) char else ' ';
     answer.reason_len = @intCast(length);
     answer.move_map = order.move_map;
-    assert(answer.reason_len <= MAX_REASON_BYTES);
+    assert(answer.reason_len <= limits.MAX_ADVISER_REASON_BYTES);
 }
 
 const testing = std.testing;

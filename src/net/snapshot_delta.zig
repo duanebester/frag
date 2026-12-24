@@ -440,14 +440,7 @@ pub fn decodeDelta(
 
     if (player_count > limits.MAX_PLAYERS) return DecodeError.BadPlayerCount;
 
-    // Validate present_mask: every set bit must be < player_count.
-    if (player_count < 32) {
-        const valid_mask: u32 = if (player_count == 0)
-            0
-        else
-            (@as(u32, 1) << @as(u5, @intCast(player_count))) - 1;
-        if ((present_mask & ~valid_mask) != 0) return DecodeError.BadPresentMask;
-    }
+    if ((present_mask & ~slotMask(player_count)) != 0) return DecodeError.BadPresentMask;
 
     // Baseline contract: caller must supply the right baseline.
     if (baseline_tick != 0) {
@@ -466,13 +459,7 @@ pub fn decodeDelta(
     // Paired with the `BadPlayerCount` guard above (CLAUDE rule 3/11).
     assert(out.player_count <= limits.MAX_PLAYERS);
 
-    // Pass 8.7.4: copy the wire-format `player_ids` block into
-    // `out`. The producer (sim's `writePlayers`) already filled
-    // trailing slots with `PLAYER_ID_NONE`, so a verbatim copy
-    // matches the producer's invariant on the receiver side too.
-    // We intentionally overwrite any baseline `player_ids` here
-    // because the wire-format authority for identity is the
-    // freshly-decoded snapshot, not the baseline.
+    // Identity always comes from the fresh snapshot, never the baseline.
     @memcpy(&out.player_ids, buf[HEADER_BYTES..PLAYER_BLOCKS_OFFSET]);
 
     // Walk the present_mask in ascending slot order and apply blocks.
@@ -501,6 +488,15 @@ pub fn decodeDelta(
     if (read_at != buf.len) return DecodeError.UnexpectedTrailingBytes;
 }
 
+/// The bits a present mask may use for `player_count` slots.
+fn slotMask(player_count: u32) u32 {
+    assert(player_count <= limits.MAX_PLAYERS);
+    comptime assert(limits.MAX_PLAYERS <= 32);
+    // A shift by 32 does not fit the shift type, so a full table is apart.
+    if (player_count == 32) return std.math.maxInt(u32);
+    return (@as(u32, 1) << @as(u5, @intCast(player_count))) - 1;
+}
+
 /// Seed `out.players[]` from `baseline.players[]` (memcpy) or zero
 /// (no baseline / full snapshot). Trailing slots past
 /// `baseline.player_count` are zeroed so a present-mask bit on an
@@ -511,6 +507,8 @@ fn seedPlayersFromBaseline(
 ) void {
     if (baseline) |b| {
         assert(b.player_count <= limits.MAX_PLAYERS);
+        // Seeding a buffer from itself would zero nothing.
+        assert(b != out);
         var i: u32 = 0;
         while (i < b.player_count) : (i += 1) {
             out.players[i] = b.players[i];

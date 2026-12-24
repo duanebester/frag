@@ -440,19 +440,9 @@ pub fn simInitInPlace(
     self.audio_events = audio_events;
     pawn.initInPlace(&self.player, spawn_xy, spawn_yaw);
     weapons.initInPlace(&self.weapon);
-    // Pass 8.7.10 — every slot starts at MAX_HP. In offline /
-    // client / test modes nothing ever fires a `.capsule` hit so
-    // the table stays at MAX_HP forever, which keeps the snapshot
-    // writer's `health` field bit-for-bit identical to the pre-
-    // 8.7.10 hardcoded `100`.
     vitals.healthInitInPlace(&self.health);
-    // Milestone 1 — start the match in `.live` at tick 0 with a
-    // zeroed frag/death table and the default frag limit, so the
-    // first kill counts whenever it lands. Headless callers advance
-    // the clock but never score (no `.capsule` kill ever lands under
-    // `cmd.fire = 0`), so the match stays live with an all-zero
-    // table — the snapshot writer never reads `match`, keeping the
-    // replay gate byte-stable.
+    // Milestone 1 — start the match in `.live` at tick 0 so
+    // the first kill counts whenever it lands.
     self.match.initInPlace(limits.MATCH_FRAG_LIMIT_DEFAULT, 0);
     // Pass 8.7.2 fields default to "no peer players" — the engine
     // attaches the trio explicitly in server mode. Null trio is
@@ -685,53 +675,13 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // bound, (2) the substep budget never exceeded.
     assert(dt_seconds <= TICK_PERIOD_S * @as(f32, @floatFromInt(limits.MAX_SUBSTEPS_PER_FRAME)));
 
-    // Pass 8.7.10 — walk the health table at the top of the tick
-    // and respawn any slot whose death-tick + delay has elapsed.
-    // Done first so this tick's player / peer input applies to
-    // the freshly-respawned pose (and so the snapshot writer sees
-    // the post-respawn state on the same tick). No-op in offline
-    // / client / test modes where the health table stays at full
-    // HP across every slot.
-    respawn.applyRespawns(self);
-    // Shields and body refill once a slot has gone undamaged for
-    // `REGEN_DELAY_TICKS`. Before this tick's fire, so a hit landing
-    // this tick resets the clock from the regenerated value.
-    vitals.regenerate(&self.health, @intCast(self.tick_index & 0xFFFF_FFFF));
+    prepareTick(self);
 
-    // The map moves before anyone does, so this tick's steps and shots all
-    // meet the same shape.
-    if (self.stage) |stage| {
-        if (stage.step(&.{ .host = &self.player, .peer_players = self.peer_players, .decals = self.decal_ring })) |event| {
-            var stamped = event;
-            stamped.tick_emitted = @truncate(self.tick_index);
-            _ = audio_event_ring.push(self.audio_events, stamped);
-        }
-    }
-
-    // Pass 7.7 follow-up (death freeze) — resolve the host's
-    // liveness once, up front, and gate this tick's local input on
-    // it. A dead host loses *all* body control: no movement, no
-    // jump, no look, no fire (Halo / CS strip body control on
-    // death; we mirror that). Gravity still runs through
-    // `pawn.update`, so the corpse settles to the floor
-    // rather than freezing mid-air, and `applyRespawns` (above)
-    // restores control once the respawn delay elapses.
-    //
-    // The freeze is baked into the FrameCommand here -- *not*
-    // hidden inside `pawn.update` -- because the client
-    // reconciler (`net/reconcile.zig`) replays `pawn.update`
-    // straight from `input_history`. If the command in the ring
-    // still carried live movement, a replay would re-animate the
-    // corpse and diverge from authoritative state. Recording
-    // `host_cmd` (below) keeps the ring consistent with what
-    // actually drove the capsule. CLAUDE rule 11: positive form
-    // ("alive drives input").
-    //
-    // Milestone 1 — the freeze now also covers the post-victory
-    // scoreboard. While the round is `.live` input drives the pawn
-    // exactly as before; during `.over` the host is frozen the same
-    // way a corpse is, so the player can't run around behind the
-    // scoreboard.
+    // A dead host, or one looking at the final score, loses all control.
+    // Gravity still runs, so a corpse settles on the floor. The freeze goes
+    // into the command, never into `pawn.update`, because the client's
+    // reconciler replays the recorded command: live movement in the ring
+    // would walk the corpse away from what the server has.
     const host_alive = vitals.isAlive(&self.health, vitals.HOST_INDEX);
     const round_in_play = self.match.phase == .live;
     const host_drives_input = host_alive and round_in_play;
@@ -757,92 +707,9 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // them in one swing.
     peer_input.applyPeerInputs(self, dt_seconds);
 
-    // Weapon next, after the player so the eye + look direction
-    // reflect this tick's camera pose. `weapon_out` is a stack
-    // value — the audio events live for the duration of
-    // `writeSnapshot` only, then get copied into the snapshot's
-    // ring under the snapshot writer's eyes.
-    //
-    // A peer can kill the host after movement but before the weapon runs.
-    // Cancel pending rounds as well as the trigger, then let update clear
-    // the previous tick's firing flag without emitting a shot.
-    if (!round_in_play or !vitals.isAlive(&self.health, vitals.HOST_INDEX)) {
-        host_cmd.fire = 0;
-        host_cmd.grenade = 0;
-        self.weapon.burst_remaining = 0;
-    }
-    weapons.equip(&self.weapon, host_cmd.weapon);
-    weapons.holsterForSwing(&self.weapon, &host_cmd, &self.player);
-    grenade.handle(self, snapshot.PLAYER_ID_HOST, &host_cmd);
-    var host_capsules: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
-    const host_capsule_count = packHostFireCapsules(self, &host_cmd, &host_capsules);
-
     var weapon_out: weapons.UpdateOutputs = undefined;
-    weapons.update(
-        &self.weapon,
-        .{
-            .player = &self.player,
-            .cmd = &host_cmd,
-            .bvh = self.bvh,
-            .tick_index = self.tick_index,
-            .capsules = host_capsules[0..host_capsule_count],
-        },
-        .{
-            .decals = self.decal_ring,
-            .tracers = self.tracer_ring,
-            // Local player's fire only — a connecting `.capsule`
-            // shot flashes a spark on the opponent. `null` in
-            // headless modes (no FX drawn), in which case
-            // `weapons.update` skips the push. The peer/bot fire
-            // path (`peer_input.applyOnePeerInput`) deliberately
-            // omits this so a bot hitting the host never parks a
-            // flash on the host camera.
-            .hit_sparks = self.hit_spark_ring,
-        },
-        &weapon_out,
-    );
-    // Pass 8.7.10 — apply damage from the host's shot, if it
-    // landed on a peer capsule. The firer's id for damage
-    // attribution is `PLAYER_ID_HOST` (sim's local player is the
-    // host slot in `health`'s table; host can never hit itself
-    // because `packLivePeerCapsules` walks only peer slots).
-    // When dead the `host_cmd.fire = 0` override above leaves
-    // `last_shot_kind == .miss`, so the call is a no-op.
-    damage.applyDamageFromCapsuleHit(self, snapshot.PLAYER_ID_HOST, &weapon_out);
-
-    // Hit-feedback #1 — record the local player's connect for the
-    // render-side hit-marker. This is the *only* write site, and it
-    // reads the host's own `weapon_out`, so the locality property
-    // ("a bot shooting the host must never raise the host marker")
-    // falls out for free: peer fire resolves in
-    // `peer_input.applyOnePeerInput` against a separate `weapon_out`
-    // that never reaches here. Gate on `.capsule` (an opponent
-    // body/head connect) — `.world` wall hits and `.miss` leave the
-    // counter untouched, mirroring the hit-spark trigger exactly.
-    // CLAUDE rule 11: positive form on the connect.
-    if (weapon_out.last_shot_kind == .capsule) {
-        self.host_capsule_hits_landed +%= 1;
-        self.host_last_hit_region = weapon_out.last_shot_region;
-        // Dead peers have no hit volume, so a target at zero died just now.
-        const target = vitals.healthIndexForId(@intCast(weapon_out.last_shot_capsule_id));
-        self.host_last_hit_killed = !vitals.isAlive(&self.health, target);
-
-        // Hit-feedback #2 (hitsound) — same connect fact, second
-        // channel. Retarget the host's own impact event from the
-        // generic positional wall-thunk to a centred enemy-hit
-        // confirm (body vs head → distinct pitch) before
-        // `pushAudioEvents` drains `weapon_out` into the ring below.
-        // Host-only by construction (this site reads the host's
-        // `weapon_out`; peer fire resolves against a separate one in
-        // `peer_input.applyOnePeerInput` that never reaches here), so
-        // a bot shooting the host can't raise the host's confirm —
-        // the same locality the hit-marker counter above enforces.
-        // Centred on the host's own capsule centre (= the mixer's
-        // listener position) so the confirm reads at full gain even
-        // for a distant headshot. CLAUDE rule 11: positive form on
-        // the connect.
-        weapons.retargetHostHitConfirm(&weapon_out, self.player.position, self.host_last_hit_killed);
-    }
+    fireHostWeapon(self, &host_cmd, round_in_play, &weapon_out);
+    recordHostHit(self, &weapon_out);
 
     melee.resolve(self);
     grenade.step(self, dt_seconds);
@@ -861,6 +728,145 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
 
     movement.integrateMovingCollidables(self.world, self.ids, dt_seconds);
 
+    publishTick(self, &host_cmd, &weapon_out);
+    self.tick_index += 1;
+}
+
+/// Everything that settles before anyone acts: respawns, healing, then
+/// the moving map. The order is part of the replay contract.
+fn prepareTick(self: *SimState) void {
+    // Pass 8.7.10 — walk the health table at the top of the tick
+    // and respawn any slot whose death-tick + delay has elapsed.
+    // Done first so this tick's player / peer input applies to
+    // the freshly-respawned pose (and so the snapshot writer sees
+    // the post-respawn state on the same tick). No-op in offline
+    // / client / test modes where the health table stays at full
+    // HP across every slot.
+    respawn.applyRespawns(self);
+    // Shields and body refill once a slot has gone undamaged for
+    // `REGEN_DELAY_TICKS`. Before this tick's fire, so a hit landing
+    // this tick resets the clock from the regenerated value.
+    vitals.regenerate(&self.health, @intCast(self.tick_index & 0xFFFF_FFFF));
+
+    // The map moves before anyone does, so this tick's steps and shots all
+    // meet the same shape.
+    if (self.stage) |stage| {
+        if (stage.step(&.{ .host = &self.player, .peer_players = self.peer_players, .decals = self.decal_ring })) |event| {
+            var stamped = event;
+            stamped.tick_emitted = @truncate(self.tick_index);
+            _ = audio_event_ring.push(self.audio_events, stamped);
+        }
+    }
+}
+
+/// Run the host's weapon for this tick, throw its grenade, and apply the
+/// damage. `round_in_play` is the phase the tick began with.
+fn fireHostWeapon(
+    self: *SimState,
+    host_cmd: *input_state.FrameCommand,
+    round_in_play: bool,
+    weapon_out: *weapons.UpdateOutputs,
+) void {
+    // Weapon next, after the player so the eye + look direction
+    // reflect this tick's camera pose. `weapon_out` is a stack
+    // value — the audio events live for the duration of
+    // `writeSnapshot` only, then get copied into the snapshot's
+    // ring under the snapshot writer's eyes.
+    //
+    // A peer can kill the host after movement but before the weapon runs.
+    // Cancel pending rounds as well as the trigger, then let update clear
+    // the previous tick's firing flag without emitting a shot.
+    if (!round_in_play or !vitals.isAlive(&self.health, vitals.HOST_INDEX)) {
+        host_cmd.fire = 0;
+        host_cmd.grenade = 0;
+        self.weapon.burst_remaining = 0;
+    }
+    weapons.equip(&self.weapon, host_cmd.weapon);
+    weapons.holsterForSwing(&self.weapon, host_cmd, &self.player);
+    grenade.handle(self, snapshot.PLAYER_ID_HOST, host_cmd);
+    var host_capsules: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
+    const host_capsule_count = packHostFireCapsules(self, host_cmd, &host_capsules);
+    assert(host_capsule_count <= host_capsules.len);
+
+    weapons.update(
+        &self.weapon,
+        .{
+            .player = &self.player,
+            .cmd = host_cmd,
+            .bvh = self.bvh,
+            .tick_index = self.tick_index,
+            .capsules = host_capsules[0..host_capsule_count],
+        },
+        .{
+            .decals = self.decal_ring,
+            .tracers = self.tracer_ring,
+            // Local player's fire only — a connecting `.capsule`
+            // shot flashes a spark on the opponent. `null` in
+            // headless modes (no FX drawn), in which case
+            // `weapons.update` skips the push. The peer/bot fire
+            // path (`peer_input.applyOnePeerInput`) deliberately
+            // omits this so a bot hitting the host never parks a
+            // flash on the host camera.
+            .hit_sparks = self.hit_spark_ring,
+        },
+        weapon_out,
+    );
+    // The result screen is no place for a kill.
+    if (!round_in_play) assert(weapon_out.last_shot_kind == .miss);
+    // Pass 8.7.10 — apply damage from the host's shot, if it
+    // landed on a peer capsule. The firer's id for damage
+    // attribution is `PLAYER_ID_HOST` (sim's local player is the
+    // host slot in `health`'s table; host can never hit itself
+    // because `packLivePeerCapsules` walks only peer slots).
+    // When dead the `host_cmd.fire = 0` override above leaves
+    // `last_shot_kind == .miss`, so the call is a no-op.
+    damage.applyDamageFromCapsuleHit(self, snapshot.PLAYER_ID_HOST, weapon_out);
+}
+
+/// Note a connecting shot for the hit marker and the hit sound.
+fn recordHostHit(self: *SimState, weapon_out: *weapons.UpdateOutputs) void {
+    // Hit-feedback #1 — record the local player's connect for the
+    // render-side hit-marker. This is the *only* write site, and it
+    // reads the host's own `weapon_out`, so the locality property
+    // ("a bot shooting the host must never raise the host marker")
+    // falls out for free: peer fire resolves in
+    // `peer_input.applyOnePeerInput` against a separate `weapon_out`
+    // that never reaches here. Gate on `.capsule` (an opponent
+    // body/head connect) — `.world` wall hits and `.miss` leave the
+    // counter untouched, mirroring the hit-spark trigger exactly.
+    // CLAUDE rule 11: positive form on the connect.
+    if (weapon_out.last_shot_kind == .capsule) {
+        self.host_capsule_hits_landed +%= 1;
+        self.host_last_hit_region = weapon_out.last_shot_region;
+        // Dead peers have no hit volume, so a target at zero died just now.
+        const target = vitals.healthIndexForId(@intCast(weapon_out.last_shot_capsule_id));
+        assert(target != vitals.HOST_INDEX);
+        self.host_last_hit_killed = !vitals.isAlive(&self.health, target);
+
+        // Hit-feedback #2 (hitsound) — same connect fact, second
+        // channel. Retarget the host's own impact event from the
+        // generic positional wall-thunk to a centred enemy-hit
+        // confirm (body vs head → distinct pitch) before
+        // `pushAudioEvents` drains `weapon_out` into the ring below.
+        // Host-only by construction (this site reads the host's
+        // `weapon_out`; peer fire resolves against a separate one in
+        // `peer_input.applyOnePeerInput` that never reaches here), so
+        // a bot shooting the host can't raise the host's confirm —
+        // the same locality the hit-marker counter above enforces.
+        // Centred on the host's own capsule centre (= the mixer's
+        // listener position) so the confirm reads at full gain even
+        // for a distant headshot. CLAUDE rule 11: positive form on
+        // the connect.
+        weapons.retargetHostHitConfirm(weapon_out, self.player.position, self.host_last_hit_killed);
+    }
+}
+
+/// Hand the finished tick to audio, render and the two histories.
+fn publishTick(
+    self: *SimState,
+    host_cmd: *const input_state.FrameCommand,
+    weapon_out: *const weapons.UpdateOutputs,
+) void {
     // Push this tick's audio events into the ring BEFORE the
     // snapshot publish. The ring is independent of the snapshot's
     // `published_pair`, but pushing first keeps the ordering
@@ -871,14 +877,27 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // every CoreAudio callback (~5–10 ms) regardless — but the
     // visible cause-and-effect of "snapshot says firing, audio
     // got fire event" is preserved for diagnostic clarity.
-    pushAudioEvents(self.audio_events, &weapon_out);
+    pushAudioEvents(self.audio_events, weapon_out);
 
     // Claim → write → publish. The release-store inside `simPublish`
     // is what makes the buffer visible to render under acquire.
     const write_index = snapshot.simAcquireWriteIndex(self.snapshots);
     const buf = snapshot.simWriteBuffer(self.snapshots, write_index);
-    snapshot_write.writeSnapshot(self, buf, &weapon_out);
+    snapshot_write.writeSnapshot(self, buf, weapon_out);
+    assert(buf.tick == self.tick_index);
     snapshot.simPublish(self.snapshots, write_index);
+
+    recordHistories(self, host_cmd, buf);
+}
+
+/// Keep this tick for the reconciler (client) and for rewinding shots (server).
+fn recordHistories(
+    self: *SimState,
+    host_cmd: *const input_state.FrameCommand,
+    published: *const snapshot.WorldSnapshot,
+) void {
+    // Both histories file this tick under the number the wire carries.
+    assert(published.tick == self.tick_index);
 
     // Pass 8.7.3 — record the just-completed tick's (cmd, predicted
     // player) for the client-side reconciler. The published
@@ -908,15 +927,15 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
             _ = input_log.inputHistoryRecord(
                 history,
                 @intCast(self.tick_index),
-                host_cmd,
+                host_cmd.*,
                 &self.player,
             );
         }
     }
 
     // Pass 8.7.6 — record the just-published player block for
-    // server-side lag compensation. We read from `buf` rather
-    // than re-materialising the capsule state because `buf` is
+    // server-side lag compensation. We read from `published` rather
+    // than re-materialising the capsule state because `published` is
     // the exact byte-image every client received — keeping the
     // recorded poses bit-identical to what was on the wire is
     // the load-bearing invariant for the future rewind path.
@@ -934,12 +953,10 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
             _ = pose_history.playerHistoryRecord(
                 history,
                 @intCast(self.tick_index),
-                buf,
+                published,
             );
         }
     }
-
-    self.tick_index += 1;
 }
 
 /// Advance sim time using the wall-clock. Call once per render

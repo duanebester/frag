@@ -232,34 +232,34 @@ pub fn boxMesh(min_corner: math.Vec3, max_corner: math.Vec3) BoxMesh {
         .{ .position = math.Vec3.init(x0, y1, z1), .normal = math.Vec3.init(0, 0, 1) },
     };
 
-    // Each face: two triangles (0,1,2) (0,2,3). Multiply by face
-    // index × 4 for the per-face vertex offset.
-    const indices = [_]u32{
-        // -X
-        0,  1,  2,  0,  2,  3,
-        // +X
-        4,  5,  6,  4,  6,  7,
-        // -Y
-        8,  9,  10, 8,  10, 11,
-        // +Y
-        12, 13, 14, 12, 14, 15,
-        // -Z
-        16, 17, 18, 16, 18, 19,
-        // +Z
-        20, 21, 22, 20, 22, 23,
-    };
-
     // Post-condition: six faces of four verts / six indices each. Pin
     // the documented counts so a future face edit can't silently drift
     // the emitted arrays (CLAUDE rule 3 / 11).
     assert(verts.len == 24);
-    assert(indices.len == 36);
+    comptime assert(BOX_INDICES.len == 36);
 
     return .{
         .vertices = verts,
-        .indices = indices,
+        .indices = BOX_INDICES,
     };
 }
+
+/// Each face: two triangles (0,1,2) (0,2,3). Multiply by face
+/// index × 4 for the per-face vertex offset.
+const BOX_INDICES = [_]u32{
+    // -X
+    0,  1,  2,  0,  2,  3,
+    // +X
+    4,  5,  6,  4,  6,  7,
+    // -Y
+    8,  9,  10, 8,  10, 11,
+    // +Y
+    12, 13, 14, 12, 14, 15,
+    // -Z
+    16, 17, 18, 16, 18, 19,
+    // +Z
+    20, 21, 22, 20, 22, 23,
+};
 
 // =============================================================================
 // cylinder(center, radius, height, segments)
@@ -637,28 +637,11 @@ pub fn bake(comptime config: BakeConfig) BakedMap {
     // emission order from `box` above is already cache-friendly for
     // the v1 box map.
 
-    // Bind to a comptime const so the resulting slice lives in
-    // `.rodata`, not on the (comptime-virtual) caller stack.
+    // Comptime consts, so the slices live in `.rodata`.
     const verts_const = verts_out;
     const idx_const = idx_out;
 
-    // AABB bounds across every baked vertex — see `BakedMap.bounds_min`
-    // / `.bounds_max` for why this replaces a per-map `ARENA_HALF`
-    // scalar. Degenerate-but-valid (both corners at the origin) for
-    // the zero-brush configs a couple of tests below use on purpose;
-    // every real map has `vertex_write > 0`.
-    var bounds = if (vertex_write > 0)
-        math.AABB.fromPoint(verts_const[0].position)
-    else
-        math.AABB.init(math.Vec3.init(0, 0, 0), math.Vec3.init(0, 0, 0));
-    var bounds_i: u32 = 1;
-    while (bounds_i < vertex_write) : (bounds_i += 1) {
-        bounds = bounds.expand(verts_const[bounds_i].position);
-    }
-    // Post: a well-formed AABB on every axis (CLAUDE rule 3).
-    assert(bounds.min.x() <= bounds.max.x());
-    assert(bounds.min.y() <= bounds.max.y());
-    assert(bounds.min.z() <= bounds.max.z());
+    const bounds = boundsOf(&verts_const);
 
     return .{
         .vertices = &verts_const,
@@ -670,6 +653,18 @@ pub fn bake(comptime config: BakeConfig) BakedMap {
         .zones = config.zones,
         .spawn_yaws = config.spawn_yaws,
     };
+}
+
+/// The box around every vertex — see `BakedMap.bounds_min`. A map with no
+/// brushes, which a few tests bake on purpose, gets a point at the origin.
+fn boundsOf(vertices: []const Vertex) math.AABB {
+    if (vertices.len == 0) return math.AABB.init(math.Vec3.init(0, 0, 0), math.Vec3.init(0, 0, 0));
+    var bounds = math.AABB.fromPoint(vertices[0].position);
+    for (vertices[1..]) |vertex| bounds = bounds.expand(vertex.position);
+    assert(bounds.min.x() <= bounds.max.x());
+    assert(bounds.min.y() <= bounds.max.y());
+    assert(bounds.min.z() <= bounds.max.z());
+    return bounds;
 }
 
 // =============================================================================

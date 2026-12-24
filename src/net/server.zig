@@ -191,62 +191,74 @@ pub fn serverPublishToPeers(
 
     var i: u32 = 0;
     while (i < self.transport.connection_high_water) : (i += 1) {
-        const c = &self.transport.connections[i];
-        if (c.state != .connected) continue;
-
-        const decision = snapshot_delta.pickBaseline(
-            c,
-            &self.baseline_rings[i],
-            self.history,
-        );
-        if (decision.miss_reason == .none) {
-            self.counters.baseline_hits_total += 1;
-        } else {
-            self.counters.baseline_misses_total += 1;
-        }
-
-        const written = snapshot_delta.encodeDelta(
-            latest_snapshot,
-            decision.baseline,
-            &self.wire_buf,
-        ) catch {
-            // Encode failures are programming errors (buffer too
-            // small, too many players). Bump the counter; the
-            // next tick may succeed if the cause was transient.
-            self.counters.delta_send_errors_total += 1;
-            continue;
-        };
-        // Paired read-back: the encoder never overruns the wire
-        // budget (CLAUDE rule 3/21), mirroring its own internal
-        // `write_at <= MAX_DELTA_BYTES` post-check.
-        assert(written <= snapshot_delta.MAX_DELTA_BYTES);
-
-        // Snapshot the sequence we'll send under so we can record
-        // the (sequence, tick) pair after a successful send. The
-        // transport bumps `outgoing_sequence` inside `sendTo`, so
-        // we capture it here.
-        const out_seq = c.outgoing_sequence;
-
-        transport.transportSendTo(
-            &self.transport,
-            i,
-            .snapshot,
-            self.wire_buf[0..written],
-            now_tick,
-        ) catch {
-            self.counters.delta_send_errors_total += 1;
-            continue;
-        };
-
-        baseline_ring.record(
-            &self.baseline_rings[i],
-            out_seq,
-            @intCast(latest_snapshot.tick),
-        );
-        self.counters.deltas_sent_total += 1;
-        self.counters.delta_bytes_sent_total += written;
-        self.last_send_tick = now_tick;
+        if (self.transport.connections[i].state == .connected) publishToPeer(self, latest_snapshot, i, now_tick);
     }
+}
+
+/// Send one peer the change since the last snapshot it confirmed. A failed
+/// send is counted and left to the next snapshot.
+fn publishToPeer(
+    self: *NetState,
+    latest_snapshot: *const snapshot.WorldSnapshot,
+    peer: u32,
+    now_tick: u32,
+) void {
+    const c = &self.transport.connections[peer];
+    assert(c.state == .connected);
+    assert(latest_snapshot.tick > 0);
+
+    const decision = snapshot_delta.pickBaseline(
+        c,
+        &self.baseline_rings[peer],
+        self.history,
+    );
+    if (decision.miss_reason == .none) {
+        self.counters.baseline_hits_total += 1;
+    } else {
+        self.counters.baseline_misses_total += 1;
+    }
+
+    const written = snapshot_delta.encodeDelta(
+        latest_snapshot,
+        decision.baseline,
+        &self.wire_buf,
+    ) catch {
+        // Encode failures are programming errors (buffer too
+        // small, too many players). Bump the counter; the
+        // next tick may succeed if the cause was transient.
+        self.counters.delta_send_errors_total += 1;
+        return;
+    };
+    // Paired read-back: the encoder never overruns the wire
+    // budget (CLAUDE rule 3/21), mirroring its own internal
+    // `write_at <= MAX_DELTA_BYTES` post-check.
+    assert(written <= snapshot_delta.MAX_DELTA_BYTES);
+
+    // Snapshot the sequence we'll send under so we can record
+    // the (sequence, tick) pair after a successful send. The
+    // transport bumps `outgoing_sequence` inside `sendTo`, so
+    // we capture it here.
+    const out_seq = c.outgoing_sequence;
+
+    transport.transportSendTo(
+        &self.transport,
+        peer,
+        .snapshot,
+        self.wire_buf[0..written],
+        now_tick,
+    ) catch {
+        self.counters.delta_send_errors_total += 1;
+        return;
+    };
+
+    baseline_ring.record(
+        &self.baseline_rings[peer],
+        out_seq,
+        @intCast(latest_snapshot.tick),
+    );
+    self.counters.deltas_sent_total += 1;
+    self.counters.delta_bytes_sent_total += written;
+    self.last_send_tick = now_tick;
 }
 
 // =============================================================================

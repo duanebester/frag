@@ -25,7 +25,6 @@ const weapons = @import("../sim/weapons.zig");
 
 const HZ = limits.SIM_HZ;
 const DT: f32 = 1.0 / @as(f32, HZ);
-pub const MAX_LANES: u32 = 8;
 
 /// Ticks between looks for the other player; 32 a second is plenty.
 pub const LOOK_TICKS: u32 = 4;
@@ -80,7 +79,7 @@ pub const Ground = struct {
     /// How good each place is to hold: the share of the map it overlooks,
     /// less half the share that can hit its body.
     views: []f32,
-    lanes: [MAX_LANES]u32,
+    lanes: [limits.MAX_LANES]u32,
     lane_count: u32,
 
     /// Explore `map`. The caller keeps the map and its BVH alive.
@@ -100,7 +99,7 @@ pub const Ground = struct {
         var self: Ground = .{ .map = map, .bvh = bvh, .routes = routes, .views = views, .lanes = undefined, .lane_count = 0 };
         for (map.zones, 0..) |*zone, index| {
             if (holdsSpawn(map, zone)) continue;
-            if (self.lane_count == MAX_LANES) return error.TooManyLanes;
+            if (self.lane_count == limits.MAX_LANES) return error.TooManyLanes;
             self.lanes[self.lane_count] = @intCast(index);
             self.lane_count += 1;
         }
@@ -111,7 +110,7 @@ pub const Ground = struct {
 
     pub fn deinit(self: *Ground, gpa: std.mem.Allocator) void {
         assert(self.views.len == self.routes.count);
-        assert(self.lane_count <= MAX_LANES);
+        assert(self.lane_count <= limits.MAX_LANES);
         gpa.free(self.views);
         gpa.destroy(self.routes);
         self.* = undefined;
@@ -251,7 +250,7 @@ pub const Mind = struct {
     /// Start a life at `position`. `random` carries over from the last one.
     pub fn enter(self: *Mind, position: math.Vec3, plan: Plan, t: u32) void {
         assert(plan.side < 2);
-        assert(plan.lane < MAX_LANES);
+        assert(plan.lane < limits.MAX_LANES);
         self.walker.initInPlace();
         self.side = plan.side;
         self.lane = plan.lane;

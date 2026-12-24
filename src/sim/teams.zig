@@ -11,6 +11,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const limits = @import("../limits.zig");
+
 const match = @import("../game/match.zig");
 const math = @import("../core/math.zig");
 const vitals = @import("health.zig");
@@ -20,14 +22,12 @@ const vitals = @import("health.zig");
 pub const Side = enum(u1) { west = 0, east = 1 };
 
 pub const Spot = struct { position: math.Vec3, yaw: f32 };
-/// Per side. A bigger team shares spots.
-pub const MAX_SPOTS: u32 = 16;
 
 pub const Teams = struct {
     sides: [vitals.HEALTH_TABLE_SIZE]Side,
     /// Order within the side, so that a team starts spread out.
     seats: [vitals.HEALTH_TABLE_SIZE]u32,
-    spots: [2][MAX_SPOTS]Spot,
+    spots: [2][limits.MAX_TEAM_SPOTS]Spot,
     spot_counts: [2]u32,
 
     /// The host and `teammates` bots in the west against `enemies` bots in
@@ -50,7 +50,7 @@ pub const Teams = struct {
         assert(spot.position.isFinite());
         assert(std.math.isFinite(spot.yaw));
         const count = &self.spot_counts[@backingInt(side)];
-        if (count.* == MAX_SPOTS) return;
+        if (count.* == limits.MAX_TEAM_SPOTS) return;
         self.spots[@backingInt(side)][count.*] = spot;
         count.* += 1;
     }

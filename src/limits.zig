@@ -688,3 +688,31 @@ comptime {
     // capacity keeps the late-latch path inside the ring's contract.
     assert(MAX_LATE_LATCH_EVENTS <= INPUT_RING_CAPACITY);
 }
+
+// =============================================================================
+// Bots, their director and its adviser
+// =============================================================================
+
+/// Named ways across a map that bots tell apart. Skyline has five.
+pub const MAX_LANES: u32 = 8;
+
+/// Places in one `--drill` path.
+pub const MAX_DRILL_LEGS: u32 = 16;
+
+/// Starting spots per side. A bigger team shares them.
+pub const MAX_TEAM_SPOTS: u32 = 16;
+
+/// What goes to the language model and comes back. A question too long to
+/// fit is not asked, and a reply too long to fit is refused.
+pub const MAX_ADVISER_QUESTION_BYTES: u32 = 2048;
+pub const MAX_ADVISER_REQUEST_BYTES: u32 = 8192;
+pub const MAX_ADVISER_REPLY_BYTES: u32 = 32 * 1024;
+pub const MAX_ADVISER_NAME_BYTES: u32 = 32;
+pub const MAX_ADVISER_REASON_BYTES: u32 = 160;
+/// The thoughts, and then an order of about 60 tokens.
+pub const MAX_ADVISER_TOKENS: u32 = 600;
+
+comptime {
+    // The question travels inside the request, next to the instructions.
+    assert(MAX_ADVISER_QUESTION_BYTES < MAX_ADVISER_REQUEST_BYTES);
+}

@@ -84,28 +84,7 @@ fn applyOnePeerInput(
     assert(slot < limits.MAX_NET_PLAYERS);
     assert(pp.state[slot] == .active);
 
-    // Refresh the cached input if the lookup callback is wired and
-    // has an entry for this tick. The lookup callback is null on
-    // attach paths that pre-populate `last_input_cmd` directly
-    // (test path); in that case we use whatever the caller seeded.
-    //
-    // Pass 8.7.7 — on a fresh hit, also record the firer's
-    // reported `view_tick` (the tick the peer believed the server
-    // was at when the input was produced). The lag-comp rewind
-    // (Pass 8.7.8) reads `pp.last_input_view_tick[slot]` to pick
-    // the player-history slot to replay the peer's hitscan
-    // against. On a carry-forward (lookup returned null) we leave
-    // the field alone because the underlying input — and the
-    // peer's intent at that tick — hasn't changed.
-    if (self.peer_input_lookup) |lookup| {
-        const ctx = self.peer_input_ctx.?; // attach invariant
-        if (lookup(ctx, slot, self.tick_index)) |fresh| {
-            pp.last_input_cmd[slot] = fresh;
-            pp.last_input_tick[slot] = @intCast(self.tick_index);
-            pp.last_input_view_tick[slot] = fresh.view_tick;
-        }
-        // else: keep `last_input_cmd[slot]` as-is (carry-forward).
-    }
+    refreshPeerCommand(self, pp, slot);
 
     // Apply whichever command is live for this tick. `pawn.update`
     // is the same code path the local player runs through, so the
@@ -151,6 +130,35 @@ fn applyOnePeerInput(
     // Resolve the fire outcome (capsule-hit counter + damage) in a
     // leaf so this parent stays a flat dispatch (CLAUDE rule 5).
     applyPeerHit(self, slot, &weapon_out);
+}
+
+fn refreshPeerCommand(self: *SimState, pp: *peers.PeerPlayers, slot: u32) void {
+    assert(slot < limits.MAX_NET_PLAYERS);
+    // Sim attaches the lookup and its context together or not at all.
+    if (self.peer_input_lookup != null) assert(self.peer_input_ctx != null);
+
+    // Refresh the cached input if the lookup callback is wired and
+    // has an entry for this tick. The lookup callback is null on
+    // attach paths that pre-populate `last_input_cmd` directly
+    // (test path); in that case we use whatever the caller seeded.
+    //
+    // Pass 8.7.7 — on a fresh hit, also record the firer's
+    // reported `view_tick` (the tick the peer believed the server
+    // was at when the input was produced). The lag-comp rewind
+    // (Pass 8.7.8) reads `pp.last_input_view_tick[slot]` to pick
+    // the player-history slot to replay the peer's hitscan
+    // against. On a carry-forward (lookup returned null) we leave
+    // the field alone because the underlying input — and the
+    // peer's intent at that tick — hasn't changed.
+    if (self.peer_input_lookup) |lookup| {
+        const ctx = self.peer_input_ctx.?; // attach invariant
+        if (lookup(ctx, slot, self.tick_index)) |fresh| {
+            pp.last_input_cmd[slot] = fresh;
+            pp.last_input_tick[slot] = @intCast(self.tick_index);
+            pp.last_input_view_tick[slot] = fresh.view_tick;
+        }
+        // else: keep `last_input_cmd[slot]` as-is (carry-forward).
+    }
 }
 
 /// Build the lag-comp capsule targets for this peer's fire this tick,

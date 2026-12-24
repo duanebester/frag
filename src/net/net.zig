@@ -436,9 +436,7 @@ noinline fn initInPlaceOn(
     now_tick: u32,
     network: ?*sim_network.SimNetwork,
 ) InitError!void {
-    // Pre: caller decided to instantiate; the offline mode never
-    // reaches this function (engine.zig branches before the
-    // allocation).
+    // The engine never opens a network for offline play.
     assert(config.mode != .offline);
 
     self.gpa = gpa;
@@ -453,9 +451,7 @@ noinline fn initInPlaceOn(
     try initTransport(self, config, network);
     errdefer transport.transportDeinit(&self.transport);
 
-    // 2. Reset every per-peer baseline ring up-front so a freshly
-    //    accepted slot inherits a clean state without us having
-    //    to remember to reset it at accept time.
+    // 2. Reset every per-peer baseline ring, so a new slot starts clean.
     var i: u32 = 0;
     while (i < limits.MAX_NET_CONNECTIONS) : (i += 1) {
         baseline_ring.init(&self.baseline_rings[i]);
@@ -470,26 +466,14 @@ noinline fn initInPlaceOn(
     // 4. Client only: the decoded snapshot and its decode scratch.
     self.latest_decoded = null;
     self.decode_scratch = null;
-    if (config.mode == .client) {
-        // Two allocations, not one `[2]`: the pointers swap on every
-        // decode, so `deinit` frees each through its current owner.
-        const decoded = try gpa.create(snapshot.WorldSnapshot);
-        errdefer gpa.destroy(decoded);
-        decoded.* = std.mem.zeroes(snapshot.WorldSnapshot);
-        const scratch = try gpa.create(snapshot.WorldSnapshot);
-        errdefer gpa.destroy(scratch);
-        scratch.* = std.mem.zeroes(snapshot.WorldSnapshot);
-        self.latest_decoded = decoded;
-        self.decode_scratch = scratch;
-    }
+    if (config.mode == .client) try initDecodeBuffers(self, gpa);
+    errdefer if (config.mode == .client) {
+        gpa.destroy(self.latest_decoded.?);
+        gpa.destroy(self.decode_scratch.?);
+    };
 
-    // 4b. Per-peer input rings — one bulk heap allocation
-    //     (~80 KiB). Server fills slots as peers connect; client
-    //     never touches the array but we allocate it anyway so
-    //     the `serverHandler` / `clientHandler` dispatch paths
-    //     stay branch-free at the record sites (CLAUDE rule 13,
-    //     same rationale as the always-allocated
-    //     `SnapshotHistory`).
+    // 4b. Per-peer input rings. Only a server fills them, but both sides
+    //     allocate them so the receive paths need no branch.
     self.input_rings = try gpa.create([limits.MAX_NET_CONNECTIONS]input_ring.InputRing);
     errdefer gpa.destroy(self.input_rings);
     var ring_i: u32 = 0;
@@ -500,13 +484,8 @@ noinline fn initInPlaceOn(
     self.input_timing = std.mem.zeroes(InputTiming);
     self.input_timing.slack_min_ticks = std.math.maxInt(i32);
 
-    // Client reconciliation surface. The sentinel `MAX_PLAYERS` is
-    // set explicitly so a buggy code path that reads
-    // `client_my_slot` before the first successful reconcile sees
-    // "slot never located" rather than a misleading 0 (which would
-    // alias slot 0 — the server's local player). The field is a
-    // diagnostic mirror only; the reconciler re-scans `player_ids[]`
-    // per snapshot, so a stale value here is harmless.
+    // `MAX_PLAYERS` means "slot never located"; 0 would name the server's
+    // own player. Diagnostics only: the reconciler rescans every snapshot.
     self.client_my_slot = limits.MAX_PLAYERS;
     self.client_last_reconciled_tick = 0;
     self.reconcile_counters = .{};
@@ -519,6 +498,21 @@ noinline fn initInPlaceOn(
     // the reconciliation sentinel is at "slot never located".
     assert(self.mode != .offline);
     assert(self.client_my_slot == limits.MAX_PLAYERS);
+}
+
+fn initDecodeBuffers(self: *NetState, gpa: std.mem.Allocator) InitError!void {
+    assert(self.mode == .client);
+    assert(self.latest_decoded == null);
+    // Two allocations, not one `[2]`: the pointers swap on every
+    // decode, so `deinit` frees each through its current owner.
+    const decoded = try gpa.create(snapshot.WorldSnapshot);
+    errdefer gpa.destroy(decoded);
+    decoded.* = std.mem.zeroes(snapshot.WorldSnapshot);
+    const scratch = try gpa.create(snapshot.WorldSnapshot);
+    errdefer gpa.destroy(scratch);
+    scratch.* = std.mem.zeroes(snapshot.WorldSnapshot);
+    self.latest_decoded = decoded;
+    self.decode_scratch = scratch;
 }
 
 /// Bind the transport for the configured role and install synthetic

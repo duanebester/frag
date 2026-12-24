@@ -568,6 +568,8 @@ pub const ClientHandshake = struct {
     /// server lost our ack and retransmitted; counter helps
     /// surface that case).
     handshake_responses_received_total: u64,
+    /// Responses dropped because their payload did not decode.
+    handshake_responses_malformed_total: u64,
     /// `ping` heartbeats emitted from `clientTick`.
     pings_sent_total: u64,
     /// `handshake_request` send failures (kernel buffer full).
@@ -631,6 +633,7 @@ pub fn clientInit(
     self.handshake_requests_sent_total = 0;
     self.aborted = false;
     self.handshake_responses_received_total = 0;
+    self.handshake_responses_malformed_total = 0;
     self.pings_sent_total = 0;
     self.request_send_errors_total = 0;
     self.ping_send_errors_total = 0;
@@ -674,10 +677,12 @@ pub fn clientHandlePacket(
 
     self.handshake_responses_received_total += 1;
 
-    // Decode the response payload. A malformed payload is dropped
-    // silently — the server retransmits, and a second response
-    // with a valid payload will reach this branch.
-    const decoded = decodeHandshakeResponse(payload) catch return;
+    // A malformed payload is counted and dropped. The server retransmits,
+    // and a valid second response will reach this branch.
+    const decoded = decodeHandshakeResponse(payload) catch {
+        self.handshake_responses_malformed_total += 1;
+        return;
+    };
 
     // First response: store it, promote to connected.
     if (!self.response_received) {
@@ -1407,4 +1412,5 @@ test "malformed handshake_response is dropped silently and does not promote" {
     // decode it. This makes "received vs. accepted" distinguishable
     // in diagnostics.
     try testing.expectEqual(@as(u64, 1), ch.handshake_responses_received_total);
+    try testing.expectEqual(@as(u64, 1), ch.handshake_responses_malformed_total);
 }

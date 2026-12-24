@@ -191,21 +191,7 @@ pub fn main(init: std.process.Init) !void {
 
     clock.init();
 
-    std.debug.print("\n", .{});
-    std.debug.print("frag bot-soak — Pass 8.9 (PLAN §7 Phase 8 done-when)\n", .{});
-    std.debug.print("optimisation: {s}\n", .{@tagName(builtin.mode)});
-    std.debug.print("bots:         host + {d} clients = {d} total\n", .{ N_CLIENTS, N_BOTS_TOTAL });
-    std.debug.print("duration:     {d} s × {d} Hz = {d} ticks per pass\n", .{ SOAK_SECONDS, SIM_HZ, SOAK_TICKS });
-    std.debug.print("seed:         0x{X}\n", .{BOT_SEED});
-
-    if (builtin.mode == .debug) {
-        std.debug.print(
-            "\nWARNING: running under Debug. Numbers will be 5–10× slower\n" ++
-                "than ReleaseFast. Re-run with `zig build bot-soak -Doptimize=ReleaseFast`\n" ++
-                "for the budget gate.\n",
-            .{},
-        );
-    }
+    printHeader();
 
     // Build the shared BVH once. ~150 ms; amortised across every
     // pass below.
@@ -240,31 +226,45 @@ pub fn main(init: std.process.Init) !void {
     // --- Pass A: 1-bot baseline -------------------------------------
     std.debug.print("\n=== 1-bot baseline (loss = 0.00) ===\n", .{});
     try runSoakPass(gpa, bvh, 1, 0.0, records_baseline);
-    const baseline_total_median = summariseAndPrint(records_baseline, arena, io, "1bot_total", null, &verdict) catch unreachable;
+    const baseline_total_median = try summariseAndPrint(records_baseline, arena, io, "1bot_total", null, &verdict);
 
     // --- Pass B: 8-bot @ 0% loss -----------------------------------
     std.debug.print("\n=== 8-bot soak (loss = 0.00) ===\n", .{});
     try runSoakPass(gpa, bvh, N_CLIENTS, 0.0, records_8bot);
-    const total_median_0pct = summariseAndPrint(records_8bot, arena, io, "8bot_total", "bot_soak_0pct.csv", &verdict) catch unreachable;
+    const total_median_0pct = try summariseAndPrint(records_8bot, arena, io, "8bot_total", "bot_soak_0pct.csv", &verdict);
 
     // --- Pass C: 8-bot @ 5% loss -----------------------------------
     std.debug.print("\n=== 8-bot soak (loss = 0.05) ===\n", .{});
     try runSoakPass(gpa, bvh, N_CLIENTS, 0.05, records_8bot);
-    const total_median_5pct = summariseAndPrint(records_8bot, arena, io, "8bot_total", "bot_soak_5pct.csv", &verdict) catch unreachable;
+    _ = try summariseAndPrint(records_8bot, arena, io, "8bot_total", "bot_soak_5pct.csv", &verdict);
 
     // --- Scaling-ratio gate ----------------------------------------
     printScalingGate(baseline_total_median, total_median_0pct, &verdict);
 
     std.debug.print("\ndone. PLAN.md §7 Phase 8 done-when verified iff every above row is [PASS].\n", .{});
 
-    // Silence unused-parameter warnings on the loss values; they
-    // already flowed through the per-pass calls above.
-    _ = total_median_5pct;
-
     // Exit non-zero if any gated row regressed (`perf-gate`).
     // The soak invariants already fail via `try` error returns; this
     // adds the timing-target verdicts to the same exit-code gate.
     verdict.exitOnFailure();
+}
+
+fn printHeader() void {
+    std.debug.print("\n", .{});
+    std.debug.print("frag bot-soak — Pass 8.9 (PLAN §7 Phase 8 done-when)\n", .{});
+    std.debug.print("optimisation: {s}\n", .{@tagName(builtin.mode)});
+    std.debug.print("bots:         host + {d} clients = {d} total\n", .{ N_CLIENTS, N_BOTS_TOTAL });
+    std.debug.print("duration:     {d} s × {d} Hz = {d} ticks per pass\n", .{ SOAK_SECONDS, SIM_HZ, SOAK_TICKS });
+    std.debug.print("seed:         0x{X}\n", .{BOT_SEED});
+
+    if (builtin.mode == .debug) {
+        std.debug.print(
+            "\nWARNING: running under Debug. Numbers will be 5–10× slower\n" ++
+                "than ReleaseFast. Re-run with `zig build bot-soak -Doptimize=ReleaseFast`\n" ++
+                "for the budget gate.\n",
+            .{},
+        );
+    }
 }
 
 // =============================================================================
@@ -291,11 +291,44 @@ fn runSoakPass(
 ) !void {
     assert(n_clients >= 1);
     assert(n_clients <= limits.MAX_NET_PLAYERS - 1);
-    assert(loss_fraction >= 0.0 and loss_fraction <= 1.0);
+    assert(loss_fraction >= 0.0);
+    assert(loss_fraction <= 1.0);
 
     // 1. Build the server.
+    const server = try buildServer(gpa, bvh, loss_fraction);
+    defer destroyPeer(gpa, server);
+
+    const server_ep = try transport.transportLocalEndpoint(&server.net.transport);
+
+    // 2. Build each client.
+    const clients = try gpa.alloc(*soak_peer.SoakPeer, n_clients);
+    defer gpa.free(clients);
+    try buildClients(gpa, bvh, server_ep, loss_fraction, clients);
+    defer for (clients) |client| destroyPeer(gpa, client);
+
+    // 3. Drive the handshake.
+    std.debug.print("  handshaking {d} clients to server ...\n", .{n_clients});
+    const hand = soak_peer.driveHandshakeMultiPeer(server, clients, 1);
+    if (!hand.ok) {
+        std.debug.print("  handshake FAILED — peer never reached `connected` inside {d} ticks\n", .{soak_peer.HANDSHAKE_STEP_CAP});
+        return error.HandshakeTimeout;
+    }
+    std.debug.print("  handshake OK at tick {d}; running {d} soak ticks...\n", .{ hand.final_tick, SOAK_TICKS });
+
+    // 4. Run the soak.
+    try drainSoakTicks(server, clients, hand.final_tick, records);
+
+    // 5. Correctness invariants.
+    try assertSoakInvariants(server, n_clients, records);
+}
+
+fn buildServer(
+    gpa: std.mem.Allocator,
+    bvh: *const accel.Bvh,
+    loss_fraction: f32,
+) !*soak_peer.SoakPeer {
     const server = try gpa.create(soak_peer.SoakPeer);
-    defer gpa.destroy(server);
+    errdefer gpa.destroy(server);
     try soak_peer.soakPeerInitInPlace(
         server,
         gpa,
@@ -313,24 +346,25 @@ fn runSoakPass(
         0,
         BOT_SEED,
     );
-    defer soak_peer.soakPeerDeinit(server);
+    assert(server.is_host);
+    return server;
+}
 
-    const server_ep = try transport.transportLocalEndpoint(&server.net.transport);
-
-    // 2. Build each client.
-    const clients = try gpa.alloc(*soak_peer.SoakPeer, n_clients);
-    defer gpa.free(clients);
-    var built: u32 = 0;
-    errdefer {
-        var k: u32 = 0;
-        while (k < built) : (k += 1) {
-            soak_peer.soakPeerDeinit(clients[k]);
-            gpa.destroy(clients[k]);
-        }
-    }
-    while (built < n_clients) : (built += 1) {
+/// Fill `clients`. On an error nothing stays built.
+fn buildClients(
+    gpa: std.mem.Allocator,
+    bvh: *const accel.Bvh,
+    server_ep: socket.Endpoint,
+    loss_fraction: f32,
+    clients: []*soak_peer.SoakPeer,
+) !void {
+    assert(clients.len > 0);
+    var built: usize = 0;
+    errdefer for (clients[0..built]) |client| destroyPeer(gpa, client);
+    while (built < clients.len) : (built += 1) {
         const c = try gpa.create(soak_peer.SoakPeer);
         clients[built] = c;
+        errdefer gpa.destroy(c);
         try soak_peer.soakPeerInitInPlace(
             c,
             gpa,
@@ -341,32 +375,16 @@ fn runSoakPass(
                 .connect_endpoint = server_ep,
                 .loss_fraction = loss_fraction,
             },
-            built + 1,
+            @intCast(built + 1),
             BOT_SEED,
         );
     }
-    defer {
-        var k: u32 = 0;
-        while (k < n_clients) : (k += 1) {
-            soak_peer.soakPeerDeinit(clients[k]);
-            gpa.destroy(clients[k]);
-        }
-    }
+    assert(built == clients.len);
+}
 
-    // 3. Drive the handshake.
-    std.debug.print("  handshaking {d} clients to server ...\n", .{n_clients});
-    const hand = soak_peer.driveHandshakeMultiPeer(server, clients, 1);
-    if (!hand.ok) {
-        std.debug.print("  handshake FAILED — peer never reached `connected` inside {d} ticks\n", .{soak_peer.HANDSHAKE_STEP_CAP});
-        return error.HandshakeTimeout;
-    }
-    std.debug.print("  handshake OK at tick {d}; running {d} soak ticks...\n", .{ hand.final_tick, SOAK_TICKS });
-
-    // 4. Run the soak.
-    try drainSoakTicks(server, clients, hand.final_tick, records);
-
-    // 5. Correctness invariants.
-    try assertSoakInvariants(server, n_clients, records);
+fn destroyPeer(gpa: std.mem.Allocator, peer: *soak_peer.SoakPeer) void {
+    soak_peer.soakPeerDeinit(peer);
+    gpa.destroy(peer);
 }
 
 /// Drive the per-tick soak loop. Splits out of `runSoakPass`

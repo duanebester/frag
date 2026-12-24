@@ -62,37 +62,7 @@ pub fn main(init: std.process.Init) !void {
 
     const gun = try loadGun(init.io, init.gpa, init.arena.allocator(), net_config.gun orelse guns.named[0].name);
 
-    // Populate the offline map with bots by default. Without this,
-    // a flagless launch is single-player (CLI default `bot_count = 0`)
-    // and you'd have to type `--bots N` every time. We only fill in a
-    // default when the user passed no `--bots` flag
-    // *and* we're offline or directed, so other networked modes and an
-    // explicit `--bots 0` are left exactly as parsed.
-    //
-    // Comment out this block to keep flagless launches single-player.
-    // A director needs someone to direct, on a server too.
-    if ((net_config.mode == .offline or net_config.director) and !net_config.bots_explicit) {
-        net_config.bot_count = BOTS_DEFAULT;
-    }
-    const on_skyline = map == maps.find("skyline").? or map == maps.find("skyline_shifting").?;
-    // Generated maps are Skyline's size and have its two ends.
-    // Sides exist offline only, because clients do not know them yet.
-    const has_sides = net_config.mode == .offline and (on_skyline or map.look == .rooftop);
-    if (has_sides and net_config.drill == null and net_config.bot_count > 0 and !net_config.teammates_explicit) {
-        net_config.teammate_count = @min(SKYLINE_TEAMMATES_DEFAULT, net_cli.MAX_TEAM_BOTS -| net_config.bot_count);
-    }
-    if (net_config.teammate_count > 0 and net_config.bot_count + net_config.teammate_count > net_cli.MAX_TEAM_BOTS) {
-        std.debug.print("error: at most {d} bots in both teams together\n", .{net_cli.MAX_TEAM_BOTS});
-        return error.TooManyBots;
-    }
-    // `net_cli.parseArgs` caps `--bots` and rejects bots on a client, and
-    // the default is well under the caps.
-    assert(net_config.bot_count <= limits.MAX_NET_PLAYERS);
-    if (net_config.bot_count > 0) assert(net_config.mode != .client);
-    if (net_config.director and net_config.bot_count == 0) {
-        std.debug.print("error: --director needs at least one bot\n", .{});
-        return error.DirectorNeedsBots;
-    }
+    try fillTeams(&net_config, map);
 
     // Wrap `init.gpa` in a sentinel that traps post-init allocations.
     // We don't store the sentinel inside `Engine` because the engine
@@ -125,6 +95,42 @@ pub fn main(init: std.process.Init) !void {
     // down is the inverse of init: we *want* to free what we allocated.
     sentinel.armed = false;
     engine.deinit(eng);
+}
+
+/// Fill in the bots the command line left open, and refuse teams that do
+/// not fit.
+fn fillTeams(net_config: *net_cli.Config, map: *const map_bake.MapDesc) !void {
+    // Populate the offline map with bots by default. Without this,
+    // a flagless launch is single-player (CLI default `bot_count = 0`)
+    // and you'd have to type `--bots N` every time. We only fill in a
+    // default when the user passed no `--bots` flag
+    // *and* we're offline or directed, so other networked modes and an
+    // explicit `--bots 0` are left exactly as parsed.
+    //
+    // Comment out this block to keep flagless launches single-player.
+    // A director needs someone to direct, on a server too.
+    if ((net_config.mode == .offline or net_config.director) and !net_config.bots_explicit) {
+        net_config.bot_count = BOTS_DEFAULT;
+    }
+    const on_skyline = map == maps.find("skyline").? or map == maps.find("skyline_shifting").?;
+    // Generated maps are Skyline's size and have its two ends.
+    // Sides exist offline only, because clients do not know them yet.
+    const has_sides = net_config.mode == .offline and (on_skyline or map.look == .rooftop);
+    if (has_sides and net_config.drill == null and net_config.bot_count > 0 and !net_config.teammates_explicit) {
+        net_config.teammate_count = @min(SKYLINE_TEAMMATES_DEFAULT, net_cli.MAX_TEAM_BOTS -| net_config.bot_count);
+    }
+    if (net_config.teammate_count > 0 and net_config.bot_count + net_config.teammate_count > net_cli.MAX_TEAM_BOTS) {
+        std.debug.print("error: at most {d} bots in both teams together\n", .{net_cli.MAX_TEAM_BOTS});
+        return error.TooManyBots;
+    }
+    // `net_cli.parseArgs` caps `--bots` and rejects bots on a client, and
+    // the default is well under the caps.
+    assert(net_config.bot_count <= limits.MAX_NET_PLAYERS);
+    if (net_config.bot_count > 0) assert(net_config.mode != .client);
+    if (net_config.director and net_config.bot_count == 0) {
+        std.debug.print("error: --director needs at least one bot\n", .{});
+        return error.DirectorNeedsBots;
+    }
 }
 
 /// The map called `name`, or the default one. The scoring's broken maps

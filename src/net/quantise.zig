@@ -233,33 +233,14 @@ pub fn encodeQuat(q: math.Quat) u64 {
     var qz: f32 = q.z();
     var qw: f32 = q.w();
 
-    // Debug invariant: q is approximately unit length. The 0.01
-    // tolerance is roomy — the canonical Phase 4 quats are within
-    // 1e-6 of unit length, but a Phase 8 path may renormalise via
-    // an integer-ish path that loses a few LSBs. We never *correct*
-    // for this; the encoder honours its precondition.
+    // Roughly unit length: a renormalised quat may be off by a few LSBs.
     if (builtin.mode == .debug) {
         const len_sq = qx * qx + qy * qy + qz * qz + qw * qw;
-        assert(len_sq > 0.99 and len_sq < 1.01);
+        assert(len_sq > 0.99);
+        assert(len_sq < 1.01);
     }
 
-    // Find the largest-magnitude component (CLAUDE rule 20: hot
-    // loop is a primitive walk; CLAUDE rule 11: positive invariants
-    // throughout).
-    var largest_idx: u2 = 0;
-    var largest_abs: f32 = @abs(qx);
-    if (@abs(qy) > largest_abs) {
-        largest_abs = @abs(qy);
-        largest_idx = 1;
-    }
-    if (@abs(qz) > largest_abs) {
-        largest_abs = @abs(qz);
-        largest_idx = 2;
-    }
-    if (@abs(qw) > largest_abs) {
-        largest_abs = @abs(qw);
-        largest_idx = 3;
-    }
+    const largest_idx = largestComponent(.{ qx, qy, qz, qw });
 
     // Canonicalise the sign so the decoder can reconstruct without
     // a sign bit. If the largest component is negative, flip the
@@ -303,11 +284,7 @@ pub fn encodeQuat(q: math.Quat) u64 {
     // signed. The component bound is 1/√2; the scale is chosen so
     // that maps exactly to ±16383 — fits in i15 without clamping.
     //
-    // Negative values need a bit-cast (not `@intCast`) through i15
-    // to keep their two's-complement representation. `@intCast` on
-    // a negative i32 to u15 / u64 would panic on the sign-loss
-    // check in Debug; the bit-cast is the correct primitive here
-    // because we *want* the wire bits, not the numeric value.
+    // Negative values are bit-cast, because we want their wire bits.
     const result: u64 =
         packSmallestThree(c) |
         (@as(u64, largest_idx) << (3 * COMPONENT_BITS));
@@ -316,6 +293,18 @@ pub fn encodeQuat(q: math.Quat) u64 {
     // can be detected by an old decoder. CLAUDE rule 21.
     assert((result >> 47) == 0);
     return result;
+}
+
+/// Index of the component furthest from zero; the first one wins a tie.
+fn largestComponent(components: [4]f32) u2 {
+    var largest_idx: u2 = 0;
+    for (components[1..], 1..) |component, i| {
+        assert(std.math.isFinite(component));
+        if (@abs(component) > @abs(components[largest_idx])) largest_idx = @intCast(i);
+    }
+    // A unit quat always has one component of at least a half.
+    if (builtin.mode == .debug) assert(@abs(components[largest_idx]) > 0.49);
+    return largest_idx;
 }
 
 /// Scale the three smallest-three components into 15-bit signed
@@ -356,8 +345,7 @@ pub fn decodeQuat(packed_value: u64) math.Quat {
     // mismatched encoder/decoder pair is always a build issue.
     assert((packed_value >> 47) == 0);
 
-    // Sign-extend each 15-bit slot back to i32. `@bitCast` from a
-    // u15 to i15 then promote to i32 keeps the sign correct.
+    // `@bitCast` from u15 to i15 keeps the sign.
     var c: [3]f32 = undefined;
     var i: u32 = 0;
     while (i < 3) : (i += 1) {
@@ -372,8 +360,7 @@ pub fn decodeQuat(packed_value: u64) math.Quat {
         (packed_value >> (3 * COMPONENT_BITS)) & 0b11,
     );
 
-    // Reconstruct the largest component from the unit-length
-    // constraint. Clamp the radicand against rounding underflow.
+    // A unit quat fixes the largest; clamp against rounding underflow.
     const sum_sq: f32 = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
     const radicand: f32 = if (sum_sq < 1.0) (1.0 - sum_sq) else 0.0;
     const largest_value: f32 = @sqrt(radicand);

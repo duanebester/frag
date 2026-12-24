@@ -80,6 +80,39 @@ pub fn logStartupBanner(self: *const Engine) void {
             self.renderer.display_refresh_hz,
         },
     );
+    logLevelBanner(self);
+    logPlayerBanner(self);
+    logEffectsBanner(self);
+    logAudioBanner(self);
+    // Phase 8 Pass 8.6 banner — net plumbing. Reports the active
+    // mode, the bound endpoint (server) or the target endpoint
+    // (client), and the connection caps. Offline mode prints a
+    // short line for symmetry so the banner block is consistent
+    // across runs.
+    logNetStartupBanner(self);
+    // Phase 7 Pass 7.6 banner — AI bots. Reports the bot count
+    // (0 in single-player or networked modes), the per-bot
+    // tunables, and the seeding policy. Stays silent on a
+    // zero-bot run to keep the banner block compact for the
+    // single-player case.
+    if (self.bot_count > 0) {
+        std.debug.print(
+            "frag phase 7.6: bots={d} places={d} explore_ms={d:.0} aim_cap={d:.0}pts/tick fire_thresh={d:.3}rad seed=0x{x}\n",
+            .{
+                self.bot_count,
+                self.ground.?.routes.count,
+                @as(f64, @floatFromInt(self.explore_ns)) / 1.0e6,
+                ai_bot.MAX_AIM_DELTA_POINTS_PER_TICK,
+                ai_bot.FIRE_ANGLE_THRESHOLD_RAD,
+                engine_root.BOT_SEED_V1,
+            },
+        );
+    }
+}
+
+fn logLevelBanner(self: *const Engine) void {
+    assert(self.bvh.node_count > 0);
+    assert(self.bvh.tri_count * 3 == maps.active.indices.len);
     // Phase 5 banner — vertex/index/tri/node counts plus build
     // timings. PLAN gates: BVH < 20 ms, AO < 30 ms.
     const ms_bvh = @as(f64, @floatFromInt(self.bvh_build_ns)) / 1.0e6;
@@ -124,6 +157,9 @@ pub fn logStartupBanner(self: *const Engine) void {
             limits.MAX_PASSES_PER_FRAME,
         },
     );
+}
+
+fn logPlayerBanner(self: *const Engine) void {
     // Phase 7 Pass 7.1 banner — player capsule + first-person
     // camera. Reports spawn point, initial yaw, and the sim hz.
     // Controls: WASD = walk, Space = jump, Esc = quit.
@@ -167,6 +203,10 @@ pub fn logStartupBanner(self: *const Engine) void {
             gfx_hud.HUD_CROSSHAIR_GAP_PX,
         },
     );
+}
+
+fn logEffectsBanner(self: *const Engine) void {
+    const sim_hz_f: f32 = @floatFromInt(limits.SIM_HZ);
     // Phase 7 Pass 7.4 banner — FX pass + HUD muzzle flash.
     // Reports the FX PSO build time, max instance count, tracer
     // lifetime, decal fade duration, and the HUD flash's total
@@ -206,6 +246,9 @@ pub fn logStartupBanner(self: *const Engine) void {
             bot_proxy.TOTAL_INDICES / 3,
         },
     );
+}
+
+fn logAudioBanner(self: *const Engine) void {
     // Phase 7 Pass 7.5 banner — audio. Reports whether the AU
     // armed (silence-on-failure is non-fatal), the sound palette's
     // `.rodata` bytes, the voice pool capacity, and the per-callback
@@ -226,30 +269,6 @@ pub fn logStartupBanner(self: *const Engine) void {
             self.audio.init_errors,
         },
     );
-    // Phase 8 Pass 8.6 banner — net plumbing. Reports the active
-    // mode, the bound endpoint (server) or the target endpoint
-    // (client), and the connection caps. Offline mode prints a
-    // short line for symmetry so the banner block is consistent
-    // across runs.
-    logNetStartupBanner(self);
-    // Phase 7 Pass 7.6 banner — AI bots. Reports the bot count
-    // (0 in single-player or networked modes), the per-bot
-    // tunables, and the seeding policy. Stays silent on a
-    // zero-bot run to keep the banner block compact for the
-    // single-player case.
-    if (self.bot_count > 0) {
-        std.debug.print(
-            "frag phase 7.6: bots={d} places={d} explore_ms={d:.0} aim_cap={d:.0}pts/tick fire_thresh={d:.3}rad seed=0x{x}\n",
-            .{
-                self.bot_count,
-                self.ground.?.routes.count,
-                @as(f64, @floatFromInt(self.explore_ns)) / 1.0e6,
-                ai_bot.MAX_AIM_DELTA_POINTS_PER_TICK,
-                ai_bot.FIRE_ANGLE_THRESHOLD_RAD,
-                engine_root.BOT_SEED_V1,
-            },
-        );
-    }
 }
 
 /// Print the Phase 8.7.2 net banner. Split out so `logStartupBanner`
@@ -389,152 +408,115 @@ pub fn logNetDiagnostic(self: *Engine) void {
     assert(elapsed_ns >= self.stats.report_interval_ns);
     self.last_net_log_ns = now_ns;
 
-    const connected = network.connectedPeerCount(ns);
-    const pending = network.pendingPeerCount(ns);
-    const c = &ns.counters;
-
     switch (ns.mode) {
-        .server => {
-            const total = c.baseline_hits_total + c.baseline_misses_total;
-            const hit_pct: f32 = if (total == 0)
-                0.0
-            else
-                @as(f32, @floatFromInt(c.baseline_hits_total)) /
-                    @as(f32, @floatFromInt(total)) * 100.0;
-            // Pass 8.7.1: inputs_in surfaces the recv path
-            // health. Decode errors / stale drops / duplicates
-            // appear on the second half so a sustained issue is
-            // visible without expanding the line into a HUD.
-            // Pass 8.7.2: peer_sim_active surfaces the count of
-            // peer players sim is currently advancing. Lags
-            // connected by at most one frame (reconciliation
-            // runs after netTick), so a steady-state mismatch is
-            // a bug in the reconcile loop.
-            const peer_sim_active = peers.peerCount(self.peer_players);
-            // Pass 8.7.9: lag-comp counters surface the rewind
-            // health. `latest_tick` is the most recent recorded
-            // history slot — should track sim's tick index minus
-            // one (the sentinel-skip on tick 0). `rewound` is the
-            // running count of fires that consulted the ring;
-            // `cap_hits` is the subset that landed on a peer
-            // (peer-vs-peer hit rate proxy). `oow` (out-of-window)
-            // should stay at 0 on a healthy LAN; sustained
-            // non-zero means a peer's view-tick is more than
-            // ~1 s behind sim's latest publish — RTT, bandwidth,
-            // or per-peer stall investigation territory. The
-            // block reads zeroed when no history is attached
-            // (server-only feature) which prints visibly as
-            // `latest=0 rewound=0 cap_hits=0 oow=0`.
-            var lagcomp_latest: u32 = 0;
-            var lagcomp_rewound: u64 = 0;
-            var lagcomp_cap_hits: u64 = 0;
-            var lagcomp_oow: u64 = 0;
-            if (self.player_history) |hist| {
-                lagcomp_latest = hist.latest_tick;
-                lagcomp_rewound = hist.rewound_fires_total;
-                lagcomp_cap_hits = hist.capsule_hits_total;
-                lagcomp_oow = hist.out_of_window_drops_total;
-            }
-            // Pass 8.7.10: damage / death / respawn counters
-            // sourced from sim's inline `HealthState`. `dmg` is
-            // the total damage applications that actually
-            // landed on a live target (capsule hits that
-            // weren't on a corpse); `deaths` is the subset that
-            // killed; `respawns` should track `deaths` with a
-            // 1-second delay per kill. `host_hp` surfaces the
-            // local player's current HP so an operator can
-            // verify the server's own player got shot. The
-            // block reads from `sim.health` unconditionally
-            // because the table is inline (no optional pointer
-            // to nil-check, unlike `player_history`).
-            const dmg_total = self.sim.health.damage_applied_total;
-            const deaths_total = self.sim.health.deaths_total;
-            const respawns_total = self.sim.health.respawns_total;
-            const host_hp = self.sim.health.hp[vitals.HOST_INDEX];
-            // Pass 8.8: synthetic packet-loss accounting. The
-            // `loss_send` field surfaces the cumulative send-side
-            // drops attributable to the `--loss` CLI flag. On a
-            // non-loss run the field stays at 0 for the entire
-            // process lifetime; we still emit it so an operator
-            // can confirm the no-loss path is wired correctly.
-            const loss_send_total = ns.transport.synthetic_send_drops_total;
-            std.debug.print(
-                "[net] server peers={d}/{d} pending={d} sent={d} bytes={d} errors={d} baseline_hit={d:.1}% inputs_in={d} accepted={d} dec_err={d} stale={d} dup={d} peer_sim={d} lagcomp latest={d} rewound={d} cap_hits={d} oow={d} dmg={d} deaths={d} respawns={d} host_hp={d} loss_send={d} input_on_time={d} input_late_or_lost={d}\n",
-                .{
-                    connected,
-                    ns.transport.connection_limit,
-                    pending,
-                    c.deltas_sent_total,
-                    c.delta_bytes_sent_total,
-                    c.delta_send_errors_total,
-                    hit_pct,
-                    c.inputs_received_total,
-                    c.inputs_accepted_total,
-                    c.input_decode_errors_total,
-                    c.inputs_dropped_stale_total,
-                    c.inputs_dropped_duplicate_total,
-                    peer_sim_active,
-                    lagcomp_latest,
-                    lagcomp_rewound,
-                    lagcomp_cap_hits,
-                    lagcomp_oow,
-                    dmg_total,
-                    deaths_total,
-                    respawns_total,
-                    host_hp,
-                    loss_send_total,
-                    c.input_lookups_hit_total,
-                    c.input_lookups_missed_total,
-                },
-            );
-        },
-        .client => {
-            const conn_state = ns.transport.connections[ns.client_handshake.server_conn_index].state;
-            const state_str: []const u8 = switch (conn_state) {
-                .invalid => "invalid",
-                .pending => "pending",
-                .connected => "connected",
-                .disconnected => "disconnected",
-            };
-            // Pass 8.7.1: inputs_out surfaces the client's send
-            // path. `send_err` should stay 0; a sustained non-
-            // zero means the kernel send buffer is full (game-
-            // breaking on a LAN, recoverable on the internet).
-            // Pass 8.7.3: reconcile_* counters surface the
-            // prediction reconciliation health. `snapped` should
-            // stay near zero on a healthy LAN (predictions match
-            // authoritative); a sustained non-zero value points
-            // at a sim divergence between client and server.
-            // `replay_ticks` divided by `snapped` is the average
-            // replay depth — should track the round-trip latency
-            // in ticks (~RTT × SIM_HZ).
-            const rc = &ns.reconcile_counters;
-            // Pass 8.8: same `loss_send` surface on the client
-            // side. Mirrors the server line so an operator
-            // running both ends sees symmetric loss accounting.
-            const loss_send_total = ns.transport.synthetic_send_drops_total;
-            std.debug.print(
-                "[net] client {s} decoded={d} errors={d} latest_tick={d} handshake_reqs={d} inputs_out={d} send_err={d} my_slot={d} reconcile invocs={d} in_sync={d} snapped={d} replay_ticks={d} too_long={d} loss_send={d} tick_corrections={d} tick_jumps={d}\n",
-                .{
-                    state_str,
-                    c.deltas_decoded_total,
-                    c.delta_decode_errors_total,
-                    c.latest_decoded_tick,
-                    ns.client_handshake.handshake_requests_sent_total,
-                    c.inputs_sent_total,
-                    c.input_send_errors_total,
-                    ns.client_my_slot,
-                    rc.invocations_total,
-                    rc.in_sync_total,
-                    rc.snapped_total,
-                    rc.replay_ticks_total,
-                    rc.replay_too_long_total,
-                    loss_send_total,
-                    c.tick_corrections_total,
-                    c.tick_jumps_total,
-                },
-            );
-        },
+        .server => logServerLine(self, ns),
+        .client => logClientLine(ns),
         .offline => unreachable,
     }
+}
+
+fn logServerLine(self: *const Engine, ns: *const network.NetState) void {
+    assert(ns.mode == .server);
+    const c = &ns.counters;
+    const total = c.baseline_hits_total + c.baseline_misses_total;
+    const hit_pct: f32 = if (total == 0)
+        0.0
+    else
+        @as(f32, @floatFromInt(c.baseline_hits_total)) /
+            @as(f32, @floatFromInt(total)) * 100.0;
+    // `peer_sim` trails `peers` by a frame at most; a lasting gap is a bug
+    // in the reconcile loop.
+    const peer_sim_active = peers.peerCount(self.peer_players);
+    // `oow` counts shots aimed further back than the history reaches. It
+    // stays at 0 on a healthy LAN.
+    var lagcomp_latest: u32 = 0;
+    var lagcomp_rewound: u64 = 0;
+    var lagcomp_cap_hits: u64 = 0;
+    var lagcomp_oow: u64 = 0;
+    if (self.player_history) |hist| {
+        lagcomp_latest = hist.latest_tick;
+        lagcomp_rewound = hist.rewound_fires_total;
+        lagcomp_cap_hits = hist.capsule_hits_total;
+        lagcomp_oow = hist.out_of_window_drops_total;
+    }
+    std.debug.print(
+        "[net] server peers={d}/{d} pending={d} sent={d} bytes={d} errors={d} baseline_hit={d:.1}% inputs_in={d} accepted={d} dec_err={d} stale={d} dup={d} peer_sim={d} lagcomp latest={d} rewound={d} cap_hits={d} oow={d} dmg={d} deaths={d} respawns={d} host_hp={d} loss_send={d} input_on_time={d} input_late_or_lost={d}\n",
+        .{
+            network.connectedPeerCount(ns),
+            ns.transport.connection_limit,
+            network.pendingPeerCount(ns),
+            c.deltas_sent_total,
+            c.delta_bytes_sent_total,
+            c.delta_send_errors_total,
+            hit_pct,
+            c.inputs_received_total,
+            c.inputs_accepted_total,
+            c.input_decode_errors_total,
+            c.inputs_dropped_stale_total,
+            c.inputs_dropped_duplicate_total,
+            peer_sim_active,
+            lagcomp_latest,
+            lagcomp_rewound,
+            lagcomp_cap_hits,
+            lagcomp_oow,
+            self.sim.health.damage_applied_total,
+            self.sim.health.deaths_total,
+            self.sim.health.respawns_total,
+            self.sim.health.hp[vitals.HOST_INDEX],
+            ns.transport.synthetic_send_drops_total,
+            c.input_lookups_hit_total,
+            c.input_lookups_missed_total,
+        },
+    );
+}
+
+fn logClientLine(ns: *const network.NetState) void {
+    assert(ns.mode == .client);
+    const c = &ns.counters;
+    const conn_state = ns.transport.connections[ns.client_handshake.server_conn_index].state;
+    const state_str: []const u8 = switch (conn_state) {
+        .invalid => "invalid",
+        .pending => "pending",
+        .connected => "connected",
+        .disconnected => "disconnected",
+    };
+    // Pass 8.7.1: inputs_out surfaces the client's send
+    // path. `send_err` should stay 0; a sustained non-
+    // zero means the kernel send buffer is full (game-
+    // breaking on a LAN, recoverable on the internet).
+    // Pass 8.7.3: reconcile_* counters surface the
+    // prediction reconciliation health. `snapped` should
+    // stay near zero on a healthy LAN (predictions match
+    // authoritative); a sustained non-zero value points
+    // at a sim divergence between client and server.
+    // `replay_ticks` divided by `snapped` is the average
+    // replay depth — should track the round-trip latency
+    // in ticks (~RTT × SIM_HZ).
+    const rc = &ns.reconcile_counters;
+    // Pass 8.8: same `loss_send` surface on the client
+    // side. Mirrors the server line so an operator
+    // running both ends sees symmetric loss accounting.
+    const loss_send_total = ns.transport.synthetic_send_drops_total;
+    std.debug.print(
+        "[net] client {s} decoded={d} errors={d} latest_tick={d} handshake_reqs={d} bad_responses={d} inputs_out={d} send_err={d} my_slot={d} reconcile invocs={d} in_sync={d} snapped={d} replay_ticks={d} too_long={d} loss_send={d} tick_corrections={d} tick_jumps={d}\n",
+        .{
+            state_str,
+            c.deltas_decoded_total,
+            c.delta_decode_errors_total,
+            c.latest_decoded_tick,
+            ns.client_handshake.handshake_requests_sent_total,
+            ns.client_handshake.handshake_responses_malformed_total,
+            c.inputs_sent_total,
+            c.input_send_errors_total,
+            ns.client_my_slot,
+            rc.invocations_total,
+            rc.in_sync_total,
+            rc.snapped_total,
+            rc.replay_ticks_total,
+            rc.replay_too_long_total,
+            loss_send_total,
+            c.tick_corrections_total,
+            c.tick_jumps_total,
+        },
+    );
 }

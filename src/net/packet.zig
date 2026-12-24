@@ -451,7 +451,9 @@ pub fn ackTrackerOnReceive(self: *AckTracker, remote_sequence: u32) void {
     // window; we received it, but can't represent the ack.
     if (gap > ACK_WINDOW) return;
 
-    // gap is in [1, 32]. Bit index is gap - 1.
+    // Bit index is gap - 1.
+    assert(gap >= 1);
+    assert(gap <= ACK_WINDOW);
     const bit: u5 = @intCast(gap - 1);
     self.ack_bits |= (@as(u32, 1) << bit);
 }

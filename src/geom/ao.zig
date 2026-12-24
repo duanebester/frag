@@ -294,8 +294,10 @@ pub fn tangentFrame(n: math.Vec3) Frame {
 /// r * sin(phi))`, then lift to the hemisphere with `z = sqrt(1 - r²)`.
 /// PDF is `cos(theta) / π`.
 pub fn cosineHemisphereSample(xi1: f32, xi2: f32) math.Vec3 {
-    assert(xi1 >= 0 and xi1 < 1);
-    assert(xi2 >= 0 and xi2 < 1);
+    assert(xi1 >= 0);
+    assert(xi1 < 1);
+    assert(xi2 >= 0);
+    assert(xi2 < 1);
 
     const r = std.math.sqrt(xi1);
     const phi = 2.0 * std.math.pi * xi2;

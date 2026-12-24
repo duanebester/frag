@@ -590,6 +590,8 @@ pub fn playerHistoryRewind(
     // never overwrites an in-window tick because the window is
     // exactly the ring's capacity).
     if (playerHistoryLookup(self, view_tick)) |slot| {
+        assert(view_tick <= self.latest_tick);
+        assert(self.latest_tick - view_tick < limits.SNAPSHOT_HISTORY_TICKS);
         return .{ .slot = slot };
     }
     // Defensive: an in-window tick missing the lookup means a

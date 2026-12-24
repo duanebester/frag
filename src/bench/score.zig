@@ -88,7 +88,7 @@ pub const Scores = struct {
 pub const Tally = struct {
     side_kills: [2]u64 = .{ 0, 0 },
     clashes: [duel.MAX_PLANS][duel.MAX_PLANS][2]u32 = @splat(@splat(.{ 0, 0 })),
-    lanes: [tactics.MAX_LANES]duel.Lane = @splat(.{}),
+    lanes: [limits.MAX_LANES]duel.Lane = @splat(.{}),
     /// Kills of each style against the other two, and deaths to them.
     /// Mirror pairings say nothing about which style is stronger.
     style_kills: [tactics.STYLE_COUNT]u64 = @splat(0),
@@ -129,7 +129,7 @@ pub const Tally = struct {
     /// `final` holds side 0's and side 1's kills at best play.
     pub fn scores(self: *const Tally, final: [2]u64, lane_count: u32) Scores {
         assert(lane_count > 0);
-        assert(lane_count <= tactics.MAX_LANES);
+        assert(lane_count <= limits.MAX_LANES);
         var styles: f32 = 1;
         for (self.style_kills, self.style_deaths) |won, lost| styles = @min(styles, evenness(won, lost, STYLE_LIMIT));
         const deaths = self.side_kills[0] + self.side_kills[1];
@@ -154,7 +154,7 @@ pub const Tally = struct {
     /// in turn answers what the other has done so far (fictitious play).
     pub fn bestMixes(self: *const Tally, lane_count: u32) [2]duel.Mix {
         assert(lane_count > 0);
-        assert(lane_count <= tactics.MAX_LANES);
+        assert(lane_count <= limits.MAX_LANES);
         const plans = lane_count * tactics.STYLE_COUNT;
         var share: [duel.MAX_PLANS][duel.MAX_PLANS]f32 = undefined;
         for (share[0..plans], self.clashes[0..plans]) |*row, *clash| {

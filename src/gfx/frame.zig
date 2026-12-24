@@ -258,16 +258,6 @@ pub noinline fn encodeAndPresent(
     const color_texture: objc.Id = objc.msg0(objc.Id, drawable, objc.sel("texture"));
     assert(color_texture != null);
 
-    // Per-frame viewport, shared by every pass in v1.
-    const viewport = metal_api.MTLViewport{
-        .x = 0,
-        .y = 0,
-        .width = renderer.drawable_pixels.width,
-        .height = renderer.drawable_pixels.height,
-        .znear = 0.0,
-        .zfar = 1.0,
-    };
-
     // Reset the graph -- a fresh drawable means fresh textures each frame.
     rg.reset(graph);
 
@@ -279,13 +269,7 @@ pub noinline fn encodeAndPresent(
     // explicit pass state per CLAUDE rule 19; this parent stays the
     // skip-logic skeleton (CLAUDE rule 5). The optional peer/fx passes
     // are skipped when empty, saving a Metal command-encoder allocation.
-    const targets = FrameTargets{
-        .color_texture = color_texture,
-        .depth_texture = renderer.depth_texture,
-        .surface_texture = renderer.surface_texture,
-        .clear_color = renderer.clear_color,
-        .viewport = viewport,
-    };
+    const targets = frameTargets(renderer, color_texture);
     addOpaquePass(graph, opaque_ctx, &targets);
     if (peer_ctx.instance_count > 0) addPeerPass(graph, peer_ctx, &targets);
     if (viewmodel_ctx.visible) addViewmodelPass(graph, viewmodel_ctx, &targets);
@@ -313,6 +297,28 @@ pub noinline fn encodeAndPresent(
     );
 
     return true;
+}
+
+fn frameTargets(renderer: *const metal.Renderer, color_texture: objc.Id) FrameTargets {
+    assert(color_texture != null);
+    assert(renderer.drawable_pixels.width > 0);
+    // Per-frame viewport, shared by every pass in v1.
+    const viewport = metal_api.MTLViewport{
+        .x = 0,
+        .y = 0,
+        .width = renderer.drawable_pixels.width,
+        .height = renderer.drawable_pixels.height,
+        .znear = 0.0,
+        .zfar = 1.0,
+    };
+
+    return .{
+        .color_texture = color_texture,
+        .depth_texture = renderer.depth_texture,
+        .surface_texture = renderer.surface_texture,
+        .clear_color = renderer.clear_color,
+        .viewport = viewport,
+    };
 }
 
 // =============================================================================

@@ -279,123 +279,114 @@ fn parseIpv4(text: []const u8) error{BadFormat}!u32 {
 /// Empty argv → `DEFAULT_CONFIG` (offline).
 pub fn parseArgs(args: []const []const u8) ParseError!Config {
     var cfg: Config = DEFAULT_CONFIG;
-    // Bit per mode flag seen, used to detect `--server --client`
-    // and double flags. CLAUDE rule 11: positive form (one bit set
-    // per kind of flag observed).
-    var server_seen: bool = false;
-    var client_seen: bool = false;
+    // `--server` and `--client` exclude each other, and `--offline` too.
+    var online = false;
 
     var i: u32 = if (args.len > 0) 1 else 0;
     while (i < args.len) : (i += 1) {
-        // Loop invariant: the cursor never passes the argv length
-        // (CLAUDE rule 3/11), even when a flag consumes its value
-        // arg via the `i += 1` arms below.
-        assert(i <= args.len);
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "--offline")) {
-            // Explicit `--offline` is allowed but adds nothing on
-            // top of the default; reject if combined with a mode.
-            if (server_seen or client_seen) return ParseError.ConflictingModes;
-            cfg.mode = .offline;
-            continue;
+        const next: ?[]const u8 = if (i + 1 < args.len) args[i + 1] else null;
+        if (parseSwitch(&cfg, arg)) continue;
+        if (std.meta.stringToEnum(ModeFlag, arg)) |flag| {
+            if (online) return ParseError.ConflictingModes;
+            online = flag != .@"--offline";
+            if (try parseMode(&cfg, flag, next)) i += 1;
+        } else if (std.meta.stringToEnum(ValueFlag, arg)) |flag| {
+            try parseValue(&cfg, flag, next orelse return ParseError.MissingArgument);
+            i += 1;
+        } else {
+            return ParseError.UnknownFlag;
         }
-        if (std.mem.eql(u8, arg, "--server")) {
-            if (server_seen or client_seen) return ParseError.ConflictingModes;
-            server_seen = true;
+        // A flag that took a value stepped over it, never past the end.
+        assert(i < args.len);
+    }
+    try checkConfig(&cfg);
+    return cfg;
+}
+
+const ModeFlag = enum { @"--offline", @"--server", @"--client" };
+
+const ValueFlag = enum {
+    @"--loss",
+    @"--adviser",
+    @"--drill",
+    @"--map",
+    @"--gun",
+    @"--bots",
+    @"--teammates",
+};
+
+/// Flags that stand alone. Returns whether `arg` was one of them.
+fn parseSwitch(cfg: *Config, arg: []const u8) bool {
+    if (std.mem.eql(u8, arg, "--windowed")) {
+        cfg.windowed = true;
+    } else if (std.mem.eql(u8, arg, "--director")) {
+        cfg.director = true;
+    } else if (std.mem.eql(u8, arg, "--skyline")) {
+        cfg.map = "skyline";
+    } else {
+        return false;
+    }
+    return true;
+}
+
+/// Returns whether the mode used up `next`: a client must be told where to
+/// connect, and a server may be told its port.
+fn parseMode(cfg: *Config, flag: ModeFlag, next: ?[]const u8) ParseError!bool {
+    switch (flag) {
+        .@"--offline" => {
+            cfg.mode = .offline;
+            return false;
+        },
+        .@"--server" => {
             cfg.mode = .server;
-            // Optional port; if the next argv looks like a number,
-            // consume it. Otherwise fall back to DEFAULT_PORT.
             cfg.listen_endpoint = .{
                 .host_addr = socket.INADDR_ANY,
                 .host_port = DEFAULT_PORT,
                 ._pad = 0,
             };
-            if (i + 1 < args.len and isNumericPort(args[i + 1])) {
-                const port = std.fmt.parseInt(u16, args[i + 1], 10) catch
-                    return ParseError.BadPort;
-                if (port == 0) return ParseError.BadPort;
-                cfg.listen_endpoint.host_port = port;
-                i += 1;
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--client")) {
-            if (server_seen or client_seen) return ParseError.ConflictingModes;
-            client_seen = true;
+            const text = next orelse return false;
+            if (!isNumericPort(text)) return false;
+            const port = std.fmt.parseInt(u16, text, 10) catch return ParseError.BadPort;
+            if (port == 0) return ParseError.BadPort;
+            cfg.listen_endpoint.host_port = port;
+            return true;
+        },
+        .@"--client" => {
             cfg.mode = .client;
-            if (i + 1 >= args.len) return ParseError.MissingArgument;
-            cfg.connect_endpoint = try parseEndpoint(args[i + 1]);
-            i += 1;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--loss")) {
-            // `--loss FRACTION` is independent of mode — valid on
-            // server, client, or offline (where it's stored but
-            // ignored). The transport applies it at netInit; the
-            // CLI just parses + validates.
-            if (i + 1 >= args.len) return ParseError.MissingArgument;
-            cfg.loss_fraction = try parseLossFraction(args[i + 1]);
-            i += 1;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--windowed")) {
-            cfg.windowed = true;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--director")) {
-            cfg.director = true;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--adviser")) {
-            if (i + 1 >= args.len) return ParseError.MissingArgument;
-            cfg.adviser = try parseEndpoint(args[i + 1]);
-            cfg.director = true;
-            i += 1;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--drill")) {
-            if (i + 1 >= args.len) return ParseError.MissingArgument;
-            cfg.drill = args[i + 1];
-            cfg.director = true;
-            i += 1;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--skyline")) {
-            cfg.map = "skyline";
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--map")) {
-            if (i + 1 >= args.len) return ParseError.MissingArgument;
-            cfg.map = args[i + 1];
-            i += 1;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--gun")) {
-            if (i + 1 >= args.len) return ParseError.MissingArgument;
-            cfg.gun = args[i + 1];
-            i += 1;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--bots")) {
-            // `--bots N`. Mode validation is
-            // deferred to a post-loop check so the user can
-            // type `--bots 4 --offline` or `--offline --bots 4`
-            // in either order without the parser caring.
-            if (i + 1 >= args.len) return ParseError.MissingArgument;
-            cfg.bot_count = try parseBotCount(args[i + 1]);
-            cfg.bots_explicit = true;
-            i += 1;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--teammates")) {
-            if (i + 1 >= args.len) return ParseError.MissingArgument;
-            cfg.teammate_count = try parseBotCount(args[i + 1]);
-            cfg.teammates_explicit = true;
-            i += 1;
-            continue;
-        }
-        return ParseError.UnknownFlag;
+            cfg.connect_endpoint = try parseEndpoint(next orelse return ParseError.MissingArgument);
+            return true;
+        },
     }
+}
+
+fn parseValue(cfg: *Config, flag: ValueFlag, value: []const u8) ParseError!void {
+    switch (flag) {
+        // Valid in every mode; the transport applies it when there is one.
+        .@"--loss" => cfg.loss_fraction = try parseLossFraction(value),
+        .@"--adviser" => {
+            cfg.adviser = try parseEndpoint(value);
+            cfg.director = true;
+        },
+        .@"--drill" => {
+            cfg.drill = value;
+            cfg.director = true;
+        },
+        .@"--map" => cfg.map = value,
+        .@"--gun" => cfg.gun = value,
+        .@"--bots" => {
+            cfg.bot_count = try parseBotCount(value);
+            cfg.bots_explicit = true;
+        },
+        .@"--teammates" => {
+            cfg.teammate_count = try parseBotCount(value);
+            cfg.teammates_explicit = true;
+        },
+    }
+}
+
+/// Reject flags that do not go together.
+fn checkConfig(cfg: *const Config) ParseError!void {
     // Checked after the loop so that flags work in any order. The server
     // runs the bots and their director; a client stays slim.
     if (cfg.mode == .client and (cfg.bot_count > 0 or cfg.director)) return ParseError.ConflictingModes;
@@ -407,7 +398,6 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
     if (cfg.drill != null and (cfg.mode != .offline or cfg.adviser != null or cfg.teammate_count > 0)) return ParseError.ConflictingModes;
     // Until the handshake includes map identity, peers must use the default map.
     if (cfg.map != null and cfg.mode != .offline) return ParseError.ConflictingModes;
-    return cfg;
 }
 
 /// Parse `--loss FRACTION`'s argument. Accepts a decimal float

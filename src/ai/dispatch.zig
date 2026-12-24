@@ -229,11 +229,11 @@ pub const Dispatch = struct {
         const pause = if (self.director.turned) URGENT_TICKS else QUESTION_TICKS;
         if (self.asked) |last| if (t - last < pause) return;
         if (!adviser.ready()) return;
-        var text: [advisers.MAX_QUESTION_BYTES]u8 = undefined;
+        var text: [limits.MAX_ADVISER_QUESTION_BYTES]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&text);
         // A question too long to fit is one not worth asking.
         if (!(self.director.describe(&self.state, &writer) catch false)) return;
-        var names: [tactics.MAX_LANES][]const u8 = undefined;
+        var names: [limits.MAX_LANES][]const u8 = undefined;
         const lanes = self.grounds[0].lane_count;
         for (names[0..lanes], 0..) |*name, lane| name.* = self.director.laneName(@intCast(lane));
         adviser.ask(writer.buffered(), names[0..lanes], t);

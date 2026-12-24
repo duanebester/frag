@@ -87,7 +87,7 @@ pub const Director = struct {
     known: [squads.MAX_FIGHTERS]?Sighting,
     last_contact: u32,
     /// Lanes by how little of the map looks into them, best first.
-    sheltered: [tactics.MAX_LANES]u32,
+    sheltered: [limits.MAX_LANES]u32,
     /// Plays called so far. It varies the way in.
     called: u32,
     last_kind: ?plays.Kind,
@@ -343,8 +343,8 @@ pub const Director = struct {
 
     /// The lane with the most enemies seen in or near it lately.
     fn busiestLane(self: *const Director, state: *const State) ?u32 {
-        assert(self.ground.lane_count <= tactics.MAX_LANES);
-        var counts: [tactics.MAX_LANES]u32 = @splat(0);
+        assert(self.ground.lane_count <= limits.MAX_LANES);
+        var counts: [limits.MAX_LANES]u32 = @splat(0);
         for (self.known) |known| {
             const sighting = known orelse continue;
             assert(sighting.tick <= state.tick);
@@ -552,7 +552,7 @@ fn zoneNamed(map: *const geom.BakedMap, name: []const u8) u32 {
 fn rankShelter(self: *Director) void {
     const ground = self.ground;
     assert(ground.lane_count > 0);
-    var exposure: [tactics.MAX_LANES]f32 = @splat(0);
+    var exposure: [limits.MAX_LANES]f32 = @splat(0);
     for (ground.lanes[0..ground.lane_count], 0..) |zone, lane| {
         var total: f32 = 0;
         var count: f32 = 0;
@@ -566,7 +566,7 @@ fn rankShelter(self: *Director) void {
         self.sheltered[lane] = @intCast(lane);
     }
     std.mem.sort(u32, self.sheltered[0..ground.lane_count], &exposure, struct {
-        fn before(values: *const [tactics.MAX_LANES]f32, a: u32, b: u32) bool {
+        fn before(values: *const [limits.MAX_LANES]f32, a: u32, b: u32) bool {
             return values[a] < values[b];
         }
     }.before);
@@ -762,7 +762,7 @@ fn expectCheckedAdvice(show: *Rehearsal) !void {
 fn expectLossesAnswered(show: *Rehearsal) !void {
     var director: Director = undefined;
     var state = quietMatch(show, &director);
-    var text: [advisers.MAX_QUESTION_BYTES]u8 = undefined;
+    var text: [limits.MAX_ADVISER_QUESTION_BYTES]u8 = undefined;
     _ = director.think(&state);
     for (state.bots[0..2]) |*bot| {
         bot.position = math.Vec3.init(2, 7.5, 4.5);

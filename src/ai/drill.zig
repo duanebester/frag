@@ -16,7 +16,6 @@ const squads = @import("squad.zig");
 const tactics = @import("tactics.zig");
 
 const HZ = limits.SIM_HZ;
-pub const MAX_LEGS: u32 = 16;
 /// Whoever is not there by now is reported missing and the rest move on.
 /// Orders must outlive it, or bots would wander off before the next one.
 const LEG_TICKS: u32 = 14 * HZ;
@@ -40,7 +39,7 @@ pub const Leg = struct {
 
 pub const Drill = struct {
     /// Indexes into `tactics.Ground.lanes`.
-    path: [MAX_LEGS]u32,
+    path: [limits.MAX_DRILL_LEGS]u32,
     count: u32,
     index: u32,
     /// Tick the current leg was ordered, or null before the first.
@@ -53,7 +52,7 @@ pub const Drill = struct {
         var self: Drill = .{ .path = @splat(0), .count = 0, .index = 0, .began = null, .arrived = @splat(null) };
         var names = std.mem.splitScalar(u8, text, ',');
         while (names.next()) |name| {
-            if (self.count == MAX_LEGS) return error.TooManyPlaces;
+            if (self.count == limits.MAX_DRILL_LEGS) return error.TooManyPlaces;
             self.path[self.count] = laneNamed(ground, std.mem.trim(u8, name, " ")) orelse return error.UnknownPlace;
             self.count += 1;
         }
@@ -87,7 +86,7 @@ pub const Drill = struct {
 };
 
 fn laneNamed(ground: *const tactics.Ground, name: []const u8) ?u32 {
-    assert(ground.lane_count <= tactics.MAX_LANES);
+    assert(ground.lane_count <= limits.MAX_LANES);
     for (ground.lanes[0..ground.lane_count], 0..) |zone, lane| {
         assert(zone < ground.map.zones.len);
         if (std.mem.eql(u8, ground.map.zones[zone].name, name)) return @intCast(lane);

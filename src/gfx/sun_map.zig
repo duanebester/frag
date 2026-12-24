@@ -63,7 +63,8 @@ pub noinline fn initInPlace(self: *SunMap, options: *const Options) error{SunMap
 /// this before any later pass in the same command buffer reads them.
 pub fn refresh(self: *SunMap, command: objc.Id, mesh: *const buffers.StaticMesh, phase: f32) void {
     assert(command != null);
-    assert(phase >= 0 and phase <= 1);
+    assert(phase >= 0);
+    assert(phase <= 1);
     if (phase == self.phase) return;
     // A frame with stale shadows beats a dropped one; the next one retries.
     drawShadows(self, command, mesh, phase) catch return;

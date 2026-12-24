@@ -175,8 +175,8 @@ pub fn next(self: *BotDriver, tick: u32) input_state.FrameCommand {
         .mouse_delta_y = dy,
     };
 
-    assert(cmd.move_forward >= -1.0 and cmd.move_forward <= 1.0);
-    assert(cmd.move_right >= -1.0 and cmd.move_right <= 1.0);
+    assert(@abs(cmd.move_forward) <= 1.0);
+    assert(@abs(cmd.move_right) <= 1.0);
     assert(cmd.fire == 0.0 or cmd.fire == 1.0);
     assert(@abs(cmd.mouse_delta_x) <= MAX_MOUSE_DELTA_POINTS);
     assert(@abs(cmd.mouse_delta_y) <= MAX_MOUSE_DELTA_POINTS);
@@ -266,15 +266,7 @@ pub fn botSpawnPose(
     assert(std.math.isFinite(host_xy.x()));
     assert(std.math.isFinite(host_xy.y()));
 
-    // Independent RNG stream from the patrol driver: salt the seed
-    // with an arbitrary odd constant so a bot's spawn pick doesn't
-    // consume bits from (or correlate with) its patrol stream
-    // (CLAUDE rule 10 — keep the streams decoupled).
-    var seed_state = global_seed ^
-        (@as(u64, slot) *% 0x9E3779B97F4A7C15) ^ 0xD1B54A32D192ED03;
-    const seed = random.splitMix64(&seed_state);
-    var rng: random.Rng = undefined;
-    random.initInPlace(&rng, seed);
+    var rng = spawnRng(global_seed, slot);
 
     // Per-axis, per-side sampling bounds — §6.1 retires the old
     // square-and-centred `ARENA_HALF` scalar (CLAUDE rule 11).
@@ -328,6 +320,20 @@ pub fn botSpawnPose(
     assert(best_y >= maps.active.bounds_min.y());
     assert(best_y <= maps.active.bounds_max.y());
     return .{ .xy = math.Vec3.init(best_x, best_y, 0), .yaw = yaw };
+}
+
+fn spawnRng(global_seed: u64, slot: u32) random.Rng {
+    assert(slot < MAX_BOTS);
+    // Independent RNG stream from the patrol driver: salt the seed
+    // with an arbitrary odd constant so a bot's spawn pick doesn't
+    // consume bits from (or correlate with) its patrol stream
+    // (CLAUDE rule 10 — keep the streams decoupled).
+    var seed_state = global_seed ^
+        (@as(u64, slot) *% 0x9E3779B97F4A7C15) ^ 0xD1B54A32D192ED03;
+    const seed = random.splitMix64(&seed_state);
+    var rng: random.Rng = undefined;
+    random.initInPlace(&rng, seed);
+    return rng;
 }
 
 /// True when a player could stand on the ground floor at `(x, y)`:
@@ -388,7 +394,7 @@ pub fn findTeamSpots(table: *teams.Teams, bvh: *const accel.Bvh) void {
     const count: u32 = @intCast(maps.active.spawns.len);
     assert(count >= 2);
     assert(count % 2 == 0);
-    for (0..teams.MAX_SPOTS) |ring| {
+    for (0..limits.MAX_TEAM_SPOTS) |ring| {
         // 0, 1, -1, 2, -2 and so on.
         const steps: f32 = @floatFromInt((ring + 1) / 2);
         const offset = TEAM_GAP_M * if (ring % 2 == 1) steps else -steps;
@@ -563,7 +569,7 @@ fn wrapToPi(a: f32) f32 {
     const two_pi = 2.0 * std.math.pi;
     const x = a - two_pi * @round(a / two_pi);
     // Allow a hair of float slack at the rails (CLAUDE rule 3).
-    assert(x >= -std.math.pi - 1e-4 and x <= std.math.pi + 1e-4);
+    assert(@abs(x) <= std.math.pi + 1e-4);
     return x;
 }
 

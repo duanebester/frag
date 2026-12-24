@@ -53,12 +53,14 @@ pub fn applyRespawns(self: *SimState) void {
         if (!ready) continue;
         respawnPeerSlot(self, i);
         vitals.completeRespawn(&self.health, i);
+        assert(vitals.isAlive(&self.health, i));
     }
 
     // Host slot.
     if (vitals.isRespawnReady(&self.health, vitals.HOST_INDEX, tick_u32)) {
         respawnHost(self);
         vitals.completeRespawn(&self.health, vitals.HOST_INDEX);
+        assert(vitals.isAlive(&self.health, vitals.HOST_INDEX));
     }
 }
 

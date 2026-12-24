@@ -45,18 +45,17 @@ pub const DUEL_TICKS: u32 = 120 * HZ;
 const QUICK_DEATH_TICKS: u32 = 5 * HZ;
 const CONTACT_LATE_TICKS: u32 = 20 * HZ;
 
-const MAX_LANES = tactics.MAX_LANES;
 const STYLE_COUNT = tactics.STYLE_COUNT;
 const Style = tactics.Style;
 /// A plan is what a player chooses for a life: a lane and a style.
-pub const MAX_PLANS: u32 = MAX_LANES * STYLE_COUNT;
+pub const MAX_PLANS: u32 = limits.MAX_LANES * STYLE_COUNT;
 /// How often a side picks each plan. Weights need not add up to one.
 pub const Mix = [MAX_PLANS]f32;
 
 /// One style, every lane equally often.
 pub fn styleMix(style: Style, lane_count: u32) Mix {
     assert(lane_count > 0);
-    assert(lane_count <= MAX_LANES);
+    assert(lane_count <= limits.MAX_LANES);
     var mix: Mix = @splat(0);
     for (0..lane_count) |lane| mix[lane * STYLE_COUNT + @backingInt(style)] = 1;
     return mix;
@@ -97,7 +96,7 @@ pub const Lane = struct { ticks: u64 = 0, kills: u32 = 0, deaths: u32 = 0 };
 pub const Outcome = struct {
     /// By side: 0 is the side of spawns 0, 2, ...; 1 of spawns 1, 3, ...
     kills: [2]u32 = .{ 0, 0 },
-    lanes: [MAX_LANES]Lane = @splat(.{}),
+    lanes: [limits.MAX_LANES]Lane = @splat(.{}),
     /// Kills by side 0's plan, side 1's plan and the winning side.
     clashes: [MAX_PLANS][MAX_PLANS][2]u8 = @splat(@splat(.{ 0, 0 })),
     /// Lives that met the other player, and those that took too long to.
@@ -286,7 +285,7 @@ fn land(space: *Workspace, side: u8, damage: u16, t: u32) void {
 }
 
 fn planOf(self: *const Fighter) u32 {
-    assert(self.mind.lane < MAX_LANES);
+    assert(self.mind.lane < limits.MAX_LANES);
     const plan = self.mind.lane * STYLE_COUNT + @backingInt(self.mind.style);
     assert(plan < MAX_PLANS);
     return plan;

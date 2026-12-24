@@ -63,7 +63,10 @@ pub fn advance(self: *SimState) void {
     // Common case: the phase held this tick. Nothing to stamp, no side
     // effect — the cheap data-plane path.
     if (next == self.match.phase) return;
+    // Only a finished clock or a winner ends a live round.
+    if (next == .live) assert(self.match.phase == .over);
     applyTransition(self, next, winner, now_tick);
+    assert(self.match.phase == next);
 }
 
 /// Apply a phase change: run the destination phase's one entry side

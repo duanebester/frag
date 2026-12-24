@@ -58,6 +58,11 @@ pub fn writeSnapshot(
     writeTracers(self, buf);
     writeHitSparks(self, buf);
 
+    // Render and the encoder index these arrays by the counts alone.
+    assert(buf.player_count >= 1);
+    assert(buf.player_count <= buf.players.len);
+    assert(buf.projectile_count <= buf.projectiles.len);
+
     // CLAUDE rule 21 (buffer bleeds): we explicitly do *not* zero
     // the trailing arrays beyond [0..count). The producer contract
     // is "indices [0..count) are valid; the rest is don't-care,"

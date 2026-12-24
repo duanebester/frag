@@ -111,7 +111,7 @@ fn scoreMap(gpa: std.mem.Allocator, name: []const u8, desc: *const map_bake.MapD
 
 fn printDetail(ground: *const duel.Ground, verdict: *const score.Verdict, started: u64) void {
     const tally = &verdict.tally;
-    assert(ground.known.lane_count <= tactics.MAX_LANES);
+    assert(ground.known.lane_count <= limits.MAX_LANES);
     std.debug.print("    kills by side {d} : {d}, at best play {d} : {d}   died within 5 s {d}   met after 20 s {d} of {d}   {d:.1} s\n", .{
         tally.side_kills[0], tally.side_kills[1], verdict.final[0],                                                              verdict.final[1], tally.quick_deaths,
         tally.met_late,      tally.met,           @as(f64, @floatFromInt(clock.nowNanoseconds() - started)) / std.time.ns_per_s,

@@ -220,37 +220,8 @@ noinline fn soakPeerInitInPlaceOn(
     self.is_host = (cfg.mode == .server);
     self.bvh = bvh;
 
-    // 1. ECS world + components. Same ordering as the real engine
-    // (`engine.zig` step 5): world first, then snapshots, so the
-    // component IDs the snapshot writer reads exist before the
-    // ring is initialised.
-    self.world = try gpa.create(archetype.World);
-    errdefer gpa.destroy(self.world);
-    archetype.worldInitInPlace(self.world);
-    self.component_ids = components.register(self.world);
-
-    self.snapshots = try gpa.create(snapshot.Snapshots);
-    errdefer gpa.destroy(self.snapshots);
-    snapshot.snapshotsInitInPlace(self.snapshots);
-
-    // 2. Per-peer rings.
-    self.decal_ring = try gpa.create(decal.DecalRing);
-    errdefer gpa.destroy(self.decal_ring);
-    decal.initInPlace(self.decal_ring);
-
-    self.tracer_ring = try gpa.create(tracer.TracerRing);
-    errdefer gpa.destroy(self.tracer_ring);
-    tracer.initInPlace(self.tracer_ring);
-
-    self.audio_event_ring = try gpa.create(audio_event.AudioEventRing);
-    errdefer gpa.destroy(self.audio_event_ring);
-    audio_event.initInPlace(self.audio_event_ring);
-
-    // 3. peer_players (allocated on every peer). Only the host
-    // attaches it to sim — see step 6 below.
-    self.peer_players = try gpa.create(peers.PeerPlayers);
-    errdefer gpa.destroy(self.peer_players);
-    peers.peerPlayersInitInPlace(self.peer_players);
+    try soakPeerAllocRings(self, gpa);
+    errdefer soakPeerFreeRings(self, gpa);
 
     // 4. Role-specific history allocations. The client gets
     // `input_history`; the server gets `player_history`. Each
@@ -292,6 +263,50 @@ noinline fn soakPeerInitInPlaceOn(
     soakPeerAttachSimSurfaces(self, cfg.mode);
 
     ai_bot.botDriverInitInPlace(&self.driver, bot_seed, slot);
+}
+
+/// Allocate what every peer owns, whichever its role.
+fn soakPeerAllocRings(self: *SoakPeer, gpa: std.mem.Allocator) !void {
+    // 1. ECS world + components. Same ordering as the real engine
+    // (`engine.zig` step 5): world first, then snapshots, so the
+    // component IDs the snapshot writer reads exist before the
+    // ring is initialised.
+    self.world = try gpa.create(archetype.World);
+    errdefer gpa.destroy(self.world);
+    archetype.worldInitInPlace(self.world);
+    self.component_ids = components.register(self.world);
+
+    self.snapshots = try gpa.create(snapshot.Snapshots);
+    errdefer gpa.destroy(self.snapshots);
+    snapshot.snapshotsInitInPlace(self.snapshots);
+
+    // 2. Per-peer rings.
+    self.decal_ring = try gpa.create(decal.DecalRing);
+    errdefer gpa.destroy(self.decal_ring);
+    decal.initInPlace(self.decal_ring);
+
+    self.tracer_ring = try gpa.create(tracer.TracerRing);
+    errdefer gpa.destroy(self.tracer_ring);
+    tracer.initInPlace(self.tracer_ring);
+
+    self.audio_event_ring = try gpa.create(audio_event.AudioEventRing);
+    errdefer gpa.destroy(self.audio_event_ring);
+    audio_event.initInPlace(self.audio_event_ring);
+
+    // 3. peer_players (allocated on every peer). Only the host
+    // attaches it to sim.
+    self.peer_players = try gpa.create(peers.PeerPlayers);
+    errdefer gpa.destroy(self.peer_players);
+    peers.peerPlayersInitInPlace(self.peer_players);
+}
+
+fn soakPeerFreeRings(self: *SoakPeer, gpa: std.mem.Allocator) void {
+    gpa.destroy(self.peer_players);
+    gpa.destroy(self.audio_event_ring);
+    gpa.destroy(self.tracer_ring);
+    gpa.destroy(self.decal_ring);
+    gpa.destroy(self.snapshots);
+    gpa.destroy(self.world);
 }
 
 /// Allocate the role-specific history ring. Pulled out of

@@ -59,6 +59,7 @@ const metal = @import("../platform/metal.zig");
 const mouse = @import("../platform/mouse.zig");
 const objc = @import("../platform/objc.zig");
 const network = @import("../net/net.zig");
+const input_log = @import("../sim/input_history.zig");
 const peers = @import("../sim/peer_players.zig");
 const snapshot = @import("../core/snapshot.zig");
 const tick = @import("../sim/tick.zig");
@@ -149,6 +150,18 @@ pub fn runOneFrame(self: *Engine, target_timestamp_s: f64) bool {
         self.frames_dropped += 1;
     }
 
+    recordFrameWork(self, cpu_work_start_ns, gpu_wait_ns, vsync_wait_ns);
+    reportFrame(self);
+
+    self.frame_index += 1;
+    return self.running;
+}
+
+/// Time the frame that just ran, and judge it: hitches and late drawables.
+/// `vsync_wait_ns` includes `gpu_wait_ns`.
+fn recordFrameWork(self: *Engine, cpu_work_start_ns: u64, gpu_wait_ns: u64, vsync_wait_ns: u64) void {
+    assert(vsync_wait_ns >= gpu_wait_ns);
+
     // 7. Record this frame's wall-clock time + CPU work time. The
     // reporter flushes a one-liner to stderr at most once per
     // `report_interval_ns` (1 s).
@@ -183,7 +196,10 @@ pub fn runOneFrame(self: *Engine, target_timestamp_s: f64) bool {
             .{ limits.DRAWABLES_START, limits.MAX_DRAWABLES, self.renderer.display_refresh_hz },
         );
     }
+}
 
+/// Print the once-a-second reports that are due.
+fn reportFrame(self: *Engine) void {
     // 7a. Drain whatever GPU-frame samples the command-buffer
     // completion handlers published since last frame (perf tier
     // 1a) and flush a `[gpu]` line on the same once-per-second
@@ -224,9 +240,6 @@ pub fn runOneFrame(self: *Engine, target_timestamp_s: f64) bool {
     // a developer scanning stderr sees both lines side-by-side
     // once per second. Offline mode is a no-op.
     diagnostics.logNetDiagnostic(self);
-
-    self.frame_index += 1;
-    return self.running;
 }
 
 /// Frame phase 1 — input. Drains the input ring (filled by AppKit's
@@ -356,125 +369,13 @@ fn runSimPhase(self: *Engine) u64 {
     const ticks_run = runTicks(self, now_ns, &frame_cmd);
     self.sim_tick_total += ticks_run;
 
-    // A tickless frame (render outpacing the 128 Hz sim) consumed no look
-    // input, but `takeFrame` already zeroed the accumulator. Hand the delta
-    // back, and any tap with it, so the next tick applies them. Otherwise
-    // the turn is lost from the authoritative angle, `updateViewAngle` snaps
-    // the view back to it, and the tap does nothing.
     if (ticks_run == 0) {
-        self.input_state.mouse_delta_x += frame_cmd.mouse_delta_x;
-        self.input_state.mouse_delta_y += frame_cmd.mouse_delta_y;
-        if (frame_cmd.melee != 0) self.input_state.melee_tapped = true;
-        if (frame_cmd.grenade != 0) self.input_state.grenade_tapped = true;
-        if (frame_cmd.reload != 0) self.input_state.reload_tapped = true;
-        if (frame_cmd.jump != 0) self.input_state.jump_tapped = true;
+        returnUnusedInput(&self.input_state, &frame_cmd);
     } else {
         assert(ticks_run <= limits.MAX_SUBSTEPS_PER_FRAME);
     }
 
-    // 4b. Network drive. The handshake / poll / send pipeline is
-    // tick-driven (not frame-driven) so the wire cadence stays
-    // pinned to sim regardless of render speed. We run it once
-    // per frame and feed it the most-recent published snapshot,
-    // identified by `sim.tick_index` (sim has already incremented
-    // past the latest publish, so we subtract 1 to recover the
-    // tick the snapshot was published at).
-    //
-    // The `if (net) |ns|` guard is what makes the offline path
-    // bit-for-bit identical to Phase 7 — no socket, no extra
-    // syscalls, no diagnostic lines.
-    if (self.net) |ns| {
-        const now_tick: u32 = @intCast(self.sim.tick_index);
-        const latest_published: ?*const snapshot.WorldSnapshot = if (self.sim.initialised)
-            snapshot.renderClaim(self.snapshots).latest
-        else
-            null;
-        network.netTick(ns, now_tick, latest_published);
-
-        // Pass 8.7.1 — client emits its predicted input for the
-        // freshest sim tick. The function is a no-op on server
-        // and offline, no-op pre-connection, and dedups same-
-        // tick re-calls internally; it's safe to invoke every
-        // frame. We pass `now_tick` (the sim's *next* tick to
-        // produce, i.e. one past the freshest publish) so the
-        // server's ring records under the same tick the client
-        // intends to predict next — Pass 8.7.2's apply path
-        // will read inputs from `tick_index - delay` and apply
-        // them as it runs sim forward.
-        //
-        // Skipping when `ticks_run == 0` keeps the wire load
-        // tied to sim cadence: a frame that didn't advance sim
-        // produces no new input either. CLAUDE rule 8 (batching).
-        //
-        // Pass 8.7.7 — stamp the firer's reported view-tick on
-        // the outgoing copy of `frame_cmd` so the server's lag-
-        // comp rewind (Pass 8.7.8) knows which historic tick of
-        // peer capsule poses the hitscan should run against.
-        // `ns.counters.latest_decoded_tick` is the highest server
-        // snapshot tick this client has decoded; 0 → "no snapshot
-        // decoded yet", which the server interprets as "no
-        // rewind requested" and the rewind path falls back to
-        // the current-tick hit-test. We stamp on a *copy* of
-        // `frame_cmd` (rather than mutating the original) so
-        // sim's own `tickAdvance` already ran against the
-        // unstamped value — view_tick has no effect on local
-        // prediction (the field rides along through input_history
-        // for free) but stamping a value that sim already passed
-        // through `pawn.update` would be a confusing
-        // ordering invariant.
-        //
-        // Each simulated tick's own command goes out, labelled with the
-        // tick it ran on, read back from the input history: the server
-        // simulates tick T with input T, and a multi-tick frame needs
-        // one input per tick.
-        if (ns.mode == .client and self.input_history != null) {
-            network.clientSendRecentInputs(ns, self.input_history.?, self.sim.tick_index);
-        }
-
-        // Pass 8.7.2 — reconcile sim's `peer_players` against the
-        // transport's connection table. Done in server mode only;
-        // the client never simulates remote peers in v1. Done
-        // *after* `netTick` so a peer admitted by this frame's
-        // handshake response is visible to next frame's sim. The
-        // reconciliation is idempotent — it activates only on the
-        // first frame a peer is connected and deactivates only on
-        // the first frame after it leaves, so the call has no cost
-        // on stable-state frames (the 90%+ case).
-        if (ns.mode == .server) {
-            reconcilePeerPlayers(self, ns);
-        }
-
-        // Pass 8.7.3 — client-side prediction reconciliation. The
-        // server's latest snapshot is in `ns.latest_decoded`; sim's
-        // input history holds the client's predicted state for
-        // every tick since the ring's window started. `netReconcileLocal`
-        // compares the two for the snapshot's tick; on mismatch it
-        // snaps sim's local player to authoritative and replays
-        // the buffered commands forward.
-        //
-        // Done *after* `netTick` so a snapshot just-decoded this
-        // frame is reconcilable in the same frame. Done *after*
-        // peer-player reconciliation only because the two are
-        // independent code paths sharing a frame; their order
-        // doesn't matter.
-        //
-        // Skipping the call entirely on server / offline keeps
-        // the offline path bit-for-bit identical to Pass 7 (no
-        // history allocated either; see `initInPlace`).
-        if (ns.mode == .client and self.input_history != null) {
-            _ = network.netReconcileLocal(
-                ns,
-                self.input_history.?,
-                &self.sim.player,
-                self.sim.tick_index,
-                self.bvh,
-            );
-            if (network.clientPlayer(ns)) |player| {
-                grenade.adoptCount(&self.sim.weapon, player);
-                weapons.adoptRounds(&self.sim.weapon, player);
-            }
-        }
-    }
+    if (self.net) |ns| driveNetwork(self, ns);
 
     // perf lever 4 — advance the render-rate view angle
     // off this frame's input, decoupled from the tick. Done *after* the
@@ -485,6 +386,102 @@ fn runSimPhase(self: *Engine) u64 {
     updateViewAngle(self, &frame_cmd, ticks_run);
 
     return now_ns;
+}
+
+/// A tickless frame (render outpacing the 128 Hz sim) consumed no look
+/// input, but `takeFrame` already zeroed the accumulator. Hand the delta
+/// back, and any tap with it, so the next tick applies them. Otherwise
+/// the turn is lost from the authoritative angle, `updateViewAngle` snaps
+/// the view back to it, and the tap does nothing.
+fn returnUnusedInput(state: *commands.InputState, frame_cmd: *const commands.FrameCommand) void {
+    // `takeFrame` emptied the accumulator on this same thread.
+    assert(state.mouse_delta_x == 0);
+    assert(state.mouse_delta_y == 0);
+    state.mouse_delta_x += frame_cmd.mouse_delta_x;
+    state.mouse_delta_y += frame_cmd.mouse_delta_y;
+    if (frame_cmd.melee != 0) state.melee_tapped = true;
+    if (frame_cmd.grenade != 0) state.grenade_tapped = true;
+    if (frame_cmd.reload != 0) state.reload_tapped = true;
+    if (frame_cmd.jump != 0) state.jump_tapped = true;
+}
+
+/// Network drive. The handshake / poll / send pipeline is
+/// tick-driven (not frame-driven) so the wire cadence stays
+/// pinned to sim regardless of render speed. We run it once
+/// per frame and feed it the most-recent published snapshot,
+/// identified by `sim.tick_index` (sim has already incremented
+/// past the latest publish, so we subtract 1 to recover the
+/// tick the snapshot was published at).
+///
+/// The `if (net) |ns|` guard is what makes the offline path
+/// bit-for-bit identical to Phase 7 — no socket, no extra
+/// syscalls, no diagnostic lines.
+fn driveNetwork(self: *Engine, ns: *network.NetState) void {
+    assert(self.net == ns);
+    assert(ns.mode != .offline);
+    const now_tick: u32 = @intCast(self.sim.tick_index);
+    const latest_published: ?*const snapshot.WorldSnapshot = if (self.sim.initialised)
+        snapshot.renderClaim(self.snapshots).latest
+    else
+        null;
+    network.netTick(ns, now_tick, latest_published);
+
+    if (ns.mode == .client) {
+        if (self.input_history) |history| driveClient(self, ns, history);
+    } else {
+        // Pass 8.7.2 — reconcile sim's `peer_players` against the
+        // transport's connection table. Done in server mode only;
+        // the client never simulates remote peers in v1. Done
+        // *after* `netTick` so a peer admitted by this frame's
+        // handshake response is visible to next frame's sim. The
+        // reconciliation is idempotent — it activates only on the
+        // first frame a peer is connected and deactivates only on
+        // the first frame after it leaves, so the call has no cost
+        // on stable-state frames (the 90%+ case).
+        reconcilePeerPlayers(self, ns);
+    }
+}
+
+/// The client half of the network drive: send inputs, then correct the
+/// local prediction against what the server last said.
+fn driveClient(self: *Engine, ns: *network.NetState, history: *input_log.InputHistory) void {
+    assert(ns.mode == .client);
+    assert(self.input_history == history);
+
+    // Each simulated tick's own command goes out, labelled with the
+    // tick it ran on, read back from the input history: the server
+    // simulates tick T with input T, and a multi-tick frame needs
+    // one input per tick.
+    network.clientSendRecentInputs(ns, history, self.sim.tick_index);
+
+    // Pass 8.7.3 — client-side prediction reconciliation. The
+    // server's latest snapshot is in `ns.latest_decoded`; sim's
+    // input history holds the client's predicted state for
+    // every tick since the ring's window started. `netReconcileLocal`
+    // compares the two for the snapshot's tick; on mismatch it
+    // snaps sim's local player to authoritative and replays
+    // the buffered commands forward.
+    //
+    // Done *after* `netTick` so a snapshot just-decoded this
+    // frame is reconcilable in the same frame. Done *after*
+    // peer-player reconciliation only because the two are
+    // independent code paths sharing a frame; their order
+    // doesn't matter.
+    //
+    // Skipping the call entirely on server / offline keeps
+    // the offline path bit-for-bit identical to Pass 7 (no
+    // history allocated either; see `initInPlace`).
+    _ = network.netReconcileLocal(
+        ns,
+        history,
+        &self.sim.player,
+        self.sim.tick_index,
+        self.bvh,
+    );
+    if (network.clientPlayer(ns)) |player| {
+        grenade.adoptCount(&self.sim.weapon, player);
+        weapons.adoptRounds(&self.sim.weapon, player);
+    }
 }
 
 /// Frame phase 3 — render. Builds the HUD + per-pass contexts from the
@@ -506,246 +503,34 @@ fn runRenderPhase(
     drawable: objc.Id,
 ) void {
     assert(drawable != null);
-    // 5. Update HUD: rebuild the instance list from the FrameStats
-    // ring. Done before the draw because the HUD context that goes
-    // into the render graph reads `self.hud.instances`.
-    //
-    // Pass 7.3 (crosshair): read `PLAYER_FLAG_FIRING` from the
-    // latest published snapshot so the crosshair flashes red on
-    // the firing tick. The FIRING bit is fine here — a missed
-    // frame just leaves the crosshair white for one extra frame,
-    // imperceptible at 120 Hz.
-    const firing = readFiringFlag(self);
-
-    // Pass 7.4 (muzzle flash, counter-based): drive the flash off
-    // the monotonic `shots_fired` counter in the latest published
-    // snapshot, not the FIRING bit. The bit lives in a single
-    // snapshot and disappears when sim publishes 3+ snapshots
-    // between renders (multi-substep frames under load) — the
-    // firing-marked snapshot gets overwritten before render can
-    // observe it, dropping the flash entirely. The counter is
-    // cumulative — even if intermediate snapshots are dropped,
-    // `view.latest.players[0].shots_fired` reflects the true
-    // total, so any net increase since last frame means at least
-    // one shot happened and we re-arm `last_fire_ns`. Same
-    // architectural pattern as Pass 7.5.1 used to fix audio-event
-    // loss across multi-substep frames.
-    const latest_shots = readShotsFiredCount(self);
-    if (latest_shots != self.last_observed_shots_fired) {
-        // Three legal transitions, in order of frequency:
-        //   1. Increment: `latest > observed`. A new host shot
-        //      landed since the previous render frame — re-arm
-        //      `last_fire_ns` so the flash decay restarts.
-        //   2. u32 wrap: `observed == maxInt(u32)` AND
-        //      `latest == 0`. Treated as an increment for flash
-        //      purposes (the just-wrapped shot is real). At
-        //      9.85 Hz auto-fire this is ~13 years away; we
-        //      handle it for completeness only.
-        //   3. Respawn reset: `latest == 0` AND
-        //      `observed != maxInt(u32)`. The host died and
-        //      `respawnHost` called `weapons.initInPlace` which
-        //      zeroes `shots_fired` (the symmetric peer-side
-        //      reset goes through `peerActivate` — see
-        //      `peer_players.zig`'s "re-activate clears
-        //      mid-session fire state" test for the same
-        //      invariant). The respawn instant is *not* a fire
-        //      event, so silently re-anchor without re-arming
-        //      `last_fire_ns`. Without this branch the prior
-        //      monotonic-only assertion fired the moment a peer
-        //      killed the host (4 capsule hits at 25 dmg) and
-        //      sim's `respawnHost` then zeroed `shots_fired` —
-        //      the only legal non-increment, non-wrap shape.
-        //
-        // CLAUDE rule 11: each branch reads as a positive
-        // invariant; rule 3: two assertions, each recording an
-        // independent property of the transition.
-        const wrapped = self.last_observed_shots_fired == std.math.maxInt(u32) and
-            latest_shots == 0;
-        const is_new_shot = latest_shots > self.last_observed_shots_fired or wrapped;
-        if (is_new_shot) {
-            self.last_fire_ns = now_ns;
-        } else {
-            // Decrement-without-wrap: the host died and
-            // respawned since the previous render frame, and
-            // `weapons.initInPlace` zeroed `shots_fired`.
-            //
-            // Why we cannot tighten this to `latest_shots == 0`,
-            // even with the Pass 7.7 follow-up alive-gate that
-            // freezes `shots_fired` during the dead window:
-            // sim's `applyRespawns` runs at the TOP of `tickOnce`,
-            // then `weapons.update` runs later in the SAME tick.
-            // If LMB is held across the respawn boundary, the
-            // sequence within one sim tick is
-            //   shots_fired := 0 (respawn)
-            //   shots_fired := 1 (fire, cooldown was zeroed too)
-            // and the only snapshot that tick publishes carries
-            // `shots_fired = 1`. Render never observes the
-            // intermediate `0` because no snapshot is published
-            // between the two mutations. To get a `== 0`
-            // observation render would need either a separate
-            // "respawned this tick" signal in the snapshot or
-            // sim's apply path to publish twice on the respawn
-            // tick — both out of scope for the muzzle-flash
-            // watcher's reliability needs.
-            //
-            // The genuinely-tight bound is the branch's own
-            // implication: the outer `!=` plus `!is_new_shot`
-            // jointly give `latest < observed`. Asserting it
-            // positively documents the invariant for the next
-            // reader. CLAUDE rule 11: positive form.
-            assert(latest_shots < self.last_observed_shots_fired);
-        }
-        assert(latest_shots != self.last_observed_shots_fired);
-        self.last_observed_shots_fired = latest_shots;
-    }
-    const flash_intensity = gfx_hud.computeFlashIntensity(self.last_fire_ns, now_ns);
-
-    // Hit-feedback #1 (hit-marker) — re-arm the hit-marker decay on
-    // each new local-player connect. Read sim's monotonic
-    // `host_capsule_hits_landed` straight off `SimState`: the sim
-    // already ran this frame's ticks above on this same (main)
-    // thread, so the read is current and race-free — the same
-    // rationale as the death-state read just below, and the right
-    // pattern for a host-local presentation signal (no wire-format
-    // round-trip needed). The counter is cumulative and never
-    // resets mid-session, so a single `!=` test resolves to either
-    // an increment or the completeness-only u32 wrap — both mean
-    // "a fresh connect landed", so we re-arm and latch the variant.
-    // CLAUDE rule 3: two assertions record independent properties
-    // of the transition; rule 11: positive form.
-    const latest_hits = self.sim.host_capsule_hits_landed;
-    if (latest_hits != self.last_observed_capsule_hits) {
-        const wrapped = self.last_observed_capsule_hits == std.math.maxInt(u32) and
-            latest_hits == 0;
-        const is_new_hit = latest_hits > self.last_observed_capsule_hits or wrapped;
-        // Monotonic by construction: the only legal transitions are
-        // an increase or the wrap. A decrement would mean sim reset
-        // the counter mid-session, which nothing does (it lives in
-        // `SimState`, untouched by `respawnHost`).
-        assert(is_new_hit);
-        self.last_hit_ns = now_ns;
-        self.last_hit_was_headshot = self.sim.host_last_hit_region == .head;
-        self.last_hit_killed = self.sim.host_last_hit_killed;
-        self.last_observed_capsule_hits = latest_hits;
-        assert(self.last_observed_capsule_hits == latest_hits);
-    }
-    const hitmarker_intensity = if (self.last_hit_killed)
-        gfx_hud.computeKillMarkerIntensity(self.last_hit_ns, now_ns)
-    else
-        gfx_hud.computeHitmarkerIntensity(self.last_hit_ns, now_ns);
-
-    // Pass 7.7 follow-up (death freeze) — local-player death state
-    // for the HUD's dim overlay + draining respawn bar. Read
-    // straight from sim's inline `HealthState`: the sim already ran
-    // this frame's ticks above on this same (main) thread, so the
-    // read is current and race-free. `hp == 0` is the dead state;
-    // `hostRespawnRemaining` turns the host's death tick into the
-    // `[0, 1]` drain fraction. Offline / server modes drive this
-    // honestly; a client's local host slot never dies in its own
-    // health table (the server is authoritative), so the overlay
-    // there awaits the networked-death seam — documented, not wired.
+    // Sim ran this frame's ticks on this same thread, so the read is current.
     const host_dead = self.sim.health.hp[vitals.HOST_INDEX] == 0;
-    const respawn_remaining = hostRespawnRemaining(self, host_dead);
-
-    gfx_hud.update(&self.hud, .{
-        .stats = &self.stats,
-        .display_refresh_hz = self.renderer.display_refresh_hz,
-        .drawable_width_px = @floatCast(self.renderer.drawable_pixels.width),
-        .drawable_height_px = @floatCast(self.renderer.drawable_pixels.height),
-        .firing = firing,
-        .flash_intensity = flash_intensity,
-        .hitmarker_intensity = hitmarker_intensity,
-        .hitmarker_headshot = self.last_hit_was_headshot,
-        .hitmarker_kill = self.last_hit_killed,
-        .histogram = self.input_state.held_stats,
-        .dead = host_dead,
-        .respawn_remaining = respawn_remaining,
-    });
+    updateHud(self, now_ns, host_dead);
     updateCombatHud(self, now_ns);
     if (self.sim.initialised) self.steps.listen(snapshot.renderClaim(self.snapshots).latest, self.sim.audio_events);
 
-    // 6. Draw the lit scene + FX + HUD via the render graph. Build
-    // the per-pass contexts on the stack — they're small (a few
-    // pointers each) and the graph stores their addresses, not
-    // copies.
-    //
-    // `now_ns` was captured before `tickAdvance`; reuse it so the
-    // interp alpha is consistent with the sim's `last_tick_ns`
-    // anchor that just got advanced (i.e. alpha=0 right after
-    // publish, climbing toward 1 as the next tick approaches).
-    //
-    // The rifle moves first, because aiming down it sets the zoom.
+    // 6. The pass contexts live on this stack; the graph keeps their
+    // addresses. `now_ns` predates `tickAdvance`, so interpolation agrees
+    // with the tick the sim just anchored. The rifle moves first, because
+    // aiming down it sets the zoom.
     updateViewmodel(self, now_ns, host_dead);
     var camera = frameCamera(self, now_ns);
     gfx_viewmodel.moveHead(&self.viewmodel, &camera);
-    const aspect: f32 = @floatCast(
-        self.renderer.drawable_pixels.width / self.renderer.drawable_pixels.height,
-    );
+    const aspect: f32 = @floatCast(self.renderer.drawable_pixels.width / self.renderer.drawable_pixels.height);
     const uniforms = buildFrameUniforms(camera.viewProj(aspect));
-    const opaque_ctx = gfx_frame.OpaqueContext{
-        .mesh = &self.mesh,
-        .pso = &self.opaque_pso,
-        .uniforms = &uniforms,
-        .sun = if (self.sun) |*sun| sun else null,
-        .phase = if (self.stage) |stage| std.math.lerp(stage.phase_before, stage.phase, renderInterpAlpha(self, now_ns)) else 0,
-    };
+    const opaque_ctx = levelContext(self, &uniforms, now_ns);
 
-    // 6a. Pass 7.4 — produce the per-frame FX instance list from
-    // the published snapshot. `produceFxFrame` is split out
-    // (CLAUDE rule 5) because it touches the snapshot ring and the
-    // function would push `runOneFrame` past its 70-line budget.
     // Effects face the eye the frame is drawn from.
     // Peers come first because the FX pass adds a burst to each kill.
     producePeerFrame(self, now_ns);
     produceFxFrame(self, now_ns, &camera);
-    const fx_buffer = gfx_fx.fxBuffersUpload(&self.fx_buffers, self.frame_index, &self.fx_frame);
     const fx_uniforms: gfx_shaders.FxUniforms = .{
         .view_proj = uniforms.view_proj,
         .eye = math.Vec4.fromVec3(self.fx_frame.eye, 0),
     };
-    const fx_ctx = gfx_frame.FxContext{
-        .pso = &self.fx_pso,
-        // When `instance_count == 0` the buffer is null and the
-        // graph skips the FX pass entirely; binding null would
-        // trip a Metal validation assertion otherwise.
-        .instance_buffer = fx_buffer orelse null,
-        .instance_count = self.fx_frame.instance_count,
-        .uniforms = &fx_uniforms,
-    };
-
-    // 6b. Pass 7.7 — upload the peer instances. The list skips `players[0]` (the local
-    // viewer); emits one instance per active peer slot. The
-    // upload is null when there are no peers, which the render
-    // graph uses to skip the peer pass entirely (saves a Metal
-    // command-encoder allocation in single-player frames).
-    const peer_buffer = gfx_peers.peerBuffersUpload(
-        &self.peer_buffers,
-        self.frame_index,
-        &self.peer_frame,
-    );
-    const peer_uniforms: gfx_shaders.PeerUniforms = .{
-        .view_proj = uniforms.view_proj,
-        .sun_dir = .{ .v = .{
-            maps.active.sun_dir.x(),
-            maps.active.sun_dir.y(),
-            maps.active.sun_dir.z(),
-            gfx_shaders.default_ambient,
-        } },
-        .eye = math.Vec4.fromVec3(self.fx_frame.eye, 0),
-    };
-    const peer_ctx = gfx_frame.PeerContext{
-        .pso = &self.peer_pso,
-        .vertex_buffer = self.peer_buffers.vertex_buffer,
-        .index_buffer = self.peer_buffers.index_buffer,
-        // When `instance_count == 0` the buffer is null and the
-        // graph skips the peer pass entirely; binding null would
-        // trip a Metal validation assertion otherwise.
-        .instance_buffer = peer_buffer orelse null,
-        .index_count = self.peer_buffers.index_count,
-        .instance_count = self.peer_frame.instance_count,
-        .uniforms = &peer_uniforms,
-    };
-
+    const fx_ctx = uploadFx(self, &fx_uniforms);
+    const peer_uniforms = peerUniforms(self, uniforms.view_proj);
+    const peer_ctx = uploadPeers(self, &peer_uniforms);
     const viewmodel_uniforms = gfx_viewmodel.uniforms(&self.viewmodel, &camera, aspect, maps.active.sun_dir);
     const viewmodel_ctx = gfx_frame.ViewmodelContext{
         .pso = &self.viewmodel_pso,
@@ -775,6 +560,201 @@ fn runRenderPhase(
         // runtime event (the nil-drawable drop is handled by the caller).
         // Count it as a dropped frame and keep going.
         self.frames_dropped += 1;
+    }
+}
+
+fn levelContext(
+    self: *Engine,
+    uniforms: *const gfx_shaders.FrameUniforms,
+    now_ns: u64,
+) gfx_frame.OpaqueContext {
+    return .{
+        .mesh = &self.mesh,
+        .pso = &self.opaque_pso,
+        .uniforms = uniforms,
+        .sun = if (self.sun) |*sun| sun else null,
+        .phase = stagePhase(self, now_ns),
+    };
+}
+
+/// How far out the map's moving pieces are at this render instant.
+fn stagePhase(self: *const Engine, now_ns: u64) f32 {
+    const stage = self.stage orelse return 0;
+    const phase = std.math.lerp(stage.phase_before, stage.phase, renderInterpAlpha(self, now_ns));
+    assert(phase >= 0);
+    assert(phase <= 1);
+    return phase;
+}
+
+/// Upload this frame's effects and describe their pass.
+fn uploadFx(self: *Engine, uniforms: *const gfx_shaders.FxUniforms) gfx_frame.FxContext {
+    const fx_buffer = gfx_fx.fxBuffersUpload(&self.fx_buffers, self.frame_index, &self.fx_frame);
+    // Instances without a buffer would draw from null.
+    if (self.fx_frame.instance_count > 0) assert(fx_buffer != null);
+    return .{
+        .pso = &self.fx_pso,
+        // When `instance_count == 0` the buffer is null and the
+        // graph skips the FX pass entirely; binding null would
+        // trip a Metal validation assertion otherwise.
+        .instance_buffer = fx_buffer orelse null,
+        .instance_count = self.fx_frame.instance_count,
+        .uniforms = uniforms,
+    };
+}
+
+fn peerUniforms(self: *const Engine, view_proj: math.Mat4) gfx_shaders.PeerUniforms {
+    return .{
+        .view_proj = view_proj,
+        .sun_dir = .{ .v = .{
+            maps.active.sun_dir.x(),
+            maps.active.sun_dir.y(),
+            maps.active.sun_dir.z(),
+            gfx_shaders.default_ambient,
+        } },
+        .eye = math.Vec4.fromVec3(self.fx_frame.eye, 0),
+    };
+}
+
+/// Upload this frame's fighters and describe their pass.
+fn uploadPeers(self: *Engine, uniforms: *const gfx_shaders.PeerUniforms) gfx_frame.PeerContext {
+    // 6b. Pass 7.7 — upload the peer instances. The list skips `players[0]` (the local
+    // viewer); emits one instance per active peer slot. The
+    // upload is null when there are no peers, which the render
+    // graph uses to skip the peer pass entirely (saves a Metal
+    // command-encoder allocation in single-player frames).
+    const peer_buffer = gfx_peers.peerBuffersUpload(
+        &self.peer_buffers,
+        self.frame_index,
+        &self.peer_frame,
+    );
+    if (self.peer_frame.instance_count > 0) assert(peer_buffer != null);
+    return .{
+        .pso = &self.peer_pso,
+        .vertex_buffer = self.peer_buffers.vertex_buffer,
+        .index_buffer = self.peer_buffers.index_buffer,
+        // When `instance_count == 0` the buffer is null and the
+        // graph skips the peer pass entirely; binding null would
+        // trip a Metal validation assertion otherwise.
+        .instance_buffer = peer_buffer orelse null,
+        .index_count = self.peer_buffers.index_count,
+        .instance_count = self.peer_frame.instance_count,
+        .uniforms = uniforms,
+    };
+}
+
+/// Rebuild the HUD instances from the latest snapshot and this frame's stats.
+fn updateHud(self: *Engine, now_ns: u64, host_dead: bool) void {
+    // 5. Update HUD: rebuild the instance list from the FrameStats
+    // ring. Done before the draw because the HUD context that goes
+    // into the render graph reads `self.hud.instances`.
+    //
+    // Pass 7.3 (crosshair): read `PLAYER_FLAG_FIRING` from the
+    // latest published snapshot so the crosshair flashes red on
+    // the firing tick. The FIRING bit is fine here — a missed
+    // frame just leaves the crosshair white for one extra frame,
+    // imperceptible at 120 Hz.
+    const firing = readFiringFlag(self);
+
+    noteShots(self, now_ns);
+    const flash_intensity = gfx_hud.computeFlashIntensity(self.last_fire_ns, now_ns);
+    noteHits(self, now_ns);
+    const hitmarker_intensity = if (self.last_hit_killed)
+        gfx_hud.computeKillMarkerIntensity(self.last_hit_ns, now_ns)
+    else
+        gfx_hud.computeHitmarkerIntensity(self.last_hit_ns, now_ns);
+
+    // Pass 7.7 follow-up (death freeze) — local-player death state
+    // for the HUD's dim overlay + draining respawn bar. Read
+    // straight from sim's inline `HealthState`: the sim already ran
+    // this frame's ticks above on this same (main) thread, so the
+    // read is current and race-free. `hp == 0` is the dead state;
+    // `hostRespawnRemaining` turns the host's death tick into the
+    // `[0, 1]` drain fraction. Offline / server modes drive this
+    // honestly; a client's local host slot never dies in its own
+    // health table (the server is authoritative), so the overlay
+    // there awaits the networked-death seam — documented, not wired.
+    const respawn_remaining = hostRespawnRemaining(self, host_dead);
+
+    gfx_hud.update(&self.hud, .{
+        .stats = &self.stats,
+        .display_refresh_hz = self.renderer.display_refresh_hz,
+        .drawable_width_px = @floatCast(self.renderer.drawable_pixels.width),
+        .drawable_height_px = @floatCast(self.renderer.drawable_pixels.height),
+        .firing = firing,
+        .flash_intensity = flash_intensity,
+        .hitmarker_intensity = hitmarker_intensity,
+        .hitmarker_headshot = self.last_hit_was_headshot,
+        .hitmarker_kill = self.last_hit_killed,
+        .histogram = self.input_state.held_stats,
+        .dead = host_dead,
+        .respawn_remaining = respawn_remaining,
+    });
+}
+
+/// Restart the muzzle flash when a new shot shows up in the snapshot.
+fn noteShots(self: *Engine, now_ns: u64) void {
+    // Pass 7.4 (muzzle flash, counter-based): drive the flash off
+    // the monotonic `shots_fired` counter in the latest published
+    // snapshot, not the FIRING bit. The bit lives in a single
+    // snapshot and disappears when sim publishes 3+ snapshots
+    // between renders (multi-substep frames under load) — the
+    // firing-marked snapshot gets overwritten before render can
+    // observe it, dropping the flash entirely. The counter is
+    // cumulative — even if intermediate snapshots are dropped,
+    // `view.latest.players[0].shots_fired` reflects the true
+    // total, so any net increase since last frame means at least
+    // one shot happened and we re-arm `last_fire_ns`. Same
+    // architectural pattern as Pass 7.5.1 used to fix audio-event
+    // loss across multi-substep frames.
+    const latest_shots = readShotsFiredCount(self);
+    if (latest_shots != self.last_observed_shots_fired) {
+        // A higher count is a new shot, and so is a wrap to zero. A lower
+        // one is a respawn, which clears the counter and is no shot.
+        const wrapped = self.last_observed_shots_fired == std.math.maxInt(u32) and
+            latest_shots == 0;
+        const is_new_shot = latest_shots > self.last_observed_shots_fired or wrapped;
+        if (is_new_shot) {
+            self.last_fire_ns = now_ns;
+        } else {
+            // Not `== 0`: a respawn and a held trigger's first shot can
+            // land in one tick, and only the 1 is ever published.
+            assert(latest_shots < self.last_observed_shots_fired);
+        }
+        assert(latest_shots != self.last_observed_shots_fired);
+        self.last_observed_shots_fired = latest_shots;
+    }
+}
+
+/// Restart the hit marker when a new hit lands.
+fn noteHits(self: *Engine, now_ns: u64) void {
+    // Hit-feedback #1 (hit-marker) — re-arm the hit-marker decay on
+    // each new local-player connect. Read sim's monotonic
+    // `host_capsule_hits_landed` straight off `SimState`: the sim
+    // already ran this frame's ticks above on this same (main)
+    // thread, so the read is current and race-free — the same
+    // rationale as the death-state read just below, and the right
+    // pattern for a host-local presentation signal (no wire-format
+    // round-trip needed). The counter is cumulative and never
+    // resets mid-session, so a single `!=` test resolves to either
+    // an increment or the completeness-only u32 wrap — both mean
+    // "a fresh connect landed", so we re-arm and latch the variant.
+    // CLAUDE rule 3: two assertions record independent properties
+    // of the transition; rule 11: positive form.
+    const latest_hits = self.sim.host_capsule_hits_landed;
+    if (latest_hits != self.last_observed_capsule_hits) {
+        const wrapped = self.last_observed_capsule_hits == std.math.maxInt(u32) and
+            latest_hits == 0;
+        const is_new_hit = latest_hits > self.last_observed_capsule_hits or wrapped;
+        // Monotonic by construction: the only legal transitions are
+        // an increase or the wrap. A decrement would mean sim reset
+        // the counter mid-session, which nothing does (it lives in
+        // `SimState`, untouched by `respawnHost`).
+        assert(is_new_hit);
+        self.last_hit_ns = now_ns;
+        self.last_hit_was_headshot = self.sim.host_last_hit_region == .head;
+        self.last_hit_killed = self.sim.host_last_hit_killed;
+        self.last_observed_capsule_hits = latest_hits;
+        assert(self.last_observed_capsule_hits == latest_hits);
     }
 }
 

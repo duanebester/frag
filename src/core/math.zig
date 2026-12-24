@@ -769,9 +769,7 @@ pub fn rayIntersectCapsule(
     radius: f32,
     max_t: f32,
 ) ?f32 {
-    // Two assertions per CLAUDE rule 3. `max_t == 0` is a
-    // legitimate edge case (see doc above); we handle it as an
-    // early return rather than crashing the Debug build.
+    // `max_t == 0` is a legitimate edge case (see doc above).
     assert(radius > 0);
     assert(max_t >= 0);
     if (max_t == 0) return null;
@@ -793,62 +791,22 @@ pub fn rayIntersectCapsule(
     var found: bool = false;
 
     // --- Sub-test 1: infinite cylinder body --------------------------------
-    // Quadratic A·t² + 2B·t + C = 0, derived in the module doc.
-    if (nn > 1.0e-12) {
-        const cyl_a: f32 = nn - nd * nd;
-        const cyl_b: f32 = m_dot_d * nn - md * nd; // half-B (factor of 2 absorbed below)
-        const cyl_c: f32 = (mm - r_sq) * nn - md * md;
-        // `cyl_a > 0` iff ray is not parallel to the axis. Parallel
-        // rays cannot enter the cylinder *body* (they'd graze the
-        // infinite cylinder at a constant distance), so we skip and
-        // let the sphere tests cover the cap entries.
-        if (cyl_a > 1.0e-12) {
-            const disc: f32 = cyl_b * cyl_b - cyl_a * cyl_c;
-            if (disc >= 0) {
-                const sqrt_disc: f32 = std.math.sqrt(disc);
-                // Entry root (the smaller of the two), clamped to 0 if
-                // the ray origin is inside the infinite cylinder.
-                var t_entry: f32 = (-cyl_b - sqrt_disc) / cyl_a;
-                const t_exit: f32 = (-cyl_b + sqrt_disc) / cyl_a;
-                if (t_entry < 0 and t_exit >= 0) t_entry = 0;
-                if (t_entry >= 0 and t_entry <= best_t) {
-                    // Validate the hit lies between the two caps along
-                    // the axis: 0 ≤ s ≤ nn where s = (m + t·d)·n.
-                    const s: f32 = md + t_entry * nd;
-                    if (s >= 0 and s <= nn) {
-                        best_t = t_entry;
-                        found = true;
-                    }
-                }
-            }
+    if (capsuleWallEntry(nn, md, nd, mm - r_sq, m_dot_d)) |t_entry| {
+        if (t_entry <= best_t) {
+            best_t = t_entry;
+            found = true;
         }
     }
 
     // --- Sub-test 2: sphere at a ------------------------------------------
     // Quadratic t² + 2·(m·d)·t + (m·m - r²) = 0 since |d| = 1.
-    {
-        const sph_b: f32 = m_dot_d;
-        const sph_c: f32 = mm - r_sq;
-        const disc: f32 = sph_b * sph_b - sph_c;
-        if (disc >= 0) {
-            const sqrt_disc: f32 = std.math.sqrt(disc);
-            var t_entry: f32 = -sph_b - sqrt_disc;
-            const t_exit: f32 = -sph_b + sqrt_disc;
-            if (t_entry < 0 and t_exit >= 0) t_entry = 0;
-            if (t_entry >= 0 and t_entry <= best_t) {
-                // Hemisphere region for sphere-a: axial parameter ≤ 0,
-                // OR the segment is degenerate (capsule == sphere).
-                if (nn <= 1.0e-12) {
-                    best_t = t_entry;
-                    found = true;
-                } else {
-                    const s: f32 = md + t_entry * nd;
-                    if (s <= 0) {
-                        best_t = t_entry;
-                        found = true;
-                    }
-                }
-            }
+    if (entryRoot(1.0, m_dot_d, mm - r_sq)) |t_entry| {
+        // Hemisphere region for sphere-a: axial parameter ≤ 0,
+        // OR the segment is degenerate (capsule == sphere).
+        const s: f32 = md + t_entry * nd;
+        if (t_entry <= best_t and (nn <= 1.0e-12 or s <= 0)) {
+            best_t = t_entry;
+            found = true;
         }
     }
 
@@ -856,23 +814,12 @@ pub fn rayIntersectCapsule(
     // Translate m → m_b = m - n; re-derive the same quadratic.
     if (nn > 1.0e-12) {
         const mb: Vec3 = m.sub(n);
-        const mb_dot_mb: f32 = mb.dot(mb);
-        const mb_dot_d: f32 = mb.dot(d);
-        const sph_b: f32 = mb_dot_d;
-        const sph_c: f32 = mb_dot_mb - r_sq;
-        const disc: f32 = sph_b * sph_b - sph_c;
-        if (disc >= 0) {
-            const sqrt_disc: f32 = std.math.sqrt(disc);
-            var t_entry: f32 = -sph_b - sqrt_disc;
-            const t_exit: f32 = -sph_b + sqrt_disc;
-            if (t_entry < 0 and t_exit >= 0) t_entry = 0;
-            if (t_entry >= 0 and t_entry <= best_t) {
-                // Hemisphere region for sphere-b: axial parameter ≥ nn.
-                const s: f32 = md + t_entry * nd;
-                if (s >= nn) {
-                    best_t = t_entry;
-                    found = true;
-                }
+        if (entryRoot(1.0, mb.dot(d), mb.dot(mb) - r_sq)) |t_entry| {
+            // Hemisphere region for sphere-b: axial parameter ≥ nn.
+            const s: f32 = md + t_entry * nd;
+            if (t_entry <= best_t and s >= nn) {
+                best_t = t_entry;
+                found = true;
             }
         }
     }
@@ -881,6 +828,46 @@ pub fn rayIntersectCapsule(
         assert(best_t >= 0);
         assert(best_t <= max_t);
         return best_t;
+    }
+    return null;
+}
+
+/// Where a ray enters the wall between a capsule's two ends. The arguments
+/// are the dot products the caller already has: `n` is the axis, `m` the
+/// ray origin from the axis start, `d` the direction.
+inline fn capsuleWallEntry(nn: f32, md: f32, nd: f32, mm_less_r_sq: f32, m_dot_d: f32) ?f32 {
+    assert(nn >= 0);
+    // A capsule without length is a sphere, which the end tests cover.
+    if (nn <= 1.0e-12) return null;
+    // Quadratic A·t² + 2B·t + C = 0, derived in the module doc.
+    const cyl_a: f32 = nn - nd * nd;
+    const cyl_b: f32 = m_dot_d * nn - md * nd;
+    const cyl_c: f32 = mm_less_r_sq * nn - md * md;
+    // Parallel rays keep their distance from the wall, so only the ends
+    // can stop them.
+    if (cyl_a <= 1.0e-12) return null;
+    const t_entry = entryRoot(cyl_a, cyl_b, cyl_c) orelse return null;
+    assert(t_entry >= 0);
+    // Between the two ends: 0 ≤ s ≤ nn where s = (m + t·d)·n.
+    const s: f32 = md + t_entry * nd;
+    if (s < 0) return null;
+    if (s > nn) return null;
+    return t_entry;
+}
+
+/// Where a ray enters the shape `a·t² + 2·half_b·t + c = 0`: the smaller
+/// root, or 0 from inside. Null when the ray misses or has passed it.
+/// Inline because hitscan asks up to three times per target.
+inline fn entryRoot(a: f32, half_b: f32, c: f32) ?f32 {
+    assert(a > 0);
+    const disc: f32 = half_b * half_b - a * c;
+    if (disc >= 0) {
+        const sqrt_disc: f32 = std.math.sqrt(disc);
+        const t_entry: f32 = (-half_b - sqrt_disc) / a;
+        const t_exit: f32 = (-half_b + sqrt_disc) / a;
+        assert(t_entry <= t_exit);
+        if (t_entry >= 0) return t_entry;
+        if (t_exit >= 0) return 0;
     }
     return null;
 }
@@ -933,10 +920,7 @@ pub fn rayIntersectVerticalCylinder(
     radius: f32,
     max_t: f32,
 ) ?f32 {
-    // CLAUDE rule 3 — split assertions. `max_t == 0` is legitimate
-    // (an earlier origin-inside target already pinned best.distance
-    // to 0); early-return rather than crash Debug, mirroring
-    // rayIntersectCapsule.
+    // `max_t == 0` means an earlier target was hit point-blank.
     assert(radius > 0);
     assert(half_height > 0);
     assert(max_t >= 0);
@@ -946,9 +930,7 @@ pub fn rayIntersectVerticalCylinder(
     const z_top: f32 = centre.z() + half_height;
     const z_bot: f32 = centre.z() - half_height;
 
-    // Origin + direction relative to the cylinder axis (centre in
-    // xy, full z). Working relative to `centre` keeps the side
-    // quadratic centred on the axis.
+    // Relative to the axis in xy; z stays in world space.
     const ox: f32 = ray.origin.x() - centre.x();
     const oy: f32 = ray.origin.y() - centre.y();
     const oz: f32 = ray.origin.z();
@@ -956,11 +938,8 @@ pub fn rayIntersectVerticalCylinder(
     const dy: f32 = ray.direction.y();
     const dz: f32 = ray.direction.z();
 
-    // Origin-inside → t = 0 (point-blank). The firer's eye landing
-    // inside a target's volume is a hit at the origin, matching
-    // rayIntersectCapsule's contract. Handling it up front lets the
-    // sub-tests below assume an outside origin, so their entry roots
-    // are always non-negative.
+    // An eye inside the target hits at 0, so the tests below may assume
+    // an outside origin.
     const inside: bool = (oz >= z_bot) and (oz <= z_top) and
         (ox * ox + oy * oy <= r_sq);
     if (inside) return 0;
@@ -970,29 +949,11 @@ pub fn rayIntersectVerticalCylinder(
 
     // --- Side wall: infinite cylinder in xy --------------------------------
     // (ox + t·dx)² + (oy + t·dy)² = r²  →  A·t² + 2B·t + C = 0.
-    {
-        const wall_a: f32 = dx * dx + dy * dy;
-        // `wall_a > 0` iff the ray isn't parallel to the axis. A
-        // pure-vertical ray can only enter through a cap, handled
-        // below.
-        if (wall_a > 1.0e-12) {
-            const wall_b: f32 = ox * dx + oy * dy; // half-B
-            const wall_c: f32 = ox * ox + oy * oy - r_sq;
-            const disc: f32 = wall_b * wall_b - wall_a * wall_c;
-            if (disc >= 0) {
-                const sqrt_disc: f32 = std.math.sqrt(disc);
-                // Entry root (smaller of the two). Origin is outside
-                // (the inside case returned above), so a real entry
-                // is non-negative.
-                const t_entry: f32 = (-wall_b - sqrt_disc) / wall_a;
-                if (t_entry >= 0 and t_entry <= best_t) {
-                    const z_hit: f32 = oz + t_entry * dz;
-                    if (z_hit >= z_bot and z_hit <= z_top) {
-                        best_t = t_entry;
-                        found = true;
-                    }
-                }
-            }
+    const wall_t = cylinderWallEntry(.{ ox, oy, oz }, .{ dx, dy, dz }, r_sq, .{ z_bot, z_top });
+    if (wall_t) |t_entry| {
+        if (t_entry <= best_t) {
+            best_t = t_entry;
+            found = true;
         }
     }
 
@@ -1021,6 +982,26 @@ pub fn rayIntersectVerticalCylinder(
         return best_t;
     }
     return null;
+}
+
+/// Where a ray from outside enters the upright wall between the two heights
+/// in `z_range`. The origin is relative to the axis in x and y.
+inline fn cylinderWallEntry(o: [3]f32, d: [3]f32, r_sq: f32, z_range: [2]f32) ?f32 {
+    assert(r_sq > 0);
+    assert(z_range[0] < z_range[1]);
+    const wall_a: f32 = d[0] * d[0] + d[1] * d[1];
+    // `wall_a > 0` iff the ray isn't parallel to the axis. A
+    // pure-vertical ray can only enter through a cap.
+    if (wall_a <= 1.0e-12) return null;
+    const wall_b: f32 = o[0] * d[0] + o[1] * d[1]; // half-B
+    const wall_c: f32 = o[0] * o[0] + o[1] * o[1] - r_sq;
+    const disc: f32 = wall_b * wall_b - wall_a * wall_c;
+    if (disc < 0) return null;
+    const t_entry: f32 = (-wall_b - std.math.sqrt(disc)) / wall_a;
+    if (t_entry < 0) return null;
+    const z_hit: f32 = o[2] + t_entry * d[2];
+    if (z_hit < z_range[0] or z_hit > z_range[1]) return null;
+    return t_entry;
 }
 
 // =============================================================================

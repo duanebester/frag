@@ -1019,48 +1019,14 @@ pub fn main(init: std.process.Init) !void {
         return runFields(gpa, init.io, if (args.len == 3) args[2] else null);
     }
 
-    std.debug.print("\n", .{});
-    std.debug.print("frag render stress sweep — perf tier 3\n", .{});
-    std.debug.print("optimisation:  {s}\n", .{@tagName(builtin.mode)});
-    std.debug.print("render target: {d}x{d} offscreen (bgra8unorm_srgb + depth32float)\n", .{ WIDTH_PX, HEIGHT_PX });
-    std.debug.print("MAX_DRAW_CALLS={d}  MAX_INSTANCES_PER_DRAW={d}  OVERDRAW_MAX_LAYERS={d}\n", .{ limits.MAX_DRAW_CALLS, limits.MAX_INSTANCES_PER_DRAW, OVERDRAW_MAX_LAYERS });
-    std.debug.print("\n", .{});
-
-    if (builtin.mode == .debug) {
-        std.debug.print(
-            "WARNING: running under Debug. Numbers will be 5-10x slower than ReleaseFast.\n" ++
-                "Re-run with `zig build stress -Doptimize=ReleaseFast` for the budget gates.\n\n",
-            .{},
-        );
-    }
+    printHeader();
 
     var gpu: Gpu = undefined;
     gpuInitInPlace(&gpu, .{ .scale = 1, .readback = false });
 
-    // Opaque PSO — the production pipeline, built against our offscreen
-    // attachment formats. Wrapped in its own pool inside the call.
     var pso: pipelines.OpaquePso = undefined;
-    try pipelines.initInPlace(
-        &pso,
-        gpu.device,
-        metal_api.MTLPixelFormat.bgra8unorm_srgb,
-        metal_api.MTLPixelFormat.depth32float,
-        metal_api.MTLPixelFormat.invalid,
-        1, // sample_count — no MSAA.
-    );
-
-    // HUD PSO — the production blend-enabled, depth-less pipeline the
-    // overdraw sweep composites with. Same color format as the opaque
-    // PSO so both render into our offscreen color target.
     var hud_pso: pipelines.HudPso = undefined;
-    try pipelines.hudInitInPlace(
-        &hud_pso,
-        gpu.device,
-        metal_api.MTLPixelFormat.bgra8unorm_srgb,
-        metal_api.MTLPixelFormat.invalid,
-        metal_api.MTLPixelFormat.invalid,
-        1, // sample_count — no MSAA.
-    );
+    try initPipelines(&gpu, &pso, &hud_pso);
 
     var small: buffers.StaticMesh = undefined;
     var big: buffers.StaticMesh = undefined;
@@ -1091,15 +1057,78 @@ pub fn main(init: std.process.Init) !void {
         .instance_count = 1,
     };
 
+    var verdict: bench_util.Verdict = .{};
+    runGeometrySweeps(&gpu, &graph, base, &small, &big, &verdict);
+    const overdraw_steps = [_]u32{ 1, 2, 4, 8, 16, 32, 64 };
+    comptime assert(overdraw_steps[overdraw_steps.len - 1] == OVERDRAW_MAX_LAYERS);
+    runOverdrawSweep(&gpu, &graph, &hud_pso, &overdraw_uniforms, overdraw_layers[0..], overdraw_steps[0..]);
+
+    std.debug.print("done.\n", .{});
+
+    // Exit non-zero if a gated row regressed. On the PASS path this
+    // returns so the `defer gpa_state.deinit()` leak check still runs.
+    verdict.exitOnFailure();
+}
+
+fn printHeader() void {
+    std.debug.print("\n", .{});
+    std.debug.print("frag render stress sweep — perf tier 3\n", .{});
+    std.debug.print("optimisation:  {s}\n", .{@tagName(builtin.mode)});
+    std.debug.print("render target: {d}x{d} offscreen (bgra8unorm_srgb + depth32float)\n", .{ WIDTH_PX, HEIGHT_PX });
+    std.debug.print("MAX_DRAW_CALLS={d}  MAX_INSTANCES_PER_DRAW={d}  OVERDRAW_MAX_LAYERS={d}\n", .{ limits.MAX_DRAW_CALLS, limits.MAX_INSTANCES_PER_DRAW, OVERDRAW_MAX_LAYERS });
+    std.debug.print("\n", .{});
+
+    if (builtin.mode == .debug) {
+        std.debug.print(
+            "WARNING: running under Debug. Numbers will be 5-10x slower than ReleaseFast.\n" ++
+                "Re-run with `zig build stress -Doptimize=ReleaseFast` for the budget gates.\n\n",
+            .{},
+        );
+    }
+}
+
+fn initPipelines(gpu: *const Gpu, pso: *pipelines.OpaquePso, hud_pso: *pipelines.HudPso) !void {
+    assert(gpu.device != null);
+    // Opaque PSO — the production pipeline, built against our offscreen
+    // attachment formats. Wrapped in its own pool inside the call.
+    try pipelines.initInPlace(
+        pso,
+        gpu.device,
+        metal_api.MTLPixelFormat.bgra8unorm_srgb,
+        metal_api.MTLPixelFormat.depth32float,
+        metal_api.MTLPixelFormat.invalid,
+        1, // sample_count — no MSAA.
+    );
+
+    // HUD PSO — the production blend-enabled, depth-less pipeline the
+    // overdraw sweep composites with. Same color format as the opaque
+    // PSO so both render into our offscreen color target.
+    try pipelines.hudInitInPlace(
+        hud_pso,
+        gpu.device,
+        metal_api.MTLPixelFormat.bgra8unorm_srgb,
+        metal_api.MTLPixelFormat.invalid,
+        metal_api.MTLPixelFormat.invalid,
+        1, // sample_count — no MSAA.
+    );
+}
+
+/// The draw-call, instance and triangle sweeps, with their two gates.
+fn runGeometrySweeps(
+    gpu: *Gpu,
+    graph: *rg.Graph,
+    base: StressContext,
+    small: *const buffers.StaticMesh,
+    big: *const buffers.StaticMesh,
+    verdict: *bench_util.Verdict,
+) void {
     // Step lists, each capped at the matching limit (CLAUDE rule 4).
     const draw_steps = [_]u32{ 1, 2, 4, 8, 16, 32, 64, 128, 256 };
     const instance_steps = [_]u32{ 1, 4, 16, 64, 256, 1024, 4096 };
     const triangle_steps = [_]u32{ 2_000, 8_000, 16_000, 32_000, 64_000, 80_000, 96_000 };
-    const overdraw_steps = [_]u32{ 1, 2, 4, 8, 16, 32, 64 };
     comptime {
         assert(draw_steps[draw_steps.len - 1] == limits.MAX_DRAW_CALLS);
         assert(instance_steps[instance_steps.len - 1] == limits.MAX_INSTANCES_PER_DRAW);
-        assert(overdraw_steps[overdraw_steps.len - 1] == OVERDRAW_MAX_LAYERS);
     }
 
     // Gates tie the in-budget step to PLAN §6:
@@ -1110,30 +1139,22 @@ pub fn main(init: std.process.Init) !void {
     // perf tier 5: fold the two gated rows (CPU-encode @128 draws,
     // GPU @80k tris) into one verdict and exit non-zero on regression
     // so `zig build perf-gate` fails the build.
-    var verdict: bench_util.Verdict = .{};
 
-    runSweep(&gpu, &graph, base, .draw_calls, &small, &big, draw_steps[0..], .{
+    runSweep(gpu, graph, base, .draw_calls, small, big, draw_steps[0..], .{
         .at_value = 128,
         .use_gpu = false,
         .target_median_ns = 500_000,
         .target_p99_ns = 1_000_000,
         .label = "CPU render submission @128 draws",
-    }, &verdict);
-    runSweep(&gpu, &graph, base, .instances, &small, &big, instance_steps[0..], null, &verdict);
-    runSweep(&gpu, &graph, base, .triangles, &small, &big, triangle_steps[0..], .{
+    }, verdict);
+    runSweep(gpu, graph, base, .instances, small, big, instance_steps[0..], null, verdict);
+    runSweep(gpu, graph, base, .triangles, small, big, triangle_steps[0..], .{
         .at_value = 80_000,
         .use_gpu = true,
         .target_median_ns = 2_000_000,
         .target_p99_ns = 4_000_000,
         .label = "GPU per frame @80k tris",
-    }, &verdict);
-    runOverdrawSweep(&gpu, &graph, &hud_pso, &overdraw_uniforms, overdraw_layers[0..], overdraw_steps[0..]);
-
-    std.debug.print("done.\n", .{});
-
-    // Exit non-zero if a gated row regressed. On the PASS path this
-    // returns so the `defer gpa_state.deinit()` leak check still runs.
-    verdict.exitOnFailure();
+    }, verdict);
 }
 
 /// Allocate, fill, and upload the small + large grids. The CPU-side

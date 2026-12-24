@@ -607,13 +607,69 @@ pub noinline fn initInPlace(
     description: *const map_bake.MapDesc,
     gun: *const rifle.Gun,
 ) !void {
-    // Field-by-field init to avoid creating a struct literal on the
-    // stack (CLAUDE rule 14). Order matters: clock first because
-    // every other module asserts initialised, then ObjC plumbing,
-    // then NSApp, then the window, then the renderer.
+    // Field by field, to keep a struct literal off the stack. The clock
+    // comes first because every other module asserts it runs.
     self.gpa = gpa;
     clock.init();
 
+    initWindow(self);
+    initView(self, net_config.windowed);
+
+    try initWorld(self, gpa);
+    errdefer freeWorld(self, gpa);
+
+    try bakeMap(self, gpa, description);
+    errdefer gpa.destroy(self.map_pool);
+
+    try initCollision(self, gpa);
+    errdefer freeCollision(self, gpa);
+
+    var moved: [][2]f32 = &.{};
+    defer gpa.free(moved);
+    const surface = try lightMap(self, gpa, description, net_config.director, &moved);
+    errdefer if (self.stage) |stage| gpa.destroy(stage);
+
+    try initSimRings(self, gpa);
+    errdefer freeSimRings(self, gpa);
+
+    self.bot_count = net_config.bot_count + net_config.teammate_count;
+
+    try initHistories(self, gpa, net_config.mode);
+    errdefer freeHistories(self, gpa);
+
+    initSim(self);
+
+    // Before the window shows, so its first events land in a zeroed state.
+    commands.initInPlace(&self.input_state);
+
+    mouse.initInPlace(&self.mouse_capture);
+
+    try initLevelGraphics(self, description, &surface, moved);
+    self.camera = gfx_camera.Camera.fromSpawnPair(
+        maps.active.spawns[0],
+        maps.active.spawns[1],
+    );
+
+    try initHud(self);
+    try initFx(self);
+    try initPeerGraphics(self);
+    try initRifle(self, gpa, gun);
+
+    try initAudio(self, gpa);
+    errdefer gpa.destroy(self.mixer);
+
+    initCounters(self);
+    initTimers(self);
+
+    try initNet(self, gpa, net_config);
+    if (self.bot_count > 0) try initBots(self, gpa, &net_config, description);
+
+    showAndCapture(self);
+    diagnostics.logStartupBanner(self);
+}
+
+/// Bring up AppKit: the app, the window, its input ring and the quit path.
+fn initWindow(self: *Engine) void {
     // 1. NSApp
     self.ns_app = cocoa.initApplication();
 
@@ -659,7 +715,10 @@ pub noinline fn initInPlace(
     self.display_link = null;
     self.display_link_target = null;
     self.display_link_owner = undefined;
+}
 
+/// Put our view in the window and a Metal layer in the view.
+fn initView(self: *Engine, windowed: bool) void {
     // Install a minimal main menu. Without this, AppKit has nowhere
     // to dispatch Cmd+Q (it walks the menu tree looking for a
     // matching `keyEquivalent`), so the keystroke falls through to
@@ -692,8 +751,11 @@ pub noinline fn initInPlace(
     // the first display-link tick (`stepThunk`) so the toggle fires
     // under a pumping `[NSApp run]`, not here mid-init. `--windowed`
     // skips it.
-    self.fullscreen_pending = limits.FULLSCREEN_ON_LAUNCH and !net_config.windowed;
+    self.fullscreen_pending = limits.FULLSCREEN_ON_LAUNCH and !windowed;
+}
 
+/// Allocate the ECS world and the snapshot ring.
+fn initWorld(self: *Engine, gpa: std.mem.Allocator) !void {
     // 5. ECS world + components. Allocated before snapshots so the
     // component IDs (which the snapshot writer reads) exist before
     // the snapshot ring is initialised.
@@ -706,7 +768,15 @@ pub noinline fn initInPlace(
     self.snapshots = try gpa.create(snapshot.Snapshots);
     errdefer gpa.destroy(self.snapshots);
     snapshot.snapshotsInitInPlace(self.snapshots);
+}
 
+fn freeWorld(self: *Engine, gpa: std.mem.Allocator) void {
+    gpa.destroy(self.snapshots);
+    gpa.destroy(self.world);
+}
+
+/// Check the map description, bake it, and make it the active map.
+fn bakeMap(self: *Engine, gpa: std.mem.Allocator, description: *const map_bake.MapDesc) !void {
     // 7. Map bake (MILESTONE_MAPS.md step 4). The description is
     // validated as untrusted input and expanded into a pool allocated
     // here, before `main` arms the sentinel. A rejected map stops init
@@ -721,7 +791,10 @@ pub noinline fn initInPlace(
     };
     self.map_bake_ns = clock.nowNanoseconds() - t_map_start;
     maps.activate(baked_map);
+}
 
+/// Build what the sim collides with, and the pool its light is baked into.
+fn initCollision(self: *Engine, gpa: std.mem.Allocator) !void {
     // 8. Static level geometry — BVH and per-vertex AO. Built
     // *before* sim init so `simInitInPlace` can hand the BVH
     // pointer to the player's capsule sweep. The vertex/index
@@ -740,7 +813,24 @@ pub noinline fn initInPlace(
     self.ao = try gpa.create(occlusion.AoPool);
     errdefer gpa.destroy(self.ao);
     occlusion.initInPlace(self.ao);
+}
 
+fn freeCollision(self: *Engine, gpa: std.mem.Allocator) void {
+    gpa.destroy(self.ao);
+    gpa.destroy(self.bvh);
+}
+
+/// Bake the light, and for a moving map the light at the far end of its
+/// travel too, which `moved` receives. The caller frees `moved`.
+fn lightMap(
+    self: *Engine,
+    gpa: std.mem.Allocator,
+    description: *const map_bake.MapDesc,
+    director: bool,
+    moved: *[][2]f32,
+) !skyline.Surface {
+    assert(moved.len == 0);
+    assert(maps.active.vertices.len > 0);
     const t_ao_start = clock.nowNanoseconds();
     const surface = if (description.look.outdoors()) try skyline.finish(gpa, description, self.map_pool, self.bvh, self.ao) else arena: {
         const painted = try map_bake.paintRamps(self.map_pool, description);
@@ -752,21 +842,23 @@ pub noinline fn initInPlace(
         };
     };
     self.stage = null;
-    var moved: [][2]f32 = &.{};
-    defer gpa.free(moved);
-    if (net_config.director and description.pieces.len > 0) {
+    if (director and description.pieces.len > 0) {
         // Only that shader can draw a piece away from where it was baked.
         if (!description.look.outdoors()) return error.MovingMapNeedsSkylineLook;
         const stage = try gpa.create(stages.Stage);
         errdefer gpa.destroy(stage);
         stage.initInPlace(maps.active, self.map_pool.vertices[0..maps.active.vertices.len], self.bvh);
         stage.place(1);
-        moved = try skyline.lightSlidOut(gpa, description, &surface, &self.map_pool.carver, self.bvh);
+        moved.* = try skyline.lightSlidOut(gpa, description, &surface, &self.map_pool.carver, self.bvh);
         stage.place(0);
         self.stage = stage;
     }
     self.ao_bake_ns = clock.nowNanoseconds() - t_ao_start;
+    return surface;
+}
 
+/// Allocate everything the sim writes each tick.
+fn initSimRings(self: *Engine, gpa: std.mem.Allocator) !void {
     // 8.4. Decal ring (Pass 7.3). ~24 KiB heap allocation; lives
     // for the engine's lifetime, accumulates hitscan decals across
     // ticks. Initialised empty; the snapshot writer copies its
@@ -817,15 +909,18 @@ pub noinline fn initInPlace(
     self.peer_players = try gpa.create(peers.PeerPlayers);
     errdefer gpa.destroy(self.peer_players);
     peers.peerPlayersInitInPlace(self.peer_players);
+}
 
-    self.bot_count = net_config.bot_count + net_config.teammate_count;
-    self.ground = null;
-    self.squad = null;
-    self.explore_ns = 0;
-    self.ground_out = null;
-    self.dispatch = null;
-    self.adviser = null;
+fn freeSimRings(self: *Engine, gpa: std.mem.Allocator) void {
+    gpa.destroy(self.peer_players);
+    gpa.destroy(self.audio_event_ring);
+    gpa.destroy(self.hit_spark_ring);
+    gpa.destroy(self.tracer_ring);
+    gpa.destroy(self.decal_ring);
+}
 
+/// Allocate the history this side of the wire needs, if any.
+fn initHistories(self: *Engine, gpa: std.mem.Allocator, mode: net_cli.Mode) !void {
     // 8.4e. Pass 8.7.3 — client-side input history ring. Conditional
     // on client mode because the ring is only meaningful when there's
     // a server to reconcile against; server / offline modes leave it
@@ -837,7 +932,7 @@ pub noinline fn initInPlace(
     // "forgot to attach" failure mode where the pointer is
     // allocated but sim never sees it).
     self.input_history = null;
-    if (net_config.mode == .client) {
+    if (mode == .client) {
         const h = try gpa.create(input_log.InputHistory);
         errdefer gpa.destroy(h);
         input_log.inputHistoryInitInPlace(h);
@@ -856,13 +951,23 @@ pub noinline fn initInPlace(
     // hand sim the pointer in the same code block (same idiom
     // as `input_history`).
     self.player_history = null;
-    if (net_config.mode == .server) {
+    if (mode == .server) {
         const h = try gpa.create(pose_history.PlayerHistory);
         errdefer gpa.destroy(h);
         pose_history.playerHistoryInitInPlace(h);
         self.player_history = h;
     }
+    // One side predicts and the other rewinds; nobody does both.
+    if (self.input_history != null) assert(self.player_history == null);
+}
 
+fn freeHistories(self: *Engine, gpa: std.mem.Allocator) void {
+    if (self.player_history) |h| gpa.destroy(h);
+    if (self.input_history) |h| gpa.destroy(h);
+}
+
+/// Start the sim on the baked map and attach its rings.
+fn initSim(self: *Engine) void {
     // 8.5. Sim tick driver — borrows the world / snapshot / id
     // triple plus the BVH for capsule-vs-mesh sweep and the decal
     // ring for hitscan emit. The host spawns exactly as it respawns
@@ -925,17 +1030,15 @@ pub noinline fn initInPlace(
     // and `tickOnce` short-circuits on null — the client /
     // offline path stays bit-for-bit identical to Pass 8.7.5.
     tick.simAttachPlayerHistory(&self.sim, self.player_history);
+}
 
-    // 8.6. Held-state input. Initialised after `input_ring` so the
-    // first event the ring delivers (typically a synthesised
-    // mouseEntered) lands in a fully-zeroed state.
-    commands.initInPlace(&self.input_state);
-
-    // 8.7. Mouse capture handle (Pass 7.2). Initialised unarmed;
-    // armed at the bottom of `initInPlace` (after the window is
-    // shown so the warp target is meaningful).
-    mouse.initInPlace(&self.mouse_capture);
-
+/// Upload the level and build the pipeline and sun shadows that draw it.
+fn initLevelGraphics(
+    self: *Engine,
+    description: *const map_bake.MapDesc,
+    surface: *const skyline.Surface,
+    moved: []const [2]f32,
+) !void {
     // 8b. Phase 6.1 — GPU buffers, opaque PSO, camera. Order:
     //   * Upload the visual mesh, which can extend beyond collision.
     //   * PSO build second — dominated by MSL compile (a few ms
@@ -985,12 +1088,9 @@ pub noinline fn initInPlace(
             .sun_dir = maps.active.sun_dir,
         });
     }
+}
 
-    self.camera = gfx_camera.Camera.fromSpawnPair(
-        maps.active.spawns[0],
-        maps.active.spawns[1],
-    );
-
+fn initHud(self: *Engine) !void {
     // 8c. Phase 6.2 — render graph + HUD. Order:
     //   * HUD PSO before render graph because the graph is rebuilt
     //     every frame and reads no PSO state at construction time.
@@ -1014,7 +1114,9 @@ pub noinline fn initInPlace(
     self.steps.initInPlace();
     try self.glyph_atlas.initInPlace(self.renderer.device, @floatCast(self.renderer.drawable_pixels.height));
     self.resize_count = 0;
+}
 
+fn initFx(self: *Engine) !void {
     // 8d. Phase 7 Pass 7.4 — FX pass. Build the PSO (MSL compile +
     // pipeline + depth-stencil), allocate the per-in-flight-frame
     // `MTLBuffer` ring (MAX_DRAWABLES * MAX_FX_INSTANCES * 64 B on
@@ -1036,7 +1138,9 @@ pub noinline fn initInPlace(
 
     gfx_fx.fxBuffersInitInPlace(&self.fx_buffers, self.renderer.device);
     gfx_fx.fxFrameInitInPlace(&self.fx_frame);
+}
 
+fn initPeerGraphics(self: *Engine) !void {
     // 8d.1 Pass 7.7 — peer-capsule render pass. PSO build is the
     // dominant cost (~ms MSL compile); the static capsule mesh
     // upload is microseconds (~5 KiB total) and the per-in-
@@ -1062,7 +1166,9 @@ pub noinline fn initInPlace(
 
     gfx_peers.peerBuffersInitInPlace(&self.peer_buffers, self.renderer.device);
     gfx_peers.peerFrameInitInPlace(&self.peer_frame);
+}
 
+fn initRifle(self: *Engine, gpa: std.mem.Allocator, gun: *const rifle.Gun) !void {
     // 8d.2 The first-person rifle, drawn with the same kind of pipeline.
     try gfx_pipelines.solidInitInPlace(
         &self.viewmodel_pso,
@@ -1081,7 +1187,9 @@ pub noinline fn initInPlace(
     gfx_viewmodel.initInPlace(&self.viewmodel, &gun.fit);
     // Every command says what the gun shoots like, for the server to apply.
     self.input_state.weapon = gun.kind;
+}
 
+fn initAudio(self: *Engine, gpa: std.mem.Allocator) !void {
     // 8e. Phase 7 Pass 7.5 — audio. The mixer is heap-allocated
     // (~1 KiB voice pool + small counters); the CoreAudio backend
     // is inline. Order matters: the mixer must be initialised
@@ -1093,6 +1201,17 @@ pub noinline fn initInPlace(
     audio_mixer.initInPlace(self.mixer, self.snapshots, self.audio_event_ring);
 
     coreaudio.initInPlace(&self.audio, self.mixer);
+}
+
+fn initCounters(self: *Engine) void {
+    assert(self.running);
+    // `initBots` fills these in when there are bots.
+    self.ground = null;
+    self.squad = null;
+    self.explore_ns = 0;
+    self.ground_out = null;
+    self.dispatch = null;
+    self.adviser = null;
 
     // 9. Counters. `running` was set in step 3a so the delegate had
     // a valid flag to point at; do not re-initialise here.
@@ -1110,7 +1229,11 @@ pub noinline fn initInPlace(
     // Frame stats anchor on the current clock; must be after
     // `clock.init()` above.
     frame_stats.initInPlace(&self.stats);
+    assert(self.frame_index == 0);
+}
 
+/// Wire every timer to the thread that feeds it.
+fn initTimers(self: *Engine) void {
     // GPU-frame timing (perf tier 1a). Init the ring, then wire the
     // render path's command-buffer completion handler to it. `bind`
     // resolves the off-thread selectors here on the main thread (the
@@ -1156,7 +1279,10 @@ pub noinline fn initInPlace(
     // step with the FPS line.
     self.last_audio_log_ns = clock.nowNanoseconds();
     self.last_net_log_ns = self.last_audio_log_ns;
+}
 
+/// Open the network if the command line asked for one.
+fn initNet(self: *Engine, gpa: std.mem.Allocator, net_config: net_cli.Config) !void {
     // 9b. Pass 8.6 — network state. Allocated only when CLI asks
     // for it. Init failures (`socket()` errno, OOM) collapse to
     // "continue in offline mode" + a stderr line; the engine
@@ -1198,34 +1324,42 @@ pub noinline fn initInPlace(
             );
         }
     }
+}
 
-    // 9d. Bots take player slots that nobody else will, and the squad
-    // answers for them wherever sim asks for a peer's input. A server that
-    // failed to open its socket has fallen back to offline by now, but its
-    // bots keep the slots they were promised.
-    if (self.bot_count > 0) {
-        assert(net_config.mode != .client);
-        const first_slot = net_cli.firstBotSlot(&net_config);
-        if (net_config.teammate_count > 0) {
-            // The host already stands on the first western spot.
-            self.teams.initInPlace(net_config.bot_count, net_config.teammate_count);
-            ai_bot.findTeamSpots(&self.teams, self.bvh);
-            self.sim.teams = &self.teams;
-        }
-        activateBotPeerSlots(self, first_slot);
-        try initBotsInPlace(self, gpa, first_slot);
-        tick.simAttachPeerPlayers(&self.sim, self.peer_players, @ptrCast(self), lookupPeerInput);
-        self.sim.stage = self.stage;
-        if (net_config.director) try initDirectorInPlace(self, gpa, description.shift);
-        // Bots respawn on a short cadence (3 s) rather than the
-        // human delay (4 s), so they stay in the fight. The host
-        // keeps the human delay (resolved separately in
-        // `applyRespawns`). See `health.BOT_RESPAWN_DELAY_TICKS`
-        // for the rationale.
-        // On a server the delay also covers clients, so it stays human.
-        if (self.net == null) self.sim.peer_respawn_delay_ticks = vitals.BOT_RESPAWN_DELAY_TICKS;
+/// Bots take player slots that nobody else will, and the squad
+/// answers for them wherever sim asks for a peer's input. A server that
+/// failed to open its socket has fallen back to offline by now, but its
+/// bots keep the slots they were promised.
+fn initBots(
+    self: *Engine,
+    gpa: std.mem.Allocator,
+    net_config: *const net_cli.Config,
+    description: *const map_bake.MapDesc,
+) !void {
+    assert(self.bot_count > 0);
+    assert(net_config.mode != .client);
+    const first_slot = net_cli.firstBotSlot(net_config);
+    if (net_config.teammate_count > 0) {
+        // The host already stands on the first western spot.
+        self.teams.initInPlace(net_config.bot_count, net_config.teammate_count);
+        ai_bot.findTeamSpots(&self.teams, self.bvh);
+        self.sim.teams = &self.teams;
     }
+    activateBotPeerSlots(self, first_slot);
+    try initBotsInPlace(self, gpa, first_slot);
+    tick.simAttachPeerPlayers(&self.sim, self.peer_players, @ptrCast(self), lookupPeerInput);
+    self.sim.stage = self.stage;
+    if (net_config.director) try initDirectorInPlace(self, gpa, description.shift);
+    // Bots respawn on a short cadence (3 s) rather than the
+    // human delay (4 s), so they stay in the fight. The host
+    // keeps the human delay (resolved separately in
+    // `applyRespawns`). See `health.BOT_RESPAWN_DELAY_TICKS`
+    // for the rationale.
+    // On a server the delay also covers clients, so it stays human.
+    if (self.net == null) self.sim.peer_respawn_delay_ticks = vitals.BOT_RESPAWN_DELAY_TICKS;
+}
 
+fn showAndCapture(self: *Engine) void {
     // 10. Show the window. Done last so the first user-visible frame is
     // a properly-cleared Metal drawable, not the grey AppKit default.
     cocoa.activateApplication(self.ns_app);
@@ -1240,8 +1374,6 @@ pub noinline fn initInPlace(
     // Input follows the capture from here; Escape frees it (see
     // `InputState.look_captured`) and `frame_loop` re-arms on click.
     commands.beginLook(&self.input_state, clock.nowNanoseconds());
-
-    diagnostics.logStartupBanner(self);
 }
 
 /// Tear down the engine — reverse order of `initInPlace`. Must be
@@ -1257,28 +1389,7 @@ pub fn deinit(self: *Engine) void {
     // `run` only returns once the quit path has cleared `running`, and
     // `main` is the sole caller — so teardown never races a live frame.
     assert(!self.running);
-    // Detach the GPU timer FIRST so a command-buffer completion
-    // handler still in flight on a Metal-owned thread reads a null
-    // ring pointer and no-ops, rather than touching `self.gpu_timing`
-    // as the rest of teardown proceeds. The ring itself is inline in
-    // `Engine`, so it lives until the whole struct is freed by the
-    // caller — unbinding here closes the only cross-thread window.
-    gfx_gpu_timer.unbind();
-
-    // Drain the last frame's GPU work and release its command buffer
-    // (the `limits.MAX_FRAMES_IN_FLIGHT` gate's retain), so nothing is
-    // still rendering into engine-owned buffers past this point.
-    _ = gfx_frame.waitForInFlightFrame(&self.renderer);
-
-    // Same for the per-pass counter resolver (perf tier 1b): detach
-    // it before `self.pass_timing` can be torn down so an in-flight
-    // completion handler reads a null ring and no-ops.
-    gfx_gpu_counters.unbind();
-
-    // Same for the click-to-photon present timer (perf tier 2): detach
-    // before `self.latency` can be torn down so an in-flight present
-    // handler reads a null ring and no-ops.
-    gfx_present_timer.unbind();
+    unbindGpu(self);
 
     // Stop the audio render callback FIRST so the OS-owned audio
     // thread can't touch the mixer's snapshot pointer mid-tear-down.
@@ -1305,6 +1416,43 @@ pub fn deinit(self: *Engine) void {
     // failed during init) still cleans up safely.
     mouse.release(&self.mouse_capture);
 
+    deinitBots(self);
+    self.gpa.destroy(self.mixer);
+    freeHistories(self, self.gpa);
+    freeSimRings(self, self.gpa);
+    freeCollision(self, self.gpa);
+    self.gpa.destroy(self.map_pool);
+    freeWorld(self, self.gpa);
+}
+
+/// Cut the GPU threads loose from engine memory and wait out the last frame.
+fn unbindGpu(self: *Engine) void {
+    // Detach the GPU timer FIRST so a command-buffer completion
+    // handler still in flight on a Metal-owned thread reads a null
+    // ring pointer and no-ops, rather than touching `self.gpu_timing`
+    // as the rest of teardown proceeds. The ring itself is inline in
+    // `Engine`, so it lives until the whole struct is freed by the
+    // caller — unbinding here closes the only cross-thread window.
+    gfx_gpu_timer.unbind();
+
+    // Drain the last frame's GPU work and release its command buffer
+    // (the `limits.MAX_FRAMES_IN_FLIGHT` gate's retain), so nothing is
+    // still rendering into engine-owned buffers past this point.
+    _ = gfx_frame.waitForInFlightFrame(&self.renderer);
+
+    // Same for the per-pass counter resolver (perf tier 1b): detach
+    // it before `self.pass_timing` can be torn down so an in-flight
+    // completion handler reads a null ring and no-ops.
+    gfx_gpu_counters.unbind();
+
+    // Same for the click-to-photon present timer (perf tier 2): detach
+    // before `self.latency` can be torn down so an in-flight present
+    // handler reads a null ring and no-ops.
+    gfx_present_timer.unbind();
+}
+
+/// Free the bots, their director and the moving map.
+fn deinitBots(self: *Engine) void {
     // The director's thread asks the adviser and reads the ground, so it
     // ends first.
     if (self.dispatch) |dispatch| {
@@ -1319,19 +1467,6 @@ pub fn deinit(self: *Engine) void {
     if (self.ground_out) |*ground| ground.deinit(self.gpa);
     if (self.ground) |*ground| ground.deinit(self.gpa);
     if (self.stage) |stage| self.gpa.destroy(stage);
-    self.gpa.destroy(self.mixer);
-    if (self.player_history) |h| self.gpa.destroy(h);
-    if (self.input_history) |h| self.gpa.destroy(h);
-    self.gpa.destroy(self.peer_players);
-    self.gpa.destroy(self.audio_event_ring);
-    self.gpa.destroy(self.hit_spark_ring);
-    self.gpa.destroy(self.tracer_ring);
-    self.gpa.destroy(self.decal_ring);
-    self.gpa.destroy(self.ao);
-    self.gpa.destroy(self.bvh);
-    self.gpa.destroy(self.map_pool);
-    self.gpa.destroy(self.snapshots);
-    self.gpa.destroy(self.world);
 }
 
 /// What a peer presses this tick: a bot's squad decides for it, and a
@@ -1412,7 +1547,7 @@ fn initDirectorInPlace(self: *Engine, gpa: std.mem.Allocator, shift: ?map_bake.S
 fn readDrill(path: []const u8, ground: *const tactics.Ground) !drills.Drill {
     assert(ground.lane_count > 0);
     return drills.Drill.parse(path, ground) catch |err| {
-        std.debug.print("error: --drill {s}: {s}. At most {d} of these, separated by commas:", .{ path, @errorName(err), drills.MAX_LEGS });
+        std.debug.print("error: --drill {s}: {s}. At most {d} of these, separated by commas:", .{ path, @errorName(err), limits.MAX_DRILL_LEGS });
         for (ground.lanes[0..ground.lane_count]) |zone| {
             assert(zone < ground.map.zones.len);
             std.debug.print(" {s}", .{ground.map.zones[zone].name});

@@ -201,15 +201,7 @@ fn closestPointOnTriangle(
     // Edge AB region.
     const vc = d1 * d4 - d3 * d2;
     if (vc <= 0 and d1 >= 0 and d3 <= 0) {
-        const denom_ab = d1 - d3;
-        // Degenerate-edge guard: if `d1 == d3` the edge is collapsed;
-        // fall through to A. Splits the assertion (rule 3) into
-        // "denom non-zero before dividing" instead of "and denom > 0".
-        if (denom_ab > 1.0e-20) {
-            const v = d1 / denom_ab;
-            return a.add(ab.scale(v));
-        }
-        return a;
+        return alongEdge(a, ab, d1, d1 - d3);
     }
 
     const cp = p.sub(c);
@@ -220,23 +212,13 @@ fn closestPointOnTriangle(
     // Edge AC region.
     const vb = d5 * d2 - d1 * d6;
     if (vb <= 0 and d2 >= 0 and d6 <= 0) {
-        const denom_ac = d2 - d6;
-        if (denom_ac > 1.0e-20) {
-            const w = d2 / denom_ac;
-            return a.add(ac.scale(w));
-        }
-        return a;
+        return alongEdge(a, ac, d2, d2 - d6);
     }
 
     // Edge BC region.
     const va = d3 * d6 - d5 * d4;
     if (va <= 0 and (d4 - d3) >= 0 and (d5 - d6) >= 0) {
-        const denom_bc = (d4 - d3) + (d5 - d6);
-        if (denom_bc > 1.0e-20) {
-            const w = (d4 - d3) / denom_bc;
-            return b.add(c.sub(b).scale(w));
-        }
-        return b;
+        return alongEdge(b, c.sub(b), d4 - d3, (d4 - d3) + (d5 - d6));
     }
 
     // Inside face region.
@@ -249,6 +231,15 @@ fn closestPointOnTriangle(
     const v = vb * inv;
     const w = vc * inv;
     return a.add(ab.scale(v)).add(ac.scale(w));
+}
+
+/// The point `share / whole` of the way along `edge`, or its start when the
+/// edge has collapsed and there is nothing to divide by.
+inline fn alongEdge(start: math.Vec3, edge: math.Vec3, share: f32, whole: f32) math.Vec3 {
+    assert(share >= 0);
+    assert(whole >= 0);
+    if (whole > 1.0e-20) return start.add(edge.scale(share / whole));
+    return start;
 }
 
 /// Closest-point pair between segment `[seg_a, seg_b]` and triangle

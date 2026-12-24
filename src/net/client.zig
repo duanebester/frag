@@ -450,15 +450,8 @@ pub fn netReconcileLocal(
         decoded,
         self.client_handshake.response.client_id,
     ) orelse {
-        // Our id isn't in this snapshot yet — typically the one-
-        // tick window between handshake completion and the
-        // server's next `writePlayers`. The next snapshot's
-        // reconcile will recover. Surfaced as `slot_absent` so
-        // the counter attribution matches pre-8.7.4 semantics.
-        // We do NOT advance `client_last_reconciled_tick` here
-        // — the snapshot is treated as not-yet-reconcilable so
-        // a subsequent snapshot of the same tick (impossible in
-        // practice) would retry.
+        // Normal for a tick between the handshake and the server's next
+        // snapshot. `client_last_reconciled_tick` stays, so nothing is skipped.
         return reconcile.Outcome.slot_absent;
     };
 

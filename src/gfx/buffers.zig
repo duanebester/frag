@@ -180,7 +180,8 @@ pub fn attachPieces(self: *StaticMesh, device: objc.Id, pieces: []const geom.Pie
 /// at `phase` of its way out.
 pub fn drawPieces(self: *const StaticMesh, encoder: objc.Id, phase: f32) void {
     assert(encoder != null);
-    assert(phase >= 0 and phase <= 1);
+    assert(phase >= 0);
+    assert(phase <= 1);
     var from: u32 = 0;
     for (self.pieces[0..self.piece_count]) |piece| {
         assert(piece.first_index >= from);
