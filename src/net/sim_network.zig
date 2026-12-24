@@ -17,7 +17,9 @@
 //! The owner drives time with `advance(now_ns)`. `send` stamps each
 //! datagram with `now_ns` plus a seeded latency in
 //! `[latency_ns_min, latency_ns_max]`, may drop it, and may enqueue a
-//! second copy with its own latency. Jitter wider than the send interval
+//! second copy with its own latency, and may damage the bytes on the way.
+//! An endpoint's link can also be cut, in one direction or both, for the
+//! outages a real player has. Jitter wider than the send interval
 //! reorders packets, as a real path does. `recv` returns the target's
 //! earliest due datagram, ordered by (due time, send order) so ties
 //! break the same way every run, and `WouldBlock` when none is due,
@@ -50,7 +52,13 @@ pub const Faults = struct {
     /// Drop and duplicate probabilities, as thresholds out of 65536.
     drop_u16: u16,
     duplicate_u16: u16,
+    /// Chance that a datagram arrives with bits flipped or its end missing.
+    corrupt_u16: u16,
 };
+
+/// What gets through between one endpoint and everybody else.
+pub const Link = struct { sends: bool, hears: bool };
+pub const LINK_UP: Link = .{ .sends = true, .hears = true };
 
 /// Instant delivery, no loss, no duplicates: the behaviour net tests
 /// assumed of loopback UDP, minus the scheduler.
@@ -59,6 +67,7 @@ pub const FAULTS_NONE: Faults = .{
     .latency_ns_max = 0,
     .drop_u16 = 0,
     .duplicate_u16 = 0,
+    .corrupt_u16 = 0,
 };
 
 /// Simulated addresses live in 10.0.0.0/8 so they can never be confused
@@ -90,6 +99,9 @@ pub const Counters = struct {
     delivered_total: u64,
     dropped_total: u64,
     duplicated_total: u64,
+    corrupted_total: u64,
+    /// Queued for an endpoint that closed before reading them.
+    abandoned_total: u64,
     /// Sends to an endpoint nobody bound. Lost, as UDP to a closed port.
     unroutable_total: u64,
     /// Sends refused because the pool was full (`WouldBlock`).
@@ -105,8 +117,12 @@ pub const SimNetwork = struct {
     trace_hash: u64,
     counters: Counters,
 
+    /// Endpoints ever bound, so that a reused slot gets a new address.
+    binds_total: u32,
     endpoint_count: u32,
+    /// Port 0 marks a slot whose endpoint closed.
     endpoints: [limits.SIM_NETWORK_MAX_ENDPOINTS]socket.Endpoint,
+    links: [limits.SIM_NETWORK_MAX_ENDPOINTS]Link,
     /// Head of each endpoint's inbox, sorted by (due_ns, sequence).
     inbox_heads: [limits.SIM_NETWORK_MAX_ENDPOINTS]u32,
 
@@ -126,7 +142,9 @@ pub noinline fn initInPlace(self: *SimNetwork, seed: u64, faults: Faults) void {
     self.trace_hash = seed;
     self.counters = std.mem.zeroes(Counters);
 
+    self.binds_total = 0;
     self.endpoint_count = 0;
+    self.links = @splat(LINK_UP);
     self.endpoints = @splat(std.mem.zeroes(socket.Endpoint));
     self.inbox_heads = @splat(NONE);
 
@@ -141,16 +159,45 @@ pub noinline fn initInPlace(self: *SimNetwork, seed: u64, faults: Faults) void {
 
 /// Bind a new endpoint. `host_port == 0` picks an ephemeral port, as
 /// `bind(0)` does. Each call gets its own host address, so a server and
-/// its clients never collide.
+/// its clients never collide, and nobody inherits a closed one's traffic.
 pub fn bind(self: *SimNetwork, host_port: u16) socket.Endpoint {
-    assert(self.endpoint_count < limits.SIM_NETWORK_MAX_ENDPOINTS);
-    const index = self.endpoint_count;
-    const port: u16 = if (host_port == 0) EPHEMERAL_PORT_BASE + @as(u16, @intCast(index)) else host_port;
-    const endpoint: socket.Endpoint = .{ .host_addr = HOST_BASE + index, .host_port = port, ._pad = 0 };
+    assert(self.binds_total < std.math.maxInt(u16) - EPHEMERAL_PORT_BASE);
+    const index = for (self.endpoints[0..self.endpoint_count], 0..) |closed, index| {
+        if (closed.host_port == 0) break @as(u32, @intCast(index));
+    } else self.endpoint_count;
+    assert(index < limits.SIM_NETWORK_MAX_ENDPOINTS);
+    const port: u16 = if (host_port == 0) EPHEMERAL_PORT_BASE + @as(u16, @intCast(self.binds_total)) else host_port;
+    const endpoint: socket.Endpoint = .{ .host_addr = HOST_BASE + self.binds_total, .host_port = port, ._pad = 0 };
     self.endpoints[index] = endpoint;
-    self.endpoint_count += 1;
+    self.links[index] = LINK_UP;
+    self.binds_total += 1;
+    self.endpoint_count = @max(self.endpoint_count, index + 1);
     assert(endpointIndex(self, endpoint) == index);
     return endpoint;
+}
+
+/// Close an endpoint, as a crash or a quit does. What it already sent
+/// still arrives; what was on its way to it is gone.
+pub fn unbind(self: *SimNetwork, endpoint: socket.Endpoint) void {
+    assert(endpoint.host_port != 0);
+    const index = endpointIndex(self, endpoint).?;
+    var steps: u32 = 0;
+    while (self.inbox_heads[index] != NONE) : (steps += 1) {
+        assert(steps < limits.SIM_NETWORK_MAX_DATAGRAMS);
+        const slot = self.inbox_heads[index];
+        self.inbox_heads[index] = self.datagrams[slot].next;
+        self.datagrams[slot].next = self.free_head;
+        self.free_head = slot;
+    }
+    self.counters.abandoned_total += steps;
+    self.endpoints[index] = std.mem.zeroes(socket.Endpoint);
+    assert(endpointIndex(self, endpoint) == null);
+}
+
+/// Cut or restore an endpoint's link. Datagrams already queued arrive.
+pub fn setLink(self: *SimNetwork, endpoint: socket.Endpoint, link: Link) void {
+    assert(endpoint.host_port != 0);
+    self.links[endpointIndex(self, endpoint).?] = link;
 }
 
 /// Replace the fault model mid-run, e.g. to heal the network before a
@@ -175,7 +222,7 @@ pub fn send(
     target: socket.Endpoint,
     bytes: []const u8,
 ) socket.SendError!void {
-    assert(endpointIndex(self, source) != null);
+    const source_index = endpointIndex(self, source).?;
     if (bytes.len > limits.MAX_PACKET_BYTES) return error.MessageTooLarge;
     self.counters.sent_total += 1;
 
@@ -183,15 +230,39 @@ pub fn send(
         self.counters.unroutable_total += 1;
         return;
     };
+    if (!self.links[source_index].sends or !self.links[target_index].hears) {
+        self.counters.dropped_total += 1;
+        return;
+    }
     if (roll(&self.random, self.faults.drop_u16)) {
         self.counters.dropped_total += 1;
         return;
     }
-    try enqueue(self, target_index, source, bytes);
+    var damaged: [limits.MAX_PACKET_BYTES]u8 = undefined;
+    var wire = bytes;
+    if (bytes.len > 0 and roll(&self.random, self.faults.corrupt_u16)) {
+        self.counters.corrupted_total += 1;
+        @memcpy(damaged[0..bytes.len], bytes);
+        wire = damage(&self.random, damaged[0..bytes.len]);
+    }
+    try enqueue(self, target_index, source, wire);
     if (roll(&self.random, self.faults.duplicate_u16)) {
         self.counters.duplicated_total += 1;
-        try enqueue(self, target_index, source, bytes);
+        try enqueue(self, target_index, source, wire);
     }
+}
+
+/// Flip up to eight bits, or cut the end off. Returns what is left.
+fn damage(random: *rng.Rng, bytes: []u8) []const u8 {
+    assert(bytes.len > 0);
+    assert(bytes.len <= limits.MAX_PACKET_BYTES);
+    const length: u32 = @intCast(bytes.len);
+    if (rng.next_u32_below(random, 4) == 0) return bytes[0..rng.next_u32_below(random, length)];
+    for (0..1 + rng.next_u32_below(random, 8)) |_| {
+        const bit = rng.next_u32_below(random, length * 8);
+        bytes[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
+    }
+    return bytes;
 }
 
 /// Pop the target's earliest due datagram into `buffer`.
@@ -221,7 +292,7 @@ pub fn recv(self: *SimNetwork, target: socket.Endpoint, buffer: []u8) socket.Rec
 pub fn inFlightCount(self: *const SimNetwork) u32 {
     const in_flight = self.counters.sent_total - self.counters.dropped_total -
         self.counters.unroutable_total - self.counters.queue_full_total +
-        self.counters.duplicated_total - self.counters.delivered_total;
+        self.counters.duplicated_total - self.counters.delivered_total - self.counters.abandoned_total;
     assert(in_flight <= limits.SIM_NETWORK_MAX_DATAGRAMS);
     return @intCast(in_flight);
 }
@@ -318,12 +389,13 @@ fn receiveTag(network: *SimNetwork, target: socket.Endpoint) ?u8 {
         assert(err == error.WouldBlock);
         return null;
     };
-    assert(result.bytes_received == 1);
-    return buffer[0];
+    assert(result.bytes_received <= 1);
+    // Damage can cut a one-byte datagram down to nothing.
+    return if (result.bytes_received == 0) 0 else buffer[0];
 }
 
 test "nothing is receivable before its latency elapses, then it arrives once" {
-    const faults: Faults = .{ .latency_ns_min = 10, .latency_ns_max = 10, .drop_u16 = 0, .duplicate_u16 = 0 };
+    const faults: Faults = .{ .latency_ns_min = 10, .latency_ns_max = 10, .drop_u16 = 0, .duplicate_u16 = 0, .corrupt_u16 = 0 };
     const network = try create(1, faults);
     defer testing.allocator.destroy(network);
     const a = bind(network, 0);
@@ -345,7 +417,7 @@ test "jitter reorders, and delivery follows due time, not send order" {
     // With 0..1000 ns of jitter and all sends at t=0, the receive order is
     // the sort of the drawn latencies. Over 64 sends at least one pair must
     // invert (the chance they all land sorted is 1/64!).
-    const faults: Faults = .{ .latency_ns_min = 0, .latency_ns_max = 1000, .drop_u16 = 0, .duplicate_u16 = 0 };
+    const faults: Faults = .{ .latency_ns_min = 0, .latency_ns_max = 1000, .drop_u16 = 0, .duplicate_u16 = 0, .corrupt_u16 = 0 };
     const network = try create(42, faults);
     defer testing.allocator.destroy(network);
     const a = bind(network, 0);
@@ -367,7 +439,7 @@ test "jitter reorders, and delivery follows due time, not send order" {
 test "drop and duplicate rates land near their thresholds" {
     // 25% drop, 25% duplicate over 4096 sends. Expected deliveries are
     // 4096 × 0.75 × 1.25 = 3840; ±256 is about seven standard deviations.
-    const faults: Faults = .{ .latency_ns_min = 0, .latency_ns_max = 0, .drop_u16 = 16384, .duplicate_u16 = 16384 };
+    const faults: Faults = .{ .latency_ns_min = 0, .latency_ns_max = 0, .drop_u16 = 16384, .duplicate_u16 = 16384, .corrupt_u16 = 0 };
     const network = try create(7, faults);
     defer testing.allocator.destroy(network);
     const a = bind(network, 0);
@@ -383,7 +455,7 @@ test "drop and duplicate rates land near their thresholds" {
 }
 
 test "one seed replays byte-identically; another seed diverges" {
-    const faults: Faults = .{ .latency_ns_min = 0, .latency_ns_max = 5000, .drop_u16 = 3277, .duplicate_u16 = 3277 };
+    const faults: Faults = .{ .latency_ns_min = 0, .latency_ns_max = 5000, .drop_u16 = 3277, .duplicate_u16 = 3277, .corrupt_u16 = 3277 };
     var traces: [3]u64 = undefined;
     for (&traces, [_]u64{ 99, 99, 100 }) |*trace, seed| {
         const network = try create(seed, faults);
@@ -416,4 +488,33 @@ test "a full pool refuses with WouldBlock; unbound targets are lost quietly" {
     try send(network, a, stranger, &.{0});
     try testing.expectEqual(@as(u64, 1), network.counters.unroutable_total);
     try testing.expectEqual(limits.SIM_NETWORK_MAX_DATAGRAMS, inFlightCount(network));
+}
+
+test "a cut link blocks one direction, and a closed endpoint's successor is a stranger" {
+    // Each step sends one tag both ways and names what must arrive.
+    const network = try create(5, FAULTS_NONE);
+    defer testing.allocator.destroy(network);
+    const a = bind(network, 0);
+    const b = bind(network, 0);
+    const Case = struct { link: Link, at_a: ?u8, at_b: ?u8 };
+    for ([_]Case{
+        .{ .link = .{ .sends = false, .hears = true }, .at_a = 2, .at_b = null },
+        .{ .link = .{ .sends = true, .hears = false }, .at_a = null, .at_b = 1 },
+        .{ .link = LINK_UP, .at_a = 2, .at_b = 1 },
+    }) |case| {
+        setLink(network, a, case.link);
+        try send(network, a, b, &.{1});
+        try send(network, b, a, &.{2});
+        try testing.expectEqual(case.at_a, receiveTag(network, a));
+        try testing.expectEqual(case.at_b, receiveTag(network, b));
+    }
+
+    try send(network, b, a, &.{3});
+    unbind(network, a);
+    try testing.expectEqual(@as(u32, 0), inFlightCount(network));
+    const successor = bind(network, 0);
+    try testing.expectEqual(@as(u32, 2), network.endpoint_count);
+    try testing.expect(successor.host_port != a.host_port);
+    try send(network, b, a, &.{4});
+    try testing.expectEqual(@as(?u8, null), receiveTag(network, successor));
 }

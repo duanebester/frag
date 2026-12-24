@@ -149,7 +149,7 @@ pub const PacketType = enum(u8) {
 /// Layout (offsets relative to start of UDP payload):
 ///
 ///     offset  size  field
-///       0      4    protocol_id   u32 (PROTOCOL_ID, "GE3D")
+///       0      4    protocol_id   u32 (on the wire: checksum, see below)
 ///       4      4    sequence      u32  (sender's local seq)
 ///       8      4    ack           u32  (latest seq from peer we've seen)
 ///      12      4    ack_bits      u32  (rolling 32-bit ack mask)
@@ -157,6 +157,13 @@ pub const PacketType = enum(u8) {
 ///      20      1    packet_type   u8   (PacketType discriminator)
 ///      21      1    _pad0         u8   (always 0)
 ///      22      2    payload_size  u16  (bytes following header)
+///
+/// The first four bytes on the wire are not the protocol id itself but a
+/// checksum of everything after them, seeded with it. A stray packet fails
+/// that check as surely as it failed the id, and so does a damaged one.
+/// UDP's own checksum is 16 bits and misses one damaged packet in 65,536.
+/// One is enough: a flipped bit in a position reads as a real position,
+/// and later deltas build on it.
 ///
 /// CLAUDE rule 21: `_pad0` is explicit so a future field addition
 /// has an obvious place to land instead of growing the header
@@ -240,7 +247,17 @@ pub fn serializeHeader(
     if (payload.len > 0) {
         @memcpy(out[HEADER_BYTES..][0..payload.len], payload);
     }
-    return HEADER_BYTES + @as(u32, @intCast(payload.len));
+    const written = HEADER_BYTES + @as(u32, @intCast(payload.len));
+    std.mem.writeInt(u32, out[0..4], checksum(out[4..written]), .little);
+    return written;
+}
+
+/// Over a packet's bytes after the checksum itself. Fast enough to ignore:
+/// a full packet takes well under a microsecond.
+fn checksum(bytes: []const u8) u32 {
+    assert(bytes.len >= HEADER_BYTES - 4);
+    assert(bytes.len <= limits.MAX_PACKET_BYTES);
+    return @truncate(std.hash.XxHash3.hash(PROTOCOL_ID, bytes));
 }
 
 /// Parsed packet view. `payload` is a slice into the original
@@ -255,9 +272,9 @@ pub const ParsedPacket = struct {
 ///
 ///   * `BufferTooShort`: fewer than 24 bytes — can't even read
 ///     the header. Drop and increment a counter.
-///   * `BadProtocolId`: header parsed, but the magic doesn't
-///     match `PROTOCOL_ID`. Almost certainly a stray packet
-///     (port scan, foreign protocol on the same port).
+///   * `BadProtocolId`: the checksum doesn't match. Either a stray
+///     packet (port scan, foreign protocol on the same port) or one
+///     of ours that was damaged on the way.
 ///   * `BadPacketType`: header parsed, magic matched, but the
 ///     `packet_type` byte is not a known enum value. Either a
 ///     version skew (peer is on a newer protocol) or corruption.
@@ -278,7 +295,10 @@ pub fn deserializeHeader(buffer: []const u8) DeserializeError!ParsedPacket {
     const header_bytes = std.mem.asBytes(&header);
     @memcpy(header_bytes, buffer[0..HEADER_BYTES]);
 
-    if (header.protocol_id != PROTOCOL_ID) return DeserializeError.BadProtocolId;
+    // Longer than anything we send, so not ours.
+    if (buffer.len > limits.MAX_PACKET_BYTES) return DeserializeError.BadProtocolId;
+    if (header.protocol_id != checksum(buffer[4..])) return DeserializeError.BadProtocolId;
+    header.protocol_id = PROTOCOL_ID;
 
     // Validate `packet_type` against the enum without taking a
     // hard cast (which would silently wrap an out-of-range byte
@@ -553,6 +573,28 @@ test "deserialise fails on bad protocol id" {
     try testing.expectError(DeserializeError.BadProtocolId, deserializeHeader(buf[0..]));
 }
 
+test "deserialise refuses a packet with any one bit flipped" {
+    const payload = "position";
+    const header: Header = .{
+        .protocol_id = PROTOCOL_ID,
+        .sequence = 7,
+        .ack = 6,
+        .ack_bits = 5,
+        .tick = 256,
+        .packet_type = @backingInt(PacketType.snapshot),
+        .payload_size = payload.len,
+    };
+    var buf: [HEADER_BYTES + payload.len]u8 = undefined;
+    _ = serializeHeader(header, payload, &buf);
+    for (0..buf.len * 8) |bit| {
+        const mask = @as(u8, 1) << @intCast(bit % 8);
+        buf[bit / 8] ^= mask;
+        try testing.expectError(DeserializeError.BadProtocolId, deserializeHeader(&buf));
+        buf[bit / 8] ^= mask;
+    }
+    _ = try deserializeHeader(&buf);
+}
+
 test "deserialise fails on unknown packet type" {
     const original: Header = .{
         .protocol_id = PROTOCOL_ID,
@@ -593,7 +635,9 @@ fn serializeHeader_unsafe(header: Header, payload: []const u8, out: []u8) u32 {
     const header_bytes = std.mem.asBytes(&header);
     @memcpy(out[0..HEADER_BYTES], header_bytes);
     if (payload.len > 0) @memcpy(out[HEADER_BYTES..][0..payload.len], payload);
-    return HEADER_BYTES + @as(u32, @intCast(payload.len));
+    const written = HEADER_BYTES + @as(u32, @intCast(payload.len));
+    std.mem.writeInt(u32, out[0..4], checksum(out[4..written]), .little);
+    return written;
 }
 
 test "sequenceGreaterThan: simple in-range cases" {

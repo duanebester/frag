@@ -79,6 +79,14 @@ pub fn serverHandler(
                 header,
                 payload,
             );
+            // A stranger who got a slot starts with empty rings. The last
+            // one there may have left inputs or acks that match its own.
+            if (conn_index == null) {
+                if (transport.transportLookupConnection(&self.transport, source)) |slot| {
+                    baseline_ring.init(&self.baseline_rings[slot]);
+                    input_ring.inputRingInitInPlace(&self.input_rings[slot]);
+                }
+            }
         },
         .ping, .pong => {
             // Heartbeat / latency probe. The transport has already
@@ -132,6 +140,14 @@ fn serverRecordInput(
         return;
     };
     self.counters.inputs_received_total += 1;
+
+    // An input further ahead than the ring is long would overwrite one
+    // still waiting for its turn, and make every honest input after it
+    // look stale. No client that follows the server's clock sends one.
+    if (tick > self.last_tick +| limits.INPUT_RING_TICKS_PER_PEER) {
+        self.counters.inputs_dropped_early_total += 1;
+        return;
+    }
 
     const ring = &self.input_rings[conn_index];
     const outcome = input_ring.inputRingRecord(ring, tick, cmd);

@@ -330,6 +330,13 @@ fn packSmallestThree(c: [3]f32) u64 {
     return packed_components;
 }
 
+/// Whether `encodeQuat` could have produced this. Ask before decoding
+/// anything that came over the network.
+pub fn isPackedQuat(packed_value: u64) bool {
+    comptime assert(3 * COMPONENT_BITS + 2 == 47);
+    return packed_value >> 47 == 0;
+}
+
 /// Decode a u64 (packed by `encodeQuat`) back to a unit quaternion.
 ///
 /// The decoded quat is renormalised to defend against round-trip
@@ -338,12 +345,8 @@ fn packSmallestThree(c: [3]f32) u64 {
 /// three encoded components sum to slightly more than 1.0 due to
 /// quantisation. Clamp + renormalise is the standard fix.
 pub fn decodeQuat(packed_value: u64) math.Quat {
-    // Reject any encode that left junk in the reserved bits — that
-    // would indicate a wire-format expansion that this decoder
-    // doesn't know about. CLAUDE rule 17 (handle errors): we treat
-    // this as a programmer bug, not a wire error, because a
-    // mismatched encoder/decoder pair is always a build issue.
-    assert((packed_value >> 47) == 0);
+    // The caller has refused anything else (CLAUDE rule 17).
+    assert(isPackedQuat(packed_value));
 
     // `@bitCast` from u15 to i15 keeps the sign.
     var c: [3]f32 = undefined;

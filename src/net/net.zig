@@ -186,6 +186,8 @@ pub const Counters = struct {
     /// the ring's window. Aggregated across all peers; the
     /// per-peer breakdown lives on the ring's own counter.
     inputs_dropped_stale_total: u64,
+    /// Inputs labelled further ahead of the server than the ring is long.
+    inputs_dropped_early_total: u64,
     /// Server: input packets received with a tick the ring
     /// already had. Same per-peer / aggregate split as stale.
     inputs_dropped_duplicate_total: u64,
@@ -237,6 +239,9 @@ pub const InputTiming = struct {
     /// Corrections still to hand out: > 0 extra ticks, < 0 stalls.
     pending_ticks: i32,
     pending_jump_ticks: u32,
+    /// First packet sent after the last jump. Inputs before it carry the
+    /// old numbering, so they say nothing about the new lead.
+    jump_sequence: u32,
 };
 
 // =============================================================================

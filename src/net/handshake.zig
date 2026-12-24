@@ -239,6 +239,8 @@ pub fn encodeHandshakeResponse(response: HandshakeResponse, out: []u8) u32 {
 
 pub const DecodeHandshakeError = error{
     PayloadSizeMismatch,
+    /// No server has that many slots. The id indexes tables everywhere.
+    ClientIdOutOfRange,
 };
 
 /// Parse a `handshake_response` payload. Caller has already
@@ -251,8 +253,10 @@ pub fn decodeHandshakeResponse(payload: []const u8) DecodeHandshakeError!Handsha
     // Paired read-back of the size guard above (CLAUDE rule 3/11) —
     // the two fixed-offset reads below depend on it.
     assert(payload.len == HANDSHAKE_RESPONSE_BYTES);
+    const client_id = std.mem.readInt(u32, payload[0..4], .little);
+    if (client_id >= limits.MAX_NET_PLAYERS) return DecodeHandshakeError.ClientIdOutOfRange;
     return .{
-        .client_id = std.mem.readInt(u32, payload[0..4], .little),
+        .client_id = client_id,
         .server_start_tick = std.mem.readInt(u32, payload[4..8], .little),
     };
 }
@@ -868,6 +872,15 @@ test "decode handshake_response rejects wrong-size payload" {
         DecodeHandshakeError.PayloadSizeMismatch,
         decodeHandshakeResponse(&too_long),
     );
+}
+
+test "decode handshake_response rejects a client id no server gives out" {
+    resetNetwork();
+    var buf: [HANDSHAKE_RESPONSE_BYTES]u8 = undefined;
+    _ = encodeHandshakeResponse(.{ .client_id = limits.MAX_NET_PLAYERS - 1, .server_start_tick = 1 }, &buf);
+    _ = try decodeHandshakeResponse(&buf);
+    _ = encodeHandshakeResponse(.{ .client_id = limits.MAX_NET_PLAYERS, .server_start_tick = 1 }, &buf);
+    try testing.expectError(DecodeHandshakeError.ClientIdOutOfRange, decodeHandshakeResponse(&buf));
 }
 
 test "DEFAULT_CONFIG values are positive and the heartbeat fits the timeout" {

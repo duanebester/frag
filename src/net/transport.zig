@@ -424,6 +424,8 @@ fn isBound(self: *const Transport) bool {
 /// Close the underlying socket. Idempotent — safe to call on a
 /// never-initialised transport.
 pub fn transportDeinit(self: *Transport) void {
+    if (self.simulated) |network| sim_network.unbind(network, self.sim_endpoint);
+    self.simulated = null;
     socket.close_(&self.socket);
     // CLAUDE rule 22 (resource grouping): the socket close pairs
     // with `socket.open()` in init; no other resources need

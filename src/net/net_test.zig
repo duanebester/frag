@@ -27,6 +27,7 @@ const snapshot = @import("../core/snapshot.zig");
 const socket = @import("../platform/socket.zig");
 
 const cli = @import("cli.zig");
+const handshake = @import("handshake.zig");
 const input_packet = @import("input_packet.zig");
 const input_state = @import("../game/input_state.zig");
 const snapshot_delta = @import("snapshot_delta.zig");
@@ -729,6 +730,107 @@ test "NetState input: end-to-end client send → server ring record" {
     try testing.expectEqual(cmd.move_forward, got.move_forward);
     try testing.expectEqual(cmd.fire, got.fire);
     try testing.expectEqual(cmd.mouse_delta_x, got.mouse_delta_x);
+}
+
+test "NetState input: a far future tick is refused, and a slot's next owner starts clean" {
+    // One input from the end of time used to overflow the ring's sums, or
+    // else make every later input look stale. Then the client leaves, and
+    // a new one in its slot must not be steered by what it left behind.
+    resetNetwork();
+    const gpa = testing.allocator;
+    const server = try gpa.create(NetState);
+    defer gpa.destroy(server);
+    try initInPlace(server, gpa, .{
+        .mode = .server,
+        .listen_endpoint = std.mem.zeroes(socket.Endpoint),
+        .connect_endpoint = std.mem.zeroes(socket.Endpoint),
+    }, 0);
+    defer deinit(server);
+    const client_config: cli.Config = .{
+        .mode = .client,
+        .listen_endpoint = std.mem.zeroes(socket.Endpoint),
+        .connect_endpoint = try transport.transportLocalEndpoint(&server.transport),
+    };
+    const client = try gpa.create(NetState);
+    defer gpa.destroy(client);
+    try initInPlace(client, gpa, client_config, 0);
+
+    const first = driveHandshake(client, server, 1);
+    try testing.expect(first.ok);
+    const left_behind = first.final_tick + 40;
+    clientSendInput(client, std.math.maxInt(u32), makeInput(1, 1, 1));
+    clientSendInput(client, left_behind, makeInput(0.5, 1, 7.5));
+    netTick(server, first.final_tick + 1, null);
+    try testing.expectEqual(1, server.counters.inputs_dropped_early_total);
+    try testing.expectEqual(0.5, netLookupInputForSim(server, 0, left_behind).?.move_forward);
+
+    // It crashes. The server notices after its timeout.
+    deinit(client);
+    const quiet = first.final_tick + 2 + handshake.DEFAULT_CONFIG.timeout_ticks;
+    netTick(server, quiet, null);
+    try testing.expectEqual(0, connectedPeerCount(server));
+
+    try initInPlace(client, gpa, client_config, quiet);
+    defer deinit(client);
+    try testing.expect(driveHandshake(client, server, quiet + 1).ok);
+    try testing.expectEqual(0, client.client_handshake.response.client_id);
+    try testing.expectEqual(null, netLookupInputForSim(server, 0, left_behind));
+}
+
+test "NetState timing: a line that fails right after the first jump does not cause a second" {
+    // The server is at tick 5000 when a client that counts from 0 joins.
+    // Its uplink dies the moment it has caught up, so the server goes on
+    // acknowledging inputs with the old numbers.
+    resetNetwork();
+    const gpa = testing.allocator;
+    const start: u32 = 5000;
+    const server = try gpa.create(NetState);
+    defer gpa.destroy(server);
+    try initInPlace(server, gpa, .{
+        .mode = .server,
+        .listen_endpoint = std.mem.zeroes(socket.Endpoint),
+        .connect_endpoint = std.mem.zeroes(socket.Endpoint),
+    }, start);
+    defer deinit(server);
+    netTick(server, start, null);
+    const client = try gpa.create(NetState);
+    defer gpa.destroy(client);
+    try initInPlace(client, gpa, .{
+        .mode = .client,
+        .listen_endpoint = std.mem.zeroes(socket.Endpoint),
+        .connect_endpoint = try transport.transportLocalEndpoint(&server.transport),
+    }, 0);
+    defer deinit(client);
+    const world = try makeServerSnapshot(gpa, start);
+    defer gpa.destroy(world);
+
+    var client_tick: u32 = 0;
+    var jumped_at: ?u32 = null;
+    for (1..400) |step| {
+        const server_tick = start + @as(u32, @intCast(step));
+        world.tick = server_tick;
+        netTick(server, server_tick, world);
+
+        switch (net.clientTakeTickCorrection(client, true)) {
+            .none => client_tick += 1,
+            .run_extra => client_tick += 2,
+            .stall => {},
+            .jump => |ticks| {
+                client_tick += ticks + 1;
+                if (jumped_at == null) jumped_at = server_tick;
+            },
+        }
+        // Down for 0.4 s: longer than the samples skipped after a jump,
+        // shorter than the client remembers its sends.
+        const down = if (jumped_at) |at| server_tick < at + 50 else false;
+        sim_network.setLink(&test_network, client.transport.sim_endpoint, .{ .sends = !down, .hears = true });
+        netTick(client, client_tick, null);
+        clientSendInput(client, client_tick, makeInput(1, 0, 0));
+    }
+    try testing.expect(jumped_at != null);
+    try testing.expectEqual(1, client.counters.tick_jumps_total);
+    try testing.expect(client_tick >= start + 399);
+    try testing.expect(client_tick < start + 399 + limits.INPUT_RING_TICKS_PER_PEER);
 }
 
 test "NetState input: duplicate send for same tick is a no-op on the client" {

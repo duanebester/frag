@@ -257,8 +257,9 @@ pub fn inputRingRecord(
     // ring's-width newer, the slot at `tick & MASK` holds that
     // newer input and we must not overwrite it. The window is
     // (latest_tick - INPUT_RING_TICKS_PER_PEER, latest_tick].
-    if (self.latest_tick > 0 and
-        self.latest_tick >= tick + limits.INPUT_RING_TICKS_PER_PEER)
+    // Subtracting from the larger one cannot overflow, whatever the packet said.
+    if (self.latest_tick > tick and
+        self.latest_tick - tick >= limits.INPUT_RING_TICKS_PER_PEER)
     {
         self.dropped_stale_total += 1;
         return RecordOutcome.stale;

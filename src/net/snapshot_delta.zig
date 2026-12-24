@@ -104,6 +104,7 @@ const assert = std.debug.assert;
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const quantise = @import("quantise.zig");
+const rng = @import("../core/rng.zig");
 const snapshot = @import("../core/snapshot.zig");
 const transport = @import("transport.zig");
 const packet = @import("packet.zig");
@@ -220,6 +221,8 @@ pub const DecodeError = error{
     /// Body ran out before the present_mask + changed_mask
     /// arithmetic said it should. Truncated packet.
     BodyTruncated,
+    /// A rotation has bits set that no encoder sets.
+    BadRotation,
     /// Body had trailing bytes after the last expected field.
     /// Almost always a wire-format version mismatch.
     UnexpectedTrailingBytes,
@@ -556,6 +559,7 @@ fn readPlayerBlock(
     }
     if ((changed_mask & FIELD_ROTATION) != 0) {
         const packed_q = std.mem.readInt(u64, buf[r..][0..8], .little);
+        if (!quantise.isPackedQuat(packed_q)) return DecodeError.BadRotation;
         p.transform.rotation = quantise.decodeQuat(packed_q);
         r += 8;
     }
@@ -1060,6 +1064,40 @@ test "round-trip: player_count decrease zeroes trailing slots on decode" {
     const zero_player = std.mem.zeroes(snapshot.PlayerSnapshot);
     try testing.expect(playerBitsEqual(zero_player, decoded.players[1]));
     try testing.expect(playerBitsEqual(zero_player, decoded.players[2]));
+}
+
+test "decode: a damaged blob gives an error or a finite world, never a crash" {
+    // Flip a few bits of a full snapshot, many times over. The packet
+    // checksum keeps honest damage out, so this is about a hostile server.
+    const gpa = testing.allocator;
+    const world = try freshSnapshot(gpa);
+    defer gpa.destroy(world);
+    const decoded = try freshSnapshot(gpa);
+    defer gpa.destroy(decoded);
+    world.tick = 9;
+    world.player_count = 8;
+    for (world.players[0..8], 0..) |*player, index| player.* = samplePlayer(@intCast(index));
+    var clean: [MAX_DELTA_BYTES]u8 = undefined;
+    const length = try encodeDelta(world, null, &clean);
+
+    var random = rng.init(0xDA_3A6E);
+    var refused: u32 = 0;
+    for (0..4096) |_| {
+        var buf = clean;
+        for (0..1 + rng.next_u32_below(&random, 4)) |_| {
+            const bit = rng.next_u32_below(&random, length * 8);
+            buf[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
+        }
+        decodeDelta(buf[0..length], null, decoded) catch {
+            refused += 1;
+            continue;
+        };
+        for (decoded.players[0..decoded.player_count]) |*player| {
+            try testing.expect(player.transform.position.isFinite());
+        }
+    }
+    try testing.expect(refused > 0);
+    try testing.expect(refused < 4096);
 }
 
 test "decode: rejects buffer shorter than header" {

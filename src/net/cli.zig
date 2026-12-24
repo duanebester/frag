@@ -145,7 +145,6 @@ pub const MAX_TEAM_BOTS: u32 = limits.MAX_PLAYERS - 1;
 pub fn firstBotSlot(config: *const Config) u32 {
     assert(config.mode != .client);
     if (config.mode == .offline) return 0;
-    if (config.bot_count == 0) return limits.MAX_NET_PLAYERS;
     assert(config.bot_count <= MAX_SERVER_BOTS);
     return limits.MAX_PLAYERS - 1 - config.bot_count;
 }
@@ -714,6 +713,8 @@ test "parseArgs: a server takes bots and a director, and keeps room for people" 
     const cfg = try parseArgs(&.{ "frag", "--bots", "4", "--director", "--server" });
     try testing.expectEqual(Mode.server, cfg.mode);
     try testing.expect(cfg.director);
+    // Without bots, 31 clients: a 32nd would play unseen, even by itself.
+    try testing.expectEqual(31, firstBotSlot(&(try parseArgs(&.{ "frag", "--server" }))));
     // Host, 27 clients and 4 bots fill the 32 players of a snapshot.
     try testing.expectEqual(27, firstBotSlot(&cfg));
     try testing.expectError(ParseError.BadBotCount, parseArgs(&.{ "frag", "--server", "--bots", "31" }));

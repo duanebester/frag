@@ -222,6 +222,7 @@ pub fn conditionsFrom(scenario: *const script.Scenario, seed: u64) Conditions {
             .latency_ns_max = (latency_ms_min + jitter_ms) * std.time.ns_per_ms,
             .drop_u16 = @intCast(rng.next_u32_below(&random, 6554)), // < 10%
             .duplicate_u16 = @intCast(rng.next_u32_below(&random, 3277)), // < 5%
+            .corrupt_u16 = 0,
         },
     };
 }

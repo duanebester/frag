@@ -289,6 +289,7 @@ pub fn clientTakeTickCorrection(self: *NetState, can_stall: bool) net.TickCorrec
         const c = &self.transport.connections[self.client_handshake.server_conn_index];
         c.last_recv_tick +%= jump_ticks;
         c.last_send_tick +%= jump_ticks;
+        timing.jump_sequence = c.outgoing_sequence;
         return .{ .jump = jump_ticks };
     }
     if (timing.pending_ticks > 0) {
@@ -322,6 +323,13 @@ fn sampleInputSlack(self: *NetState, snapshot_tick: u32) void {
     // The ack may name a non-input packet (the handshake request).
     if (entry.tick == 0) return;
     if (entry.sequence != acked) return;
+    // Until an input sent after the jump arrives, the ack names an older
+    // one. Taken at face value it asks for the same jump again: a client
+    // whose line failed just after it joined ended 36 s ahead of the server.
+    if (packet.sequenceGreaterThan(self.input_timing.jump_sequence, acked)) {
+        self.input_timing.samples_to_skip -|= 1;
+        return;
+    }
     const slack: i64 = @as(i64, entry.tick) - @as(i64, snapshot_tick) - 1;
     const slack_ticks: i32 = @intCast(std.math.clamp(slack, -(1 << 20), 1 << 20));
     observeInputSlack(&self.input_timing, slack_ticks);
