@@ -27,7 +27,7 @@ Skyline is four against four: you and three blue bots start in the west, four re
 
 With `--director`, the red bots play as one team. They gather, then push through one lane or pin you from the front while others come round, and they fall back together after losses. Settle in one place and you get the pincer; stay on the bridge and the bridge splits. With `--adviser`, a language model on this machine commands them: it picks the plays and decides when the ground moves.
 
-Three gaps matter most. Online, you see the other players but not their shots or grenades, and nothing marks your own hits. Online play has only Skyline, without teams, because the server does not yet tell clients which map it runs or who is on which side. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
+Three gaps matter most. Online, you see the other players and their shots, but not their grenades, and nothing on screen changes when you die except the words saying who killed you. Online play has only Skyline, without teams, because the server does not yet tell clients which map it runs or who is on which side. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
 
 ## Build order
 
@@ -56,7 +56,8 @@ Online match state (stage 2) can proceed alongside these. Avatars (stage 9) can 
 - [x] Teach VOPR messy connections: late joins, crashes, outages, returns, damaged and forged packets, up to 31 clients (`--connections messy`).
 - [x] Reconnect by itself. After 5 s of silence the game says so, asks for a new place until it gets one, and joins as a new player: fresh spawn, full health. It also waits for a server that is restarting or not started yet.
 - [x] Draw the other players on a client, with their dots on the radar and their footsteps. They are shown 16 ms behind the newest news from the server, which hides uneven delivery, and the server checks each shot against that same moment.
-- [ ] Show the fight on a client: other people's tracers and gunshots, a mark for your own hits, and your own death. The server decides all of it and does not send it yet.
+- [x] Show the fight on a client: other people's tracers, bullet holes and gunshots, a mark and a sound for your own hits, an arc towards whoever hits you, and who killed whom. The server reports every hit until the client confirms it, so a mark never lies, and only a long outage can lose one. Other people's shots cost no bandwidth: the client fires them again from where it draws their shooter.
+- [ ] Show your own death on a client. Its simulation does not know that it died, so the rifle stays up and still fires for show until the server respawns it.
 - [ ] Keep a returning player's place. The server cannot tell who came back, so kills and deaths start over, and after a one-way outage the old body stands there until it times out.
 
 ## 3. Compile a playable map and prove it with VOPR

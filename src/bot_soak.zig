@@ -432,6 +432,7 @@ fn drainSoakTicks(
 
         const t_enc_start = clock.nowNanoseconds();
         const latest = soak_peer.soakPeerLatestPublished(server);
+        network.serverNoteHits(server.net, &server.sim.combat);
         if (latest) |snap| network.serverPublishToPeers(server.net, snap, t);
         const t_enc_end = clock.nowNanoseconds();
 

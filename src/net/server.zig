@@ -31,7 +31,9 @@ const snapshot = @import("../core/snapshot.zig");
 const socket = @import("../platform/socket.zig");
 
 const baseline_ring = @import("baseline_ring.zig");
+const combat_log = @import("../sim/combat_log.zig");
 const handshake = @import("handshake.zig");
+const hit_feed = @import("hit_feed.zig");
 const input_packet = @import("input_packet.zig");
 const input_ring = @import("input_ring.zig");
 const input_state = @import("../game/input_state.zig");
@@ -85,6 +87,7 @@ pub fn serverHandler(
                 if (transport.transportLookupConnection(&self.transport, source)) |slot| {
                     baseline_ring.init(&self.baseline_rings[slot]);
                     input_ring.inputRingInitInPlace(&self.input_rings[slot]);
+                    self.hit_feeds[slot].init();
                 }
             }
         },
@@ -156,6 +159,19 @@ fn serverRecordInput(
         .duplicate => self.counters.inputs_dropped_duplicate_total += 1,
         .stale => self.counters.inputs_dropped_stale_total += 1,
         .tick_zero => self.counters.inputs_dropped_tick_zero_total += 1,
+    }
+}
+
+/// Queue the simulation's newest hits for the peers they matter to. Call
+/// before publishing the tick they landed in.
+pub fn serverNoteHits(self: *NetState, fight: *const combat_log.CombatLog) void {
+    assert(self.mode == .server);
+    assert(self.transport.connection_high_water <= limits.MAX_NET_CONNECTIONS);
+    while (fight.next(&self.fight_seen)) |hit| {
+        for (self.transport.connections[0..self.transport.connection_high_water], 0..) |*peer, slot| {
+            if (peer.state != .connected) continue;
+            if (hit.attacker == slot or hit.victim == slot or hit.killed) self.hit_feeds[slot].push(&hit);
+        }
     }
 }
 
@@ -234,7 +250,7 @@ fn publishToPeer(
         self.counters.baseline_misses_total += 1;
     }
 
-    const written = snapshot_delta.encodeDelta(
+    const delta_bytes = snapshot_delta.encodeDelta(
         latest_snapshot,
         decision.baseline,
         &self.wire_buf,
@@ -248,7 +264,13 @@ fn publishToPeer(
     // Paired read-back: the encoder never overruns the wire
     // budget (CLAUDE rule 3/21), mirroring its own internal
     // `write_at <= MAX_DELTA_BYTES` post-check.
-    assert(written <= snapshot_delta.MAX_DELTA_BYTES);
+    assert(delta_bytes <= snapshot_delta.MAX_DELTA_BYTES);
+    const feed = &self.hit_feeds[peer];
+    if (c.latest_acked_received_anything) {
+        if (baseline_ring.lookup(&self.baseline_rings[peer], c.latest_acked_outgoing_sequence)) |tick| feed.confirm(tick);
+    }
+    const written = delta_bytes + feed.write(@intCast(latest_snapshot.tick), self.wire_buf[delta_bytes..]);
+    comptime assert(snapshot_delta.MAX_DELTA_BYTES + hit_feed.MAX_FEED_BYTES <= limits.MAX_PACKET_PAYLOAD_BYTES);
 
     // Snapshot the sequence we'll send under so we can record
     // the (sequence, tick) pair after a successful send. The

@@ -305,6 +305,10 @@ pub const SimState = struct {
     /// same byte-identical output. CLAUDE rule 10: shrink scope.
     input_history: ?*input_log.InputHistory,
 
+    /// Who a client's own shots stop at, for show. Null everywhere else.
+    /// Set by the engine, which knows what it drew.
+    shown: ?*const lagcomp.Shown,
+
     /// Per-tick server-side capsule history ring (Pass 8.7.6).
     /// `null` in client, offline, and test modes — only the
     /// server records, because the lag-comp rewind it feeds is
@@ -458,6 +462,7 @@ pub fn simInitInPlace(
     // after `simInitInPlace`. Server / offline / test paths leave
     // it null and skip the per-tick record.
     self.input_history = null;
+    self.shown = null;
     // Pass 8.7.6 — server wires this via `simAttachPlayerHistory`
     // after `simInitInPlace`. Client / offline / test paths leave
     // it null and skip the per-tick capsule record.
@@ -668,7 +673,10 @@ fn packHostFireCapsules(
 ) u32 {
     if (!weapons.willFire(&self.weapon, host_cmd.fire)) return 0;
 
-    const count = lagcomp.packLivePeerCapsules(self, out);
+    const count = if (self.shown) |shown|
+        lagcomp.packShownCapsules(shown, snapshot.PLAYER_ID_HOST, out)
+    else
+        lagcomp.packLivePeerCapsules(self, out);
     assert(count <= limits.MAX_HIT_CAPSULES);
     return count;
 }
@@ -851,7 +859,9 @@ fn recordHostHit(self: *SimState, weapon_out: *weapons.UpdateOutputs) void {
     // body/head connect) — `.world` wall hits and `.miss` leave the
     // counter untouched, mirroring the hit-spark trigger exactly.
     // CLAUDE rule 11: positive form on the connect.
-    if (weapon_out.last_shot_kind == .capsule) {
+    // A client only guesses here. It marks the hits the server reports
+    // (`damage.hearOfHit`), so a mark never lies.
+    if (weapon_out.last_shot_kind == .capsule and damage.mayHurt(self)) {
         self.host_capsule_hits_landed +%= 1;
         self.host_last_hit_region = weapon_out.last_shot_region;
         // Dead peers have no hit volume, so a target at zero died just now.

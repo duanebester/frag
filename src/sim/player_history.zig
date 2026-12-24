@@ -447,7 +447,7 @@ pub fn playerHistoryRecord(
 ///
 /// CLAUDE rule 20: primitive args (two pointers, no `self`).
 /// CLAUDE rule 5: 16 lines.
-fn playerFromSnapshot(
+pub fn playerFromSnapshot(
     src: *const snapshot.PlayerSnapshot,
     out: *pawn.Player,
 ) void {

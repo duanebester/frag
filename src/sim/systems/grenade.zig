@@ -10,7 +10,7 @@
 //! `weapons.Weapon`, so a respawn refills them along with the rifle.
 //!
 //! Snapshots on the wire do not carry grenades yet. A client runs its own
-//! throw to show it, and `mayHurt` keeps that copy from hurting anybody.
+//! throw to show it, and `damage.mayHurt` keeps that copy from hurting anybody.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -304,7 +304,7 @@ fn explode(self: *SimState, grenade: *Grenade) void {
         .tick_spawned = @truncate(self.tick_index),
     });
     damage.play(self, sounds.SOUND_ID_BLAST, weapons.FIRE_VOICE_PRIORITY, at);
-    if (!mayHurt(self)) return;
+    if (!damage.mayHurt(self)) return;
     const owner_slot = vitals.healthIndexForId(owner);
     for (0..vitals.HEALTH_TABLE_SIZE) |index| {
         const target = damage.fighterId(self, @intCast(index)) orelse continue;
@@ -315,13 +315,6 @@ fn explode(self: *SimState, grenade: *Grenade) void {
         assert(outcome != .already_dead);
         if (owner == snapshot.PLAYER_ID_HOST and target != owner) damage.confirmHostHit(self, outcome == .killed);
     }
-}
-
-/// A sim that records its inputs is a client predicting a server. Only the
-/// server decides who gets hurt.
-fn mayHurt(self: *const SimState) bool {
-    if (self.input_history != null) assert(self.peer_players == null);
-    return self.input_history == null;
 }
 
 /// What a blast at `at` does to `player`: nothing from out of range or

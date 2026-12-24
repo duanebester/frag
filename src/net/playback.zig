@@ -17,6 +17,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const gunfire = @import("gunfire.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const snapshot = @import("../core/snapshot.zig");
@@ -44,6 +45,8 @@ pub const Playback = struct {
     /// The moment shown, in the server's ticks. 0 before the first snapshot.
     moment_ticks: f64,
     last_ns: u64,
+    /// The others' shots, fired again as they are shown.
+    gunfire: gunfire.Gunfire,
 
     pub noinline fn initInPlace(self: *Playback) void {
         @memset(std.mem.asBytes(&self.before), 0);
@@ -51,6 +54,7 @@ pub const Playback = struct {
         self.alpha = 0;
         self.moment_ticks = 0;
         self.last_ns = 0;
+        self.gunfire.initInPlace();
         assert(self.before.player_count == 0);
         assert(self.after.player_count == 0);
     }
@@ -156,10 +160,13 @@ fn fill(out: *snapshot.WorldSnapshot, own: *const snapshot.WorldSnapshot, theirs
         if (id == own_id) continue;
         // The ids come off the wire, and readers index tables with them.
         if (id >= limits.MAX_NET_PLAYERS and id != snapshot.PLAYER_ID_HOST) continue;
+        // Here that id means the player at this machine, so the server's
+        // own player gets the slot which that leaves free.
+        const shown_id: u8 = if (id == snapshot.PLAYER_ID_HOST) @intCast(own_id) else id;
         // Full only in a world this client is not in yet.
         if (out.player_count == limits.MAX_PLAYERS) break;
         out.players[out.player_count] = player.*;
-        out.player_ids[out.player_count] = id;
+        out.player_ids[out.player_count] = shown_id;
         out.player_count += 1;
     }
     assert(out.player_count >= 1);
@@ -235,8 +242,8 @@ test "playback: everyone but the client itself, whichever slots they have" {
     scene.receive(100, &.{ host, 1, 3, 7 });
     scene.receive(103, &.{ host, 3, 7, 200 });
     scene.show(103, std.time.ns_per_s);
-    try testing.expectEqualSlices(u8, &.{ host, host, 1, 7 }, scene.playback.before.player_ids[0..scene.playback.before.player_count]);
-    try testing.expectEqualSlices(u8, &.{ host, host, 7 }, scene.playback.after.player_ids[0..scene.playback.after.player_count]);
+    try testing.expectEqualSlices(u8, &.{ host, 3, 1, 7 }, scene.playback.before.player_ids[0..scene.playback.before.player_count]);
+    try testing.expectEqualSlices(u8, &.{ host, 3, 7 }, scene.playback.after.player_ids[0..scene.playback.after.player_count]);
     try testing.expectEqual(50, scene.playback.after.players[0].transform.position.y());
     try testing.expectEqual(7, scene.playback.after.players[2].transform.position.y());
 

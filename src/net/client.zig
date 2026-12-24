@@ -31,7 +31,9 @@ const limits = @import("../limits.zig");
 const snapshot = @import("../core/snapshot.zig");
 const socket = @import("../platform/socket.zig");
 
+const combat_log = @import("../sim/combat_log.zig");
 const handshake = @import("handshake.zig");
+const hit_feed = @import("hit_feed.zig");
 const input_packet = @import("input_packet.zig");
 const input_state = @import("../game/input_state.zig");
 const packet = @import("packet.zig");
@@ -42,6 +44,7 @@ const transport = @import("transport.zig");
 const reconcile = @import("reconcile.zig");
 const input_log = @import("../sim/input_history.zig");
 const pawn = @import("../game/player.zig");
+const vitals = @import("../sim/health.zig");
 const accel = @import("../core/bvh.zig");
 
 const net = @import("net.zig");
@@ -142,6 +145,9 @@ pub fn forgetConnection(self: *NetState) void {
     if (self.latest_decoded) |decoded| decoded.* = std.mem.zeroes(snapshot.WorldSnapshot);
     self.counters.latest_decoded_tick = 0;
     self.last_input_send_tick = 0;
+    self.hit_next = 0;
+    // They name slots of the old connection.
+    self.hits_taken = self.hits_heard.total;
     self.input_timing = std.mem.zeroes(net.InputTiming);
     self.input_timing.slack_min_ticks = std.math.maxInt(i32);
 
@@ -196,6 +202,14 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
         return;
     }
     assert(delta_tick != 0);
+    var feed: hit_feed.Received = undefined;
+    hit_feed.read(payload, &feed) catch {
+        self.counters.delta_decode_errors_total += 1;
+        return;
+    };
+    // Before the delta, which may fail for want of its baseline: the
+    // server takes this packet as proof that its hits arrived.
+    hearHits(self, &feed);
     const baseline_tick = std.mem.readInt(u32, payload[4..8], .little);
     const baseline_opt: ?*const snapshot.WorldSnapshot = if (baseline_tick == 0)
         null
@@ -207,7 +221,7 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
     // means the server is delta-encoding against a baseline we
     // don't have — counter it and drop, the next snapshot's
     // larger delta will recover us.
-    snapshot_delta.decodeDelta(payload, baseline_opt, dst) catch {
+    snapshot_delta.decodeDelta(feed.rest, baseline_opt, dst) catch {
         self.counters.delta_decode_errors_total += 1;
         return;
     };
@@ -228,6 +242,41 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
     if (dst.tick != 0) {
         snapshot_history.record(self.history, dst);
     }
+}
+
+/// Keep the hits of a feed that have not arrived before.
+fn hearHits(self: *NetState, feed: *const hit_feed.Received) void {
+    assert(self.mode == .client);
+    assert(feed.count <= feed.hits.len);
+    for (feed.hits[0..feed.count], feed.first..) |hit, number| {
+        if (number < self.hit_next) continue;
+        self.hit_next = @intCast(number + 1);
+        self.hits_heard.push(hit);
+    }
+}
+
+/// In every simulation the player at the machine is `HOST_INDEX`, and on
+/// the wire that is the server's own player. So the two trade slots, as
+/// they do where `playback.zig` shows them.
+fn ownView(slot: u8, own_id: u8) u8 {
+    assert(slot < vitals.HEALTH_TABLE_SIZE);
+    assert(own_id < vitals.HOST_INDEX);
+    if (slot == own_id) return vitals.HOST_INDEX;
+    return if (slot == vitals.HOST_INDEX) own_id else slot;
+}
+
+/// The next hit from the server that the simulation has not heard of, with
+/// this client's player in `HOST_INDEX`. A snapshot can overtake the answer
+/// that says which slot is ours, so the hits wait for that.
+pub fn clientNextHit(self: *NetState) ?combat_log.Hit {
+    assert(self.mode == .client);
+    assert(self.hits_taken <= self.hits_heard.total);
+    if (!self.client_handshake.response_received) return null;
+    var hit = self.hits_heard.next(&self.hits_taken) orelse return null;
+    const own_id: u8 = @intCast(self.client_handshake.response.client_id);
+    hit.attacker = ownView(hit.attacker, own_id);
+    hit.victim = ownView(hit.victim, own_id);
+    return hit;
 }
 
 // =============================================================================

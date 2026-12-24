@@ -1027,6 +1027,7 @@ fn initSim(self: *Engine) void {
     // on null — the offline path stays bit-for-bit identical to
     // Pass 7.
     tick.simAttachInputHistory(&self.sim, self.input_history);
+    if (self.others) |others| self.sim.shown = &others.gunfire.shown;
     // Opponent hit-spark FX ring — attached unconditionally because
     // the engine always renders. The local player's connecting
     // `.capsule` shots flash a spark on the struck opponent; the

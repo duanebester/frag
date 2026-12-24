@@ -46,6 +46,7 @@ const audio_event_ring = @import("../audio/event_ring.zig");
 const gfx_peers = @import("../gfx/peers.zig");
 const gfx_viewmodel = @import("../gfx/viewmodel.zig");
 const gfx_shaders = @import("../gfx/shaders.zig");
+const damage = @import("../sim/systems/damage.zig");
 const grenade = @import("../sim/systems/grenade.zig");
 const vitals = @import("../sim/health.zig");
 const weapons = @import("../sim/weapons.zig");
@@ -306,6 +307,7 @@ fn runTicks(self: *Engine, now_ns: u64, frame_cmd: *const commands.FrameCommand)
         const ns = self.net orelse continue;
         if (ns.mode != .server) continue;
         const latest = snapshot.renderClaim(self.snapshots).latest;
+        network.serverNoteHits(ns, &self.sim.combat);
         network.netTick(ns, @intCast(self.sim.tick_index), latest);
     }
     tick.tickFinish(&self.sim, now_ns, ticks_run);
@@ -479,6 +481,7 @@ fn driveClient(self: *Engine, ns: *network.NetState, history: *input_log.InputHi
         self.sim.tick_index,
         self.bvh,
     );
+    while (network.clientNextHit(ns)) |hit| damage.hearOfHit(&self.sim, &hit);
     if (network.clientPlayer(ns)) |player| {
         grenade.adoptCount(&self.sim.weapon, player);
         weapons.adoptRounds(&self.sim.weapon, player);
@@ -575,7 +578,8 @@ const Crowd = struct {
 
 /// A client's own simulation holds nobody else, so there the others come
 /// from the server's snapshots, on their own clock. Only the players do:
-/// tracers, bullet holes and grenades are read from the simulation.
+/// tracers, bullet holes and grenades are read from the simulation, where
+/// `advanceOthers` leaves the marks of other people's shots.
 fn everyone(self: *const Engine, now_ns: u64) Crowd {
     assert(self.sim.initialised);
     if (self.net != null) if (self.others) |others| {
@@ -599,6 +603,13 @@ fn advanceOthers(self: *Engine, now_ns: u64) void {
         .newest_tick = ns.counters.latest_decoded_tick,
         .own_id = ns.client_handshake.response.client_id,
         .now_ns = now_ns,
+    });
+    others.gunfire.show(&others.before, &others.after, others.alpha, &.{
+        .bvh = self.bvh,
+        .rings = .{ .decals = self.sim.decal_ring, .tracers = self.sim.tracer_ring, .hit_sparks = null },
+        .audio_events = self.sim.audio_events,
+        // The next tick publishes them.
+        .tick_index = self.sim.tick_index,
     });
 }
 

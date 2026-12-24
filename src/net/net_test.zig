@@ -410,8 +410,9 @@ test "NetState end-to-end: a malformed snapshot leaves the last good one intact"
     try testing.expectEqual(@as(u32, 100), client.counters.latest_decoded_tick);
 
     // Header: tick 200, full snapshot (baseline 0), one player, slot 0
-    // present. Then the player-id block, and no player block at all.
-    var malformed: [snapshot_delta.PLAYER_BLOCKS_OFFSET]u8 = @splat(0);
+    // present. Then the player-id block, no player block at all, and a
+    // last byte that says no hits follow.
+    var malformed: [snapshot_delta.PLAYER_BLOCKS_OFFSET + 1]u8 = @splat(0);
     std.mem.writeInt(u32, malformed[0..4], 200, .little);
     std.mem.writeInt(u32, malformed[8..12], 1, .little);
     std.mem.writeInt(u32, malformed[12..16], 1, .little);

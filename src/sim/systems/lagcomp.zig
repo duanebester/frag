@@ -103,6 +103,25 @@ pub fn buildLagcompCapsules(
     return packCapsulesFromSlot(rewind_slot, firer_id_u8, out);
 }
 
+/// Everybody as an online client draws them this frame, by wire id. Its
+/// simulation holds nobody else, and this lets shots stop at them.
+pub const Shown = struct {
+    positions: [limits.MAX_PLAYERS]math.Vec3,
+    ids: [limits.MAX_PLAYERS]u8,
+    count: u32,
+};
+
+/// The hit volumes of everybody shown but the firer.
+pub fn packShownCapsules(shown: *const Shown, firer_id: u8, out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget) u32 {
+    assert(shown.count <= limits.MAX_PLAYERS);
+    assert(firer_id != snapshot.PLAYER_ID_NONE);
+    var count: u32 = 0;
+    for (shown.positions[0..shown.count], shown.ids[0..shown.count]) |position, id| {
+        if (id != firer_id) appendPlayerHitboxes(out, &count, position, id);
+    }
+    return count;
+}
+
 /// Append one player's two hit volumes — a wide body cylinder and a
 /// narrow head cylinder — to `out` at `count.*`, both tagged with the
 /// same stable `id` but differing `region`. This is the single place

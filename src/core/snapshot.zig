@@ -244,6 +244,22 @@ pub fn unpackRounds(flags: u16) u8 {
     return count;
 }
 
+/// Bit 11 tells a sniper from a rifle, for what others see and hear of it.
+const PLAYER_WEAPON_SHIFT: u4 = 11;
+
+pub fn packWeapon(kind: WeaponKind) u16 {
+    comptime assert(std.enums.values(WeaponKind).len == 2);
+    const bits = @as(u16, @backingInt(kind)) << PLAYER_WEAPON_SHIFT;
+    assert(bits & (PLAYER_ROUNDS_MAX << PLAYER_ROUNDS_SHIFT) == 0);
+    return bits;
+}
+
+pub fn unpackWeapon(flags: u16) WeaponKind {
+    const kind: WeaponKind = @fromBackingInt(@intCast((flags >> PLAYER_WEAPON_SHIFT) & 1));
+    assert(packWeapon(kind) & ~flags == 0);
+    return kind;
+}
+
 pub fn packGrenades(count: u8) u16 {
     assert(count <= PLAYER_GRENADES_MAX);
     const bits = @as(u16, count) << PLAYER_GRENADES_SHIFT;

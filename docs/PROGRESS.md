@@ -269,7 +269,9 @@ Grouped by area, most game-relevant first. None blocks Milestone 2.
   its own way back. One in four had the game open before the server started, so
   its clock is ahead. Up to 31 play, packets arrive damaged, and in half the
   seeds one client sends forged packets. Only an outage of about 5 s may cost
-  somebody the connection. Everyone must be back and in step at the end. It found a server crash from one forged input,
+  somebody the connection. Everyone must be back and in step at the end, and
+  must have heard of exactly the hits they dealt and took (steady matches
+  check that too). It found a server crash from one forged input,
   a client crash from one damaged snapshot, and a client that jumped twice to
   the server's clock and ended 36 s ahead because its line failed just after it
   joined. It does not restart the server in the middle of a match; a test in
@@ -359,5 +361,14 @@ Non-obvious rules learned the hard way. Read before touching these areas.
 - A client draws the others from `net/playback.zig`, two ticks behind the
   newest snapshot, and sends that tick as its view tick. Change one and the
   other must follow, or shots miss what the player sees.
+- Only the server's word marks a hit online. `net/hit_feed.zig` repeats each
+  hit at the end of every snapshot until the client confirms one. The client
+  must read those hits even from a snapshot it cannot decode, because the
+  server takes the packet itself as proof. The largest snapshot plus the feed
+  leaves 3 bytes of the packet free.
+- Other people's shots are not sent. `net/gunfire.zig` fires a copy when a
+  shown player's `shots_fired` rises. It must never hurt anyone.
+- On a client `HOST_INDEX` means its own player, and on the wire the
+  server's. Hits and shown players both swap the two slots.
 - A ray starting inside a capsule returns `t = 0`; callers treat
   `max_t == 0` as no hit.

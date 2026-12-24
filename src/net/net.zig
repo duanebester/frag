@@ -71,7 +71,9 @@ const snapshot = @import("../core/snapshot.zig");
 
 const baseline_ring = @import("baseline_ring.zig");
 const cli = @import("cli.zig");
+const combat_log = @import("../sim/combat_log.zig");
 const handshake = @import("handshake.zig");
+const hit_feed = @import("hit_feed.zig");
 const input_ring = @import("input_ring.zig");
 const snapshot_delta = @import("snapshot_delta.zig");
 const snapshot_history = @import("snapshot_history.zig");
@@ -268,9 +270,10 @@ pub const InputTiming = struct {
 ///   * `baseline_rings[32]`   ≈ 16 KiB (32 × 524 B)
 ///   * handshake context      ≈ 96 B (server) or 80 B (client)
 ///   * `wire_buf`             ≈ 1.3 KiB
+///   * `hit_feeds[32]`        ≈ 17 KiB, `hits_heard` ≈ 8 KiB
 ///   * counters + bookkeeping ≈ 128 B
 ///
-/// Total: ~19 KiB inline. The `SnapshotHistory` (≈ 4.8 MiB) and
+/// Total: ~44 KiB inline. The `SnapshotHistory` (≈ 4.8 MiB) and
 /// the client's `latest_decoded` (≈ 75 KiB) live behind heap
 /// pointers; CLAUDE rule 14 (no >50 KiB structs on the stack).
 pub const NetState = struct {
@@ -304,6 +307,18 @@ pub const NetState = struct {
     /// cache-friendly contiguous-array property.
     input_rings: *[limits.MAX_NET_CONNECTIONS]input_ring.InputRing,
 
+    // -- Hits ------------------------------------------------------------
+    /// Server: what each peer has yet to confirm, by connection slot, and
+    /// how far into the simulation's combat log they reach.
+    hit_feeds: [limits.MAX_NET_CONNECTIONS]hit_feed.HitFeed,
+    fight_seen: u64,
+    /// Client: the hits received, by the server's slots, and how many of
+    /// them the simulation has taken in.
+    hits_heard: combat_log.CombatLog,
+    hits_taken: u64,
+    /// Client: the number of the first hit not received yet.
+    hit_next: u32,
+
     // -- Heap-allocated payloads ----------------------------------------
     /// Engine-level snapshot history keyed by tick. Server records
     /// every published snapshot into it; encoder reads it via
@@ -327,9 +342,8 @@ pub const NetState = struct {
 
     // -- Reusable wire buffers (avoid `[1400]u8` stack frames on the   -
     //    hot path; CLAUDE rule 14) -------------------------------------
-    /// Buffer for the encoded snapshot delta. Sized at
-    /// `MAX_DELTA_BYTES`; per-encode usage is `<=` that.
-    wire_buf: [snapshot_delta.MAX_DELTA_BYTES]u8 align(8),
+    /// Buffer for the encoded snapshot delta and the hits behind it.
+    wire_buf: [snapshot_delta.MAX_DELTA_BYTES + hit_feed.MAX_FEED_BYTES]u8 align(8),
 
     // -- Counters -------------------------------------------------------
     counters: Counters,
@@ -470,7 +484,11 @@ noinline fn initInPlaceOn(
     var i: u32 = 0;
     while (i < limits.MAX_NET_CONNECTIONS) : (i += 1) {
         baseline_ring.init(&self.baseline_rings[i]);
+        self.hit_feeds[i].init();
     }
+    self.fight_seen = 0;
+    self.hits_heard.initInPlace();
+    self.hits_taken = 0;
 
     // 3. SnapshotHistory — heap-allocated on both server and client
     //    (see field doc).
@@ -694,6 +712,7 @@ pub fn netTick(
 // bot-soak harness) and the test suite — they keep importing a single
 // `net` module and calling `net.<fn>`.
 
+pub const serverNoteHits = server.serverNoteHits;
 pub const serverPublishToPeers = server.serverPublishToPeers;
 pub const netLookupInputForSim = server.netLookupInputForSim;
 
@@ -701,6 +720,7 @@ pub const clientSendInput = client.clientSendInput;
 pub const clientSendRecentInputs = client.clientSendRecentInputs;
 pub const clientTakeTickCorrection = client.clientTakeTickCorrection;
 pub const clientPlayer = client.clientPlayer;
+pub const clientNextHit = client.clientNextHit;
 pub const Link = client.Link;
 pub const clientLink = client.clientLink;
 pub const netReconcileLocal = client.netReconcileLocal;

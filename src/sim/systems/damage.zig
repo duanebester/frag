@@ -17,6 +17,7 @@ const combat_log = @import("../combat_log.zig");
 const math = @import("../../core/math.zig");
 const pawn = @import("../../game/player.zig");
 const snapshot = @import("../../core/snapshot.zig");
+const sounds = @import("../../audio/sounds.zig");
 const vitals = @import("../health.zig");
 const teams = @import("../teams.zig");
 const tick = @import("../tick.zig");
@@ -71,6 +72,7 @@ pub fn applyDamageFromCapsuleHit(
     weapon_out: *const weapons.UpdateOutputs,
 ) void {
     if (weapon_out.last_shot_kind != .capsule) return;
+    if (!mayHurt(self)) return;
 
     // Two preconditions per CLAUDE rule 3: the capsule id must
     // be a real value (post 8.7.9's wire contract) and must fit
@@ -97,6 +99,13 @@ pub fn applyDamageFromCapsuleHit(
         .kind = if (weapon_out.last_shot_region == .head) .head else .body,
         .from = playerOf(self, firer_id).position,
     });
+}
+
+/// A sim that records its inputs is a client predicting a server. Only the
+/// server decides who gets hurt.
+pub fn mayHurt(self: *const SimState) bool {
+    if (self.input_history != null) assert(self.peer_players == null);
+    return self.input_history == null;
 }
 
 /// One hit, by wire ids.
@@ -142,6 +151,26 @@ pub fn confirmHostHit(self: *SimState, killed: bool) void {
     self.host_last_hit_killed = killed;
     if (killed) play(self, weapons.SOUND_ID_KILL, weapons.HIT_CONFIRM_VOICE_PRIORITY, self.player.position);
     assert(self.host_last_hit_region == .body);
+}
+
+/// Take in a hit that the server reports to this client, whose own slot
+/// is `HOST_INDEX` as in any simulation. The log feeds the HUD. Nobody's
+/// health changes: the snapshots carry that.
+pub fn hearOfHit(self: *SimState, hit: *const combat_log.Hit) void {
+    assert(!mayHurt(self));
+    assert(hit.attacker < vitals.HEALTH_TABLE_SIZE);
+    self.combat.push(hit.*);
+    const mine = hit.attacker == vitals.HOST_INDEX;
+    if (hit.kind == .melee and (mine or hit.victim == vitals.HOST_INDEX)) play(self, sounds.SOUND_ID_PUNCH, weapons.FIRE_VOICE_PRIORITY, self.player.position);
+    if (!mine or hit.victim == vitals.HOST_INDEX) return;
+    confirmHostHit(self, hit.killed);
+    if (hit.kind == .head) self.host_last_hit_region = .head;
+    if (hit.killed) return; // That has a sound of its own.
+    switch (hit.kind) {
+        .body => play(self, weapons.SOUND_ID_HIT_BODY, weapons.HIT_CONFIRM_VOICE_PRIORITY, self.player.position),
+        .head => play(self, weapons.SOUND_ID_HIT_HEAD, weapons.HIT_CONFIRM_VOICE_PRIORITY, self.player.position),
+        .melee, .grenade => {},
+    }
 }
 
 pub fn playerOf(self: *SimState, id: u8) *pawn.Player {

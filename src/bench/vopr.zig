@@ -34,6 +34,7 @@ const assert = std.debug.assert;
 
 const accel = @import("../core/bvh.zig");
 const ai_bot = @import("../ai/bot.zig");
+const combat_log = @import("../sim/combat_log.zig");
 const crowds = @import("crowd.zig");
 const damage = @import("../sim/systems/damage.zig");
 const geom = @import("../geom/comptime.zig");
@@ -181,6 +182,10 @@ pub const Outcome = struct {
     prediction_error_m_max: f32,
     /// Clients that never found themselves in a decoded snapshot.
     clients_unseen: u32,
+    /// Clients whose hits, dealt and taken, differ from the server's.
+    clients_misled: u32,
+    /// Hits compared for that.
+    hits_heard: u64,
     /// Accepted hits the checker rebuilt, and those it could not
     /// justify from the firer's eye and the target's rewound pose.
     hits: HitTally,
@@ -322,7 +327,7 @@ fn play(
     const messy = scenario.connections == .messy;
     const settle_ticks: u32 = if (messy) MESSY_SETTLE_TICKS else SETTLE_TICKS;
     var calm_from: [2]u64 = undefined;
-    var judge: Judge = .{ .log = undefined, .combat_seen = 0, .tally = .{ .checked = 0, .invalid = 0, .swings = 0, .blasts = 0 } };
+    var judge: Judge = .{ .log = undefined, .combat_seen = 0, .dealt = @splat(.{}), .heard = @splat(.{}), .tally = .{ .checked = 0, .invalid = 0, .swings = 0, .blasts = 0 } };
     judge.log.count = 0;
     tick.simAttachHitLog(&server.sim, &judge.log);
     var places: PlaceTally = .{ .off_map = 0, .in_wall = 0, .first = null };
@@ -356,17 +361,72 @@ fn play(
     outcome.calm_hit = calm_to[0] - calm_from[0];
     outcome.calm_missed = calm_to[1] - calm_from[1];
     outcome.hits = judge.tally;
+    judge.compare(crowd, &outcome);
     outcome.places = places;
     outcome.zones_visited = zones_visited;
     outcome.step_unfinished = director.failed;
     return outcome;
 }
 
-/// Checks every hit the server accepts.
+/// The hits one player dealt or took, from two sides. The sum does not
+/// depend on their order, and one hit more, less or twice changes it.
+const Account = struct {
+    count: u64 = 0,
+    sum: u64 = 0,
+    /// Reconnects of the client when it began.
+    reconnects: u64 = 0,
+
+    /// `own` is the player's slot in the numbering that `hit` uses.
+    fn add(self: *Account, hit: *const combat_log.Hit, own: u32) void {
+        assert(own < vitals.HEALTH_TABLE_SIZE);
+        const dealt = hit.attacker == own;
+        const taken = hit.victim == own;
+        if (!dealt and !taken) return;
+        const what = [_]u8{ @intFromBool(dealt), @intFromBool(taken), @backingInt(hit.kind), @intFromBool(hit.killed) };
+        self.sum +%= std.hash.XxHash3.hash(1, &what);
+        self.count += 1;
+        assert(self.count > 0);
+    }
+};
+
+/// Checks every hit the server accepts, and that the clients hear of it.
 const Judge = struct {
     log: damage.HitLog,
     combat_seen: u64,
     tally: HitTally,
+    /// The server's side by slot, since that slot's player joined.
+    dealt: [limits.MAX_NET_PLAYERS]Account,
+    /// The clients' side by crowd seat, since the client last joined.
+    heard: [MAX_CLIENTS]Account,
+
+    /// Take in what the clients heard this tick.
+    fn listen(self: *Judge, crowd: *const crowds.Crowd) void {
+        assert(crowd.count <= self.heard.len);
+        for (crowd.seats[0..crowd.count], self.heard[0..crowd.count]) |*person, *account| {
+            const client = person.client orelse {
+                account.* = .{};
+                continue;
+            };
+            const reconnects = client.net.counters.reconnects_total;
+            if (account.reconnects != reconnects) account.* = .{ .reconnects = reconnects };
+            while (network.clientNextHit(client.net)) |hit| account.add(&hit, vitals.HOST_INDEX);
+        }
+    }
+
+    /// At the end, when nothing is under way any more.
+    fn compare(self: *const Judge, crowd: *const crowds.Crowd, outcome: *Outcome) void {
+        assert(crowd.server.is_host);
+        for (crowd.seats[0..crowd.count], self.heard[0..crowd.count]) |*person, *heard| {
+            const id = clientPlayerId(person.client orelse continue);
+            if (id == snapshot.PLAYER_ID_NONE) continue;
+            // The server gives up on hits a long outage kept back.
+            if (crowd.server.net.hit_feeds[id].dropped_total > 0) continue;
+            const dealt = &self.dealt[id];
+            outcome.hits_heard += heard.count;
+            outcome.clients_misled += @intFromBool(dealt.count != heard.count or dealt.sum != heard.sum);
+        }
+        assert(outcome.clients_misled <= crowd.count);
+    }
 
     /// Call between the server's tick and its network poll, which may
     /// remove somebody who was hit in that very tick.
@@ -376,7 +436,11 @@ const Judge = struct {
         self.tally.checked += self.log.count;
         self.tally.invalid += hit_check.countInvalid(sim, &self.log, null);
         self.log.count = 0;
+        for (&self.dealt, sim.peer_players.?.state) |*account, state| {
+            if (state != .active) account.* = .{};
+        }
         while (sim.combat.next(&self.combat_seen)) |hit| {
+            for (&self.dealt, 0..) |*account, slot| account.add(&hit, @intCast(slot));
             switch (hit.kind) {
                 .body, .head => {},
                 .melee => {
@@ -520,6 +584,8 @@ fn stepTick(
         _ = soak_peer.soakPeerDrainAudio(client);
     }
 
+    judge.listen(crowd);
+
     const command = commandFor(course, cast, 0, director, .{
         .me = &server.sim.player,
         .world = soak_peer.soakPeerLatestPublished(server),
@@ -528,6 +594,7 @@ fn stepTick(
     tick.tickOnce(&server.sim, tick.TICK_PERIOD_S, &command);
     judge.look(&server.sim);
     network.netTick(server.net, t, null);
+    network.serverNoteHits(server.net, &server.sim.combat);
     if (soak_peer.soakPeerLatestPublished(server)) |snap| network.serverPublishToPeers(server.net, snap, t);
     soak_peer.reconcilePeerPlayersHarness(server);
     _ = soak_peer.soakPeerDrainAudio(server);
@@ -673,6 +740,8 @@ fn outcomeOf(crowd: *const crowds.Crowd, server_fingerprint: u64) Outcome {
         .dropped = sim_net.counters.dropped_total,
         .prediction_error_m_max = 0,
         .clients_unseen = 0,
+        .clients_misled = 0,
+        .hits_heard = 0,
         .hits = .{ .checked = 0, .invalid = 0, .swings = 0, .blasts = 0 },
         .places = .{ .off_map = 0, .in_wall = 0, .first = null },
         .zones_visited = 0,
@@ -748,6 +817,7 @@ pub fn violation(outcome: *const Outcome, conditions: *const Conditions) ?[]cons
     if (outcome.places.off_map != 0) return "a player left the map";
     if (outcome.places.in_wall != 0) return "a player was inside something solid";
     if (outcome.step_unfinished != null) return "a player never reached the zone it was sent to";
+    if (outcome.clients_misled != 0) return "a client did not hear of exactly the hits it dealt and took";
     if (outcome.hits.invalid != 0) return "the server accepted a hit the target's rewound hitbox does not justify";
     return null;
 }
@@ -777,6 +847,7 @@ test "vopr: one faulty seed walks, fights, replays, and holds every invariant" {
     try testing.expectEqual(@as(?[]const u8, null), violation(&first, &conditions));
     try testing.expect(first.dropped > 0);
     try testing.expect(first.hits.checked > 0);
+    try testing.expect(first.hits_heard > 0);
     try testing.expect(course.zoneShare(script.zoneIndex(course.map, "catwalk").?) > 0);
 
     // The same map with people coming and going. In this seed somebody
