@@ -635,7 +635,12 @@ pub fn transportPollOnce(
             // Lookup invariant: only live peers are returned.
             assert(c.state == .pending or c.state == .connected);
             packet.ackTrackerOnReceive(&c.ack_tracker, parsed.header.sequence);
-            connection.connectionAbsorbAckPair(c, parsed.header.ack, parsed.header.ack_bits);
+            // Whoever still asks to be let in has received nothing, and the
+            // ack in its header is only a zero. Read as a real one, it would
+            // tell the server that a lost answer had arrived.
+            if (packet.typeOf(parsed.header) != .handshake_request) {
+                connection.connectionAbsorbAckPair(c, parsed.header.ack, parsed.header.ack_bits);
+            }
             c.last_recv_tick = now_tick;
         }
 

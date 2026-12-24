@@ -366,6 +366,9 @@ Non-obvious rules learned the hard way. Read before touching these areas.
   must read those hits even from a snapshot it cannot decode, because the
   server takes the packet itself as proof. The largest snapshot plus the feed
   leaves 3 bytes of the packet free.
+- A `handshake_request` carries no usable ack: its sender has received
+  nothing. Reading one promoted clients whose answer was lost, and they kept
+  snapshots and hit numbers from a stay the server had already ended.
 - Other people's shots are not sent. `net/gunfire.zig` fires a copy when a
   shown player's `shots_fired` rises. It must never hurt anyone.
 - On a client `HOST_INDEX` means its own player, and on the wire the

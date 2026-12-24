@@ -82,10 +82,11 @@
 //! --------------------------------------------------------------
 //! During the pending phase, the server has only sent
 //! `handshake_response` (and possibly retransmits of it). Any ack
-//! pair the peer sends back necessarily references one of those —
-//! `connection.absorbAckPair` flips `latest_acked_received_anything`
-//! to true the first time we hear from the peer at all, which means
-//! the peer received SOMETHING from us. Storing the specific
+//! pair the peer sends back necessarily references one of those.
+//! The one exception is `handshake_request`: its sender has received
+//! nothing, so the transport reads no ack from it. Without that, a retry
+//! would promote a peer whose answer got lost, and it would be sent
+//! snapshots before it knows which player it is. Storing the specific
 //! sequence + checking it against the peer's ack bitmask would buy
 //! us nothing here and would cost an extra field on `Connection`.
 //!
@@ -1039,6 +1040,12 @@ test "duplicate handshake_request from a known peer triggers a resend" {
     _ = try drainPair(&sh, &ch, &dummy_ctx_s, &dummy_ctx_c, 1, 1, retry_tick);
     try testing.expectEqual(@as(u64, 2), sh.handshake_requests_received_total);
     try testing.expectEqual(@as(u64, 2), sh.handshake_responses_sent_total);
+
+    // Asking twice proves that the answer has not arrived, so the server
+    // must not take this client for connected.
+    serverTick(&sh, retry_tick + 1);
+    try testing.expectEqual(connection.ConnectionState.pending, server.connections[0].state);
+    try testing.expectEqual(@as(u64, 0), sh.promotions_total);
 }
 
 // -----------------------------------------------------------------------------
