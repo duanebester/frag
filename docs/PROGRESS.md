@@ -320,6 +320,8 @@ Non-obvious rules learned the hard way. Read before touching these areas.
 - `serverTick` runs before `transportPollOnce` each tick, or handshakes
   anchor to a stale tick.
 - `tick == 0` marks empty slots in the baseline and history rings.
+- Sim asserts the range of every input, so `decodeInput` must refuse what
+  no client can send. A finite but huge mouse delta once stopped the server.
 - Peer slots in the snapshot are compact-packed; find players by
   `player_ids`, never by slot index.
 - The view tick is stamped on a copy of the frame command after

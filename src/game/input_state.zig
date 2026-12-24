@@ -54,6 +54,7 @@ const assert = std.debug.assert;
 const builtin = @import("builtin");
 
 const input = @import("../platform/input.zig");
+const limits = @import("../limits.zig");
 const snapshot = @import("../core/snapshot.zig");
 
 comptime {
@@ -441,8 +442,8 @@ pub fn takeFrame(self: *InputState) FrameCommand {
         .move_right = signedHeld(self.held_d, self.held_a),
         .jump = oneIfHeld(self.held_space or self.jump_tapped),
         .fire = oneIfHeld(self.held_mouse_left),
-        .mouse_delta_x = self.mouse_delta_x,
-        .mouse_delta_y = self.mouse_delta_y,
+        .mouse_delta_x = std.math.clamp(self.mouse_delta_x, -limits.MAX_LOOK_POINTS_PER_TICK, limits.MAX_LOOK_POINTS_PER_TICK),
+        .mouse_delta_y = std.math.clamp(self.mouse_delta_y, -limits.MAX_LOOK_POINTS_PER_TICK, limits.MAX_LOOK_POINTS_PER_TICK),
         .melee = @intFromBool(self.held_melee or self.melee_tapped),
         .weapon = self.weapon,
         .grenade = @intFromBool(self.grenade_tapped),

@@ -661,6 +661,12 @@ comptime {
     assert((INPUT_RING_CAPACITY & (INPUT_RING_CAPACITY - 1)) == 0);
 }
 
+/// Most the mouse may turn the view in one tick, in points per axis. Yaw
+/// wraps by one turn at most, so a tick must never turn further than that:
+/// 2048 points is 0.8 of a turn, far beyond any hand. `takeFrame` holds the
+/// local mouse to it and the server refuses packets beyond it.
+pub const MAX_LOOK_POINTS_PER_TICK: f32 = 2048;
+
 /// Hard cap on the late-latch event pump (lever 5b).
 /// After acquiring the drawable, `runOneFrame` bounded-pumps already-
 /// queued `NSEvent`s so the input drain sees the freshest hardware

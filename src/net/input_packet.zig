@@ -139,6 +139,9 @@ pub const DecodeInputError = error{
     /// if we let it through. CLAUDE rule 17 (handle every error)
     /// + rule 11 (positive invariant: every field is finite).
     NonFiniteField,
+    /// A field is finite but beyond what any client can produce. Sim
+    /// asserts these ranges, so letting one through would crash the server.
+    OutOfRangeField,
 };
 
 pub const EncodeInputError = error{
@@ -205,7 +208,6 @@ pub fn encodeInput(cmd: input_state.FrameCommand, out: []u8) EncodeInputError!u3
 /// server falls back to "repeat the most recent valid input"
 /// (sim policy, not this module's concern).
 ///
-/// CLAUDE rule 5: 30 lines.
 pub fn decodeInput(payload: []const u8) DecodeInputError!input_state.FrameCommand {
     if (payload.len != INPUT_PAYLOAD_BYTES) {
         return DecodeInputError.PayloadSizeMismatch;
@@ -244,6 +246,13 @@ pub fn decodeInput(payload: []const u8) DecodeInputError!input_state.FrameComman
     if (!std.math.isFinite(cmd.fire)) return DecodeInputError.NonFiniteField;
     if (!std.math.isFinite(cmd.mouse_delta_x)) return DecodeInputError.NonFiniteField;
     if (!std.math.isFinite(cmd.mouse_delta_y)) return DecodeInputError.NonFiniteField;
+
+    if (@abs(cmd.move_forward) > 1) return DecodeInputError.OutOfRangeField;
+    if (@abs(cmd.move_right) > 1) return DecodeInputError.OutOfRangeField;
+    if (cmd.jump < 0 or cmd.jump > 1) return DecodeInputError.OutOfRangeField;
+    if (cmd.fire < 0 or cmd.fire > 1) return DecodeInputError.OutOfRangeField;
+    if (@abs(cmd.mouse_delta_x) > limits.MAX_LOOK_POINTS_PER_TICK) return DecodeInputError.OutOfRangeField;
+    if (@abs(cmd.mouse_delta_y) > limits.MAX_LOOK_POINTS_PER_TICK) return DecodeInputError.OutOfRangeField;
 
     return cmd;
 }
@@ -417,6 +426,24 @@ test "decode rejects +infinity in any f32 field" {
         std.mem.writeInt(u32, buf[field_offset..][0..4], inf_bits, .little);
         const err = decodeInput(&buf);
         try testing.expectError(DecodeInputError.NonFiniteField, err);
+    }
+}
+
+test "decode rejects finite values no client can produce" {
+    // One such packet used to stop the server: a look of a million points
+    // turns further than `wrapYaw` can undo. Each field is tried just past
+    // its limit, and at it.
+    const look = limits.MAX_LOOK_POINTS_PER_TICK;
+    const tops: [6]f32 = .{ 1, 1, 1, 1, look, look };
+    for (tops, 0..) |top, field| {
+        var buf: [INPUT_PAYLOAD_BYTES]u8 = @splat(0);
+        const slot = buf[field * 4 ..][0..4];
+        std.mem.writeInt(u32, slot, @bitCast(top), .little);
+        _ = try decodeInput(&buf);
+        std.mem.writeInt(u32, slot, @bitCast(std.math.nextAfter(f32, top, std.math.inf(f32))), .little);
+        try testing.expectError(DecodeInputError.OutOfRangeField, decodeInput(&buf));
+        std.mem.writeInt(u32, slot, @bitCast(@as(f32, -1.0e30)), .little);
+        try testing.expectError(DecodeInputError.OutOfRangeField, decodeInput(&buf));
     }
 }
 

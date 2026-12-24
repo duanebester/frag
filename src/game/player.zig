@@ -40,6 +40,7 @@ const capsule = @import("../core/capsule.zig");
 const figure = @import("../geom/figure.zig");
 const geom = @import("../geom/comptime.zig");
 const input_state = @import("input_state.zig");
+const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 
 // =============================================================================
@@ -146,6 +147,11 @@ pub const MAX_PITCH_RAD: f32 = std.math.pi * 0.5 - 0.01;
 /// cursor sweep (typical mid-DPI mouse). Tunable; future settings
 /// menu reads/writes this.
 pub const MOUSE_SENSITIVITY_RAD_PER_POINT: f32 = 0.0025;
+
+comptime {
+    // `wrapYaw` undoes one turn, so no accepted input may turn further.
+    assert(limits.MAX_LOOK_POINTS_PER_TICK * MOUSE_SENSITIVITY_RAD_PER_POINT < 2.0 * std.math.pi);
+}
 
 // =============================================================================
 // Player state
