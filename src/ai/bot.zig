@@ -385,7 +385,7 @@ pub fn hasStandingRoom(bvh: *const accel.Bvh, x: f32, y: f32) bool {
 }
 
 /// Sideways gap between teammates at the start.
-const TEAM_GAP_M: f32 = 1.6;
+pub const TEAM_GAP_M: f32 = 1.6;
 
 /// Fill in where each side spawns: the map's own spawns, then places in
 /// line beside them, nearest first. `maps.active` must alternate its

@@ -354,6 +354,10 @@ pub fn build(b: *std.Build) void {
     pg_vopr.step.dependOn(b.getInstallStep());
     pg_vopr.addArgs(&.{ "--base-seed", "0xF4A6", "--seeds", "32" });
     perf_gate_step.dependOn(&pg_vopr.step);
+    const pg_teams = b.addRunArtifact(vopr_exe);
+    pg_teams.step.dependOn(b.getInstallStep());
+    pg_teams.addArgs(&.{ "--match", "teams", "--base-seed", "0xF4A6", "--seeds", "16" });
+    perf_gate_step.dependOn(&pg_teams.step);
 
     // `zig build check-layers` — architectural rot insurance. Scans every
     // `@import` under `src/` and fails if a lower layer reaches up into a

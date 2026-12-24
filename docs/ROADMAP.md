@@ -31,7 +31,7 @@ Two gaps matter most. Online play has only Skyline, without teams, because the s
 
 ## Build order
 
-1. **VOPR as an API**, with the map explorer and bots that follow real routes (stage 3). Built; disconnects and full rounds remain.
+1. **VOPR as an API**, with the map explorer and bots that follow real routes (stage 3). Built, for online matches and for team matches with the director; disconnects remain.
 2. **The carved wall**, the first proof of the flexible geometry (stage 4). Built; blended shapes remain.
 3. **The scoring test**: matches between bots with different styles must score deliberately broken maps lowest (stages 5 and 7). Built, and not passed yet: see stage 7.
 4. **The map generator**, then the search across many generated maps (stages 4 and 7). The generator is built; the search remains.
@@ -52,7 +52,8 @@ Online match state (stage 2) can proceed alongside these. Avatars (stage 9) can 
 - [ ] Send grenades to clients. Today a client sees only its own throw, and other people's grenades hurt it unseen. The server already decides every blast and tells each client how many grenades and rounds it has left.
 - [ ] Pick spawns deterministically. Reject occupied positions, prefer hidden candidates, then rank distance and recent use. Test simultaneous spawns and the case where every point is exposed.
 - [ ] Add a scripted fight to the loopback soak. Require shield recharge, kills, respawns, victory and reset with 0% and 5% loss. Check both client views against the server. The current random-input soak passed both runs with zero respawns.
-- [ ] Teach VOPR the parts of a match it never reaches: victory and round reset, late joins, disconnects, reconnects and long outages. Test up to 32 clients and corrupt packets. Matches average about 8 deaths today, while a win takes 30 kills by one player.
+- [x] Teach VOPR the offline game: teams, the director, the moving map, victory and round reset (`--match teams`).
+- [ ] Teach VOPR the parts of an online match it never reaches: late joins, disconnects, reconnects and long outages. Test up to 32 clients and corrupt packets.
 
 ## 3. Compile a playable map and prove it with VOPR
 

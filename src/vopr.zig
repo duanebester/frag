@@ -20,6 +20,8 @@
 //!   zig build vopr -- --seed 0x1234           replay one seed
 //!   zig build vopr -- --ticks 4096            longer fights (default 2048)
 //!   zig build vopr -- --base-seed 0x7         a fixed batch (perf-gate uses one)
+//!   zig build vopr -- --match teams           bots, director and moving map
+//!                                             (bench/team_match.zig)
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -28,15 +30,22 @@ const clock = @import("platform/clock.zig");
 const drafts = @import("ai/drafts.zig");
 const limits = @import("limits.zig");
 const map_bake = @import("geom/bake.zig");
+const math = @import("core/math.zig");
+const plays = @import("ai/plays.zig");
 const map_file = @import("maps/file.zig");
 const maps = @import("maps/maps.zig");
 const pathing = @import("ai/routes.zig");
 const rng = @import("core/rng.zig");
 const script = @import("bench/scenario.zig");
+const team_match = @import("bench/team_match.zig");
 const vopr = @import("bench/vopr.zig");
 
 /// Default fight length: 16 s of sim time at 128 Hz.
 const DEFAULT_TICKS: u32 = 2048;
+/// Team matches run longer, to reach a win and the round after it.
+const DEFAULT_TEAM_TICKS: u32 = 120 * limits.SIM_HZ;
+/// The game's own map for them.
+const DEFAULT_TEAM_MAP = "skyline_shifting";
 /// Default random seeds per invocation.
 const DEFAULT_SEED_COUNT: u32 = 16;
 /// Hard caps (CLAUDE rule 4).
@@ -57,7 +66,12 @@ const Options = struct {
     ticks: ?u32 = null,
     map: ?[]const u8 = null,
     scenario: ?[]const u8 = null,
+    match: Match = .online,
 };
+
+/// `online` is players over a bad network, everyone for themselves. `teams`
+/// is the offline game: two sides of bots, the director and a moving map.
+const Match = enum { online, teams };
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -65,7 +79,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
     const options = parseOptions(args) catch |err| {
         std.debug.print(
-            "vopr: {s}\nusage: vopr [--map NAME|FILE] [--scenario FILE] [--seed N] [--base-seed N] [--seeds COUNT] [--ticks N]\n",
+            "vopr: {s}\nusage: vopr [--match online|teams] [--map NAME|FILE] [--scenario FILE] [--seed N] [--base-seed N] [--seeds COUNT] [--ticks N]\n",
             .{@errorName(err)},
         );
         std.process.exit(2);
@@ -78,7 +92,10 @@ pub fn main(init: std.process.Init) !void {
     var scenario: script.Scenario = .{ .steps = &fight };
     if (options.scenario) |path| scenario = try loadScenario(init.io, gpa, arena, path);
     if (options.map != null and scenario.map != null) fail("the scenario already names its map", .{});
-    const map_name = options.map orelse scenario.map orelse maps.named[0].name;
+    const map_name = options.map orelse scenario.map orelse switch (options.match) {
+        .online => maps.named[0].name,
+        .teams => DEFAULT_TEAM_MAP,
+    };
 
     const desc = maps.find(map_name) orelse if (try drafts.fromName(arena, map_name)) |draft|
         &draft.desc
@@ -89,6 +106,11 @@ pub fn main(init: std.process.Init) !void {
     scenario.validate(course.map) catch |err| fail("scenario on {s}: {s}", .{ map_name, @errorName(err) });
     if (!reportMap(&course, map_name)) std.process.exit(1);
 
+    if (options.match == .teams) {
+        var yard = team_match.Yard.init(arena, &course, desc) catch |err| fail("bots on {s}: {s}", .{ map_name, @errorName(err) });
+        if (!try runTeams(gpa, &yard, options)) std.process.exit(1);
+        return;
+    }
     const passed = if (options.seed) |seed|
         try runAndCheck(gpa, &course, &scenario, seed, options)
     else
@@ -149,6 +171,8 @@ fn parseOptions(args: []const []const u8) !Options {
         } else if (std.mem.eql(u8, flag, "--map")) {
             if (value.len == 0) return error.MissingArgument;
             options.map = value;
+        } else if (std.mem.eql(u8, flag, "--match")) {
+            options.match = std.meta.stringToEnum(Match, value) orelse return error.UnknownMatch;
         } else if (std.mem.eql(u8, flag, "--scenario")) {
             if (value.len == 0) return error.MissingArgument;
             options.scenario = value;
@@ -160,6 +184,7 @@ fn parseOptions(args: []const []const u8) !Options {
         if (ticks == 0 or ticks > MAX_TICKS) return error.BadTickCount;
         if (options.scenario != null) return error.ScenarioSetsItsOwnLength;
     }
+    if (options.match == .teams and options.scenario != null) return error.TeamsPlayNoScenario;
     if (options.seed_count == 0 or options.seed_count > MAX_SEED_COUNT) return error.BadSeedCount;
     return options;
 }
@@ -275,12 +300,95 @@ fn runAndCheck(gpa: std.mem.Allocator, course: *vopr.Course, scenario: *const sc
     return true;
 }
 
+/// Play one team match, or a batch of them. A batch also has to have seen
+/// everything the checks are about.
+fn runTeams(gpa: std.mem.Allocator, yard: *team_match.Yard, options: Options) !bool {
+    assert(options.match == .teams);
+    assert(options.seed_count > 0);
+    // Matches without a commander, and with one.
+    var totals: [2]team_match.Outcome = .{ .{}, .{} };
+    if (options.seed) |seed| return runTeamSeed(gpa, yard, seed, options, &totals);
+    var state: u64 = options.base_seed orelse clock.nowNanoseconds();
+    std.debug.print("vopr: {d} team matches from base 0x{X}\n", .{ options.seed_count, state });
+    for (0..options.seed_count) |_| {
+        if (!try runTeamSeed(gpa, yard, rng.splitMix64(&state), options, &totals)) return false;
+    }
+    if (!reportTeamCoverage(yard, &totals, options.seed_count)) return false;
+    std.debug.print("vopr: all {d} team matches passed\n", .{options.seed_count});
+    return true;
+}
+
+fn runTeamSeed(gpa: std.mem.Allocator, yard: *team_match.Yard, seed: u64, options: Options, totals: *[2]team_match.Outcome) !bool {
+    const conditions = team_match.conditionsFrom(yard, seed);
+    const ticks = options.ticks orelse DEFAULT_TEAM_TICKS;
+    assert(ticks > 0);
+    std.debug.print("seed 0x{X:0>16}  {d}v{d} to {d}  {s}{s}{s}  ", .{
+        seed,
+        conditions.teammates + 1,
+        conditions.enemies,
+        conditions.frag_limit,
+        @tagName(conditions.person),
+        if (conditions.commander) ", commander" else "",
+        if (conditions.late_percent > 50) ", slow director" else "",
+    });
+    const first = try team_match.run(gpa, yard, seed, ticks);
+    const second = try team_match.run(gpa, yard, seed, ticks);
+    const failure: ?[]const u8 = if (first.fingerprint != second.fingerprint)
+        "the same seed produced two different fingerprints"
+    else
+        team_match.violation(&first);
+    if (failure) |reason| {
+        std.debug.print("FAIL\n  {s}\n", .{reason});
+        const at: ?math.Vec3 = first.places.first orelse first.stuck_at;
+        if (at) |point| std.debug.print("  near ({d:.2}, {d:.2}, {d:.2})\n", .{ point.x(), point.y(), point.z() });
+        std.debug.print("  {any}\n", .{first});
+        printReplay(seed, options);
+        return false;
+    }
+    const sum = &totals[@intFromBool(conditions.commander)];
+    sum.rounds += first.rounds;
+    for (&sum.calls, first.calls) |*total, calls| total.* += calls;
+    for (&sum.shifts, first.shifts) |*total, shifts| total.* += shifts;
+    std.debug.print("ok  hits={d} swings={d} blasts={d} deaths={d} rounds={d} moves={d} orders={d}/{d} stuck={d:.1}s blocked={d:.1}s\n", .{
+        first.hits.checked,                                           first.hits.swings, first.hits.blasts,
+        first.deaths,                                                 first.rounds,      first.shifts[0] + first.shifts[1],
+        first.orders - first.orders_refused,                          first.orders,      @as(f64, @floatFromInt(first.stuck_ticks)) / limits.SIM_HZ,
+        @as(f64, @floatFromInt(first.blocked_ticks)) / limits.SIM_HZ,
+    });
+    return true;
+}
+
+/// Fails a large enough batch in which no round was won, the map never moved
+/// both ways, or a play was never called. The director has to call each on
+/// its own: a commander's order would hide that it no longer does. Only a
+/// commander ever calls for a hold.
+fn reportTeamCoverage(yard: *const team_match.Yard, totals: *const [2]team_match.Outcome, seed_count: u32) bool {
+    assert(seed_count > 0);
+    const alone = &totals[0];
+    const led = &totals[1];
+    const moves = [2]u32{ alone.shifts[0] + led.shifts[0], alone.shifts[1] + led.shifts[1] };
+    const rounds = alone.rounds + led.rounds;
+    var covered = rounds > 0;
+    if (yard.stage != null) covered = covered and moves[0] > 0 and moves[1] > 0;
+    std.debug.print("coverage: {d} rounds finished, map moved out {d} and back {d} times\nplays by the director alone, and with a commander:", .{ rounds, moves[0], moves[1] });
+    for (alone.calls, led.calls, 0..) |own, ordered, index| {
+        const kind: plays.Kind = @fromBackingInt(@intCast(index));
+        covered = covered and (if (kind == .hold) ordered else own) > 0;
+        std.debug.print(" {s} {d}/{d}", .{ @tagName(kind), own, ordered });
+    }
+    std.debug.print("\n", .{});
+    if (covered or seed_count < COVERAGE_SEED_COUNT) return true;
+    std.debug.print("  FAIL: the batch never saw one of these\n", .{});
+    return false;
+}
+
 /// A seed only replays with the map, scenario and length it failed on.
 fn printReplay(seed: u64, options: Options) void {
     assert(options.scenario == null or options.ticks == null);
     std.debug.print("  replay: zig build vopr -- --seed 0x{X}", .{seed});
     if (options.map) |name| std.debug.print(" --map {s}", .{name});
     if (options.scenario) |path| std.debug.print(" --scenario {s}", .{path});
+    if (options.match != .online) std.debug.print(" --match {s}", .{@tagName(options.match)});
     if (options.ticks) |ticks| std.debug.print(" --ticks {d}", .{ticks});
     std.debug.print("\n", .{});
 }
@@ -303,6 +411,9 @@ test "vopr: parseOptions reads every flag and rejects bad input" {
     try testing.expectEqual(@as(?u64, 7), batch.base_seed);
     try testing.expectEqualStrings("a.zon", batch.scenario.?);
     try testing.expectEqual(@as(u32, 3), batch.seed_count);
+    try testing.expectEqual(Match.teams, (try parseOptions(&.{ "vopr", "--match", "teams" })).match);
+    try testing.expectError(error.UnknownMatch, parseOptions(&.{ "vopr", "--match", "solo" }));
+    try testing.expectError(error.TeamsPlayNoScenario, parseOptions(&.{ "vopr", "--match", "teams", "--scenario", "a.zon" }));
     try testing.expectError(error.UnknownFlag, parseOptions(&.{ "vopr", "--sed", "1" }));
     try testing.expectError(error.MissingArgument, parseOptions(&.{ "vopr", "--seed" }));
     try testing.expectError(error.BadTickCount, parseOptions(&.{ "vopr", "--ticks", "0" }));

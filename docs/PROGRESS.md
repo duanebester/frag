@@ -44,7 +44,8 @@ zig build latency        # click-to-photon model
 zig build vopr           # seeded simulated matches (fresh seeds each run)
 zig build vopr -- --map skyline  # another built-in map, or the path of a .zon map file
 zig build vopr -- --scenario scenarios/skyline_crossing.zon  # scripted steps instead of one long fight
-zig build perf-gate      # all of the above, VOPR on 32 pinned seeds; non-zero exit on any [FAIL]
+zig build vopr -- --match teams  # two teams of bots with the director and the moving map, instead of online players
+zig build perf-gate      # all of the above, VOPR on 32 pinned online and 16 pinned team seeds; non-zero exit on any [FAIL]
 ```
 
 ### Zig 0.17 port notes
@@ -250,6 +251,17 @@ Grouped by area, most game-relevant first. None blocks Milestone 2.
   rewound the client's view and could fail to decode; and reconcile's
   "in sync" band was ~22 cm, not the 5 cm its comment claimed, leaving
   clients parked up to 22 cm off. The band is now 1 cm.
+- `zig build vopr -- --match teams` (`bench/team_match.zig`) plays the offline
+  game instead: the squad, the director and the moving map, with no network.
+  The seed picks team sizes, a kill limit of 3 to 12, a person who roams or
+  camps, and a commander that gives late and nonsensical orders. The checks
+  keep their own score, clock and sides and compare them every tick, so a
+  match covers wins, the result screen and the next round. They also catch
+  hits on teammates, spawns at the wrong end, stuck bots and a map that never
+  finishes its move. A batch of 16 or more must see every play, a finished
+  round, and the map moving both ways. It found that anyone standing in one tight
+  corner of Skyline stopped the bridge from moving; the stage now only waits for people its
+  pieces can reach.
 - `net_test` and `handshake.zig` tests run on the seeded simulated network
   (`net/sim_network.zig`) and no longer flake. `transport.zig` tests still
   use loopback UDP on purpose: they are the real socket path's coverage.

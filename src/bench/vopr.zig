@@ -30,33 +30,32 @@ const assert = std.debug.assert;
 
 const accel = @import("../core/bvh.zig");
 const ai_bot = @import("../ai/bot.zig");
-const combat_log = @import("../sim/combat_log.zig");
 const damage = @import("../sim/systems/damage.zig");
 const geom = @import("../geom/comptime.zig");
+const hit_check = @import("hit_check.zig");
 const input_log = @import("../sim/input_history.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const map_bake = @import("../geom/bake.zig");
 const maps = @import("../maps/maps.zig");
 const math = @import("../core/math.zig");
-const melee = @import("../sim/systems/melee.zig");
-const grenade = @import("../sim/systems/grenade.zig");
 const network = @import("../net/net.zig");
 const pathing = @import("../ai/routes.zig");
 const pawn = @import("../game/player.zig");
-const pose_history = @import("../sim/player_history.zig");
 const rng = @import("../core/rng.zig");
 const script = @import("scenario.zig");
 const sim_network = @import("../net/sim_network.zig");
 const snapshot = @import("../core/snapshot.zig");
 const soak_peer = @import("soak_peer.zig");
 const socket = @import("../platform/socket.zig");
+const team_match = @import("team_match.zig");
+const teams = @import("../sim/teams.zig");
 const tick = @import("../sim/tick.zig");
 const transport = @import("../net/transport.zig");
-const weapons = @import("../sim/weapons.zig");
+const vitals = @import("../sim/health.zig");
 
 const MAX_CLIENTS = script.MAX_CLIENTS;
-const MAX_SEATS = MAX_CLIENTS + 1;
+pub const MAX_SEATS = MAX_CLIENTS + 1;
 
 /// Settle phase length: 6 s, longer than the 4 s respawn so a player who
 /// died at the bell is back on its feet and reconciled before the check.
@@ -68,13 +67,6 @@ const SETTLE_TICKS: u32 = 6 * limits.SIM_HZ;
 /// It matches reconcile's own "in sync" band (`reconcile.zig`); when
 /// that band was ~22 cm, this check caught clients parked 10-22 cm off.
 const PREDICTION_TOLERANCE_M: f32 = 0.01;
-
-/// Slack when checking an accepted hit's contact point against the
-/// target's hitbox, and the wall distance against the hit distance.
-/// The ray tests work in f32 relative to the target's axis; at 60 m a
-/// grazing hit's entry point is only good to a few millimetres. A pose
-/// one tick off moves the surface about 5 cm, still ten times this.
-const HIT_TOLERANCE_M: f32 = 0.005;
 
 /// Longest a `go_to` step may take: respawning (4 s) and then crossing
 /// the longest route on either map (about 12 s), with room to spare.
@@ -185,8 +177,8 @@ pub const Outcome = struct {
     step_unfinished: ?u32,
 };
 
-const HitTally = struct { checked: u64, invalid: u64, swings: u64, blasts: u64 };
-const PlaceTally = struct { off_map: u64, in_wall: u64, first: ?math.Vec3 };
+pub const HitTally = struct { checked: u64, invalid: u64, swings: u64, blasts: u64 };
+pub const PlaceTally = struct { off_map: u64, in_wall: u64, first: ?math.Vec3 };
 
 /// What each player is doing. Seat 0 is the host, seat i + 1 client i.
 const Cast = struct {
@@ -318,22 +310,22 @@ fn play(
         sim_network.advance(sim_net, @as(u64, t) * tick.TICK_PERIOD_NS);
         stepTick(course, cast, server, clients, t, if (playing) &director else null);
         hits.checked += hit_log.count;
-        hits.invalid += countInvalidHits(server, &hit_log);
+        hits.invalid += hit_check.countInvalid(&server.sim, &hit_log, null);
         hit_log.count = 0;
         while (server.sim.combat.next(&combat_seen)) |hit| {
             switch (hit.kind) {
                 .body, .head => {},
                 .melee => {
                     hits.swings += 1;
-                    hits.invalid += @intFromBool(!swingCouldLand(server, &hit));
+                    hits.invalid += @intFromBool(!hit_check.swingCouldLand(&server.sim, &hit));
                 },
                 .grenade => {
                     hits.blasts += 1;
-                    hits.invalid += @intFromBool(!blastCouldLand(server, &hit));
+                    hits.invalid += @intFromBool(!hit_check.blastCouldLand(&server.sim, &hit));
                 },
             }
         }
-        const seen = checkPlaces(course, cast, server, &places);
+        const seen = checkPlaces(course, &cast.positions, &server.sim, &places);
         zones_visited |= seen.zones;
         if (playing) advance(course, cast, &director, seen.seats_by_zone[0..], @intCast(clients.len + 1));
         if (soak_peer.soakPeerLatestPublished(server)) |snap| {
@@ -376,18 +368,19 @@ const Seen = struct { zones: u64, seats_by_zone: [limits.MAX_MAP_ZONES]u32 };
 
 /// Where the server says everyone is. Tallies players who are somewhere
 /// they cannot be and marks the places and zones they reached.
-fn checkPlaces(course: *Course, cast: *Cast, server: *const soak_peer.SoakPeer, tally: *PlaceTally) Seen {
-    assert(server.is_host);
+pub fn checkPlaces(course: *Course, positions: *[MAX_SEATS]?math.Vec3, sim: *const tick.SimState, tally: *PlaceTally) Seen {
+    assert(sim.bvh == course.bvh);
+    comptime assert(MAX_SEATS <= 32);
     var seen: Seen = .{ .zones = 0, .seats_by_zone = @splat(0) };
     for (0..MAX_SEATS) |seat| {
-        const player = seatPlayer(server, @intCast(seat)) orelse {
-            cast.positions[seat] = null;
+        const player = hit_check.seatPlayer(sim, @intCast(seat)) orelse {
+            positions[seat] = null;
             continue;
         };
         const position = player.position;
         const off_map = !pathing.insideMap(course.map, position);
-        const in_wall = !off_map and insideSolid(course.bvh, cast.positions[seat], position);
-        cast.positions[seat] = position;
+        const in_wall = !off_map and insideSolid(course.bvh, positions[seat], position);
+        positions[seat] = position;
         tally.off_map += @intFromBool(off_map);
         tally.in_wall += @intFromBool(in_wall);
         if (off_map or in_wall) {
@@ -404,16 +397,6 @@ fn checkPlaces(course: *Course, cast: *Cast, server: *const soak_peer.SoakPeer, 
         }
     }
     return seen;
-}
-
-/// The server's player in `seat`. Peer slots follow connection order,
-/// which need not be client order, but each seat is one player all match.
-fn seatPlayer(server: *const soak_peer.SoakPeer, seat: u32) ?*const pawn.Player {
-    assert(seat < MAX_SEATS);
-    assert(server.is_host);
-    if (seat == 0) return &server.sim.player;
-    if (server.peer_players.state[seat - 1] != .active) return null;
-    return &server.peer_players.players[seat - 1];
 }
 
 /// Whether a player's axis is buried in, or just passed through, geometry.
@@ -523,23 +506,33 @@ fn commandFor(course: *const Course, cast: *Cast, seat: u32, director: ?*const D
     // outside it, so a `go_to` keeps roaming the zone until all are in.
     if (push.arrived) walker.goal = null;
 
-    var command = input_state.zero_command;
+    const target = if (fighting) nearestTarget(world, view.my_id, view.me.position, null) else null;
+    var command = fightCommand(view.me, target);
     // Every third player brings the sniper, so both weapons meet the network.
     if (seat % 3 == 1) command.weapon = .sniper;
-    const target = if (fighting) nearestTarget(world, view.my_id, view.me.position) else null;
-    if (target) |point| {
-        const aim = ai_bot.aimAt(view.me, point);
-        command.mouse_delta_x = aim.dx;
-        command.mouse_delta_y = aim.dy;
-        command.fire = aim.fire;
-        // From where a swing's dash just about reaches.
-        const way = point.sub(view.me.position);
-        const flat = @sqrt(way.x() * way.x() + way.y() * way.y());
-        if (flat < 2.5) command.melee = 1;
-        // Near enough to land by the target, far enough to live.
-        if (flat > 6 and flat < 17 and aim.fire > 0.5) command.grenade = 1;
-    } else command.reload = 1;
     pathing.steerCommand(&command, view.me, push);
+    assert(command.fire == 0.0 or command.fire == 1.0);
+    return command;
+}
+
+/// Turn to `target` and use whatever reaches it, or reload without one.
+pub fn fightCommand(me: *const pawn.Player, target: ?math.Vec3) input_state.FrameCommand {
+    assert(me.position.isFinite());
+    var command = input_state.zero_command;
+    const point = target orelse {
+        command.reload = 1;
+        return command;
+    };
+    const aim = ai_bot.aimAt(me, point);
+    command.mouse_delta_x = aim.dx;
+    command.mouse_delta_y = aim.dy;
+    command.fire = aim.fire;
+    // From where a swing's dash just about reaches.
+    const way = point.sub(me.position);
+    const flat = @sqrt(way.x() * way.x() + way.y() * way.y());
+    if (flat < 2.5) command.melee = 1;
+    // Near enough to land by the target, far enough to live.
+    if (flat > 6 and flat < 17 and aim.fire > 0.5) command.grenade = 1;
     assert(command.fire == 0.0 or command.fire == 1.0);
     return command;
 }
@@ -568,8 +561,9 @@ fn isAlive(world: *const snapshot.WorldSnapshot, my_id: u8) bool {
     return false;
 }
 
-/// Body centre of the nearest live player in `world` other than `my_id`.
-fn nearestTarget(world: *const snapshot.WorldSnapshot, my_id: u8, from: math.Vec3) ?math.Vec3 {
+/// Body centre of the nearest live player in `world` other than `my_id`
+/// and its teammates.
+pub fn nearestTarget(world: *const snapshot.WorldSnapshot, my_id: u8, from: math.Vec3, table: ?*const teams.Teams) ?math.Vec3 {
     assert(world.player_count <= limits.MAX_PLAYERS);
     assert(from.isFinite());
     var best: ?math.Vec3 = null;
@@ -577,6 +571,7 @@ fn nearestTarget(world: *const snapshot.WorldSnapshot, my_id: u8, from: math.Vec
     for (0..world.player_count) |index| {
         if (world.player_ids[index] == my_id) continue;
         if (world.players[index].health == 0) continue;
+        if (teams.allied(table, vitals.healthIndexForId(my_id), vitals.healthIndexForId(world.player_ids[index]))) continue;
         const position = world.players[index].transform.position;
         const distance_squared = position.sub(from).lengthSquared();
         if (distance_squared < best_distance_squared) {
@@ -660,162 +655,6 @@ fn predictionErrorM(client: *const soak_peer.SoakPeer) ?f32 {
     return null;
 }
 
-/// Hits in `log`, from the server tick just run, that the checker
-/// cannot justify. It rebuilds each shot without the capsule packing or
-/// ray test that accepted it: the ray from the firer's eye along its
-/// look direction, the target's pose (live for the host's fire, else
-/// the history slot the firer's view tick selects), and the hitbox from
-/// the player model's constants. A valid hit rewound within the history
-/// window, its contact point is where the ray enters the target's
-/// hitbox, and no wall comes first.
-fn countInvalidHits(server: *const soak_peer.SoakPeer, log: *const damage.HitLog) u64 {
-    assert(server.is_host);
-    assert(log.count <= log.records.len);
-    var invalid: u64 = 0;
-    for (log.records[0..log.count]) |*record| {
-        const firer = firerOf(server, record.firer_id);
-        const target = targetPositionAtFire(server, record) orelse {
-            invalid += 1;
-            continue;
-        };
-        const ray = math.Ray.init(pawn.eyePosition(firer), pawn.lookDirection(firer));
-        if (!insideHitbox(ray.at(record.distance_m), target, record.region)) invalid += 1;
-        if (!isEntryPoint(ray, record.distance_m, target, record.region)) invalid += 1;
-        // A zero-distance hit (eye inside the target) has no ray for a
-        // wall to block, and `traceRay` requires a positive length.
-        if (record.distance_m > HIT_TOLERANCE_M) {
-            const wall = accel.traceRay(server.bvh, ray, record.distance_m);
-            if (wall.hit and wall.t < record.distance_m - HIT_TOLERANCE_M) invalid += 1;
-        }
-    }
-    return invalid;
-}
-
-/// Whether a melee hit from the tick just run was close enough, with no
-/// wall between. Nobody has moved since, not even the dead.
-fn swingCouldLand(server: *const soak_peer.SoakPeer, hit: *const combat_log.Hit) bool {
-    assert(hit.kind == .melee);
-    const seat = if (hit.victim == limits.MAX_NET_PLAYERS) 0 else hit.victim + 1;
-    const victim = seatPlayer(server, seat) orelse return false;
-    const way = victim.position.sub(hit.from);
-    const distance = way.length();
-    assert(std.math.isFinite(distance));
-    if (@sqrt(way.x() * way.x() + way.y() * way.y()) > melee.REACH_M + HIT_TOLERANCE_M) return false;
-    if (distance < 0.1) return true;
-    return !accel.traceRay(server.bvh, math.Ray.init(hit.from, way.scale(1 / distance)), distance).hit;
-}
-
-/// Whether a blast from the tick just run was near enough, with the
-/// victim's head or chest in the open.
-fn blastCouldLand(server: *const soak_peer.SoakPeer, hit: *const combat_log.Hit) bool {
-    assert(hit.kind == .grenade);
-    assert(hit.from.isFinite());
-    const seat = if (hit.victim == limits.MAX_NET_PLAYERS) 0 else hit.victim + 1;
-    const victim = seatPlayer(server, seat) orelse return false;
-    const furthest = grenade.BLAST_RADIUS_M + pawn.PLAYER_HEIGHT * 0.5 + pawn.PLAYER_RADIUS;
-    if (victim.position.sub(hit.from).length() > furthest) return false;
-    for ([_]math.Vec3{ pawn.bodyCenterPosition(victim), pawn.eyePosition(victim) }) |point| {
-        const way = point.sub(hit.from);
-        const distance = way.length();
-        if (distance < 0.1) return true;
-        if (!accel.traceRay(server.bvh, math.Ray.init(hit.from, way.scale(1 / distance)), distance).hit) return true;
-    }
-    return false;
-}
-
-/// Whether `distance_m` is where `ray` enters the target's `region`
-/// volume: the contact lies on that cylinder's surface and the ray is
-/// moving inward there. Checked in position space on purpose: along a
-/// grazing ray a millimetre of radial error is centimetres of distance,
-/// but moving along the ray barely moves the point off the surface.
-/// A pose a tick stale puts the contact ~5 cm off the true surface.
-/// Distance 0 is an eye already inside the target (players can overlap
-/// at a shared spawn), which the ray test reports as entry at 0.
-fn isEntryPoint(ray: math.Ray, distance_m: f32, target: math.Vec3, region: weapons.HitRegion) bool {
-    assert(distance_m >= 0);
-    assert(std.math.isFinite(distance_m));
-    if (distance_m <= HIT_TOLERANCE_M) {
-        return insideHitbox(ray.origin, target, .body) or insideHitbox(ray.origin, target, .head);
-    }
-    const volume = hitboxVolume(region);
-    const point = ray.at(distance_m);
-    const offset_x = point.x() - target.x();
-    const offset_y = point.y() - target.y();
-    const radial_m = @sqrt(offset_x * offset_x + offset_y * offset_y);
-    const offset_z = point.z() - (target.z() + volume.centre_z_offset_m);
-    const half_height_m = volume.height_m * 0.5;
-    // Side wall: on the radius, within the height, moving inward.
-    const on_side = @abs(radial_m - volume.radius_m) <= HIT_TOLERANCE_M and
-        @abs(offset_z) <= half_height_m + HIT_TOLERANCE_M;
-    if (on_side) {
-        const inward = offset_x * ray.direction.x() + offset_y * ray.direction.y();
-        if (inward <= HIT_TOLERANCE_M) return true;
-    }
-    // Cap: on an end plane, within the radius, moving toward the middle.
-    const on_cap = @abs(@abs(offset_z) - half_height_m) <= HIT_TOLERANCE_M and
-        radial_m <= volume.radius_m + HIT_TOLERANCE_M;
-    if (on_cap) {
-        if (offset_z * ray.direction.z() <= 0) return true;
-    }
-    return false;
-}
-
-fn firerOf(server: *const soak_peer.SoakPeer, firer_id: u8) *const pawn.Player {
-    if (firer_id == snapshot.PLAYER_ID_HOST) return &server.sim.player;
-    assert(firer_id < limits.MAX_NET_PLAYERS);
-    return &server.peer_players.players[firer_id];
-}
-
-/// The target's position the shot should have been tested against, or
-/// null when the rewind was out of bounds. The host fires at live
-/// poses, which nothing has moved since. A peer fires at its view tick,
-/// clamped to the newest recorded tick, which during the fire was the
-/// previous one: sim records each tick's poses after its shots.
-fn targetPositionAtFire(server: *const soak_peer.SoakPeer, record: *const damage.HitRecord) ?math.Vec3 {
-    assert(record.target_id != record.firer_id);
-    if (record.firer_id == snapshot.PLAYER_ID_HOST) {
-        assert(record.target_id < limits.MAX_NET_PLAYERS);
-        return server.peer_players.players[record.target_id].position;
-    }
-    const history = server.player_history.?;
-    if (record.view_tick == 0) return null;
-    if (record.tick < 2) return null;
-    const latest_tick: u32 = @intCast(record.tick - 1);
-    const pose_tick = @min(record.view_tick, latest_tick);
-    if (latest_tick - pose_tick > limits.SNAPSHOT_HISTORY_TICKS - 1) return null;
-    const slot = pose_history.playerHistoryLookup(history, pose_tick) orelse return null;
-    assert(slot.player_count <= limits.MAX_PLAYERS);
-    for (0..slot.player_count) |index| {
-        if (slot.player_ids[index] == record.target_id) return slot.players[index].position;
-    }
-    return null;
-}
-
-/// Whether `point` lies inside the region's cylinder for a player
-/// standing at `position`.
-fn insideHitbox(point: math.Vec3, position: math.Vec3, region: weapons.HitRegion) bool {
-    const volume = hitboxVolume(region);
-    const offset_x = point.x() - position.x();
-    const offset_y = point.y() - position.y();
-    const radial_m = @sqrt(offset_x * offset_x + offset_y * offset_y);
-    const vertical_m = @abs(point.z() - (position.z() + volume.centre_z_offset_m));
-    return radial_m <= volume.radius_m + HIT_TOLERANCE_M and vertical_m <= volume.height_m * 0.5 + HIT_TOLERANCE_M;
-}
-
-const HitboxVolume = struct { centre_z_offset_m: f32, height_m: f32, radius_m: f32 };
-
-/// The region's cylinder, from the player model the server's hitboxes
-/// are also built from.
-fn hitboxVolume(region: weapons.HitRegion) HitboxVolume {
-    const volume: HitboxVolume = switch (region) {
-        .body => .{ .centre_z_offset_m = pawn.BODY_CENTER_Z_OFFSET_M, .height_m = pawn.BODY_HEIGHT_M, .radius_m = pawn.BODY_RADIUS_M },
-        .head => .{ .centre_z_offset_m = pawn.HEAD_CENTER_Z_OFFSET_M, .height_m = pawn.HEAD_HEIGHT_M, .radius_m = pawn.HEAD_RADIUS_M },
-    };
-    assert(volume.radius_m > 0);
-    assert(volume.height_m > 0);
-    return volume;
-}
-
 /// The first invariant `outcome` breaks, or null when it holds them all.
 pub fn violation(outcome: *const Outcome, client_count: u32) ?[]const u8 {
     assert(client_count >= 1);
@@ -866,6 +705,14 @@ test "vopr: one faulty seed walks, fights, replays, and holds every invariant" {
     try testing.expect(first.dropped > 0);
     try testing.expect(first.hits.checked > 0);
     try testing.expect(course.zoneShare(script.zoneIndex(course.map, "catwalk").?) > 0);
+
+    // The same map played by two teams of bots with a director.
+    var yard = try team_match.Yard.init(std.heap.page_allocator, &course, &@import("../maps/arena.zig").desc);
+    const once = try team_match.run(testing.allocator, &yard, seed, 20 * limits.SIM_HZ);
+    const again = try team_match.run(testing.allocator, &yard, seed, 20 * limits.SIM_HZ);
+    try testing.expectEqual(once.fingerprint, again.fingerprint);
+    try testing.expectEqual(@as(?[]const u8, null), team_match.violation(&once));
+    try testing.expect(once.hits.checked > 0);
 
     // The wall check: quiet everywhere a player can stand, loud just under
     // the mid pillar's skin (radius 1.5) and on stepping through it.
