@@ -1821,52 +1821,37 @@ test "lagcomp: capsule hit bumps capsule_hits_total" {
     try testing.expect(h.capsule_hits_total >= 1);
 }
 
-test "lagcomp: view_tick below window → out_of_window_drops_total bumps" {
-    // Fill the ring with 130 ticks so the live window is
-    // `[3, 130]`. A peer firing with `view_tick = 2` is out of
-    // window — the counter must bump and the fire falls back to
-    // world-only hit-testing.
-    var rig = try TestRig.init(testing.allocator);
-    defer rig.deinit(testing.allocator);
+test "lagcomp: a shot reaches 25 ticks back and no further, whatever it claims" {
+    // Peer 2 stands in front of peer 1, clear of the host, then steps aside. Peer 1 claims to
+    // be looking at the last tick before that. The first shot is fired when
+    // that tick is just within the cap, the second one tick too late.
+    for ([_]u32{ 25, 26 }, [_]bool{ true, false }) |age, hits| {
+        var rig = try TestRig.init(testing.allocator);
+        defer rig.deinit(testing.allocator);
 
-    const pp = try allocPeerPlayers(testing.allocator);
-    defer testing.allocator.destroy(pp);
+        const pp = try allocPeerPlayers(testing.allocator);
+        defer testing.allocator.destroy(pp);
+        peers.peerActivate(pp, 1, math.Vec3.init(-5, 3, 1), 0);
+        peers.peerActivate(pp, 2, math.Vec3.init(5, 3, 1), 0);
 
-    peers.peerActivate(pp, 1, math.Vec3.init(10, 0, 1), std.math.pi);
+        const h = try allocPlayerHistory(testing.allocator);
+        defer testing.allocator.destroy(h);
+        simAttachPlayerHistory(&rig.sim, h);
 
-    const h = try allocPlayerHistory(testing.allocator);
-    defer testing.allocator.destroy(h);
-    simAttachPlayerHistory(&rig.sim, h);
+        var stub: FireWithViewTickStub = .{ .target_slot = 1, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
+        simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), fireWithViewTickLookupFn);
+        for (0..40) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
+        const claimed = h.latest_tick;
+        peers.peerActivate(pp, 2, math.Vec3.init(5, 9, 1), 0);
+        for (0..age) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
+        try testing.expectEqual(claimed + age, h.latest_tick);
 
-    // Phase 1: fill the ring without firing so only the out-of-window
-    // shot contributes to the measurement.
-    var stub: FireWithViewTickStub = .{
-        .target_slot = 1,
-        .view_tick = 0,
-        .fire_value = 0,
-        .calls_total = 0,
-    };
-    simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), fireWithViewTickLookupFn);
-    var i: u32 = 0;
-    while (i < 130) : (i += 1) tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
-
-    // Ring full. latest_tick should be 129 (ticks 1..129
-    // recorded; tick 0 is the sentinel).
-    try testing.expectEqual(@as(u32, 129), h.latest_tick);
-    const before_oow = h.out_of_window_drops_total;
-    const before_rewound = h.rewound_fires_total;
-
-    // Phase 2: peer fires with a view_tick that's out of window.
-    // The window is `[latest - 127, latest] = [2, 129]`. Use
-    // view_tick = 1 to fall below it.
-    stub.view_tick = 1;
-    stub.fire_value = 1;
-    tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
-
-    try testing.expect(pp.weapons[1].shots_fired > 0);
-    try testing.expectEqual(before_oow + 1, h.out_of_window_drops_total);
-    // Rewound counter is NOT bumped on the out-of-window path.
-    try testing.expectEqual(before_rewound, h.rewound_fires_total);
+        stub.view_tick = claimed;
+        stub.fire_value = 1;
+        tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
+        try testing.expectEqual(1, pp.weapons[1].shots_fired);
+        try testing.expectEqual(hits, rig.sim.health.hp[2] < vitals.MAX_HP);
+    }
 }
 
 test "lagcomp: firer's own slot is excluded from the capsule target list" {

@@ -1319,6 +1319,62 @@ test "NetState input: view_tick rides the wire from client send to server lookup
     try testing.expectEqual(cmd.mouse_delta_x, got.mouse_delta_x);
 }
 
+test "NetState input: nobody can claim to look at much less than they have confirmed" {
+    resetNetwork();
+    const gpa = testing.allocator;
+    const server = try gpa.create(NetState);
+    defer gpa.destroy(server);
+    try initInPlace(server, gpa, .{
+        .mode = .server,
+        .listen_endpoint = .{ .host_addr = socket.INADDR_LOOPBACK, .host_port = 0, ._pad = 0 },
+        .connect_endpoint = std.mem.zeroes(socket.Endpoint),
+    }, 0);
+    defer deinit(server);
+    const client = try gpa.create(NetState);
+    defer gpa.destroy(client);
+    try initInPlace(client, gpa, .{
+        .mode = .client,
+        .listen_endpoint = std.mem.zeroes(socket.Endpoint),
+        .connect_endpoint = try transport.transportLocalEndpoint(&server.transport),
+    }, 0);
+    defer deinit(client);
+    const joined = driveHandshake(client, server, 1);
+    try testing.expect(joined.ok);
+
+    // The client hears 40 snapshots and says so with every input.
+    var t = joined.final_tick;
+    for (0..40) |_| {
+        t += 1;
+        const latest = try makeServerSnapshot(gpa, t);
+        defer gpa.destroy(latest);
+        netTick(server, t, latest);
+        netTick(client, t, null);
+        clientSendInput(client, t, makeInput(0, 0, 0));
+    }
+    const newest = client.counters.latest_decoded_tick;
+    try testing.expect(newest + 4 > t);
+
+    // A cheat, someone two ticks behind as usual, and someone to whom
+    // nothing is shown yet.
+    for ([_]u32{ 1, newest - 2, 0 }) |claim| {
+        t += 1;
+        var command = makeInput(0, 0, 0);
+        command.view_tick = claim;
+        clientSendInput(client, t, command);
+        for (0..STEP_RETRY_CAP) |_| {
+            netTick(server, t, null);
+            if (netLookupInputForSim(@ptrCast(server), 0, t) != null) break;
+        }
+        const heard = netLookupInputForSim(@ptrCast(server), 0, t).?.view_tick;
+        if (claim == 1) {
+            try testing.expect(heard + 12 >= newest);
+            try testing.expect(heard <= newest - 8);
+        } else {
+            try testing.expectEqual(claim, heard);
+        }
+    }
+}
+
 test "NetState input: client send stamps zero view_tick before any snapshot is decoded" {
     resetNetwork();
     // The engine's `runOneFrame` stamps `view_tick` =

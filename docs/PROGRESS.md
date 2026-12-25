@@ -372,6 +372,10 @@ Non-obvious rules learned the hard way. Read before touching these areas.
 - A client draws the others from `net/playback.zig`, two ticks behind the
   newest snapshot, and sends that tick as its view tick. Change one and the
   other must follow, or shots miss what the player sees.
+- That tick comes from the client, so the server bounds it twice: against the
+  snapshots the client has confirmed (`net/server.zig`), and at 25 ticks back
+  (`limits.MAX_REWIND_TICKS`). Playback that ran further behind than
+  `MAX_VIEW_LAG_TICKS` would make honest shots miss.
 - Only the server's word marks a hit online. `net/hit_feed.zig` repeats each
   hit at the end of every snapshot until the client confirms one. The client
   must read those hits even from a snapshot it cannot decode, because the

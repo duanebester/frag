@@ -342,6 +342,9 @@ pub const NetState = struct {
     /// Server: the same for each peer, by connection slot, and the tick of
     /// the input that said so. An older one that arrives late does not count.
     peer_wishes: [limits.MAX_NET_CONNECTIONS]PeerWish,
+    /// Server only: the newest snapshot tick each peer has confirmed. Bounds
+    /// the moment its shots may claim, see `limits.MAX_VIEW_LAG_TICKS`.
+    peer_seen_ticks: [limits.MAX_NET_CONNECTIONS]u32,
 
     // -- Heap-allocated payloads ----------------------------------------
     /// Engine-level snapshot history keyed by tick. Server records
@@ -619,6 +622,7 @@ fn initTransport(
 /// the first `handshake_request`.
 fn initHandshake(self: *NetState, config: cli.Config, now_tick: u32) InitError!void {
     self.peer_wishes = @splat(.{ .side = null, .tick = 0 });
+    self.peer_seen_ticks = @splat(0);
     assert(config.mode != .offline);
     switch (config.mode) {
         .server => handshake.serverInit(

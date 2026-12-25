@@ -356,6 +356,21 @@ pub const MAX_NET_PLAYERS: u32 = 32;
 /// two are easy to conflate, so they sit side by side here.
 pub const SNAPSHOT_HISTORY_TICKS: u32 = 128;
 
+/// The furthest back a shot is checked: 195 ms. Whoever takes longer to see
+/// the others must aim ahead of them. Without a cap a claimed moment could
+/// reach a second back, and people would die long after reaching cover.
+pub const MAX_REWIND_TICKS: u32 = SIM_HZ / 5;
+/// The furthest behind the newest snapshot a client has confirmed that it
+/// may claim to be looking: `PLAYBACK_DELAY_TICKS`, and room for playback
+/// that fell behind in a hiccup. It holds someone with a short delay to
+/// about that delay, well inside the cap above.
+pub const MAX_VIEW_LAG_TICKS: u32 = 8;
+
+comptime {
+    assert(MAX_REWIND_TICKS < SNAPSHOT_HISTORY_TICKS);
+    assert(MAX_VIEW_LAG_TICKS < MAX_REWIND_TICKS);
+}
+
 /// Snapshot delta-baseline ring depth: how many recently-published
 /// `WorldSnapshot` copies the server retains so an acked sequence can
 /// be resolved back to a baseline tick for delta encoding. Consumed
@@ -389,6 +404,7 @@ pub const PLAYBACK_SNAP_TICKS: u32 = 32;
 
 comptime {
     assert(PLAYBACK_DELAY_TICKS < PLAYBACK_SNAP_TICKS);
+    assert(PLAYBACK_DELAY_TICKS < MAX_VIEW_LAG_TICKS);
     // What is shown must still be in the client's history, and in the one
     // that the server rewinds.
     assert(PLAYBACK_DELAY_TICKS + PLAYBACK_SNAP_TICKS < SNAPSHOT_DELTA_HISTORY_SLOTS);

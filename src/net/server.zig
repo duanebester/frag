@@ -94,6 +94,7 @@ pub fn serverHandler(
                     input_ring.inputRingInitInPlace(&self.input_rings[slot]);
                     self.hit_feeds[slot].init();
                     self.peer_wishes[slot] = .{ .side = null, .tick = 0 };
+                    self.peer_seen_ticks[slot] = 0;
                 }
             }
         },
@@ -148,7 +149,7 @@ fn serverRecordInput(
         self.counters.input_decode_errors_total += 1;
         return;
     }
-    const cmd = input_packet.decodeInput(payload[0..input_packet.INPUT_PAYLOAD_BYTES]) catch {
+    var cmd = input_packet.decodeInput(payload[0..input_packet.INPUT_PAYLOAD_BYTES]) catch {
         self.counters.input_decode_errors_total += 1;
         return;
     };
@@ -165,6 +166,10 @@ fn serverRecordInput(
     // Even an input too late to be played says what its player wants.
     const wish = &self.peer_wishes[conn_index];
     if (tick > wish.tick) wish.* = .{ .side = input_packet.decodeWish(payload[input_packet.INPUT_PAYLOAD_BYTES]), .tick = tick };
+
+    // Whoever has confirmed a snapshot is not still looking at a much older
+    // one. 0 means that nothing is shown yet, and stays.
+    if (cmd.view_tick > 0) cmd.view_tick = @max(cmd.view_tick, self.peer_seen_ticks[conn_index] -| limits.MAX_VIEW_LAG_TICKS);
 
     const ring = &self.input_rings[conn_index];
     const outcome = input_ring.inputRingRecord(ring, tick, cmd);
@@ -311,7 +316,10 @@ fn publishToPeer(
     assert(delta_bytes <= snapshot_delta.MAX_DELTA_BYTES);
     const feed = &self.hit_feeds[peer];
     if (c.latest_acked_received_anything) {
-        if (baseline_ring.lookup(&self.baseline_rings[peer], c.latest_acked_outgoing_sequence)) |tick| feed.confirm(tick);
+        if (baseline_ring.lookup(&self.baseline_rings[peer], c.latest_acked_outgoing_sequence)) |tick| {
+            feed.confirm(tick);
+            self.peer_seen_ticks[peer] = @max(self.peer_seen_ticks[peer], tick);
+        }
     }
     match_board.write(&self.board, @intCast(latest_snapshot.tick), self.wire_buf[delta_bytes..][0..match_board.BOARD_BYTES]);
     const feed_at = delta_bytes + match_board.BOARD_BYTES;

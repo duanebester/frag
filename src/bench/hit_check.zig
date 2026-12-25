@@ -52,10 +52,6 @@ pub fn countInvalid(sim: *const tick.SimState, log: *const damage.HitLog, before
     assert(log.count <= log.records.len);
     var invalid: u64 = 0;
     for (log.records[0..log.count]) |*record| {
-        // The oldest pose a shot may rewind to is overwritten when its tick
-        // ends, just before this looks. Someone whose line went quiet a
-        // second ago can still hit with it.
-        if (sim.player_history != null and record.view_tick > 0 and record.tick -| record.view_tick == limits.SNAPSHOT_HISTORY_TICKS) continue;
         const firer = firerOf(sim, record.firer_id);
         const target = targetPositionAtFire(sim, record, before) orelse {
             invalid += 1;
@@ -171,8 +167,9 @@ fn firerOf(sim: *const tick.SimState, firer_id: u8) *const pawn.Player {
 /// The target's position the shot should have been tested against, or
 /// null when the rewind was out of bounds. The host fires at live
 /// poses, which nothing has moved since. A peer fires at its view tick,
-/// clamped to the newest recorded tick, which during the fire was the
-/// previous one: sim records each tick's poses after its shots.
+/// but neither before the rewind cap nor after the newest recorded tick,
+/// which during the fire was the previous one: sim records each tick's
+/// poses after its shots.
 fn targetPositionAtFire(sim: *const tick.SimState, record: *const damage.HitRecord, before: ?*const Before) ?math.Vec3 {
     assert(record.target_id != record.firer_id);
     if (record.firer_id == snapshot.PLAYER_ID_HOST) {
@@ -190,8 +187,8 @@ fn targetPositionAtFire(sim: *const tick.SimState, record: *const damage.HitReco
     if (record.view_tick == 0) return null;
     if (record.tick < 2) return null;
     const latest_tick: u32 = @intCast(record.tick - 1);
-    const pose_tick = @min(record.view_tick, latest_tick);
-    if (latest_tick - pose_tick > limits.SNAPSHOT_HISTORY_TICKS - 1) return null;
+    // Never older than a fifth of a second, whatever the client claimed.
+    const pose_tick = @min(@max(record.view_tick, latest_tick -| limits.SIM_HZ / 5), latest_tick);
     const slot = pose_history.playerHistoryLookup(history, pose_tick) orelse return null;
     assert(slot.player_count <= limits.MAX_PLAYERS);
     for (0..slot.player_count) |index| {

@@ -42,8 +42,10 @@ const SimState = tick.SimState;
 ///     fall-back, world-only hit-test).
 ///   * `last_input_view_tick == 0` → 0 targets (peer hasn't yet
 ///     received its first snapshot; no rewind requested).
-///   * `view_tick` outside the ring window → 0 targets, bump
-///     `out_of_window_drops_total`.
+///   * `view_tick` more than `MAX_REWIND_TICKS` back → the oldest
+///     tick allowed. The client decides that number, so the server
+///     decides how far it counts.
+///   * No history yet → 0 targets, bump `out_of_window_drops_total`.
 ///   * `view_tick` ahead of `latest_tick` → clamp to most-recent
 ///     recorded slot (steady-state case on sub-RTT-tick latency).
 ///   * Otherwise → build targets from the matched slot, skipping
@@ -72,7 +74,8 @@ pub fn buildLagcompCapsules(
     // means live targets", not "no history means no targets".
     const hist = self.player_history orelse return packLiveCapsulesForPeerFirer(self, pp, firer_slot, out);
 
-    const view_tick = pp.last_input_view_tick[firer_slot];
+    const reported = pp.last_input_view_tick[firer_slot];
+    const view_tick = if (reported == 0) 0 else @max(reported, hist.latest_tick -| limits.MAX_REWIND_TICKS);
     const outcome = pose_history.playerHistoryRewind(hist, view_tick);
     const rewind_slot: *const pose_history.PlayerHistorySlot = switch (outcome) {
         .slot => |s| s,
