@@ -1,5 +1,5 @@
 //! Asks a language model to command the bots: which team play comes next,
-//! where, and whether the map moves.
+//! where, and what changes on the map.
 //!
 //! The model runs in another program that speaks the common chat protocol
 //! over HTTP, such as `llama-server`. A thread of its own does the waiting,
@@ -34,7 +34,10 @@ const RULES =
     "pincer: half keep blue busy at 'place' while half come round through 'by', and both strike at once. Use it against someone who holds a place.\n" ++
     "hold: all take posts with crossing fire on 'place'. Use it when blue is coming, or to give blue room when red leads by a lot.\n" ++
     "hunt: each bot searches another lane. Use it when blue is not seen.\n" ++
-    "'by' must differ from 'place'. Do not repeat a play that just failed. Set move_map to true only when changing the ground helps the plan. " ++
+    "'by' must differ from 'place'. Do not repeat a play that just failed.\n" ++
+    "The map is your weapon too. 'changes' names up to three parts to change together, such as bridge=split. " ++
+    "Use it to help the play: cover where red goes in, a wall across blue's view, or the ground gone from under someone who holds a place. " ++
+    "It happens about ten seconds later, for both teams. Leave it empty when the map suits you. " ++
     "Give the reason in at most ten words.";
 
 pub const Answer = struct {
@@ -43,7 +46,9 @@ pub const Answer = struct {
     by: Name,
     reason: [limits.MAX_ADVISER_REASON_BYTES]u8,
     reason_len: u32,
-    move_map: bool,
+    /// In words such as `bridge=split`.
+    changes: [limits.MAX_PART_CHANGES]Name,
+    change_count: u32,
     /// Tick the question was about.
     asked: u32,
 
@@ -86,6 +91,9 @@ pub const Adviser = struct {
     /// The lanes the answer may name. The map owns the names.
     places: [limits.MAX_LANES][]const u8,
     place_count: u32,
+    /// The changes it may name. None on a map that stays still.
+    choices: [limits.MAX_MAP_PARTS * limits.MAX_PART_STATES][]const u8,
+    choice_count: u32,
     answer: Answer,
     request: [limits.MAX_ADVISER_REQUEST_BYTES]u8,
     reply: [limits.MAX_ADVISER_REPLY_BYTES]u8,
@@ -98,6 +106,7 @@ pub const Adviser = struct {
         self.stopping = .init(false);
         self.question_len = 0;
         self.place_count = 0;
+        self.choice_count = 0;
         self.thread = try std.Thread.spawn(.{}, run, .{self});
         assert(self.state.raw == .idle);
     }
@@ -117,12 +126,14 @@ pub const Adviser = struct {
     }
 
     /// Hand over a question about tick `t`. Only when `ready`. The names
-    /// in `places` must outlive the adviser.
-    pub fn ask(self: *Adviser, question: []const u8, places: []const []const u8, t: u32) void {
+    /// in `places` and `choices` must outlive the adviser.
+    pub fn ask(self: *Adviser, question: []const u8, places: []const []const u8, choices: []const []const u8, t: u32) void {
         assert(self.ready());
         assert(places.len > 0);
         @memcpy(self.places[0..places.len], places);
         self.place_count = @intCast(places.len);
+        @memcpy(self.choices[0..choices.len], choices);
+        self.choice_count = @intCast(choices.len);
         assert(question.len <= self.question.len);
         @memcpy(self.question[0..question.len], question);
         self.question_len = @intCast(question.len);
@@ -177,6 +188,11 @@ fn consult(self: *Adviser) !void {
     assert(self.state.raw == .asked);
     assert(self.question_len > 0);
     const places: []const []const u8 = self.places[0..self.place_count];
+    // A list of nothing is no valid schema, so a still map offers one name
+    // and room for none of it.
+    const still = [_][]const u8{"nothing"};
+    const choices: []const []const u8 = if (self.choice_count > 0) self.choices[0..self.choice_count] else &still;
+    const changes_max: u32 = if (self.choice_count > 0) limits.MAX_PART_CHANGES else 0;
     var body: [limits.MAX_ADVISER_REQUEST_BYTES - 512]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&body);
     try std.json.Stringify.value(.{
@@ -194,10 +210,10 @@ fn consult(self: *Adviser) !void {
                 .play = .{ .type = "string", .@"enum" = std.meta.fieldNames(plays.Kind) },
                 .place = .{ .type = "string", .@"enum" = places },
                 .by = .{ .type = "string", .@"enum" = places },
-                .move_map = .{ .type = "boolean" },
+                .changes = .{ .type = "array", .maxItems = changes_max, .items = .{ .type = "string", .@"enum" = choices } },
                 .why = .{ .type = "string" },
             },
-            .required = .{ "play", "place", "by", "move_map", "why" },
+            .required = .{ "play", "place", "by", "changes", "why" },
         } } },
     }, .{}, &writer);
     const text = writer.buffered();
@@ -214,7 +230,7 @@ fn read(reply: []const u8, scratch: []u8, answer: *Answer) !void {
     const split = std.mem.indexOf(u8, reply, "\r\n\r\n") orelse return error.Refused;
     var memory: std.heap.FixedBufferAllocator = .init(scratch);
     const Chat = struct { choices: []const struct { message: struct { content: []const u8 } } };
-    const Order = struct { play: plays.Kind, place: []const u8, by: []const u8, move_map: bool, why: []const u8 };
+    const Order = struct { play: plays.Kind, place: []const u8, by: []const u8, changes: []const []const u8, why: []const u8 };
     const lenient: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     const chat = try std.json.parseFromSliceLeaky(Chat, memory.allocator(), reply[split + 4 ..], lenient);
     if (chat.choices.len == 0) return error.Refused;
@@ -226,7 +242,9 @@ fn read(reply: []const u8, scratch: []u8, answer: *Answer) !void {
     const length = @min(order.why.len, limits.MAX_ADVISER_REASON_BYTES);
     for (answer.reason[0..length], order.why[0..length]) |*out, char| out.* = if (std.ascii.isPrint(char)) char else ' ';
     answer.reason_len = @intCast(length);
-    answer.move_map = order.move_map;
+    if (order.changes.len > answer.changes.len) return error.Refused;
+    for (order.changes, answer.changes[0..order.changes.len]) |change, *out| out.* = try .init(change);
+    answer.change_count = @intCast(order.changes.len);
     assert(answer.reason_len <= limits.MAX_ADVISER_REASON_BYTES);
 }
 
@@ -237,15 +255,16 @@ test "adviser: reads an order out of a chat reply and refuses nonsense" {
     var answer: Answer = undefined;
     const head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n";
     try read(head ++
-        \\{"id":"x","choices":[{"index":0,"message":{"role":"assistant","reasoning_content":"push? no","content":"{\"play\":\"pincer\",\"place\":\"bridge\",\"by\":\"tunnel\",\"move_map\":true,\"why\":\"out of\\nsight\"}"}}]}
+        \\{"id":"x","choices":[{"index":0,"message":{"role":"assistant","reasoning_content":"push? no","content":"{\"play\":\"pincer\",\"place\":\"bridge\",\"by\":\"tunnel\",\"changes\":[\"bridge=split\"],\"why\":\"out of\\nsight\"}"}}]}
     , &scratch, &answer);
     try testing.expectEqual(.pincer, answer.kind);
     try testing.expectEqualStrings("bridge", answer.place.text());
     try testing.expectEqualStrings("tunnel", answer.by.text());
     try testing.expectEqualStrings("out of sight", answer.why());
-    try testing.expect(answer.move_map);
+    try testing.expectEqual(1, answer.change_count);
+    try testing.expectEqualStrings("bridge=split", answer.changes[0].text());
 
-    const tail = "\\\"by\\\":\\\"b\\\",\\\"move_map\\\":true,\\\"why\\\":\\\"\\\"}\"}}]}";
+    const tail = "\\\"by\\\":\\\"b\\\",\\\"changes\\\":[],\\\"why\\\":\\\"\\\"}\"}}]}";
     const open = head ++ "{\"choices\":[{\"message\":{\"content\":\"{";
     const nonsense = [_][]const u8{
         "",
@@ -255,6 +274,7 @@ test "adviser: reads an order out of a chat reply and refuses nonsense" {
         head ++ "{\"choices\":[{\"message\":{\"content\":\"go left\"}}]}",
         open ++ "\\\"play\\\":\\\"surrender\\\",\\\"place\\\":\\\"a\\\"," ++ tail,
         open ++ "\\\"play\\\":\\\"push\\\",\\\"place\\\":3," ++ tail,
+        open ++ "\\\"play\\\":\\\"push\\\",\\\"place\\\":\\\"a\\\",\\\"by\\\":\\\"b\\\",\\\"changes\\\":[\\\"a\\\",\\\"b\\\",\\\"c\\\",\\\"d\\\"],\\\"why\\\":\\\"\\\"}\"}}]}",
         open ++ "\\\"play\\\":\\\"push\\\",\\\"place\\\":\\\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\\"," ++ tail,
     };
     for (nonsense) |reply| {
@@ -268,7 +288,7 @@ test "adviser: nobody listening is a failed answer, not a hang" {
     // Port 1 is reserved and closed.
     try adviser.start(.{ .host_addr = socket.INADDR_LOOPBACK, .host_port = 1 });
     defer adviser.stop();
-    adviser.ask("where is everyone?", &.{"bridge"}, 7);
+    adviser.ask("where is everyone?", &.{"bridge"}, &.{}, 7);
     for (0..500) |_| {
         const answer = adviser.take() catch return;
         try testing.expectEqual(null, answer);

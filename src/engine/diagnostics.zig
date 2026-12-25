@@ -18,7 +18,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const ai_bot = @import("../ai/bot.zig");
-const directors = @import("../ai/director.zig");
+const dispatches = @import("../ai/dispatch.zig");
+const geom = @import("../geom/comptime.zig");
 const audio_event = @import("../audio/event_ring.zig");
 const audio_mixer = @import("../audio/mixer.zig");
 const audio_sounds = @import("../audio/sounds.zig");
@@ -40,13 +41,18 @@ const engine_root = @import("../engine.zig");
 const Engine = engine_root.Engine;
 
 /// One line per decision, so a run can be read back afterwards.
-pub fn logDirector(self: *const Engine, action: directors.Action) void {
+pub fn logDirector(self: *const Engine, beat: *const dispatches.Beat) void {
     const zones = maps.active.zones;
     const ground = &(self.ground orelse return);
     assert(zones.len > 0);
     assert(ground.lane_count > 0);
     const seconds = @as(f32, @floatFromInt(self.sim.tick_index)) / limits.SIM_HZ;
-    switch (action) {
+    switch (beat.trial) {
+        .none => {},
+        .refused => std.debug.print("[map] {d:.1} s: refused, someone could get out or get stuck\n", .{seconds}),
+        .moves => logLayout(self, "moves to", &self.stage.?.target, seconds),
+    }
+    switch (beat.action orelse return) {
         .play => |*orders| std.debug.print("[director] {d:.1} s: {s} at {s} by {s}, {s}\n", .{
             seconds,                                       @tagName(orders.plan.kind),                        zones[ground.lanes[orders.plan.place]].name,
             zones[ground.lanes[orders.plan.by_lane]].name, if (orders.step == .gather) "gathering" else "go",
@@ -61,8 +67,18 @@ pub fn logDirector(self: *const Engine, action: directors.Action) void {
             }
             std.debug.print("[drill] {d:.1} s: everyone to {s}\n", .{ seconds, zones[ground.lanes[march.leg.lane]].name });
         },
-        .shift => |move| std.debug.print("[director] {d:.1} s: the map {s}\n", .{ seconds, if (move.out) "opens" else "closes" }),
+        .reshape => |*layout| logLayout(self, "tries", layout, seconds),
     }
+}
+
+/// Every part that is not as built.
+fn logLayout(self: *const Engine, verb: []const u8, layout: *const geom.Layout, seconds: f32) void {
+    const parts = self.dispatch.?.director.parts;
+    assert(parts.len > 0);
+    assert(parts.len <= layout.len);
+    std.debug.print("[map] {d:.1} s: {s}", .{ seconds, verb });
+    for (parts, layout[0..parts.len]) |*part, state| if (state != 0) std.debug.print(" {s}={s}", .{ part.name, part.states[state].name });
+    std.debug.print("{s}\n", .{if (std.meta.eql(layout.*, geom.AS_BUILT)) " the map as built" else ""});
 }
 
 /// Print the multi-phase startup banner to stderr. Called once from

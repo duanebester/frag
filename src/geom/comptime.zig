@@ -132,17 +132,27 @@ pub const Zone = struct {
     bounds_max: math.Vec3,
 };
 
-/// The product of `bake()`. Slices point into `.rodata`.
-/// Part of a map that slides by `shift` during play. Its vertices and
-/// indices are one run each inside the map's, baked at rest.
+/// The state of each of a map's moving parts. All zero is the map as built.
+pub const Layout = [limits.MAX_MAP_PARTS]u8;
+pub const AS_BUILT: Layout = @splat(0);
+
+/// Brushes that slide together during play. Their vertices and indices are
+/// one run each inside the map's, baked where they are as built.
 pub const Piece = struct {
-    shift: math.Vec3,
+    /// Index into `Layout`: every piece of a part moves with it.
+    part: u32,
+    /// How far from there the piece stands in each state of its part.
+    offsets: [limits.MAX_PART_STATES]math.Vec3,
+    /// Which way it slides people off its top while it moves. Zero for a
+    /// piece that carries them.
+    sheds: math.Vec3 = math.Vec3.zero,
     first_vertex: u32,
     vertex_count: u32,
     first_index: u32,
     index_count: u32,
 };
 
+/// The product of `bake()`. Slices point into `.rodata`.
 pub const BakedMap = struct {
     vertices: []const Vertex,
     indices: []const u32,

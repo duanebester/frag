@@ -388,7 +388,7 @@ fn runTeamSeed(gpa: std.mem.Allocator, yard: *team_match.Yard, seed: u64, option
         team_match.violation(&first);
     if (failure) |reason| {
         std.debug.print("FAIL\n  {s}\n", .{reason});
-        const at: ?math.Vec3 = first.places.first orelse first.stuck_at;
+        const at: ?math.Vec3 = first.places.first orelse first.stranded_at orelse first.stuck_at;
         if (at) |point| std.debug.print("  near ({d:.2}, {d:.2}, {d:.2})\n", .{ point.x(), point.y(), point.z() });
         std.debug.print("  {any}\n", .{first});
         printReplay(seed, options);
@@ -397,29 +397,36 @@ fn runTeamSeed(gpa: std.mem.Allocator, yard: *team_match.Yard, seed: u64, option
     const sum = &totals[@intFromBool(conditions.commander)];
     sum.rounds += first.rounds;
     for (&sum.calls, first.calls) |*total, calls| total.* += calls;
-    for (&sum.shifts, first.shifts) |*total, shifts| total.* += shifts;
-    std.debug.print("ok  hits={d} swings={d} blasts={d} deaths={d} rounds={d} moves={d} orders={d}/{d} stuck={d:.1}s blocked={d:.1}s\n", .{
-        first.hits.checked,                                           first.hits.swings, first.hits.blasts,
-        first.deaths,                                                 first.rounds,      first.shifts[0] + first.shifts[1],
-        first.orders - first.orders_refused,                          first.orders,      @as(f64, @floatFromInt(first.stuck_ticks)) / limits.SIM_HZ,
-        @as(f64, @floatFromInt(first.blocked_ticks)) / limits.SIM_HZ,
+    sum.moves += first.moves;
+    sum.refused += first.refused;
+    for (&sum.states, first.states) |*seen, states| seen.* |= states;
+    std.debug.print("ok  hits={d} swings={d} blasts={d} deaths={d} rounds={d} moves={d}/{d} orders={d}/{d} stuck={d:.1}s blocked={d:.1}s\n", .{
+        first.hits.checked,                                         first.hits.swings,                                            first.hits.blasts,
+        first.deaths,                                               first.rounds,                                                 first.moves,
+        first.moves + first.refused,                                first.orders - first.orders_refused,                          first.orders,
+        @as(f64, @floatFromInt(first.stuck_ticks)) / limits.SIM_HZ, @as(f64, @floatFromInt(first.blocked_ticks)) / limits.SIM_HZ,
     });
     return true;
 }
 
-/// Fails a large enough batch in which no round was won, the map never moved
-/// both ways, or a play was never called. The director has to call each on
-/// its own: a commander's order would hide that it no longer does. Only a
-/// commander ever calls for a hold.
+/// Fails a large enough batch in which no round was won, part of the map
+/// never took one of its states, or a play was never called. The director
+/// has to call each on its own: a commander's order would hide that it no
+/// longer does. Only a commander ever calls for a hold.
 fn reportTeamCoverage(yard: *const team_match.Yard, totals: *const [2]team_match.Outcome, seed_count: u32) bool {
     assert(seed_count > 0);
     const alone = &totals[0];
     const led = &totals[1];
-    const moves = [2]u32{ alone.shifts[0] + led.shifts[0], alone.shifts[1] + led.shifts[1] };
     const rounds = alone.rounds + led.rounds;
     var covered = rounds > 0;
-    if (yard.stage != null) covered = covered and moves[0] > 0 and moves[1] > 0;
-    std.debug.print("coverage: {d} rounds finished, map moved out {d} and back {d} times\nplays by the director alone, and with a commander:", .{ rounds, moves[0], moves[1] });
+    std.debug.print("coverage: {d} rounds finished, map moved {d} times and refused {d} layouts\n", .{ rounds, alone.moves + led.moves, alone.refused + led.refused });
+    for (yard.parts, alone.states[0..yard.parts.len], led.states[0..yard.parts.len]) |*part, own, ordered| {
+        const every = (@as(u32, 1) << @intCast(part.states.len)) - 1;
+        if ((own | ordered) & every == every) continue;
+        covered = false;
+        std.debug.print("  {s} was never seen in all of its states\n", .{part.name});
+    }
+    std.debug.print("plays by the director alone, and with a commander:", .{});
     for (alone.calls, led.calls, 0..) |own, ordered, index| {
         const kind: plays.Kind = @fromBackingInt(@intCast(index));
         covered = covered and (if (kind == .hold) ordered else own) > 0;

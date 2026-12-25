@@ -26,7 +26,7 @@ pub const SunMap = struct {
     pipeline: objc.Id,
     depth_stencil: objc.Id,
     /// Where the pieces were when the shadows were last drawn.
-    phase: f32,
+    drawn: buffers.Motions,
 };
 
 pub const Options = struct {
@@ -52,7 +52,7 @@ pub noinline fn initInPlace(self: *SunMap, options: *const Options) error{SunMap
     self.depth_stencil = options.pso.depth_stencil;
 
     const command = objc.msg0(objc.Id, options.queue, objc.sel("commandBuffer")) orelse return error.SunMapFailed;
-    try drawShadows(self, command, options.mesh, 0);
+    try drawShadows(self, command, options.mesh, &buffers.Motions.still);
     try drawSky(self, command, options);
     objc.msg0(void, command, objc.sel("commit"));
     objc.msg0(void, command, objc.sel("waitUntilCompleted"));
@@ -61,16 +61,16 @@ pub noinline fn initInPlace(self: *SunMap, options: *const Options) error{SunMap
 
 /// Redraw the shadows if the pieces moved since last time. Metal runs
 /// this before any later pass in the same command buffer reads them.
-pub fn refresh(self: *SunMap, command: objc.Id, mesh: *const buffers.StaticMesh, phase: f32) void {
+pub fn refresh(self: *SunMap, command: objc.Id, mesh: *const buffers.StaticMesh, motions: *const buffers.Motions) void {
     assert(command != null);
-    assert(phase >= 0);
-    assert(phase <= 1);
-    if (phase == self.phase) return;
+    assert(mesh.piece_count <= motions.offsets.len);
+    // The blend is light and casts no shadow.
+    if (std.meta.eql(motions.offsets, self.drawn.offsets)) return;
     // A frame with stale shadows beats a dropped one; the next one retries.
-    drawShadows(self, command, mesh, phase) catch return;
+    drawShadows(self, command, mesh, motions) catch return;
 }
 
-fn drawShadows(self: *SunMap, command: objc.Id, mesh: *const buffers.StaticMesh, phase: f32) error{SunMapFailed}!void {
+fn drawShadows(self: *SunMap, command: objc.Id, mesh: *const buffers.StaticMesh, motions: *const buffers.Motions) error{SunMapFailed}!void {
     assert(command != null);
     assert(self.pipeline != null);
     const pass = objc.msg0(objc.Id, objc.cls("MTLRenderPassDescriptor"), objc.sel("renderPassDescriptor"));
@@ -87,9 +87,9 @@ fn drawShadows(self: *SunMap, command: objc.Id, mesh: *const buffers.StaticMesh,
     objc.msg(void, encoder, objc.sel("setCullMode:"), .{@as(c_ulong, @backingInt(metal_api.MTLCullMode.none))});
     objc.msg(void, encoder, objc.sel("setVertexBuffer:offset:atIndex:"), .{ mesh.vertex_buffer, @as(c_ulong, 0), @as(c_ulong, 0) });
     objc.msg(void, encoder, objc.sel("setVertexBytes:length:atIndex:"), .{ @as(?*const anyopaque, @ptrCast(&self.matrix)), @as(c_ulong, @sizeOf(math.Mat4)), @as(c_ulong, 3) });
-    buffers.drawPieces(mesh, encoder, phase);
+    buffers.drawPieces(mesh, encoder, motions);
     objc.msg0(void, encoder, objc.sel("endEncoding"));
-    self.phase = phase;
+    self.drawn = motions.*;
 }
 
 fn drawSky(self: *const SunMap, command: objc.Id, options: *const Options) error{SunMapFailed}!void {

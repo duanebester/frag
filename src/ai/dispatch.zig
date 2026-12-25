@@ -8,16 +8,22 @@
 //! whole half second to think. If it needs longer the game plays on and
 //! asks again at the next beat, so no frame ever waits for it.
 //!
+//! A new layout for the map takes a detour: the architect tries it out
+//! first, on threads of its own, and the pieces move a fixed time after the
+//! director asked.
+//!
 //! Orders always land on a beat, never the moment they are ready. The same
-//! match therefore gets them on the same ticks every time, as long as the
-//! director keeps up and no language model is involved.
+//! match therefore gets them on the same ticks every time, as long as both
+//! keep up and no language model is involved.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
 const advisers = @import("adviser.zig");
+const architects = @import("architect.zig");
 const directors = @import("director.zig");
 const drills = @import("drill.zig");
+const geom = @import("../geom/comptime.zig");
 const map_bake = @import("../geom/bake.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
@@ -37,6 +43,11 @@ const STALE_TICKS: u32 = 2 * limits.SIM_HZ;
 const QUESTION_TICKS: u32 = 15 * limits.SIM_HZ;
 const URGENT_TICKS: u32 = 6 * limits.SIM_HZ;
 
+/// From asking for a layout to moving there. Trying one out takes about
+/// five seconds beside a running game; if it ever takes longer the map waits.
+pub const TRIAL_TICKS: u32 = 6 * limits.SIM_HZ;
+const CHOICES_MAX: u32 = limits.MAX_MAP_PARTS * limits.MAX_PART_STATES;
+
 /// Who may touch `state` and `orders`.
 const Turn = enum(u8) { game, director };
 
@@ -44,6 +55,31 @@ const Orders = struct {
     action: ?directors.Action,
     /// Tick of the state they answer.
     made: u32,
+};
+
+/// What one beat did.
+pub const Beat = struct {
+    /// The director's order that was carried out.
+    action: ?directors.Action = null,
+    /// The layout tried out before is on its way, or was no good.
+    trial: enum { none, moves, refused } = .none,
+};
+
+/// What a commander may ask of the map, in words such as `bridge=split`.
+const Choices = struct {
+    text: [CHOICES_MAX][limits.MAX_ADVISER_NAME_BYTES]u8,
+    names: [CHOICES_MAX][]const u8,
+    count: u32,
+
+    fn initInPlace(self: *Choices, parts: []const map_bake.Part) void {
+        assert(parts.len <= limits.MAX_MAP_PARTS);
+        self.count = 0;
+        for (parts) |*part| for (part.states) |*state| {
+            self.names[self.count] = std.fmt.bufPrint(&self.text[self.count], "{s}={s}", .{ part.name, state.name }) catch unreachable; // Names are capped.
+            self.count += 1;
+        };
+        assert(self.count <= CHOICES_MAX);
+    }
 };
 
 /// Heap-allocate it: the thread keeps a pointer.
@@ -57,26 +93,31 @@ pub const Dispatch = struct {
     adviser: ?*advisers.Adviser,
     /// Tick of the last question, or null before the first.
     asked: ?u32,
+    choices: Choices,
     stopping: std.atomic.Value(bool),
     thread: ?std.Thread,
 
     // The game's.
     squad: *squads.Squad,
     match: *const match.MatchState,
-    /// Null on a map that stays still.
+    /// Both null on a map that stays still.
     stage: ?*stages.Stage,
-    /// What bots know with the pieces at rest, and slid out.
-    grounds: [2]*const tactics.Ground,
+    architect: ?*architects.Architect,
+    /// When the architect was last asked, and the plans it had to refuse.
+    trial_began: u32,
+    refusals: u32,
     /// Beats that found the director still thinking.
     late: u32,
 
     pub const Options = struct {
         squad: *squads.Squad,
         match: *const match.MatchState,
+        /// Lanes and zones are the same in every layout, so any will do.
+        ground: *const tactics.Ground,
         stage: ?*stages.Stage,
-        grounds: [2]*const tactics.Ground,
-        /// Null without a stage.
-        shift: ?map_bake.Shift,
+        architect: ?*architects.Architect,
+        /// Empty without a stage.
+        parts: []const map_bake.Part,
         adviser: ?*advisers.Adviser,
         /// A path to walk instead of fighting.
         drill: ?drills.Drill,
@@ -84,21 +125,24 @@ pub const Dispatch = struct {
 
     pub fn initInPlace(self: *Dispatch, options: *const Options) void {
         assert(options.squad.enemy_count > 0);
-        assert(options.grounds[0].lane_count == options.grounds[1].lane_count);
-        assert((options.stage == null) == (options.shift == null));
+        assert((options.stage == null) == (options.architect == null));
+        assert((options.stage == null) == (options.parts.len == 0));
         self.turn = .init(.game);
         self.orders = .{ .action = null, .made = 0 };
-        self.director.initInPlace(options.grounds[0], options.shift);
+        self.director.initInPlace(options.ground, options.parts);
         self.director.drill = options.drill;
         options.squad.peaceful = options.drill != null;
         self.adviser = options.adviser;
         self.asked = null;
+        self.choices.initInPlace(options.parts);
         self.stopping = .init(false);
         self.thread = null;
         self.squad = options.squad;
         self.match = options.match;
         self.stage = options.stage;
-        self.grounds = options.grounds;
+        self.architect = options.architect;
+        self.trial_began = 0;
+        self.refusals = 0;
         self.late = 0;
         self.state = self.observe(0);
     }
@@ -117,43 +161,56 @@ pub const Dispatch = struct {
         assert(self.stopping.raw);
     }
 
-    /// The game's side, every `THINK_TICKS`, between two ticks. Returns
-    /// what was carried out.
-    pub fn exchange(self: *Dispatch, t: u32) ?directors.Action {
+    /// The game's side, every `THINK_TICKS`, between two ticks. Says what
+    /// was carried out.
+    pub fn exchange(self: *Dispatch, t: u32) Beat {
         assert(t % directors.THINK_TICKS == 0);
         assert(self.squad.count > 0);
-        self.briefSquad();
+        var beat: Beat = .{};
+        self.finishTrial(t, &beat);
         if (self.turn.load(.acquire) != .game) {
             self.late += 1;
-            return null;
+            return beat;
         }
         const orders = self.orders;
         assert(orders.made <= t);
-        const done = if (t - orders.made <= STALE_TICKS) self.carryOut(orders.action, t) else null;
+        beat.action = if (t - orders.made <= STALE_TICKS) self.carryOut(orders.action, t) else null;
         self.state = self.observe(t);
         self.turn.store(.director, .release);
-        return done;
+        return beat;
     }
 
-    /// While the pieces slide, only what holds at the far end is safe for
-    /// the bots to plan on.
-    fn briefSquad(self: *Dispatch) void {
-        const stage = self.stage orelse return;
-        assert(self.squad.ground == self.grounds[0] or self.squad.ground == self.grounds[1]);
-        assert(self.grounds[0] != self.grounds[1]);
-        self.squad.moveTo(self.grounds[@intFromBool(stage.out or stage.moving())]);
+    /// Move to the layout that was tried out, or drop it.
+    fn finishTrial(self: *Dispatch, t: u32, beat: *Beat) void {
+        const architect = self.architect orelse return;
+        const plan = architect.answer() orelse return;
+        assert(t >= self.trial_began);
+        if (t - self.trial_began < TRIAL_TICKS) return;
+        if (!plan.sound) {
+            architect.settle(false);
+            self.refusals += 1;
+            beat.trial = .refused;
+            return;
+        }
+        self.stage.?.send(&plan.layout);
+        architect.settle(true);
+        // From now on the bots plan for the map as it will be. What rises is
+        // in their way already, and what sinks still is for a moment.
+        self.squad.moveTo(architect.ground());
+        beat.trial = .moves;
+        assert(self.stage.?.moving());
     }
 
     fn carryOut(self: *Dispatch, action: ?directors.Action, t: u32) ?directors.Action {
         const squad = self.squad;
         assert(squad.count > 0);
         switch (action orelse return null) {
-            .shift => |move| {
-                const stage = self.stage.?;
-                if (stage.moving() or stage.out == move.out) return null;
-                stage.send(move.out);
-                self.briefSquad();
-                assert(stage.moving());
+            .reshape => |*layout| {
+                const architect = self.architect.?;
+                const same = std.meta.eql(layout.*, self.stage.?.target);
+                if (self.stage.?.moving() or !architect.idle() or same) return null;
+                architect.ask(layout);
+                self.trial_began = t;
             },
             .play => |*orders| self.assignAll(orders, t),
             .march => |march| for (0..squad.enemy_count) |index| {
@@ -190,8 +247,9 @@ pub const Dispatch = struct {
             .score = .{ 0, 0 },
             .score_limit = self.match.frag_limit,
             .live = self.match.phase == .live,
-            .out = if (self.stage) |stage| stage.out else false,
-            .moving = if (self.stage) |stage| stage.moving() else false,
+            .layout = if (self.stage) |stage| stage.target else geom.AS_BUILT,
+            .busy = if (self.stage) |stage| stage.moving() or !self.architect.?.idle() else false,
+            .refusals = self.refusals,
         };
         for (&state.foes, self.match.frags, 0..) |*foe, frags, index| {
             const who: u32 = @intCast(index);
@@ -234,30 +292,31 @@ pub const Dispatch = struct {
         // A question too long to fit is one not worth asking.
         if (!(self.director.describe(&self.state, &writer) catch false)) return;
         var names: [limits.MAX_LANES][]const u8 = undefined;
-        const lanes = self.grounds[0].lane_count;
+        const lanes = self.director.ground.lane_count;
         for (names[0..lanes], 0..) |*name, lane| name.* = self.director.laneName(@intCast(lane));
-        adviser.ask(writer.buffered(), names[0..lanes], t);
+        adviser.ask(writer.buffered(), names[0..lanes], self.choices.names[0..self.choices.count], t);
         self.asked = t;
         assert(!adviser.ready());
     }
 
-    /// Whether the director took the order. Unknown places are refused.
+    /// Whether the director took the order. Unknown names are refused.
     fn pass(self: *Dispatch, answer: *const advisers.Answer, t: u32) bool {
         assert(answer.asked <= t);
         assert(self.adviser != null);
         const place = self.director.laneNamed(answer.place.text()) orelse return false;
         const by_lane = self.director.laneNamed(answer.by.text()) orelse return false;
-        return self.director.advise(.{
-            .plan = .{ .kind = answer.kind, .place = place, .by_lane = by_lane },
-            .shift = answer.move_map,
-            .made = answer.asked,
-        }, t);
+        var advice: directors.Advice = .{ .plan = .{ .kind = answer.kind, .place = place, .by_lane = by_lane }, .made = answer.asked };
+        for (answer.changes[0..answer.change_count], advice.changes[0..answer.change_count]) |*wanted, *change| {
+            change.* = self.director.changeNamed(wanted.text()) orelse return false;
+        }
+        advice.change_count = answer.change_count;
+        return self.director.advise(advice, t);
     }
 };
 
 fn run(self: *Dispatch) void {
     assert(self.squad.count > 0);
-    assert(self.grounds[0].lane_count > 0);
+    assert(self.director.ground.lane_count > 0);
     while (!self.stopping.load(.acquire)) {
         if (self.turn.load(.acquire) == .director) self.work();
         nap(POLL_MS);
@@ -267,13 +326,13 @@ fn run(self: *Dispatch) void {
 fn logAdvice(answer: *const advisers.Answer, taken: bool, t: u32) void {
     assert(t >= answer.asked);
     assert(limits.SIM_HZ > 0);
-    std.debug.print("[commander] {s} after {d:.1} s: {s} at {s} by {s}{s} ({s})\n", .{
+    std.debug.print("[commander] {s} after {d:.1} s: {s} at {s} by {s}", .{
         if (taken) "taken" else "refused",
         @as(f32, @floatFromInt(t - answer.asked)) / limits.SIM_HZ,
         @tagName(answer.kind),
         answer.place.text(),
         answer.by.text(),
-        if (answer.move_map) ", move the map" else "",
-        answer.why(),
     });
+    for (answer.changes[0..answer.change_count]) |*change| std.debug.print(", {s}", .{change.text()});
+    std.debug.print(" ({s})\n", .{answer.why()});
 }

@@ -137,25 +137,47 @@ pub const MapDesc = struct {
     /// Optional facing per spawn (radians); empty or one per spawn.
     spawn_yaws: []const f32 = &.{},
     look: Look = .plain,
-    /// Parts that slide during play, and when the director slides them.
-    pieces: []const Piece = &.{},
-    shift: ?Shift = null,
+    /// What the director can change during play.
+    parts: []const Part = &.{},
 };
 
-/// Brushes that slide together. They are described where they rest.
+/// Something on a map that changes during play, such as a bridge that
+/// splits or a wall that rises. Each part changes on its own.
+pub const Part = struct {
+    /// Written like a zone's name, because a language model reads it too.
+    name: []const u8,
+    /// The first is how the map is built.
+    states: []const State,
+    pieces: []const Piece,
+};
+
+pub const State = struct {
+    name: []const u8,
+    /// What it means for play, in a few words for a commander.
+    note: []const u8,
+    /// Zone whose holder this state drives out, if any.
+    breaks: ?[]const u8 = null,
+    /// Zone this state gives cover or a way into, if any.
+    helps: ?[]const u8 = null,
+};
+
+/// Brushes that slide together, described where they are as built.
 pub const Piece = struct {
-    /// How far they go, all the way and back.
-    shift: math.Vec3,
+    /// Where they stand from there, for each state after the first.
+    offsets: []const math.Vec3,
     brushes: []const BrushDesc,
+    /// Which way it slides people off its top while it moves: a unit vector
+    /// along the floor, or zero for a piece that carries them.
+    sheds: math.Vec3 = math.Vec3.zero,
 };
 
-/// Someone staying too long in one of these zones moves the pieces.
-pub const Shift = struct {
-    /// Slides them out.
-    out_from: []const u8,
-    /// Slides them back.
-    back_from: []const u8,
-};
+pub fn pieceCount(desc: *const MapDesc) u32 {
+    assert(desc.parts.len <= limits.MAX_MAP_PARTS);
+    var count: u32 = 0;
+    for (desc.parts) |part| count += @intCast(part.pieces.len);
+    assert(count <= limits.MAX_MAP_PIECES);
+    return count;
+}
 
 /// How a map is drawn. It never changes what a player can touch.
 pub const Look = enum {
@@ -185,7 +207,8 @@ pub const BakeError = error{
     TooManyIndices,
     TooManyCuts,
     TooManyPieces,
-    BadShift,
+    TooManyParts,
+    BadPart,
     NonFiniteCoordinate,
     OutOfExtent,
     DegenerateBrush,
@@ -333,25 +356,45 @@ fn validateZones(zones: []const geom.Zone) BakeError!void {
     assert(zones.len <= limits.MAX_MAP_ZONES);
 }
 
-fn validatePieces(desc: *const MapDesc) BakeError!void {
-    if (desc.pieces.len > limits.MAX_MAP_PIECES) return error.TooManyPieces;
+fn validateParts(desc: *const MapDesc) BakeError!void {
+    if (desc.parts.len > limits.MAX_MAP_PARTS) return error.TooManyParts;
     var brush_total = desc.brushes.len;
-    for (desc.pieces) |piece| {
-        if (piece.brushes.len == 0) return error.NoBrushes;
-        brush_total += piece.brushes.len;
-        try validatePoint(piece.shift);
-        if (piece.shift.length() > 0) {} else return error.BadShift;
-        for (piece.brushes) |brush| try validateBrush(brush);
+    var piece_total: usize = 0;
+    for (desc.parts, 0..) |*part, index| {
+        try validateZoneName(part.name);
+        for (desc.parts[0..index]) |*earlier| if (std.mem.eql(u8, earlier.name, part.name)) return error.BadPart;
+        if (part.pieces.len == 0) return error.BadPart;
+        try validateStates(desc, part);
+        piece_total += part.pieces.len;
+        for (part.pieces) |*piece| {
+            if (piece.brushes.len == 0) return error.NoBrushes;
+            brush_total += piece.brushes.len;
+            if (piece.offsets.len + 1 != part.states.len) return error.BadPart;
+            for (piece.offsets) |offset| try validatePoint(offset);
+            try validatePoint(piece.sheds);
+            const sheds = piece.sheds.length();
+            if (sheds != 0 and @abs(sheds - 1) > 1e-3) return error.BadPart;
+            for (piece.brushes) |brush| try validateBrush(brush);
+        }
     }
+    if (piece_total > limits.MAX_MAP_PIECES) return error.TooManyPieces;
     if (brush_total > limits.MAX_MAP_BRUSHES) return error.TooManyBrushes;
-    const shift = desc.shift orelse return;
-    if (desc.pieces.len == 0) return error.BadShift;
-    for ([_][]const u8{ shift.out_from, shift.back_from }) |name| {
-        for (desc.zones) |zone| {
-            if (std.mem.eql(u8, zone.name, name)) break;
-        } else return error.BadShift;
+}
+
+fn validateStates(desc: *const MapDesc, part: *const Part) BakeError!void {
+    if (part.states.len < 2 or part.states.len > limits.MAX_PART_STATES) return error.BadPart;
+    for (part.states, 0..) |*state, index| {
+        try validateZoneName(state.name);
+        for (part.states[0..index]) |*earlier| if (std.mem.eql(u8, earlier.name, state.name)) return error.BadPart;
+        for ([_]?[]const u8{ state.breaks, state.helps }) |named| {
+            const wanted = named orelse continue;
+            for (desc.zones) |zone| {
+                if (std.mem.eql(u8, zone.name, wanted)) break;
+            } else return error.BadPart;
+        }
     }
-    assert(desc.zones.len > 0);
+    assert(part.states.len >= 2);
+    assert(part.states.len <= limits.MAX_PART_STATES);
 }
 
 /// Every check that does not need the baked geometry. `bake` runs this
@@ -384,7 +427,7 @@ pub fn validate(desc: *const MapDesc) BakeError!void {
         if (!std.math.isFinite(yaw)) return error.BadSpawnYaws;
     }
     try validateZones(desc.zones);
-    try validatePieces(desc);
+    try validateParts(desc);
 
     assert(vertex_total <= limits.MAX_VERTICES_TOTAL);
     assert(index_total <= limits.MAX_INDICES_TOTAL);
@@ -559,6 +602,15 @@ fn copyPlacement(pool: *MapPool, desc: *const MapDesc) void {
     }
 }
 
+/// States a part does not have stay as built, so none is left undefined.
+pub fn stateOffsets(piece: *const Piece) [limits.MAX_PART_STATES]math.Vec3 {
+    assert(piece.offsets.len > 0);
+    assert(piece.offsets.len < limits.MAX_PART_STATES);
+    var offsets: [limits.MAX_PART_STATES]math.Vec3 = @splat(math.Vec3.zero);
+    @memcpy(offsets[1..][0..piece.offsets.len], piece.offsets);
+    return offsets;
+}
+
 /// Validate `desc`, expand it into `pool`, and return the baked map.
 /// Runs once at init; on error the pool contents are unspecified and
 /// must not be used. The returned pointer lives as long as `pool`.
@@ -571,20 +623,24 @@ pub fn bake(pool: *MapPool, desc: *const MapDesc) BakeError!*const geom.BakedMap
         try emitBrush(&pool.carver, &pool.vertices, pool.indices[0..limits.MAX_INDICES_TOTAL], &vertex_offset, &index_offset, brush);
     }
     const fixed_vertices = vertex_offset;
-    for (desc.pieces, pool.pieces[0..desc.pieces.len]) |*piece, *out| {
+    var piece_count: u32 = 0;
+    for (desc.parts, 0..) |*part, part_index| for (part.pieces) |*piece| {
         const first_vertex = vertex_offset;
         const first_index = index_offset;
         for (piece.brushes) |brush| {
             try emitBrush(&pool.carver, &pool.vertices, pool.indices[0..limits.MAX_INDICES_TOTAL], &vertex_offset, &index_offset, brush);
         }
-        out.* = .{
-            .shift = piece.shift,
+        pool.pieces[piece_count] = .{
+            .part = @intCast(part_index),
+            .offsets = stateOffsets(piece),
+            .sheds = piece.sheds,
             .first_vertex = first_vertex,
             .vertex_count = vertex_offset - first_vertex,
             .first_index = first_index,
             .index_count = index_offset - first_index,
         };
-    }
+        piece_count += 1;
+    };
     if (vertex_offset - fixed_vertices > limits.MAX_PIECE_VERTICES) return error.TooManyVertices;
     const vertices = pool.vertices[0..vertex_offset];
     const indices = pool.indices[0..index_offset];
@@ -592,9 +648,9 @@ pub fn bake(pool: *MapPool, desc: *const MapDesc) BakeError!*const geom.BakedMap
 
     // Post-bake checks need the geometry's bounds (§6.5).
     var bounds = computeBounds(vertices);
-    for (pool.pieces[0..desc.pieces.len]) |piece| {
-        const rest = computeBounds(vertices[piece.first_vertex..][0..piece.vertex_count]);
-        bounds = bounds.expand(rest.min.add(piece.shift)).expand(rest.max.add(piece.shift));
+    for (pool.pieces[0..piece_count]) |piece| {
+        const built = computeBounds(vertices[piece.first_vertex..][0..piece.vertex_count]);
+        for (piece.offsets) |offset| bounds = bounds.expand(built.min.add(offset)).expand(built.max.add(offset));
     }
     for (desc.spawns) |spawn| {
         if (!containsPoint(bounds, spawn)) return error.SpawnOutsideMap;
@@ -614,7 +670,7 @@ pub fn bake(pool: *MapPool, desc: *const MapDesc) BakeError!*const geom.BakedMap
         .bounds_max = bounds.max,
         .zones = pool.zones[0..desc.zones.len],
         .spawn_yaws = pool.spawn_yaws[0..desc.spawn_yaws.len],
-        .pieces = pool.pieces[0..desc.pieces.len],
+        .pieces = pool.pieces[0..piece_count],
     };
     assert(pool.map.vertices.len == vertex_offset);
     return &pool.map;
@@ -626,7 +682,7 @@ pub fn bake(pool: *MapPool, desc: *const MapDesc) BakeError!*const geom.BakedMap
 pub fn comptimeBake(comptime desc: MapDesc) geom.BakedMap {
     @setEvalBranchQuota(1_000_000);
     comptime validate(&desc) catch |err| @compileError("invalid map: " ++ @errorName(err));
-    comptime if (desc.pieces.len > 0) @compileError("moving pieces bake at startup only");
+    comptime if (desc.parts.len > 0) @compileError("moving pieces bake at startup only");
 
     comptime var brushes: [desc.brushes.len]geom.Brush = undefined;
     inline for (desc.brushes, 0..) |brush, i| {

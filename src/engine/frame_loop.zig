@@ -26,6 +26,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const gfx_buffers = @import("../gfx/buffers.zig");
 const maps = @import("../maps/maps.zig");
 const clock = @import("../platform/clock.zig");
 const directors = @import("../ai/director.zig");
@@ -308,7 +309,10 @@ fn runTicks(self: *Engine, now_ns: u64, frame_cmd: *const commands.FrameCommand)
     var ticks_run: u32 = 0;
     while (ticks_run < ticks_planned) : (ticks_run += 1) {
         if (self.sim.tick_index % directors.THINK_TICKS == 0) if (self.dispatch) |dispatch| {
-            if (dispatch.exchange(@intCast(self.sim.tick_index))) |action| diagnostics.logDirector(self, action);
+            const beat = dispatch.exchange(@intCast(self.sim.tick_index));
+            // The new light is ready, and fades in as the pieces move.
+            if (beat.trial == .moves) gfx_buffers.turnLight(&self.mesh);
+            diagnostics.logDirector(self, &beat);
         };
         tick.tickRunOne(&self.sim, &per_tick_cmd);
         const ns = self.net orelse continue;
@@ -684,17 +688,19 @@ fn levelContext(
         .pso = &self.opaque_pso,
         .uniforms = uniforms,
         .sun = if (self.sun) |*sun| sun else null,
-        .phase = stagePhase(self, now_ns),
+        .motions = pieceMotions(self, now_ns),
     };
 }
 
-/// How far out the map's moving pieces are at this render instant.
-fn stagePhase(self: *const Engine, now_ns: u64) f32 {
-    const stage = self.stage orelse return 0;
-    const phase = std.math.lerp(stage.phase_before, stage.phase, renderInterpAlpha(self, now_ns));
-    assert(phase >= 0);
-    assert(phase <= 1);
-    return phase;
+/// Where the map's pieces are at this render instant.
+fn pieceMotions(self: *const Engine, now_ns: u64) gfx_buffers.Motions {
+    var motions = gfx_buffers.Motions.still;
+    const stage = self.stage orelse return motions;
+    motions.blend = std.math.lerp(stage.progress_before, stage.progress, renderInterpAlpha(self, now_ns));
+    assert(motions.blend >= 0);
+    assert(motions.blend <= 1);
+    for (stage.map.pieces, motions.offsets[0..stage.map.pieces.len]) |*piece, *offset| offset.* = stage.offset(piece, motions.blend);
+    return motions;
 }
 
 /// Upload this frame's effects and describe their pass.

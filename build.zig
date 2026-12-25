@@ -373,6 +373,11 @@ pub fn build(b: *std.Build) void {
     pg_messy.step.dependOn(b.getInstallStep());
     pg_messy.addArgs(&.{ "--connections", "messy", "--base-seed", "0xF4A6", "--seeds", "16" });
     perf_gate_step.dependOn(&pg_messy.step);
+    // Team matches try out every new layout of the map on all cores, which
+    // would spoil anything measured meanwhile. The timings go first.
+    for ([_]*std.Build.Step{ &pg_vopr.step, &pg_teams.step, &pg_messy.step }) |played| {
+        for ([_]*std.Build.Step{ &pg_bench.step, &pg_bot_soak.step, &pg_stress.step, &pg_latency.step }) |timed| played.dependOn(timed);
+    }
 
     // `zig build check-layers` — architectural rot insurance. Scans every
     // `@import` under `src/` and fails if a lower layer reaches up into a

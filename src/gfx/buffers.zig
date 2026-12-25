@@ -75,16 +75,30 @@ pub const StaticMesh = struct {
     /// Number of vertices in `vertex_buffer`. Matches both
     /// `vertices.len` and `ao_values.len` -- they're parallel arrays.
     vertex_count: u32,
-    /// `MTLBuffer` of `[2]f32` -- each vertex's sky and bounce light with
-    /// the pieces slid out. Null for meshes whose shader has no pieces.
-    moved_buffer: objc.Id = null,
+    /// `MTLBuffer`s of `[2]f32` -- each vertex's sky and bounce light, for
+    /// the outdoor shader. Null for meshes that use `ao_buffer` instead. A
+    /// map that moves fades from one to another while the third is filled
+    /// for the next move.
+    lights: [LIGHTS]objc.Id = @splat(null),
+    light_source: u32 = 0,
+    light_target: u32 = 0,
     pieces: [limits.MAX_MAP_PIECES]geom.Piece = undefined,
     piece_count: u32 = 0,
 };
 
-/// Mirrors `motion` in `skyline.metal`: offset in xyz, phase in w.
+const LIGHTS: u32 = 3;
+/// Mirrors `motion` in `skyline.metal`: offset in xyz, and in w how far the
+/// light has faded to the new one.
 const Motion = math.Vec4;
 const MOTION_SLOT: c_ulong = 5;
+
+/// Where every piece stands at one instant.
+pub const Motions = struct {
+    offsets: [limits.MAX_MAP_PIECES]math.Vec3,
+    blend: f32,
+
+    pub const still: Motions = .{ .offsets = @splat(math.Vec3.zero), .blend = 0 };
+};
 
 comptime {
     // Pinned size keeps the engine struct's growth predictable.
@@ -151,45 +165,68 @@ pub noinline fn initInPlace(
 
     self.vertex_count = @intCast(vertices.len);
     self.index_count = @intCast(indices.len);
-    self.moved_buffer = null;
+    self.lights = @splat(null);
+    self.light_source = 0;
+    self.light_target = 0;
     self.piece_count = 0;
 }
 
-/// Tell the mesh which of its parts slide, and how it is lit once they
-/// have. With no pieces `moved` is empty and never read.
-pub fn attachPieces(self: *StaticMesh, device: objc.Id, pieces: []const geom.Piece, moved: []const [2]f32) void {
+/// Light the mesh for the outdoor shader, and tell it which of its parts
+/// can move.
+pub fn attachLight(self: *StaticMesh, device: objc.Id, light: []const [2]f32, pieces: []const geom.Piece) void {
     assert(device != null);
+    assert(light.len == self.vertex_count);
     assert(pieces.len <= self.pieces.len);
     @memcpy(self.pieces[0..pieces.len], pieces);
     self.piece_count = @intCast(pieces.len);
-    if (pieces.len == 0) {
-        // Metal wants something bound even where the shader never looks.
-        self.moved_buffer = self.ao_buffer;
-        return;
+    const wanted: u32 = if (pieces.len > 0) LIGHTS else 1;
+    for (self.lights[0..wanted]) |*buffer| {
+        buffer.* = objc.msg(objc.Id, device, objc.sel("newBufferWithBytes:length:options:"), .{
+            @as(?*const anyopaque, @ptrCast(light.ptr)),
+            @as(c_ulong, light.len * @sizeOf([2]f32)),
+            @as(c_ulong, @backingInt(metal_api.MTLResourceOptions.storage_mode_shared)),
+        });
+        assert(buffer.* != null);
     }
-    assert(moved.len == self.vertex_count);
-    self.moved_buffer = objc.msg(objc.Id, device, objc.sel("newBufferWithBytes:length:options:"), .{
-        @as(?*const anyopaque, @ptrCast(moved.ptr)),
-        @as(c_ulong, moved.len * @sizeOf([2]f32)),
-        @as(c_ulong, @backingInt(metal_api.MTLResourceOptions.storage_mode_shared)),
-    });
-    assert(self.moved_buffer != null);
+    self.light_source = 0;
+    self.light_target = if (wanted == LIGHTS) 1 else 0;
 }
 
-/// Draw a mesh with pieces: the fixed parts, then each piece where it is
-/// at `phase` of its way out.
-pub fn drawPieces(self: *const StaticMesh, encoder: objc.Id, phase: f32) void {
+/// The light no frame reads, to be filled for the next move. Any thread may
+/// write it until `turnLight`. The last frame that used it is long gone,
+/// because a move takes seconds.
+pub fn spareLight(self: *const StaticMesh) [][2]f32 {
+    assert(self.piece_count > 0);
+    assert(self.light_source != self.light_target);
+    const buffer = self.lights[LIGHTS - self.light_source - self.light_target];
+    const contents = objc.msg0(?*anyopaque, buffer, objc.sel("contents"));
+    const pairs: [*][2]f32 = @ptrCast(@alignCast(contents.?));
+    return pairs[0..self.vertex_count];
+}
+
+/// Fade from the light shown last to the spare one, now that it is filled.
+pub fn turnLight(self: *StaticMesh) void {
+    assert(self.piece_count > 0);
+    const spare = LIGHTS - self.light_source - self.light_target;
+    self.light_source = self.light_target;
+    self.light_target = spare;
+    assert(self.light_source != self.light_target);
+}
+
+/// Draw a mesh with pieces: the fixed parts, then each piece where it is.
+pub fn drawPieces(self: *const StaticMesh, encoder: objc.Id, motions: *const Motions) void {
     assert(encoder != null);
-    assert(phase >= 0);
-    assert(phase <= 1);
+    assert(motions.blend >= 0);
+    assert(motions.blend <= 1);
+    const fixed = math.Vec4.init(0, 0, 0, motions.blend);
     var from: u32 = 0;
-    for (self.pieces[0..self.piece_count]) |piece| {
+    for (self.pieces[0..self.piece_count], motions.offsets[0..self.piece_count]) |*piece, offset| {
         assert(piece.first_index >= from);
-        drawRange(self, encoder, from, piece.first_index - from, math.Vec4.init(0, 0, 0, phase));
-        drawRange(self, encoder, piece.first_index, piece.index_count, math.Vec4.fromVec3(piece.shift.scale(phase), phase));
+        drawRange(self, encoder, from, piece.first_index - from, fixed);
+        drawRange(self, encoder, piece.first_index, piece.index_count, math.Vec4.fromVec3(offset, motions.blend));
         from = piece.first_index + piece.index_count;
     }
-    drawRange(self, encoder, from, self.index_count - from, math.Vec4.init(0, 0, 0, phase));
+    drawRange(self, encoder, from, self.index_count - from, fixed);
 }
 
 fn drawRange(self: *const StaticMesh, encoder: objc.Id, first_index: u32, index_count: u32, motion: Motion) void {

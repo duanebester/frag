@@ -48,7 +48,9 @@ Small detail stays above head height or flat against a wall, so nobody catches o
 
 ## Moving pieces warn first
 
-An alarm sounds for 1.5 seconds before anything moves, then the piece slides for 2.5, as on Skyline's splitting bridge. Yellow and dark gray stripes should mark the edge of a piece that can move, so you can spot it before the alarm; those are not drawn yet. A move may open or close a route but must never trap anyone or leave a side with a single way out. Ranked maps do not move.
+Almost any part of a map may move, but the landmark, the ramps and the two ends stay put, so people can still say where they are. An alarm sounds for 1.5 seconds before anything moves, then the pieces slide for 2.5. At most three parts change at once, and the map then rests for at least 8 seconds, or nobody could learn a layout.
+
+A piece is either low enough to stand on or it has a slanted top that slides people off. A tall flat top beside the edge of the roof is a way out. Yellow and dark gray stripes should mark the edge of a piece that can move, so you can spot it before the alarm; those are not drawn yet. A move may open or close a route but must never trap anyone or leave a side with a single way out. Ranked maps do not move.
 
 ## The rules can check themselves
 

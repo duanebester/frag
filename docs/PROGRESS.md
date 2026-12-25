@@ -259,9 +259,11 @@ Grouped by area, most game-relevant first. None blocks Milestone 2.
   keep their own score, clock and sides and compare them every tick, so a
   match covers wins, the result screen and the next round. They also catch
   hits on teammates, spawns at the wrong end, stuck bots and a map that never
-  finishes its move. A batch of 16 or more must see every play, a finished
-  round, and the map moving both ways. It found that anyone standing in one tight
-  corner of Skyline stopped the bridge from moving; the stage now only waits for people its
+  finishes its move. Once a second they also check that everyone stands where
+  the trial of the current layout said people can be. A batch of 16 or more
+  must see every play, a finished round, and every part of the map in all of
+  its states. It found that anyone standing in one tight corner of Skyline
+  stopped the bridge from moving; the stage now only waits for people its
   pieces can reach.
 - `zig build vopr -- --connections messy` (`bench/crowd.zig`) plays online
   matches in which people come late, crash and start the game again, or lose
@@ -359,6 +361,12 @@ Non-obvious rules learned the hard way. Read before touching these areas.
   the host is one. A new client's slot starts with empty input and ack rings.
 - Peer slots in the snapshot are compact-packed; find players by
   `player_ids`, never by slot index.
+- The bots have two grounds (`ai/architect.zig`): one for the layout being
+  played and one learning the next. They trade places when a move starts, so
+  never keep a pointer to a ground across a move; ask `architect.ground()`.
+- A part of a map may not carry people somewhere they can jump off the roof.
+  Tall pieces have slanted tops that shed people (`sheds`), and the architect
+  refuses whatever still leads out.
 - The view tick is stamped on a copy of the frame command after
   `tickAdvance`, so prediction history keeps the unstamped value.
 - A client draws the others from `net/playback.zig`, two ticks behind the

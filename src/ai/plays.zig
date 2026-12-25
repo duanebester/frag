@@ -13,6 +13,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const geom = @import("../geom/comptime.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const squads = @import("squad.zig");
@@ -90,10 +91,12 @@ pub const State = struct {
     score_limit: u32,
     /// False while the result is on screen.
     live: bool,
-    /// Where the map's pieces are or are heading, and whether they still
-    /// slide. Both false on a map that stays still.
-    out: bool,
-    moving: bool,
+    /// The state of each part of the map, or where it is heading.
+    layout: geom.Layout,
+    /// The map moves, or its next layout is still being tried out.
+    busy: bool,
+    /// Layouts that failed the trial so far.
+    refusals: u32,
 
     pub fn living(self: *const State) u32 {
         assert(self.bot_count <= self.bots.len);
@@ -330,8 +333,9 @@ fn lineUp(count: u32) State {
         .score = .{ 0, 0 },
         .score_limit = 30,
         .live = true,
-        .out = false,
-        .moving = false,
+        .layout = geom.AS_BUILT,
+        .busy = false,
+        .refusals = 0,
     };
     for (state.bots[0..count], 0..) |*bot, index| bot.* = .{ .position = math.Vec3.init(20 + @as(f32, @floatFromInt(index)), 0, 1), .hp = 1, .ready = false };
     return state;

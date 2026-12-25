@@ -47,7 +47,7 @@ comptime {
     assert(MOVE_TICKS_MAX <= std.math.maxInt(u16));
 }
 
-pub const ExploreError = error{TooManyPlaces};
+pub const ExploreError = error{ TooManyPlaces, Cancelled };
 
 /// One way off the map: the place it starts from and where it went out.
 pub const Escape = struct { from: math.Vec3, out: math.Vec3 };
@@ -132,9 +132,22 @@ pub fn contains(low: math.Vec3, high: math.Vec3, point: math.Vec3) bool {
 // Exploring
 // =============================================================================
 
-pub noinline fn explore(self: *Routes, map: *const geom.BakedMap, bvh: *const accel.Bvh) ExploreError!void {
+pub const ExploreOptions = struct {
+    /// Threads to share the work, this one included. One starts none.
+    workers: u32 = limits.EXPLORE_WORKERS,
+    /// Where people may already be when a map changes shape. The report
+    /// covers them, so a pocket that closes around someone is a trap even
+    /// though no spawn leads there. They are not kept as places.
+    crowd: []const math.Vec3 = &.{},
+    /// Gives up within a fraction of a second once this is set.
+    cancelled: ?*const std.atomic.Value(bool) = null,
+};
+
+pub noinline fn explore(self: *Routes, map: *const geom.BakedMap, bvh: *const accel.Bvh, options: ExploreOptions) ExploreError!void {
     assert(map.spawns.len > 0);
     assert(bvh.tri_count > 0);
+    assert(options.workers > 0);
+    assert(options.workers <= limits.EXPLORE_WORKERS);
     self.count = 0;
     self.origin = map.bounds_min;
     @memset(&self.table, NONE);
@@ -151,17 +164,67 @@ pub noinline fn explore(self: *Routes, map: *const geom.BakedMap, bvh: *const ac
         self.spawn_places[index] = try place(self, map, player.position);
     }
 
-    var next: u32 = 0;
+    try flood(self, map, bvh, 0, &options);
+    const reached = self.count;
+    const zones = self.report.zones_reached;
+    for (options.crowd) |position| try admit(self, map, bvh, position);
+    try flood(self, map, bvh, reached, &options);
+    self.report.sealed_spawns = blocked_spawns + countSealed(self, @intCast(map.spawns.len));
+    countTraps(self, @intCast(map.spawns.len));
+    forget(self, reached);
+    self.report.zones_reached = zones;
+}
+
+/// Explore from place `first` on until nothing new turns up.
+fn flood(self: *Routes, map: *const geom.BakedMap, bvh: *const accel.Bvh, first: u32, options: *const ExploreOptions) ExploreError!void {
+    assert(first <= self.count);
+    var next = first;
     // Every round takes at least one place, and `place` caps those.
     for (0..limits.MAX_ROUTE_PLACES + 1) |_| {
         const batch = @min(self.count - next, BATCH_PLACES);
         if (batch == 0) break;
-        try exploreBatch(self, map, bvh, next, batch);
+        if (options.cancelled) |cancelled| if (cancelled.load(.acquire)) return error.Cancelled;
+        try exploreBatch(self, map, bvh, .{ .first = next, .count = batch, .workers = options.workers });
         next += batch;
     }
     assert(next == self.count);
-    self.report.sealed_spawns = blocked_spawns + countSealed(self, @intCast(map.spawns.len));
-    countTraps(self, @intCast(map.spawns.len));
+}
+
+/// Add where someone at `position` comes to rest, unless it is known.
+fn admit(self: *Routes, map: *const geom.BakedMap, bvh: *const accel.Bvh, position: math.Vec3) ExploreError!void {
+    assert(position.isFinite());
+    assert(self.count > 0);
+    if (placeAt(self, position) != null) return;
+    var player: pawn.Player = undefined;
+    pawn.initInPlace(&player, position, 0);
+    player.position = position;
+    for (0..MOVE_TICKS_MAX) |_| {
+        const before = player.position;
+        pawn.update(&player, &input_state.zero_command, DT, bvh);
+        // Inside something solid now. Nobody can be there: whatever moved in
+        // has pushed them out, or is waiting for them to leave. Nobody falls
+        // far enough on a map to get this fast.
+        const pushed = player.position.sub(before);
+        if (@abs(pushed.x()) > 0.05 or @abs(pushed.y()) > 0.05 or @abs(pushed.z()) > 0.2) return;
+        if (!insideMap(map, player.position)) {
+            if (self.report.first_escape == null) self.report.first_escape = .{ .from = position, .out = player.position };
+            self.report.escapes += 1;
+            return;
+        }
+        if (player.on_ground) break;
+    } else return;
+    _ = try place(self, map, player.position);
+}
+
+/// Drop every place from `count` on. They were added last, so nothing kept
+/// leads to them and no earlier place was filed behind them.
+fn forget(self: *Routes, count: u32) void {
+    assert(count > 0);
+    assert(count <= self.count);
+    for (&self.table) |*slot| if (slot.* != NONE and slot.* >= count) {
+        slot.* = NONE;
+    };
+    self.count = count;
 }
 
 /// Threads try the moves of a batch of places. Which thread tries a move
@@ -189,15 +252,18 @@ const Scouts = struct {
 
 /// Try every move from `count` places, then record where they end in
 /// order, so the graph is the same as if one thread had done it all.
-fn exploreBatch(self: *Routes, map: *const geom.BakedMap, bvh: *const accel.Bvh, first: u32, count: u32) ExploreError!void {
+fn exploreBatch(self: *Routes, map: *const geom.BakedMap, bvh: *const accel.Bvh, batch: struct { first: u32, count: u32, workers: u32 }) ExploreError!void {
+    const first = batch.first;
+    const count = batch.count;
     assert(first + count <= self.count);
+    assert(batch.workers <= limits.EXPLORE_WORKERS);
     var scouts: Scouts = .{ .routes = self, .map = map, .bvh = bvh, .first = first, .count = count };
     {
         var threads: [limits.EXPLORE_WORKERS - 1]std.Thread = undefined;
         var started: u32 = 0;
         defer for (threads[0..started]) |thread| thread.join();
         // Fewer threads only take longer, so failing to start one is fine.
-        if (count > 1) for (&threads) |*thread| {
+        if (count > 1) for (threads[0 .. batch.workers - 1]) |*thread| {
             thread.* = std.Thread.spawn(.{}, Scouts.run, .{&scouts}) catch break;
             started += 1;
         };
@@ -374,7 +440,7 @@ pub fn placeAt(self: *const Routes, position: math.Vec3) ?u32 {
 
 /// The closest place to `position`. A full scan, for a player who
 /// stopped in a cell the explorer never rested in.
-fn nearestPlace(self: *const Routes, position: math.Vec3) u32 {
+pub fn nearestPlace(self: *const Routes, position: math.Vec3) u32 {
     assert(position.isFinite());
     assert(self.count > 0);
     var best: u32 = 0;
@@ -811,7 +877,7 @@ const Rig = struct {
         });
         accel.initInPlace(bvh);
         accel.buildFromMesh(bvh, map.vertices, map.indices);
-        try explore(routes, map, bvh);
+        try explore(routes, map, bvh, .{});
         return .{ .pool = pool, .bvh = bvh, .routes = routes, .map = map };
     }
 

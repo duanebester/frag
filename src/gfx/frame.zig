@@ -79,8 +79,8 @@ pub const OpaqueContext = struct {
     uniforms: *const shaders.FrameUniforms,
     /// Baked sun shadows, for maps whose shader reads them.
     sun: ?*sun_map.SunMap,
-    /// How far out the map's sliding pieces are, 0 to 1.
-    phase: f32,
+    /// Where the map's pieces are.
+    motions: buffers.Motions,
 };
 
 /// Inputs to the HUD pass's encode callback. `frame` carries the
@@ -541,7 +541,7 @@ fn submitFrame(
     );
     assert(command_buffer != null);
 
-    if (opaque_ctx.sun) |sun| sun_map.refresh(sun, command_buffer, opaque_ctx.mesh, opaque_ctx.phase);
+    if (opaque_ctx.sun) |sun| sun_map.refresh(sun, command_buffer, opaque_ctx.mesh, &opaque_ctx.motions);
     rg.execute(graph, command_buffer);
 
     // Whole-frame GPU timer, per-pass GPU counter resolver, and the
@@ -653,20 +653,20 @@ fn encodeOpaque(encoder: objc.Id, ctx: ?*const anyopaque) void {
     assert(op.pso.depth_stencil != null);
 
     // Bind the PSO + shared vertex stage: the mesh vertex buffer at
-    // slot 0, the AO buffer at slot 1, and `FrameUniforms` at slot 2
+    // slot 0, the AO buffer or the light at slot 1, and `FrameUniforms` at slot 2
     // on both stages (see `bindMeshStage`).
     bindMeshStage(encoder, .{
         .pso_state = op.pso.pipeline_state,
         .depth_stencil = op.pso.depth_stencil,
         .buffer_slot0 = op.mesh.vertex_buffer,
-        .buffer_slot1 = op.mesh.ao_buffer,
+        .buffer_slot1 = op.mesh.lights[op.mesh.light_source] orelse op.mesh.ao_buffer,
         .uniforms = @ptrCast(op.uniforms),
         .uniforms_len = @sizeOf(shaders.FrameUniforms),
     });
     if (op.sun) |sun| sun_map.bind(sun, encoder);
-    if (op.mesh.moved_buffer == null) return drawStaticMesh(encoder, op.mesh);
-    objc.msg(void, encoder, objc.sel("setVertexBuffer:offset:atIndex:"), .{ op.mesh.moved_buffer, @as(c_ulong, 0), @as(c_ulong, 4) });
-    buffers.drawPieces(op.mesh, encoder, op.phase);
+    if (op.mesh.lights[0] == null) return drawStaticMesh(encoder, op.mesh);
+    objc.msg(void, encoder, objc.sel("setVertexBuffer:offset:atIndex:"), .{ op.mesh.lights[op.mesh.light_target], @as(c_ulong, 0), @as(c_ulong, 4) });
+    buffers.drawPieces(op.mesh, encoder, &op.motions);
 }
 
 /// One non-instanced indexed draw of a whole mesh.

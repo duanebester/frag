@@ -147,10 +147,10 @@ static half3 bounce(float packed) {
     return half3(2.0 * root * root);
 }
 
-// `motion` slides the piece being drawn by xyz. Its w says how far out the
-// pieces are, which blends the light baked at either end.
+// `motion` slides the piece being drawn by xyz. Its w says how far the map is
+// through a move, which blends the light baked for either end.
 vertex SkylineOut opaque_vertex(uint id [[vertex_id]],
-    device const Vertex* vertices [[buffer(0)]], device const float* light [[buffer(1)]],
+    device const Vertex* vertices [[buffer(0)]], device const packed_float2* light [[buffer(1)]],
     constant FrameUniforms& U [[buffer(2)]], constant float4x4& sun_matrix [[buffer(3)]],
     device const packed_float2* moved [[buffer(4)]], constant float4& motion [[buffer(5)]],
     texture2d<half> sky_image [[texture(1)]]) {
@@ -161,13 +161,14 @@ vertex SkylineOut opaque_vertex(uint id [[vertex_id]],
     out.normal = half3(normal);
     out.material = uint(vertices[id].normal.w);
     out.seed = packed.w;
-    float open = light[id];
-    half3 bounced = bounce(packed.w);
+    float2 here = light[id];
+    float open = here.x;
+    half3 bounced = bounce(here.y);
     if (motion.w > 0) {
         // A face buried at one end has no light there. It only shows once it
         // is out, so it takes the light of the other end all the way.
         float2 there = moved[id];
-        float along = open + packed.w == 0 ? 1 : there.x + there.y == 0 ? 0 : motion.w;
+        float along = here.x + here.y == 0 ? 1 : there.x + there.y == 0 ? 0 : motion.w;
         open = mix(open, there.x, along);
         bounced = mix(bounced, bounce(there.y), half(along));
     }

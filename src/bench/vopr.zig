@@ -127,7 +127,7 @@ pub const Course = struct {
 
         const routes = try gpa.create(pathing.Routes);
         errdefer gpa.destroy(routes);
-        try pathing.explore(routes, map, bvh);
+        try pathing.explore(routes, map, bvh, .{});
 
         const visited = try gpa.alloc(bool, routes.count);
         @memset(visited, false);

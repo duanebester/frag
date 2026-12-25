@@ -200,12 +200,26 @@ pub const Canvas = struct {
         }
     }
 
-    /// Light every patch so far. Work is split between threads, but each
-    /// vertex depends only on the map, so the result never varies.
-    pub fn bakeLight(self: *Canvas, tree: *const accel.Bvh, sunlight: Vec3) !void {
+    pub const LightOptions = struct {
+        /// Toward the sun.
+        sunlight: Vec3,
+        /// Vertices to light, from the first. Scenery comes last.
+        count: u32,
+        /// Threads to share the work, this one included. One starts none.
+        workers: u32,
+        /// Leaves the rest as it was once this is set.
+        cancelled: ?*const std.atomic.Value(bool) = null,
+    };
+
+    /// Light the vertices. Work is split between threads, but each vertex
+    /// depends only on the map, so the result never varies.
+    pub fn bakeLight(self: *Canvas, tree: *const accel.Bvh, options: LightOptions) !void {
         assert(tree.tri_count > 0);
-        assert(sunlight.z() > 0);
-        var job = Job{ .canvas = self, .tree = tree, .sunlight = sunlight, .count = self.vertex_count, .next = .init(0), .rays = undefined };
+        assert(options.sunlight.z() > 0);
+        assert(options.count <= self.vertex_count);
+        assert(options.workers > 0);
+        assert(options.workers <= limits.LIGHT_WORKERS);
+        var job = Job{ .canvas = self, .tree = tree, .sunlight = options.sunlight, .count = options.count, .cancelled = options.cancelled, .next = .init(0), .rays = undefined };
         for (&job.rays, 0..) |*ray, index| {
             const turn = @as(f32, @floatFromInt(@bitReverse(@as(u32, @intCast(index))) >> 8)) / (1 << 24);
             ray.* = occlusion.cosineHemisphereSample((ratio(index, limits.LIGHT_RAYS) + 0.5 / @as(f32, limits.LIGHT_RAYS)), turn);
@@ -213,7 +227,7 @@ pub const Canvas = struct {
         var threads: [limits.LIGHT_WORKERS - 1]std.Thread = undefined;
         var started: u32 = 0;
         defer for (threads[0..started]) |thread| thread.join();
-        for (&threads) |*thread| {
+        for (threads[0 .. options.workers - 1]) |*thread| {
             thread.* = try std.Thread.spawn(.{}, Job.run, .{&job});
             started += 1;
         }
@@ -308,6 +322,7 @@ const Job = struct {
     tree: *const accel.Bvh,
     sunlight: Vec3,
     count: u32,
+    cancelled: ?*const std.atomic.Value(bool),
     next: std.atomic.Value(u32),
     rays: [limits.LIGHT_RAYS]Vec3,
 
@@ -316,6 +331,7 @@ const Job = struct {
         for (0..limits.MAX_DRAW_VERTICES / CHUNK_VERTICES + 1) |_| {
             const first = self.next.fetchAdd(CHUNK_VERTICES, .monotonic);
             if (first >= self.count) return;
+            if (self.cancelled) |cancelled| if (cancelled.load(.acquire)) return;
             for (first..@min(first + CHUNK_VERTICES, self.count)) |index| {
                 self.canvas.samples[index] = gather(self.tree, &self.canvas.vertices[index], self.sunlight, &self.rays);
             }

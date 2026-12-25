@@ -32,28 +32,172 @@ pub const desc = bake.MapDesc{
     },
 };
 
-/// Skyline for the director: the bridge splits in two and slides apart
-/// while cover rises out of the plaza. The strip under the arch stays, so
-/// the gap can still be crossed on a half-metre beam in the open.
-pub const shifting = bake.MapDesc{
-    .brushes = &fixed_brushes,
-    .spawns = desc.spawns,
-    .spawn_yaws = desc.spawn_yaws,
-    .sun_dir = desc.sun_dir,
-    .look = .skyline,
-    .zones = desc.zones ++ &[_]geom.Zone{
-        .{ .name = "plaza", .bounds_min = v(-10, -7.5, 0), .bounds_max = v(10, 4.5, 3) },
-    },
-    .pieces = &.{
-        .{ .shift = v(-4, 0, 0), .brushes = &bridgeHalf(-1) },
-        .{ .shift = v(4, 0, 0), .brushes = &bridgeHalf(1) },
-        .{ .shift = v(0, 0, tall_cover), .brushes = &(cover(-4.4, 3.2, tall_cover) ++ cover(4.4, 3.2, tall_cover)) },
-        .{ .shift = v(0, 0, low_cover), .brushes = &(cover(-3.6, -6.3, low_cover) ++ cover(3.6, -6.3, low_cover)) },
-    },
-    .shift = .{ .out_from = "bridge", .back_from = "plaza" },
+/// Skyline for the director: ten parts change during play, each on its own.
+/// The drum, the arch, the ramps, the gates and the service block never
+/// move, so there is always something to find your way by.
+///
+/// Whatever rises waits under the paving. Yellow caps mark the parts that
+/// make a way up, like the arrows on the ramps.
+pub const shifting = map: {
+    @setEvalBranchQuota(20_000);
+    break :map bake.MapDesc{
+        .brushes = &fixed_brushes,
+        .spawns = desc.spawns,
+        .spawn_yaws = desc.spawn_yaws,
+        .sun_dir = desc.sun_dir,
+        .look = .skyline,
+        .zones = desc.zones ++ &[_]geom.Zone{
+            .{ .name = "plaza", .bounds_min = v(-10, -7.5, 0), .bounds_max = v(10, 4.5, 3) },
+            .{ .name = "north", .bounds_min = v(-10, 10.8, 0), .bounds_max = v(10, 19, 3) },
+        },
+        .parts = &.{
+            // The strip under the arch stays, so the gap can still be crossed
+            // on a half-metre beam in the open.
+            .{ .name = "bridge", .states = &.{
+                .{ .name = "whole", .note = "one deck across the middle" },
+                .{ .name = "split", .note = "an 8 m gap in the deck", .breaks = "bridge" },
+            }, .pieces = &.{
+                .{ .offsets = &.{v(-4, 0, 0)}, .brushes = &bridgeHalf(-1) },
+                .{ .offsets = &.{v(4, 0, 0)}, .brushes = &bridgeHalf(1) },
+            } },
+            .{ .name = "barricades", .states = &.{
+                .{ .name = "down", .note = "the deck is bare" },
+                .{ .name = "up", .note = "low cover on both ends of the deck", .helps = "bridge" },
+            }, .pieces = &.{
+                riser(v(-11, 7.5, deck), 0.5, 2.2, LOW, .plain),
+                riser(v(11, 7.5, deck), 0.5, 2.2, LOW, .plain),
+            } },
+            .{ .name = "lifts", .states = &.{
+                .{ .name = "down", .note = "ramps are the only way to the deck" },
+                .{ .name = "up", .note = "whoever stood on them is on the deck", .helps = "bridge" },
+            }, .pieces = &.{
+                riser(v(-8, 3.6, 0), 2.4, 2.4, deck, .runner),
+                riser(v(8, 3.6, 0), 2.4, 2.4, deck, .runner),
+            } },
+            .{ .name = "pier", .states = &.{
+                .{ .name = "down", .note = "the plaza is open" },
+                .{ .name = "up", .note = "a wall across the plaza, and a way from the deck to the drum", .breaks = "plaza" },
+            }, .pieces = &.{
+                riser(v(0, 2.6, 0), 2, 4.6, drum_top, .runner),
+            } },
+            .{ .name = "plaza", .states = &.{
+                .{ .name = "bare", .note = "no cover" },
+                .{ .name = "low", .note = "low cover on its south side", .helps = "plaza" },
+                .{ .name = "full", .note = "low cover and two walls", .helps = "underpass" },
+            }, .pieces = &.{
+                stepRiser(v(-4.4, 3.2, 0), 2.6, 0.6, 0, tall_cover),
+                stepRiser(v(4.4, 3.2, 0), 2.6, 0.6, 0, tall_cover),
+                stepRiser(v(-3.6, -6.3, 0), 2.6, 0.6, LOW, LOW),
+                stepRiser(v(3.6, -6.3, 0), 2.6, 0.6, LOW, LOW),
+            } },
+            .{ .name = "underpass", .states = &.{
+                .{ .name = "clear", .note = "a straight view through" },
+                .{ .name = "baffled", .note = "two walls block the view, not the way", .breaks = "underpass" },
+            }, .pieces = &.{
+                riser(v(-3, 6.4, 0), 0.4, 2.6, 2.7, .plain),
+                riser(v(3, 8.6, 0), 0.4, 2.6, 2.7, .plain),
+            } },
+            .{ .name = "tunnel", .states = &.{
+                .{ .name = "open", .note = "a covered way through the service block" },
+                .{ .name = "shut", .note = "both ends blocked, only the middle door is left", .breaks = "tunnel" },
+            }, .pieces = &.{
+                riser(v(-3.65, -13.5, 0), 0.4, 1.8, 1.55, .plain),
+                riser(v(3.65, -13.5, 0), 0.4, 1.8, 1.55, .plain),
+            } },
+            .{
+                .name = "service",
+                .states = &.{
+                    .{ .name = "bare", .note = "a long open run along the south wall" },
+                    .{ .name = "walls", .note = "walls that end the long view", .breaks = "service", .helps = "tunnel" },
+                },
+                .pieces = &.{
+                    // No low cover here: from its top the parapet is one jump away.
+                    blade(v(-3.5, -18.4, 0), 2, WALL),
+                    blade(v(3.5, -18.4, 0), 2, WALL),
+                    blade(v(-8.8, -15.8, 0), 2.4, WALL),
+                    blade(v(8.8, -15.8, 0), 2.4, WALL),
+                },
+            },
+            // No walls here: from the deck anyone could jump onto one, and
+            // from there over the parapet.
+            .{ .name = "north", .states = &.{
+                .{ .name = "bare", .note = "an open run behind the bridge" },
+                .{ .name = "cover", .note = "low cover along that run", .helps = "north" },
+            }, .pieces = &.{
+                riser(v(0, 15.4, 0), 2.6, 0.6, LOW, .plain),
+                riser(v(-8, 13, 0), 0.6, 2.4, LOW, .plain),
+                riser(v(8, 13, 0), 0.6, 2.4, LOW, .plain),
+            } },
+            .{ .name = "screens", .states = &.{
+                .{ .name = "down", .note = "both ends look at the plaza" },
+                .{ .name = "up", .note = "a wall shields the way out of each end", .helps = "service" },
+            }, .pieces = &.{
+                blade(v(-17.2, -6.9, 0), 3.4, WALL),
+                blade(v(17.2, -6.9, 0), 3.4, WALL),
+            } },
+        },
+    };
 };
 const tall_cover = 2.42;
-const low_cover = 1.12;
+const drum_top = 3.44;
+/// Shoot over it, or hide behind it. `docs/MAP_DESIGN.md` has the heights.
+const LOW = 1.1;
+/// Blocks the view, and nobody gets on top.
+const WALL = 3.0;
+
+/// A block that rises `height` out of the floor at `base`.
+fn riser(comptime base: Vec3, comptime wide: f32, comptime deep: f32, comptime height: f32, comptime cap: bake.Material) bake.Piece {
+    assert(height > 1);
+    const brushes_below = comptime buried(base, wide, deep, height, cap);
+    return .{ .offsets = &.{v(0, 0, height)}, .brushes = &brushes_below };
+}
+
+/// A block with two more states, each standing some height out of the
+/// floor. Zero keeps it down.
+fn stepRiser(comptime base: Vec3, comptime wide: f32, comptime deep: f32, comptime first: f32, comptime second: f32) bake.Piece {
+    const height = @max(first, second);
+    assert(height > 1);
+    const brushes_below = comptime buried(base, wide, deep, height, .plain);
+    return .{ .offsets = &.{ v(0, 0, first), v(0, 0, second) }, .brushes = &brushes_below };
+}
+
+/// A thin wall across x that comes up through the floor at `base`. Its
+/// slanted top sheds whoever it lifts: from up there they could jump off the
+/// roof.
+fn blade(comptime base: Vec3, comptime deep: f32, comptime height: f32) bake.Piece {
+    assert(height > 1);
+    assert(base.x() != 0);
+    const shape = comptime bladeAt(base, deep, height);
+    return .{ .offsets = &.{v(0, 0, height)}, .brushes = &shape, .sheds = v(if (base.x() < 0) 1 else -1, 0, 0) };
+}
+
+fn bladeAt(base: Vec3, deep: f32, height: f32) [2]Brush {
+    assert(height > 1);
+    assert(deep > 1);
+    const top = base.z() - 0.02;
+    const low = v(base.x() - 0.2, base.y() - deep * 0.5, top - height);
+    const high = v(base.x() + 0.2, base.y() + deep * 0.5, top - 0.6);
+    return .{
+        box(low, high, .plain),
+        // The high side faces the ends of the map, where low cover and ramps
+        // would put its lower edge within a jump.
+        .{ .wedge = .{ .min = v(low.x(), low.y(), high.z()), .max = v(high.x(), high.y(), top), .rising_axis = if (base.x() < 0) .minus_x else .x } },
+    };
+}
+
+/// Just under the paving, with a cap that shows where it is the moment it
+/// cracks the surface.
+fn buried(base: Vec3, wide: f32, deep: f32, height: f32, cap: bake.Material) [2]Brush {
+    assert(wide > 0.3);
+    assert(deep > 0.3);
+    const top = base.z() - 0.02;
+    const x = wide * 0.5;
+    const y = deep * 0.5;
+    return .{
+        box(v(base.x() - x + 0.04, base.y() - y + 0.04, top - height), v(base.x() + x - 0.04, base.y() + y - 0.04, top - 0.12), .plain),
+        box(v(base.x() - x, base.y() - y, top - 0.12), v(base.x() + x, base.y() + y, top), cap),
+    };
+}
 
 /// Skyline without what slides: everything standing on the bridge deck or
 /// hanging under it.
@@ -108,18 +252,6 @@ fn span(comptime side: f32, near: f32, far: f32, low: Vec3, high: Vec3, material
     const a = side * near;
     const b = side * far;
     return box(v(@min(a, b), low.y(), low.z()), v(@max(a, b), high.y(), high.z()), material);
-}
-
-/// Cover that waits just under the paving, with a yellow cap that shows
-/// where it is the moment it cracks the surface.
-fn cover(comptime x: f32, comptime y: f32, comptime height: f32) [2]Brush {
-    assert(height > 0.5);
-    assert(@abs(x) < 6);
-    const top = -0.02;
-    return .{
-        box(v(x - 1.3, y - 0.3, top - height), v(x + 1.3, y + 0.3, top - 0.12), .plain),
-        box(v(x - 1.34, y - 0.34, top - 0.12), v(x + 1.34, y + 0.34, top), .runner),
-    };
 }
 
 const brushes = [_]Brush{
@@ -263,22 +395,23 @@ pub const Surface = struct {
     /// The drawn vertices and indices of each of the map's pieces.
     pieces: [limits.MAX_MAP_PIECES]geom.Piece = undefined,
     piece_count: u32 = 0,
+    /// How many of the vertices are the roof. The city comes after them.
+    roof_count: u32 = 0,
 };
 
-/// Draw any rooftop `map`. Its first brush is the roof.
-pub fn finish(gpa: std.mem.Allocator, map: *const bake.MapDesc, pool: *bake.MapPool, tree: *const accel.Bvh, ambient: *occlusion.AoPool) !Surface {
+/// Draw any rooftop `map`. Its first brush is the roof. `canvas` is scratch
+/// memory, unless a `Relighter` takes it over.
+pub fn finish(canvas: *surfaces.Canvas, map: *const bake.MapDesc, pool: *bake.MapPool, tree: *const accel.Bvh, ambient: *occlusion.AoPool) !Surface {
     assert(tree.tri_count * 3 == pool.map.indices.len);
     assert(map.look.outdoors());
     assert(map.sun_dir.z() < 0);
-    const canvas = try gpa.create(surfaces.Canvas);
-    defer gpa.destroy(canvas);
-
     const vertices = pool.vertices[pool.map.vertices.len..];
     const indices = pool.indices[pool.map.indices.len..];
     canvas.initInPlace(vertices, indices, &ambient.ao_values);
-    var surface: Surface = .{ .vertices = &.{}, .indices = &.{}, .light = &.{}, .piece_count = @intCast(map.pieces.len) };
-    try compose(canvas, &pool.carver, map, 0, surface.pieces[0..map.pieces.len]);
-    try canvas.bakeLight(tree, map.sun_dir.neg());
+    var surface: Surface = .{ .vertices = &.{}, .indices = &.{}, .light = &.{} };
+    surface.piece_count = try compose(canvas, &pool.carver, map, &surface.pieces);
+    surface.roof_count = canvas.vertex_count;
+    try canvas.bakeLight(tree, .{ .sunlight = map.sun_dir.neg(), .count = canvas.vertex_count, .workers = limits.LIGHT_WORKERS });
     canvas.finishLight();
     city(canvas);
     ambient.count = canvas.vertex_count;
@@ -288,63 +421,93 @@ pub fn finish(gpa: std.mem.Allocator, map: *const bake.MapDesc, pool: *bake.MapP
     return surface;
 }
 
-/// Sky light and packed bounce for each drawn vertex once every piece has
-/// slid out. `tree` must hold the map in that shape. Draws the whole roof
-/// again in scratch memory, since light reaches far beyond the pieces.
-/// The caller frees the result.
-pub fn lightSlidOut(gpa: std.mem.Allocator, map: *const bake.MapDesc, surface: *const Surface, carver: *carve.Carver, tree: *const accel.Bvh) ![][2]f32 {
-    assert(map.pieces.len > 0);
-    assert(surface.vertices.len > 0);
-    const canvas = try gpa.create(surfaces.Canvas);
-    defer gpa.destroy(canvas);
-
-    const vertices = try gpa.alloc(geom.Vertex, surface.vertices.len);
-    defer gpa.free(vertices);
-
-    const indices = try gpa.alloc(u32, surface.indices.len);
-    defer gpa.free(indices);
-
-    const sky = try gpa.alloc(f32, surface.vertices.len);
-    defer gpa.free(sky);
-
-    const light = try gpa.alloc([2]f32, surface.vertices.len);
-    errdefer gpa.free(light);
-
-    canvas.initInPlace(vertices, indices, sky);
-    var pieces: [limits.MAX_MAP_PIECES]geom.Piece = undefined;
-    try compose(canvas, carver, map, 1, pieces[0..map.pieces.len]);
-    try canvas.bakeLight(tree, map.sun_dir.neg());
-    canvas.finishLight();
-    // The city is too far away to notice.
-    for (light, surface.vertices, surface.light) |*out, vertex, open| out.* = .{ open, vertex.position.v[3] };
-    for (light[0..canvas.vertex_count], vertices[0..canvas.vertex_count], sky[0..canvas.vertex_count]) |*out, vertex, open| {
-        out.* = .{ open, vertex.position.v[3] };
-    }
-    return light;
+/// Sky light and packed bounce for each drawn vertex, as the shader reads
+/// them.
+pub fn packLight(canvas: *const surfaces.Canvas, out: [][2]f32) void {
+    assert(out.len == canvas.vertex_count);
+    assert(out.len <= canvas.light.len);
+    for (out, canvas.light[0..out.len], canvas.vertices[0..out.len]) |*pair, open, *vertex| pair.* = .{ open, vertex.position.v[3] };
 }
 
-/// Draw the roof with its pieces at `phase` of their way out.
-fn compose(canvas: *surfaces.Canvas, carver: *carve.Carver, map: *const bake.MapDesc, phase: f32, pieces: []geom.Piece) !void {
-    assert(pieces.len == map.pieces.len);
+/// Lights the roof again for another layout. Light reaches far beyond the
+/// parts that move, so every vertex of the roof is done.
+pub const Relighter = struct {
+    /// The canvas `finish` drew on, and what it drew.
+    canvas: *surfaces.Canvas,
+    pieces: [limits.MAX_MAP_PIECES]geom.Piece,
+    piece_count: u32,
+    roof_count: u32,
+    sunlight: Vec3,
+    /// The pieces' vertices as built, one run after another.
+    built: []Vec3,
+
+    pub fn init(gpa: std.mem.Allocator, canvas: *surfaces.Canvas, surface: *const Surface, map: *const bake.MapDesc) !Relighter {
+        assert(surface.piece_count > 0);
+        assert(surface.vertices.ptr == canvas.vertices.ptr);
+        const first = surface.pieces[0].first_vertex;
+        const built = try gpa.alloc(Vec3, surface.roof_count - first);
+        for (built, canvas.vertices[first..surface.roof_count]) |*position, *vertex| position.* = vertex.position;
+        return .{
+            .canvas = canvas,
+            .pieces = surface.pieces,
+            .piece_count = surface.piece_count,
+            .roof_count = surface.roof_count,
+            .sunlight = map.sun_dir.neg(),
+            .built = built,
+        };
+    }
+
+    pub fn deinit(self: *Relighter, gpa: std.mem.Allocator) void {
+        assert(self.built.len > 0);
+        gpa.free(self.built);
+        self.* = undefined;
+    }
+
+    /// `tree` must hold the map in `layout`. Starts no threads, so it takes
+    /// a second or two; run it away from the game.
+    pub fn run(self: *Relighter, tree: *const accel.Bvh, layout: *const geom.Layout, out: [][2]f32, cancelled: *const std.atomic.Value(bool)) void {
+        assert(self.piece_count > 0);
+        assert(out.len == self.canvas.vertex_count);
+        const first = self.pieces[0].first_vertex;
+        for (self.pieces[0..self.piece_count]) |*piece| {
+            const at = piece.offsets[layout[piece.part]];
+            for (self.canvas.vertices[piece.first_vertex..][0..piece.vertex_count], self.built[piece.first_vertex - first ..][0..piece.vertex_count]) |*vertex, built| {
+                vertex.position = built.add(at);
+            }
+        }
+        self.canvas.bakeLight(tree, .{ .sunlight = self.sunlight, .count = self.roof_count, .workers = 1, .cancelled = cancelled }) catch unreachable; // Only starting a thread can fail.
+        if (cancelled.load(.acquire)) return;
+        self.canvas.finishLight();
+        packLight(self.canvas, out);
+    }
+};
+
+/// Draw the roof as built. Returns how many pieces it has.
+fn compose(canvas: *surfaces.Canvas, carver: *carve.Carver, map: *const bake.MapDesc, pieces: *[limits.MAX_MAP_PIECES]geom.Piece) !u32 {
     assert(canvas.vertex_count == 0);
+    assert(map.brushes.len > 0);
     for (map.brushes, 0..) |*brush, index| try draw(canvas, carver, brush, if (index == 0) .roof else null);
-    if (map.look == .skyline and pieces.len == 0) lamps(canvas, -7.2, 7.2);
-    for (map.pieces, pieces) |*piece, *out| {
+    if (map.look == .skyline and map.parts.len == 0) lamps(canvas, -7.2, 7.2);
+    var count: u32 = 0;
+    for (map.parts, 0..) |*part, part_index| for (part.pieces) |*piece| {
         const first_vertex = canvas.vertex_count;
         const first_index = canvas.index_count;
         for (piece.brushes) |*brush| try draw(canvas, carver, brush, null);
+        const offsets = bake.stateOffsets(piece);
         // Whatever slides sideways is half of the bridge.
-        if (piece.shift.x() < 0) lamps(canvas, -7.2, -0.3);
-        if (piece.shift.x() > 0) lamps(canvas, 0.3, 7.2);
-        for (canvas.vertices[first_vertex..canvas.vertex_count]) |*vertex| vertex.position = vertex.position.add(piece.shift.scale(phase));
-        out.* = .{
-            .shift = piece.shift,
+        if (offsets[1].x() < 0) lamps(canvas, -7.2, -0.3);
+        if (offsets[1].x() > 0) lamps(canvas, 0.3, 7.2);
+        pieces[count] = .{
+            .part = @intCast(part_index),
+            .offsets = offsets,
             .first_vertex = first_vertex,
             .vertex_count = canvas.vertex_count - first_vertex,
             .first_index = first_index,
             .index_count = canvas.index_count - first_index,
         };
-    }
+        count += 1;
+    };
+    return count;
 }
 
 /// Render-only materials, after the four in `bake.Material`. Everything
@@ -375,14 +538,16 @@ fn draw(canvas: *surfaces.Canvas, carver: *carve.Carver, brush: *const Brush, to
                 for (&corners, face) |*corner, index| corner.* = solid.vertices[index].position;
                 canvas.flat(corners, solid.vertices[face[0]].normal, material);
             }
-            for (0..limits.MAX_RAMP_ARROWS) |index| {
+            // Arrows mark a way up. Steeper than this is not one.
+            const run = if (w.rising_axis == .x or w.rising_axis == .minus_x) w.max.x() - w.min.x() else w.max.y() - w.min.y();
+            if (w.max.z() - w.min.z() < run) for (0..limits.MAX_RAMP_ARROWS) |index| {
                 const arms = geom.rampArrow(w.min, w.max, w.rising_axis, @intCast(index)) orelse break;
                 for (arms) |arm| canvas.flat(
                     .{ arm[0].position, arm[1].position, arm[2].position, arm[3].position },
                     arm[0].normal,
                     @backingInt(bake.Material.runner),
                 );
-            }
+            };
         },
     }
 }
@@ -496,7 +661,9 @@ test "Skyline: the visual mesh hides nothing solid and leaves the routes open" {
     accel.initInPlace(tree);
     accel.buildFromMesh(tree, map.vertices, map.indices);
     occlusion.initInPlace(ambient);
-    const surface = try finish(testing.allocator, &desc, pool, tree, ambient);
+    const canvas = try testing.allocator.create(surfaces.Canvas);
+    defer testing.allocator.destroy(canvas);
+    const surface = try finish(canvas, &desc, pool, tree, ambient);
     try testing.expectEqual(map.indices.len, tree.tri_count * 3);
     try testing.expectEqual(surface.vertices.len, surface.light.len);
     for (surface.indices) |index| try testing.expect(index < surface.vertices.len);

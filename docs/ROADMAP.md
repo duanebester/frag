@@ -25,7 +25,7 @@ Players can fight bots on Skyline, a rooftop with an exposed bridge, an underpas
 
 Skyline is four against four: you and three blue bots start in the west, four red bots in the east. Bots fight as a squad: at most two shoot at the same player, and they tell their own side where an enemy was. The screen stays nearly empty: one bar for shield and body, a radar, and an arc towards whoever hit you. The rifle shows its own rounds, 36 to a magazine, and `R` reloads. It is modelled on Halo 2's battle rifle: three-round bursts and a 2× scope. `--gun` swaps its look for another one, or for a file you wrote yourself. Clicking the mouse wheel turns the scope on or off, and the mouse slows to match, while damage, accuracy and running speed stay the same. A reload, a throw or a melee swing turns it off. Holding `Tab` shows the score, everyone's kills and deaths, and who killed whom. `F` lunges and strikes: it breaks a full shield, or kills if none is left. The right mouse button or `G` throws one of two grenades per life: it bounces, goes off a second after it first lands, and walls block the blast. Bots throw them too. Landing, strafing and shooting move the view without moving the aim, and everyone's footsteps can be heard, so you can tell when somebody is coming.
 
-With `--director`, the red bots play as one team. They gather, then push through one lane or pin you from the front while others come round, and they fall back together after losses. Settle in one place and you get the pincer; stay on the bridge and the bridge splits. With `--adviser`, a language model on this machine commands them: it picks the plays and decides when the ground moves.
+With `--director`, the red bots play as one team. They gather, then push through one lane or pin you from the front while others come round, and they fall back together after losses. Settle in one place and you get the pincer. Stay longer and the map itself drives you out: Skyline has ten parts that rise, sink or slide, in any combination. Before the map moves, the game tries the new layout out on a private copy and refuses it if anyone could get out or get stuck. With `--adviser`, a language model on this machine commands them: it picks the plays and which parts change.
 
 Online matches have two teams as well. Whoever joins gets the smaller side or the one they ask for, and every player sees the same score, kills, deaths and result as the server.
 
@@ -147,13 +147,15 @@ Reject openings that change who can see or shoot whom. Compare GPU splats with i
 - [x] Run the bots and the director on the server (`--server --bots 4 --director`). Clients only receive the results.
 - [ ] Move the map on a server. Clients need the pieces' position in each snapshot to predict against them, and the handshake must first agree on the map (stage 3).
 - [x] Run the bots as one team (`ai/plays.zig`): push, pincer, hold, hunt and regroup. In simulated matches against a player who camps the bridge, the red team went from 0.62 to 0.85 kills per death. Against equal bots it stayed even, partly because only two bots may shoot at one player.
-- [x] Move the map during play. On `skyline_shifting` the bridge splits and cover rises in the plaza. An alarm warns for 1.5 seconds, then the pieces slide for 2.5. People and bullet holes ride along, and a move waits rather than crush anyone. The light is baked for both ends at startup.
-- [x] Let a language model on this machine command the red team (`--adviser HOST:PORT`). It thinks for up to 256 tokens, then picks a play, its places and whether the map moves. Every order is checked, and the director picks for itself if none comes.
+- [x] Move the map during play. An alarm warns for 1.5 seconds, then the pieces slide for 2.5. People and bullet holes ride along, and a move waits rather than crush anyone.
+- [x] Make all of Skyline dynamic, offline (`skyline_shifting`). Ten parts, made of 24 pieces, change on their own: the bridge, its barricades, two lifts, a pier, the plaza, the underpass, the tunnel, the service run, the north lane and the screens. The landmark, the ramps and the block around the tunnel stay, so people can still find their way.
+- [x] Try out every layout before the map goes there (`ai/architect.zig`). Two background threads explore it with the real movement code, teach it to the bots and light it, while the match goes on. On an M2 Max that takes about 5 seconds beside a running game, so the map moves 6 seconds after the director asks.
+- [x] Let a language model on this machine command the red team (`--adviser HOST:PORT`). It thinks for up to 256 tokens, then picks a play, its places and up to three changes to the map. Every order is checked, and the director picks for itself if none comes.
 - [ ] Try a small decision model as commander. These models pick from a list in well under a second, without writing text. Reading only the first token of an untrained Qwen4 took 0.33 s, but its pick changed with the order of the list in 7 of 8 test situations, so it needs training on recorded matches first.
 - [ ] Record accepted advice, so a match with an adviser can be replayed.
 - [ ] Have people play it and tune it. The five seconds before a flank, the nine before the map moves and the alarm's volume are guesses.
 
-Next to try: a different arena each round, and prepared walls that break. Ranked maps stay still.
+Next to try: parts that change on generated maps too, a different arena each round, and prepared walls that break. Ranked maps stay still.
 
 ## 7. Let people describe and evaluate arenas
 

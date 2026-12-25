@@ -539,6 +539,7 @@ comptime {
     _ = @import("ai/bot.zig");
     _ = @import("ai/adviser.zig");
     _ = @import("ai/director.zig");
+    _ = @import("ai/architect.zig");
     _ = @import("ai/dispatch.zig");
     _ = @import("ai/plays.zig");
     _ = @import("ai/squad.zig");

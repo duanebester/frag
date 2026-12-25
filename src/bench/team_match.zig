@@ -21,6 +21,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const ai_bot = @import("../ai/bot.zig");
+const architects = @import("../ai/architect.zig");
+const geom = @import("../geom/comptime.zig");
 const damage = @import("../sim/systems/damage.zig");
 const directors = @import("../ai/director.zig");
 const dispatches = @import("../ai/dispatch.zig");
@@ -62,6 +64,9 @@ const STUCK_TICKS: u32 = 20 * HZ;
 const STUCK_M: f32 = 0.5;
 /// The map waits for people in its way, but it may not hang for good.
 const BLOCKED_TICKS_MAX: u32 = 20 * HZ;
+/// Someone standing farther than this from every place the explorer reached
+/// is where it said nobody could be. Places are half a metre apart.
+const STRANDED_M: f32 = 1.5;
 
 pub const PLAY_KINDS = std.meta.tags(plays.Kind).len;
 
@@ -71,35 +76,40 @@ comptime {
     assert(STUCK_TICKS > 14 * HZ);
 }
 
-/// What team matches need of a map beyond the course: how to move it, and
-/// what bots know of it before and after.
+/// What team matches need of a map beyond the course: what bots know of it,
+/// and how to change it.
 pub const Yard = struct {
     course: *vopr.Course,
-    shift: ?map_bake.Shift,
-    /// Null on a map that stays still.
+    parts: []const map_bake.Part,
+    ground: *tactics.Ground,
+    /// Both null on a map that stays still.
     stage: ?*stages.Stage,
-    /// At rest, and slid out. The same one twice without a stage.
-    grounds: [2]*tactics.Ground,
+    architect: ?*architects.Architect,
 
     /// Lives as long as the course, so nothing frees it.
     pub fn init(gpa: std.mem.Allocator, course: *vopr.Course, desc: *const map_bake.MapDesc) !Yard {
         assert(maps.active == course.map);
-        const rest = try gpa.create(tactics.Ground);
-        rest.* = try tactics.Ground.init(gpa, course.map, course.bvh);
-        var self: Yard = .{ .course = course, .shift = null, .stage = null, .grounds = .{ rest, rest } };
-        if (desc.shift == null) return self;
+        const ground = try gpa.create(tactics.Ground);
+        ground.* = try tactics.Ground.init(gpa, course.map, course.bvh);
+        var self: Yard = .{ .course = course, .parts = desc.parts, .ground = ground, .stage = null, .architect = null };
+        if (desc.parts.len == 0) return self;
 
-        assert(desc.pieces.len > 0);
         const stage = try gpa.create(stages.Stage);
         stage.initInPlace(course.map, course.pool.vertices[0..course.map.vertices.len], course.bvh);
-        stage.place(1);
-        defer stage.place(0);
-        const out = try gpa.create(tactics.Ground);
-        out.* = try tactics.Ground.init(gpa, course.map, course.bvh);
-        self.shift = desc.shift;
+        const architect = try gpa.create(architects.Architect);
+        try architect.initInPlace(gpa, ground);
+        // Nobody is playing meanwhile, so it may use every core.
+        architect.workers = limits.EXPLORE_WORKERS;
         self.stage = stage;
-        self.grounds[1] = out;
+        self.architect = architect;
         return self;
+    }
+
+    /// The ground bots would use now.
+    fn known(self: *const Yard) *const tactics.Ground {
+        const architect = self.architect orelse return self.ground;
+        assert(self.stage != null);
+        return architect.ground();
     }
 };
 
@@ -128,7 +138,7 @@ pub const Conditions = struct {
 pub fn conditionsFrom(yard: *const Yard, seed: u64) Conditions {
     var random: rng.Rng = undefined;
     rng.initInPlace(&random, seed ^ 0x7EA3_5EED_7EA3_5EED);
-    const ground = yard.grounds[0];
+    const ground = yard.ground;
     assert(ground.lane_count > 0);
     var conditions: Conditions = .{
         .enemies = 1 + rng.next_u32_below(&random, ENEMIES_MAX),
@@ -165,8 +175,16 @@ pub const Outcome = struct {
     /// Rounds played to the end and followed by a new one.
     rounds: u32 = 0,
     calls: [PLAY_KINDS]u32 = @splat(0),
-    /// Times the map moved out, and back.
-    shifts: [2]u32 = .{ 0, 0 },
+    /// Times the map moved, and layouts the trial refused.
+    moves: u32 = 0,
+    refused: u32 = 0,
+    /// Most parts of the map that changed in one move.
+    changes_max: u32 = 0,
+    /// Bit s of entry p is set once part p has been sent to state s.
+    states: geom.Layout = @splat(0),
+    /// Seconds on which someone stood where the bots' map has no place.
+    stranded: u32 = 0,
+    stranded_at: ?math.Vec3 = null,
     /// Orders the commander gave, and those the director refused.
     orders: u32 = 0,
     orders_refused: u32 = 0,
@@ -242,8 +260,9 @@ pub fn run(gpa: std.mem.Allocator, yard: *Yard, seed: u64, ticks: u32) !Outcome 
     assert(maps.active == yard.course.map);
     // The last match may have left the map anywhere.
     if (yard.stage) |stage| {
-        stage.place(0);
-        stage.initInPlace(yard.course.map, yard.course.pool.vertices[0..yard.course.map.vertices.len], yard.course.bvh);
+        stage.jump(&geom.AS_BUILT);
+        stage.waited = 0;
+        yard.architect.?.reset();
     }
 
     // A server without clients. Nothing is ever sent, but it brings every
@@ -272,6 +291,7 @@ pub fn run(gpa: std.mem.Allocator, yard: *Yard, seed: u64, ticks: u32) !Outcome 
         checkBook(self, reset);
         _ = vopr.checkPlaces(yard.course, &self.book.positions, &server.sim, &self.outcome.places);
         watchProgress(self);
+        findStranded(self);
         if (soak_peer.soakPeerLatestPublished(server)) |snap| {
             self.outcome.fingerprint = std.hash.XxHash3.hash(self.outcome.fingerprint, std.mem.asBytes(snap));
         }
@@ -285,7 +305,7 @@ noinline fn matchInitInPlace(self: *Match, yard: *Yard, server: *soak_peer.SoakP
     self.conditions = conditions;
     self.server = server;
     self.outcome = .{ .fingerprint = seed };
-    self.ground = yard.grounds[0];
+    self.ground = yard.known();
     self.walker.initInPlace();
     var state = seed ^ 0x3A57_3A57;
     for (&self.randoms) |*random| rng.initInPlace(random, rng.splitMix64(&state));
@@ -315,7 +335,7 @@ noinline fn matchInitInPlace(self: *Match, yard: *Yard, server: *soak_peer.SoakP
         vitals.healthResetSlot(&sim.health, slot);
     }
     self.squad.initInPlace(&.{
-        .ground = yard.grounds[0],
+        .ground = yard.known(),
         .peer_players = server.peer_players,
         .host = &sim.player,
         .health = &sim.health,
@@ -329,9 +349,10 @@ noinline fn matchInitInPlace(self: *Match, yard: *Yard, server: *soak_peer.SoakP
     self.dispatch.initInPlace(&.{
         .squad = &self.squad,
         .match = &sim.match,
+        .ground = yard.known(),
         .stage = yard.stage,
-        .grounds = .{ yard.grounds[0], yard.grounds[1] },
-        .shift = yard.shift,
+        .architect = yard.architect,
+        .parts = yard.parts,
         .adviser = null,
         .drill = null,
     });
@@ -370,7 +391,7 @@ fn beginTick(self: *Match) input_state.FrameCommand {
         self.ground = self.squad.ground;
         self.walker.initInPlace();
     }
-    assert(self.ground == self.yard.grounds[0] or self.ground == self.yard.grounds[1]);
+    assert(self.ground == self.yard.known());
     return personCommand(self);
 }
 
@@ -385,10 +406,27 @@ fn direct(self: *Match, t: u32) void {
         if (self.conditions.commander and rng.next_u32_below(random, 8) == 0) commandDirector(self);
         dispatch.work();
     }
-    const action = dispatch.exchange(t) orelse return;
-    switch (action) {
+    // The trial ends when it ends: now and then after the map was due.
+    if (self.yard.architect) |architect| {
+        const asked = architect.turn.load(.acquire) == .asked;
+        if (asked and rng.next_u32_below(random, 8) == 0) architect.work();
+    }
+    const beat = dispatch.exchange(t);
+    switch (beat.trial) {
+        .none => {},
+        .refused => self.outcome.refused += 1,
+        .moves => {
+            const stage = self.yard.stage.?;
+            self.outcome.moves += 1;
+            for (&self.outcome.states, stage.target) |*seen, state| seen.* |= @as(u8, 1) << @intCast(state);
+            var changed: u32 = 0;
+            for (stage.source, stage.target) |before, after| changed += @intFromBool(before != after);
+            self.outcome.changes_max = @max(self.outcome.changes_max, changed);
+        },
+    }
+    switch (beat.action orelse return) {
         .play => |*orders| self.outcome.calls[@backingInt(orders.plan.kind)] += 1,
-        .shift => |move| self.outcome.shifts[@intFromBool(!move.out)] += 1,
+        .reshape => assert(!self.yard.architect.?.idle()),
         .march => unreachable, // Only a drill marches.
     }
     assert(dispatch.turn.load(.acquire) == .director);
@@ -411,19 +449,29 @@ fn commandDirector(self: *Match) void {
     // Every eighth lane or so does not exist, and a slow model answers a
     // question from up to half a minute ago.
     const age = rng.next_u32_below(random, 30 * HZ);
-    const advice: directors.Advice = .{
+    var advice: directors.Advice = .{
         .plan = .{
             .kind = @fromBackingInt(@intCast(rng.next_u32_below(random, PLAY_KINDS))),
             .place = rng.next_u32_below(random, lanes + 1),
             .by_lane = rng.next_u32_below(random, lanes + 1),
         },
-        .shift = rng.next_u32_below(random, 3) == 0,
         .made = state.tick -| age,
     };
+    const parts: u32 = @intCast(self.yard.parts.len);
+    var nonsense = advice.plan.place >= lanes or advice.plan.by_lane >= lanes;
+    if (rng.next_u32_below(random, 2) == 0) {
+        advice.change_count = 1 + rng.next_u32_below(random, limits.MAX_PART_CHANGES);
+        for (advice.changes[0..advice.change_count]) |*change| {
+            // Now and then a part or a state that does not exist.
+            const part = rng.next_u32_below(random, parts + @intFromBool(rng.next_u32_below(random, 8) == 0 or parts == 0));
+            const states: u32 = if (part < parts) @intCast(self.yard.parts[part].states.len) else 1;
+            change.* = .{ .part = part, .state = rng.next_u32_below(random, states + @intFromBool(rng.next_u32_below(random, 8) == 0)) };
+            nonsense = nonsense or part >= parts or change.state >= states;
+        }
+    }
     const taken = director.advise(advice, state.tick);
     self.outcome.orders += 1;
     self.outcome.orders_refused += @intFromBool(!taken);
-    const nonsense = advice.plan.place >= lanes or advice.plan.by_lane >= lanes;
     self.outcome.nonsense_taken += @intFromBool(taken and nonsense);
 }
 
@@ -590,6 +638,28 @@ fn watchProgress(self: *Match) void {
     }
 }
 
+/// Once a second, with the map at rest, check that everyone who stands on
+/// something stands where the trial of this layout said they could be, and
+/// so could get back from.
+fn findStranded(self: *Match) void {
+    const t: u32 = @intCast(self.server.sim.tick_index);
+    const stage = self.yard.stage orelse return;
+    if (t % HZ != 0 or stage.moving()) return;
+    const routes = self.yard.known().routes;
+    assert(routes.count > 0);
+    for (0..self.bots() + 1) |seat| {
+        const slot: u32 = if (seat == 0) HOST else @intCast(seat - 1);
+        if (!vitals.isAlive(&self.server.sim.health, slot)) continue;
+        const player = hit_check.seatPlayer(&self.server.sim, @intCast(seat)).?;
+        if (!player.on_ground) continue;
+        assert(player.position.isFinite());
+        const nearest = routes.positions[pathing.nearestPlace(routes, player.position)];
+        if (nearest.sub(player.position).length() <= STRANDED_M) continue;
+        self.outcome.stranded += 1;
+        if (self.outcome.stranded_at == null) self.outcome.stranded_at = player.position;
+    }
+}
+
 /// The first invariant `outcome` breaks, or null when it holds them all.
 pub fn violation(outcome: *const Outcome) ?[]const u8 {
     assert(outcome.orders_refused <= outcome.orders);
@@ -604,6 +674,8 @@ pub fn violation(outcome: *const Outcome) ?[]const u8 {
     if (outcome.nonsense_taken != 0) return "the director took an order for a place that does not exist";
     if (outcome.questions_cut != 0) return "the match did not fit in the commander's question";
     if (outcome.stuck_ticks > STUCK_TICKS) return "a bot got stuck on its way somewhere";
+    if (outcome.stranded != 0) return "someone stood where the map has no way back";
+    if (outcome.changes_max > limits.MAX_PART_CHANGES) return "too much of the map changed at once";
     if (outcome.blocked_ticks > BLOCKED_TICKS_MAX) return "the map never finished its move";
     return null;
 }

@@ -70,8 +70,8 @@ pub const Style = enum(u2) {
 };
 pub const STYLE_COUNT: u32 = 3;
 
-/// What bots know about a map before they enter it. Shared by every bot
-/// and never written while they play.
+/// What bots know about a map in one layout, before they enter it. Shared
+/// by every bot and never written while any of them uses it.
 pub const Ground = struct {
     map: *const geom.BakedMap,
     bvh: *const accel.Bvh,
@@ -79,6 +79,9 @@ pub const Ground = struct {
     /// How good each place is to hold: the share of the map it overlooks,
     /// less half the share that can hit its body.
     views: []f32,
+    /// Memory for `views`, enough for any layout.
+    view_memory: []f32,
+    /// The same in every layout, so any thread may read them.
     lanes: [limits.MAX_LANES]u32,
     lane_count: u32,
 
@@ -87,16 +90,18 @@ pub const Ground = struct {
         assert(bvh.tri_count > 0);
         const routes = try gpa.create(pathing.Routes);
         errdefer gpa.destroy(routes);
-        try pathing.explore(routes, map, bvh);
+        try pathing.explore(routes, map, bvh, .{});
         // Spawns alternate sides, as `peerSpawnForSlot` already assumes.
         if (map.spawns.len % 2 != 0) return error.OddSpawnCount;
         if (!routes.report.sound(map)) return error.BrokenMap;
 
-        const views = try gpa.alloc(f32, routes.count);
-        errdefer gpa.free(views);
-        measureViews(views, map, routes, bvh);
+        const view_memory = try gpa.alloc(f32, limits.MAX_ROUTE_PLACES);
+        errdefer gpa.free(view_memory);
+        const views = view_memory[0..routes.count];
+        measureViews(views, map, routes, bvh, limits.EXPLORE_WORKERS);
+        @memset(view_memory[routes.count..], 0);
 
-        var self: Ground = .{ .map = map, .bvh = bvh, .routes = routes, .views = views, .lanes = undefined, .lane_count = 0 };
+        var self: Ground = .{ .map = map, .bvh = bvh, .routes = routes, .views = views, .view_memory = view_memory, .lanes = undefined, .lane_count = 0 };
         for (map.zones, 0..) |*zone, index| {
             if (holdsSpawn(map, zone)) continue;
             if (self.lane_count == limits.MAX_LANES) return error.TooManyLanes;
@@ -111,9 +116,36 @@ pub const Ground = struct {
     pub fn deinit(self: *Ground, gpa: std.mem.Allocator) void {
         assert(self.views.len == self.routes.count);
         assert(self.lane_count <= limits.MAX_LANES);
-        gpa.free(self.views);
+        gpa.free(self.view_memory);
         gpa.destroy(self.routes);
         self.* = undefined;
+    }
+
+    /// A second one that knows the same, in memory of its own.
+    pub fn clone(self: *const Ground, gpa: std.mem.Allocator) !Ground {
+        assert(self.views.len == self.routes.count);
+        var copy = self.*;
+        copy.routes = try gpa.create(pathing.Routes);
+        errdefer gpa.destroy(copy.routes);
+        copy.routes.* = self.routes.*;
+        copy.view_memory = try gpa.dupe(f32, self.view_memory);
+        copy.views = copy.view_memory[0..self.views.len];
+        assert(copy.routes != self.routes);
+        return copy;
+    }
+
+    /// Learn the map again in another layout, tried out in `map` and `bvh`,
+    /// which are not the ones being played on. Allocates nothing. False when
+    /// that layout would let someone out, in or down a hole; then nobody may
+    /// use this ground until it has learned one that works.
+    pub fn relearn(self: *Ground, map: *const geom.BakedMap, bvh: *const accel.Bvh, options: pathing.ExploreOptions) bool {
+        assert(map.zones.len == self.map.zones.len);
+        assert(bvh != self.bvh);
+        pathing.explore(self.routes, map, bvh, options) catch return false;
+        self.views = self.view_memory[0..self.routes.count];
+        if (!self.routes.report.sound(map)) return false;
+        measureViews(self.views, map, self.routes, bvh, options.workers);
+        return true;
     }
 };
 
@@ -131,7 +163,8 @@ fn holdsSpawn(map: *const geom.BakedMap, zone: *const geom.Zone) bool {
 /// Look from every place at an even grid of points at chest height. The
 /// explored places would not do as targets: they are not mirrored, so one
 /// end of a mirrored tower looked better and the nearer side got it first.
-fn measureViews(views: []f32, map: *const geom.BakedMap, routes: *const pathing.Routes, bvh: *const accel.Bvh) void {
+fn measureViews(views: []f32, map: *const geom.BakedMap, routes: *const pathing.Routes, bvh: *const accel.Bvh, workers: u32) void {
+    assert(workers > 0);
     assert(views.len == routes.count);
     assert(views.len > 0);
     var survey: Survey = .{ .views = views, .map = map, .routes = routes, .bvh = bvh };
@@ -139,7 +172,7 @@ fn measureViews(views: []f32, map: *const geom.BakedMap, routes: *const pathing.
     var started: u32 = 0;
     defer for (threads[0..started]) |thread| thread.join();
     // Fewer threads only take longer, so failing to start one is fine.
-    for (&threads) |*thread| {
+    for (threads[0 .. workers - 1]) |*thread| {
         thread.* = std.Thread.spawn(.{}, Survey.run, .{&survey}) catch break;
         started += 1;
     }

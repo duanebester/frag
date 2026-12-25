@@ -49,7 +49,7 @@ zig build run -Doptimize=ReleaseFast -- --skyline --windowed
 # Explore Skyline alone
 zig build run -Doptimize=ReleaseFast -- --skyline --windowed --bots 0
 
-# Fight on a Skyline whose bridge splits when you camp it
+# Fight on a Skyline that rearranges itself: ten parts rise, sink and slide
 zig build run -Doptimize=ReleaseFast -- --director --windowed
 
 # Four against four on a new rooftop; it prints the seed, so you can play it again
@@ -91,12 +91,12 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
                        or on a server: they gather, then push, pincer, hold
                        or regroup together. It thinks on its own thread.
                        Offline it plays
-                       skyline_shifting, whose bridge it can split, unless
-                       --map says otherwise
+                       skyline_shifting, where it also changes ten parts of
+                       the map during the match, unless --map says otherwise
   --adviser HOST:PORT  let a local language model command the red team, over
                        the chat protocol llama-server speaks. It thinks
-                       briefly, then picks the next team play and may move
-                       the map. Turns the director on, which checks and runs
+                       briefly, then picks the next team play and may change
+                       up to three parts of the map. Turns the director on, which checks and runs
                        each play, and picks its own when the model is slow
                        or missing
   --drill PLACES       the bots walk this path together, over and over, and

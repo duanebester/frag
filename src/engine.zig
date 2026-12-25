@@ -57,10 +57,12 @@ const audio_mixer = @import("audio/mixer.zig");
 const archetype = @import("ecs/archetype.zig");
 const maps = @import("maps/maps.zig");
 const skyline = @import("maps/skyline.zig");
+const canvases = @import("geom/canvas.zig");
 const gfx_shaders = @import("gfx/shaders.zig");
 const gfx_sun_map = @import("gfx/sun_map.zig");
 const map_bake = @import("geom/bake.zig");
 const accel = @import("core/bvh.zig");
+const geom = @import("geom/comptime.zig");
 const clock = @import("platform/clock.zig");
 const cocoa = @import("platform/cocoa.zig");
 const coreaudio = @import("platform/coreaudio.zig");
@@ -110,6 +112,7 @@ const input_log = @import("sim/input_history.zig");
 const pose_history = @import("sim/player_history.zig");
 const snapshot = @import("core/snapshot.zig");
 const stages = @import("sim/stage.zig");
+const architects = @import("ai/architect.zig");
 const tick = @import("sim/tick.zig");
 
 // The frame loop and the diagnostic /
@@ -526,10 +529,12 @@ pub const Engine = struct {
     side_asked_ns: u64,
     explore_ns: u64,
 
-    /// `--director` only. The stage moves the map's pieces, if it has any,
-    /// and `ground_out` is what the bots know once they have slid out.
+    /// `--director` only, on a map with parts that change. The stage moves
+    /// them, the architect tries out each new layout before that, and the
+    /// relighter lights the drawn map for it.
     stage: ?*stages.Stage,
-    ground_out: ?tactics.Ground,
+    architect: ?*architects.Architect,
+    relighter: ?skyline.Relighter,
     /// Runs the director on its own thread.
     dispatch: ?*dispatches.Dispatch,
     /// `--adviser` only.
@@ -632,10 +637,10 @@ pub noinline fn initInPlace(
     try initCollision(self, gpa);
     errdefer freeCollision(self, gpa);
 
-    var moved: [][2]f32 = &.{};
-    defer gpa.free(moved);
-    const surface = try lightMap(self, gpa, description, net_config.director, &moved);
-    errdefer if (self.stage) |stage| gpa.destroy(stage);
+    var light: [][2]f32 = &.{};
+    defer gpa.free(light);
+    const surface = try lightMap(self, gpa, description, net_config.director, &light);
+    errdefer freeStage(self, gpa);
 
     try initSimRings(self, gpa);
     errdefer freeSimRings(self, gpa);
@@ -652,7 +657,7 @@ pub noinline fn initInPlace(
 
     mouse.initInPlace(&self.mouse_capture);
 
-    try initLevelGraphics(self, description, &surface, moved);
+    try initLevelGraphics(self, description, &surface, light);
     self.camera = gfx_camera.Camera.fromSpawnPair(
         maps.active.spawns[0],
         maps.active.spawns[1],
@@ -829,41 +834,63 @@ fn freeCollision(self: *Engine, gpa: std.mem.Allocator) void {
     gpa.destroy(self.bvh);
 }
 
-/// Bake the light, and for a moving map the light at the far end of its
-/// travel too, which `moved` receives. The caller frees `moved`.
+/// Bake the light. For the outdoor shader `light` receives it, one pair per
+/// drawn vertex, and the caller frees it.
 fn lightMap(
     self: *Engine,
     gpa: std.mem.Allocator,
     description: *const map_bake.MapDesc,
     director: bool,
-    moved: *[][2]f32,
+    light: *[][2]f32,
 ) !skyline.Surface {
-    assert(moved.len == 0);
+    assert(light.len == 0);
     assert(maps.active.vertices.len > 0);
+    self.stage = null;
+    self.relighter = null;
     const t_ao_start = clock.nowNanoseconds();
-    const surface = if (description.look.outdoors()) try skyline.finish(gpa, description, self.map_pool, self.bvh, self.ao) else arena: {
+    defer self.ao_bake_ns = clock.nowNanoseconds() - t_ao_start;
+    const moves = director and description.parts.len > 0;
+    if (!description.look.outdoors()) {
+        // Only that shader can draw a piece away from where it was baked.
+        if (moves) return error.MovingMapNeedsSkylineLook;
         const painted = try map_bake.paintRamps(self.map_pool, description);
         occlusion.bakeFromMesh(self.ao, self.bvh, painted.vertices);
-        break :arena skyline.Surface{
-            .vertices = painted.vertices,
-            .indices = painted.indices,
-            .light = self.ao.slice(),
-        };
-    };
-    self.stage = null;
-    if (director and description.pieces.len > 0) {
-        // Only that shader can draw a piece away from where it was baked.
-        if (!description.look.outdoors()) return error.MovingMapNeedsSkylineLook;
-        const stage = try gpa.create(stages.Stage);
-        errdefer gpa.destroy(stage);
-        stage.initInPlace(maps.active, self.map_pool.vertices[0..maps.active.vertices.len], self.bvh);
-        stage.place(1);
-        moved.* = try skyline.lightSlidOut(gpa, description, &surface, &self.map_pool.carver, self.bvh);
-        stage.place(0);
-        self.stage = stage;
+        return .{ .vertices = painted.vertices, .indices = painted.indices, .light = self.ao.slice() };
     }
-    self.ao_bake_ns = clock.nowNanoseconds() - t_ao_start;
+    const canvas = try gpa.create(canvases.Canvas);
+    // A map that moves needs it again for every new layout.
+    defer if (self.relighter == null) gpa.destroy(canvas);
+    const surface = try skyline.finish(canvas, description, self.map_pool, self.bvh, self.ao);
+    light.* = try gpa.alloc([2]f32, surface.vertices.len);
+    skyline.packLight(canvas, light.*);
+    if (!moves) return surface;
+    const stage = try gpa.create(stages.Stage);
+    errdefer gpa.destroy(stage);
+    stage.initInPlace(maps.active, self.map_pool.vertices[0..maps.active.vertices.len], self.bvh);
+    self.relighter = try skyline.Relighter.init(gpa, canvas, &surface, description);
+    self.stage = stage;
     return surface;
+}
+
+fn freeStage(self: *Engine, gpa: std.mem.Allocator) void {
+    assert((self.stage == null) == (self.relighter == null));
+    if (self.relighter) |*relighter| {
+        const canvas = relighter.canvas;
+        relighter.deinit(gpa);
+        gpa.destroy(canvas);
+    }
+    if (self.stage) |stage| gpa.destroy(stage);
+    self.relighter = null;
+    self.stage = null;
+}
+
+/// Light the drawn map for the next layout, into the buffer no frame reads.
+/// Runs on one of the architect's threads. Matches `architects.Light`.
+fn lightLayout(context: *anyopaque, tree: *const accel.Bvh, layout: *const geom.Layout, cancelled: *const std.atomic.Value(bool)) void {
+    const self: *Engine = @ptrCast(@alignCast(context));
+    assert(self.stage != null);
+    assert(tree != self.bvh);
+    self.relighter.?.run(tree, layout, gfx_buffers.spareLight(&self.mesh), cancelled);
 }
 
 /// Allocate everything the sim writes each tick.
@@ -1054,7 +1081,7 @@ fn initLevelGraphics(
     self: *Engine,
     description: *const map_bake.MapDesc,
     surface: *const skyline.Surface,
-    moved: []const [2]f32,
+    light: []const [2]f32,
 ) !void {
     // 8b. Phase 6.1 — GPU buffers, opaque PSO, camera. Order:
     //   * Upload the visual mesh, which can extend beyond collision.
@@ -1070,7 +1097,7 @@ fn initLevelGraphics(
     );
     if (description.look.outdoors()) {
         const pieces = if (self.stage != null) surface.pieces[0..surface.piece_count] else &.{};
-        gfx_buffers.attachPieces(&self.mesh, self.renderer.device, pieces, moved);
+        gfx_buffers.attachLight(&self.mesh, self.renderer.device, light, pieces);
     }
 
     const t_pso_start = clock.nowNanoseconds();
@@ -1227,7 +1254,7 @@ fn initCounters(self: *Engine) void {
     self.ground = null;
     self.squad = null;
     self.explore_ns = 0;
-    self.ground_out = null;
+    self.architect = null;
     self.dispatch = null;
     self.adviser = null;
 
@@ -1375,7 +1402,7 @@ fn initBots(
     try initBotsInPlace(self, gpa, first_slot);
     tick.simAttachPeerPlayers(&self.sim, self.peer_players, @ptrCast(self), lookupPeerInput);
     self.sim.stage = self.stage;
-    if (net_config.director) try initDirectorInPlace(self, gpa, description.shift);
+    if (net_config.director) try initDirectorInPlace(self, gpa, description.parts);
     // Bots respawn on a short cadence (3 s) rather than the
     // human delay (4 s), so they stay in the fight. The host
     // keeps the human delay (resolved separately in
@@ -1489,10 +1516,15 @@ fn deinitBots(self: *Engine) void {
         adviser.stop();
         self.gpa.destroy(adviser);
     }
+    // Its light goes into the mesh's buffers, which are still there.
+    if (self.architect) |architect| {
+        architect.stop();
+        architect.deinit(self.gpa);
+        self.gpa.destroy(architect);
+    }
     if (self.squad) |squad| self.gpa.destroy(squad);
-    if (self.ground_out) |*ground| ground.deinit(self.gpa);
     if (self.ground) |*ground| ground.deinit(self.gpa);
-    if (self.stage) |stage| self.gpa.destroy(stage);
+    freeStage(self, self.gpa);
 }
 
 /// What a peer presses this tick: a bot's squad decides for it, and a
@@ -1534,19 +1566,16 @@ fn initBotsInPlace(self: *Engine, gpa: std.mem.Allocator, first_slot: u32) !void
 }
 
 /// Put someone in charge of the squad and, on a map that moves, the map.
-fn initDirectorInPlace(self: *Engine, gpa: std.mem.Allocator, shift: ?map_bake.Shift) !void {
+fn initDirectorInPlace(self: *Engine, gpa: std.mem.Allocator, parts: []const map_bake.Part) !void {
     assert(self.squad != null);
     assert(self.ground != null);
-    const stage = if (shift != null) self.stage else null;
-    if (stage) |s| {
-        const started = clock.nowNanoseconds();
-        s.place(1);
-        defer s.place(0);
-        self.ground_out = tactics.Ground.init(gpa, maps.active, self.bvh) catch |err| {
-            std.debug.print("frag: bots cannot use this map once it moves: {s}\n", .{@errorName(err)});
-            return err;
-        };
-        self.explore_ns += clock.nowNanoseconds() - started;
+    if (self.stage != null) {
+        const architect = try gpa.create(architects.Architect);
+        errdefer gpa.destroy(architect);
+        try architect.initInPlace(gpa, &self.ground.?);
+        errdefer architect.deinit(gpa);
+        try architect.start(.{ .context = @ptrCast(self), .run = lightLayout });
+        self.architect = architect;
     }
     const drill = if (self.net_config.drill) |path| try readDrill(path, &self.ground.?) else null;
     if (self.net_config.adviser) |endpoint| {
@@ -1560,9 +1589,10 @@ fn initDirectorInPlace(self: *Engine, gpa: std.mem.Allocator, shift: ?map_bake.S
     dispatch.initInPlace(&.{
         .squad = self.squad.?,
         .match = &self.sim.match,
-        .stage = stage,
-        .grounds = .{ &self.ground.?, if (self.ground_out) |*ground| ground else &self.ground.? },
-        .shift = shift,
+        .ground = &self.ground.?,
+        .stage = self.stage,
+        .architect = self.architect,
+        .parts = if (self.stage != null) parts else &.{},
         .adviser = self.adviser,
         .drill = drill,
     });

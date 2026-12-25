@@ -5,11 +5,16 @@
 //! take as long as it likes. It keeps one team play going at a time
 //! (`plays.zig`): it picks one, says when to go, drops it when it falls
 //! apart, and picks the next. Someone who settles in one place gets a
-//! pincer. If the map can shift from there and they still stay, the ground
-//! moves.
+//! pincer.
 //!
-//! A commander, such as a language model, may pick the next play and move
-//! the map instead. The director still checks and runs it, and picks for
+//! The map is its other tool. Where a map has parts that can change, it
+//! drives out whoever holds a place too long, helps its bots where they
+//! keep dying, and otherwise stirs the ground now and then. It may ask for
+//! any combination; `architect.zig` tries each one out first and refuses
+//! what would trap or strand someone.
+//!
+//! A commander, such as a language model, may pick the next play and the
+//! next changes instead. The director still checks and runs it, and picks for
 //! itself whenever no order has come.
 //!
 //! It never cheats: bots keep their aim, reactions and turns to shoot, and
@@ -27,6 +32,7 @@ const math = @import("../core/math.zig");
 const pathing = @import("routes.zig");
 const pawn = @import("../game/player.zig");
 const plays = @import("plays.zig");
+const rng = @import("../core/rng.zig");
 const squads = @import("squad.zig");
 const stages = @import("../sim/stage.zig");
 const tactics = @import("tactics.zig");
@@ -39,20 +45,30 @@ pub const THINK_TICKS: u32 = HZ / 2;
 /// director acts: 5 s for the squad and 9 s for the map.
 const CAMP_PRESSURE: u32 = 10;
 const SHIFT_PRESSURE: u32 = 18;
-const SHIFT_REST_TICKS: u32 = 16 * HZ;
+/// Bots dead in one zone since the map last helped them there.
+const HELP_DEATHS: u32 = 4;
+/// How long the map stays put after a move, and how much longer with no
+/// reason to move it. Shorter, and nobody could learn a layout.
+const SHIFT_REST_TICKS: u32 = 8 * HZ;
+const STIR_TICKS: u32 = 10 * HZ;
+/// Other ideas to try when one has been refused before.
+const IDEAS_MAX: u32 = 8;
+const REFUSED_MAX: u32 = 16;
 /// An enemy nobody has seen for this long could be anywhere.
 const MEMORY_TICKS: u32 = 8 * HZ;
 /// A commander's order is about a moment, so it goes stale.
 const ADVICE_TICKS: u32 = 20 * HZ;
 /// Two deaths on one side within this time change the fight.
 const TURN_TICKS: u32 = 4 * HZ;
+const IDEA_SEED: u64 = 0x5EED_1DEA;
 const NEVER: u32 = std.math.maxInt(u32);
 
 pub const State = plays.State;
 
 pub const Action = union(enum) {
     play: plays.Orders,
-    shift: struct { out: bool },
+    /// Try out this layout, and move there if it works.
+    reshape: geom.Layout,
     /// Everyone walks to `target`, in the leg's lane.
     march: struct { leg: drills.Leg, target: math.Vec3 },
 };
@@ -60,9 +76,13 @@ pub const Action = union(enum) {
 /// A commander's order, already checked for names.
 pub const Advice = struct {
     plan: plays.Plan,
-    shift: bool,
+    changes: [limits.MAX_PART_CHANGES]Change = undefined,
+    change_count: u32 = 0,
     made: u32,
 };
+
+/// Put one part of the map in one of its states.
+pub const Change = struct { part: u32, state: u32 };
 
 const Sighting = struct { at: math.Vec3, tick: u32 };
 /// How a play went, for the commander.
@@ -72,15 +92,15 @@ pub const Director = struct {
     /// Never written during a match, so any thread may read it. Lanes and
     /// zones are the same wherever the pieces are.
     ground: *const tactics.Ground,
-    /// Zones that send the pieces out and back. Null on a map that stays
-    /// still.
-    triggers: ?[2]u32,
+    /// What can change on this map. Empty where it stays still.
+    parts: []const map_bake.Part,
     /// Replaces plays and map moves when set.
     drill: ?drills.Drill,
     play: ?plays.Running,
     advice: ?Advice,
-    /// Whether the advised map move is still to come.
-    shift_wanted: bool,
+    /// The commander's changes to the map, until they are tried out. Kept as
+    /// changes, because the map may move between the order and its turn.
+    wanted: ?Advice,
     /// How long each person has stayed in each zone.
     pressure: [squads.MAX_FIGHTERS][limits.MAX_MAP_ZONES]u32,
     /// Where each enemy was last seen, while that means anything.
@@ -92,9 +112,17 @@ pub const Director = struct {
     called: u32,
     last_kind: ?plays.Kind,
     shift_after: u32,
-    /// Whether bots plan on the map slid out. Orders are given again when
-    /// this changes, because the squad forgets its posts.
-    open: bool,
+    /// The layout bots plan on. Orders are given again when this changes,
+    /// because the squad forgets its posts.
+    layout: geom.Layout,
+    /// The layout asked for last, and the latest ones that did not work.
+    tried: geom.Layout,
+    refused: [REFUSED_MAX]geom.Layout,
+    refusals: u32,
+    /// Picks among changes that are equally good.
+    random: rng.Rng,
+    /// Deaths of bots by zone since the map last helped there.
+    wounds: [limits.MAX_MAP_ZONES]u32,
 
     // How the match is going.
     foe_deaths: u32,
@@ -111,22 +139,28 @@ pub const Director = struct {
     before: [2]u32,
     outcome: ?Outcome,
 
-    pub fn initInPlace(self: *Director, ground: *const tactics.Ground, map_shift: ?map_bake.Shift) void {
+    pub fn initInPlace(self: *Director, ground: *const tactics.Ground, parts: []const map_bake.Part) void {
         assert(ground.lane_count > 0);
         assert(ground.map.zones.len <= limits.MAX_MAP_ZONES);
         self.ground = ground;
-        self.triggers = if (map_shift) |names| .{ zoneNamed(ground.map, names.out_from), zoneNamed(ground.map, names.back_from) } else null;
+        assert(parts.len <= limits.MAX_MAP_PARTS);
+        self.parts = parts;
         self.drill = null;
         self.play = null;
         self.advice = null;
-        self.shift_wanted = false;
+        self.wanted = null;
         self.pressure = @splat(@splat(0));
         self.known = @splat(null);
         self.last_contact = 0;
         self.called = 0;
         self.last_kind = null;
         self.shift_after = 0;
-        self.open = false;
+        self.layout = geom.AS_BUILT;
+        self.tried = geom.AS_BUILT;
+        self.refused = @splat(geom.AS_BUILT);
+        self.refusals = 0;
+        self.random = rng.init(IDEA_SEED);
+        self.wounds = @splat(0);
         self.foe_deaths = 0;
         self.bot_deaths = 0;
         self.losses = @splat(0);
@@ -146,8 +180,12 @@ pub const Director = struct {
         assert(lanes > 0);
         if (advice.plan.place >= lanes or advice.plan.by_lane >= lanes) return false;
         if (advice.made > t or t - advice.made > ADVICE_TICKS) return false;
+        assert(advice.change_count <= advice.changes.len);
+        for (advice.changes[0..advice.change_count]) |change| {
+            if (change.part >= self.parts.len or change.state >= self.parts[change.part].states.len) return false;
+        }
+        if (advice.change_count > 0) self.wanted = advice;
         self.advice = advice;
-        self.shift_wanted = advice.shift and self.triggers != null;
         // Coming round by the place itself is not coming round.
         if (self.overlap(advice.plan.by_lane, advice.plan.place)) self.advice.?.plan.by_lane = self.wayRound(advice.plan.place);
         return true;
@@ -176,14 +214,15 @@ pub const Director = struct {
         self.countDeaths(state);
         self.remember(state);
         self.feelPressure(state);
+        // The play may be under way while its changes still wait.
         if (self.advice) |advice| if (state.tick - advice.made > ADVICE_TICKS) {
             self.advice = null;
-            self.shift_wanted = false;
         };
-        if (self.shift(state)) |action| return action;
-        const open = state.out or state.moving;
-        const reissue = open != self.open;
-        self.open = open;
+        if (self.wanted) |wanted| if (state.tick - wanted.made > ADVICE_TICKS) {
+            self.wanted = null;
+        };
+        const reissue = self.noteLayout(state);
+        if (!reissue) if (self.reshape(state)) |layout| return .{ .reshape = layout };
         if (self.play) |*play| {
             if (!play.over(state, self.quiet(state)) and !self.overruled(state)) {
                 const next = play.advance(state);
@@ -262,7 +301,10 @@ pub const Director = struct {
                 self.bot_deaths += 1;
                 self.markDeath(0, state.tick);
                 const here = pathing.zonesAt(self.ground.map, bot.position);
-                if (here != 0) self.losses[@ctz(here)] += 1;
+                if (here != 0) {
+                    self.losses[@ctz(here)] += 1;
+                    self.wounds[@ctz(here)] += 1;
+                }
             }
             alive.* = bot.hp > 0;
         }
@@ -437,19 +479,118 @@ pub const Director = struct {
         return low.x() < high.x() and low.y() < high.y() and low.z() < high.z();
     }
 
-    fn shift(self: *Director, state: *const State) ?Action {
-        const triggers = self.triggers orelse return null;
-        if (state.moving or state.tick < self.shift_after) return null;
-        const trigger = triggers[@intFromBool(state.out)];
-        assert(trigger < self.ground.map.zones.len);
-        var longest: u32 = 0;
-        for (&self.pressure) |*pressure| longest = @max(longest, pressure[trigger]);
-        if (longest < SHIFT_PRESSURE and !self.shift_wanted) return null;
-        self.shift_wanted = false;
+    /// Take in where the map is now and what was refused. Whether it has
+    /// moved since the last state.
+    fn noteLayout(self: *Director, state: *const State) bool {
+        assert(state.refusals >= self.refusals);
+        if (state.refusals > self.refusals) {
+            // One layout is tried at a time, so this can only be that one.
+            assert(state.refusals == self.refusals + 1);
+            self.refused[self.refusals % REFUSED_MAX] = self.tried;
+            self.refusals = state.refusals;
+        }
+        if (std.meta.eql(state.layout, self.layout)) return false;
+        self.layout = state.layout;
         self.shift_after = state.tick + stages.MOVE_TICKS + SHIFT_REST_TICKS;
-        for (&self.pressure) |*pressure| pressure[trigger] = 0;
-        assert(self.shift_after > state.tick);
-        return .{ .shift = .{ .out = !state.out } };
+        // Everyone starts over on new ground.
+        for (&self.pressure) |*pressure| pressure.* = @splat(0);
+        return true;
+    }
+
+    /// The layout to try out next, if it is time for one.
+    fn reshape(self: *Director, state: *const State) ?geom.Layout {
+        if (self.parts.len == 0 or state.busy or state.tick < self.shift_after) return null;
+        assert(std.meta.eql(state.layout, self.layout));
+        if (self.wanted) |wanted| {
+            self.wanted = null;
+            var layout = self.layout;
+            for (wanted.changes[0..wanted.change_count]) |change| layout[change.part] = @intCast(change.state);
+            if (self.fresh(&layout)) return self.attempt(&layout);
+        }
+        const hot = self.hottest();
+        const reason: ?Change = if (hot.pressure >= SHIFT_PRESSURE) self.answerTo(hot.zone, .breaks) else self.aidWounded();
+        if (reason == null and state.tick - self.shift_after < STIR_TICKS) return null;
+        for (0..IDEAS_MAX) |idea| {
+            var layout = self.layout;
+            if (reason) |change| layout[change.part] = @intCast(change.state);
+            // The last ideas are the simplest: only what there is a reason
+            // for, or a single part.
+            const simple = idea + 2 >= IDEAS_MAX;
+            if (!simple or reason == null) self.stir(&layout, reason);
+            if (!simple and reason == null) self.stir(&layout, reason);
+            if (self.fresh(&layout)) return self.attempt(&layout);
+        }
+        return null;
+    }
+
+    fn attempt(self: *Director, layout: *const geom.Layout) geom.Layout {
+        assert(self.fresh(layout));
+        assert(self.parts.len > 0);
+        self.tried = layout.*;
+        // Not again right away, should the game drop this one.
+        self.shift_after += THINK_TICKS;
+        return layout.*;
+    }
+
+    /// Whether a layout is a change, and has not been refused lately.
+    fn fresh(self: *const Director, layout: *const geom.Layout) bool {
+        assert(self.parts.len > 0);
+        if (std.meta.eql(layout.*, self.layout)) return false;
+        const known = @min(self.refusals, REFUSED_MAX);
+        assert(known <= self.refused.len);
+        for (self.refused[0..known]) |*refused| if (std.meta.eql(refused.*, layout.*)) return false;
+        return true;
+    }
+
+    /// Put some part other than `reason`'s in another of its states.
+    fn stir(self: *Director, layout: *geom.Layout, reason: ?Change) void {
+        assert(self.parts.len > 0);
+        const part = rng.next_u32_below(&self.random, @intCast(self.parts.len));
+        if (reason) |change| if (change.part == part) return;
+        const states: u32 = @intCast(self.parts[part].states.len);
+        assert(states > 1);
+        const step = 1 + rng.next_u32_below(&self.random, states - 1);
+        layout[part] = @intCast((self.layout[part] + step) % states);
+    }
+
+    /// Cover for the bots where most of them have died, once.
+    fn aidWounded(self: *Director) ?Change {
+        const zones = self.ground.map.zones.len;
+        assert(zones > 0);
+        const zone: u32 = @intCast(std.mem.indexOfMax(u32, self.wounds[0..zones]));
+        if (self.wounds[zone] < HELP_DEATHS) return null;
+        self.wounds[zone] = 0;
+        return self.answerTo(zone, .helps);
+    }
+
+    /// A state that breaks or helps `zone` and is not in place yet.
+    fn answerTo(self: *Director, zone: u32, effect: enum { breaks, helps }) ?Change {
+        const name = self.ground.map.zones[zone].name;
+        assert(name.len > 0);
+        assert(self.parts.len <= limits.MAX_MAP_PARTS);
+        var chosen: ?Change = null;
+        var seen: u32 = 0;
+        for (self.parts, 0..) |*part, part_index| for (part.states, 0..) |*state, state_index| {
+            const about = (if (effect == .breaks) state.breaks else state.helps) orelse continue;
+            if (!std.mem.eql(u8, about, name) or self.layout[part_index] == state_index) continue;
+            seen += 1;
+            if (rng.next_u32_below(&self.random, seen) == 0) chosen = .{ .part = @intCast(part_index), .state = @intCast(state_index) };
+        };
+        return chosen;
+    }
+
+    /// The change called `text`, such as `bridge=split`.
+    pub fn changeNamed(self: *const Director, text: []const u8) ?Change {
+        assert(self.parts.len <= limits.MAX_MAP_PARTS);
+        const split = std.mem.indexOfScalar(u8, text, '=') orelse return null;
+        assert(split < text.len);
+        for (self.parts, 0..) |*part, part_index| {
+            if (!std.mem.eql(u8, part.name, text[0..split])) continue;
+            for (part.states, 0..) |*state, state_index| {
+                if (std.mem.eql(u8, state.name, text[split + 1 ..])) return .{ .part = @intCast(part_index), .state = @intCast(state_index) };
+            }
+        }
+        return null;
     }
 
     /// Describe the match to a commander. False while there is nothing to
@@ -469,13 +610,21 @@ pub const Director = struct {
         if (self.outcome) |last| try writer.print("\nThe last play was {s} at {s} by {s}: {d} kills, {d} losses.", .{
             @tagName(last.plan.kind), self.laneName(last.plan.place), self.laneName(last.plan.by_lane), last.kills, last.losses,
         });
-        if (self.triggers != null) try writer.print("\nThe map is {s}. It {s}.", .{
-            if (state.out) "split open: the bridge has a gap and the plaza has cover" else "closed: the bridge is whole and the plaza is bare",
-            if (state.moving or state.tick < self.shift_after) "cannot move yet" else "can move now",
-        });
+        if (self.parts.len > 0) try self.describeMap(state, writer);
         self.losses = @splat(0);
         self.turned = false;
         return true;
+    }
+
+    /// Every part as it is now, and what else it could be.
+    fn describeMap(self: *const Director, state: *const State, writer: *std.Io.Writer) error{WriteFailed}!void {
+        assert(self.parts.len > 0);
+        assert(self.parts.len <= state.layout.len);
+        try writer.print("\nThe map {s}. Its parts:", .{if (state.busy or state.tick < self.shift_after) "is still settling, so changes wait" else "can change now"});
+        for (self.parts, state.layout[0..self.parts.len]) |*part, now| {
+            try writer.print("\n{s} is {s} ({s})", .{ part.name, part.states[now].name, part.states[now].note });
+            for (part.states, 0..) |*other, index| if (index != now) try writer.print("; could be {s} ({s})", .{ other.name, other.note });
+        }
     }
 
     /// Only what a bot has seen, and who holds on to one place.
@@ -542,13 +691,6 @@ fn percent(hp: u16) u32 {
     return @as(u32, hp) * 100 / vitals.MAX_HP;
 }
 
-fn zoneNamed(map: *const geom.BakedMap, name: []const u8) u32 {
-    assert(name.len > 0);
-    assert(map.zones.len > 0);
-    for (map.zones, 0..) |zone, index| if (std.mem.eql(u8, zone.name, name)) return @intCast(index);
-    unreachable; // `bake.validate` checked the names.
-}
-
 fn rankShelter(self: *Director) void {
     const ground = self.ground;
     assert(ground.lane_count > 0);
@@ -578,7 +720,7 @@ fn rankShelter(self: *Director) void {
 
 const testing = std.testing;
 const accel = @import("../core/bvh.zig");
-const advisers = @import("adviser.zig");
+const architects = @import("architect.zig");
 const decal = @import("../sim/decal_ring.zig");
 const input_state = @import("../game/input_state.zig");
 const dispatches = @import("dispatch.zig");
@@ -592,7 +734,8 @@ const Rehearsal = struct {
     pool: map_bake.MapPool,
     bvh: accel.Bvh,
     stage: stages.Stage,
-    grounds: [2]tactics.Ground,
+    ground: tactics.Ground,
+    architect: architects.Architect,
     peer_players: peers.PeerPlayers,
     health: vitals.HealthState,
     player: pawn.Player,
@@ -609,24 +752,24 @@ const Rehearsal = struct {
         accel.initInPlace(&self.bvh);
         accel.buildFromMesh(&self.bvh, map.vertices, map.indices);
         self.stage.initInPlace(map, self.pool.vertices[0..map.vertices.len], &self.bvh);
-        self.grounds[0] = try tactics.Ground.init(testing.allocator, map, &self.bvh);
-        errdefer self.grounds[0].deinit(testing.allocator);
-        self.stage.place(1);
-        self.grounds[1] = try tactics.Ground.init(testing.allocator, map, &self.bvh);
-        self.stage.place(0);
+        self.ground = try tactics.Ground.init(testing.allocator, map, &self.bvh);
+        errdefer self.ground.deinit(testing.allocator);
+        try self.architect.initInPlace(testing.allocator, &self.ground);
+        self.architect.workers = limits.EXPLORE_WORKERS;
         peers.peerPlayersInitInPlace(&self.peer_players);
         vitals.healthInitInPlace(&self.health);
         pawn.initInPlace(&self.player, map.spawns[0], 0);
         decal.initInPlace(&self.decals);
         self.match.initInPlace(30, 0);
         for (0..4) |slot| peers.peerActivate(&self.peer_players, @intCast(slot), map.spawns[slot % 2 * 2 + 1], 0);
-        self.squad.initInPlace(&.{ .ground = &self.grounds[0], .peer_players = &self.peer_players, .host = &self.player, .health = &self.health, .first_slot = 0, .count = 4, .teams = null, .enemy_count = 4, .seed = 5 });
+        self.squad.initInPlace(&.{ .ground = &self.ground, .peer_players = &self.peer_players, .host = &self.player, .health = &self.health, .first_slot = 0, .count = 4, .teams = null, .enemy_count = 4, .seed = 5 });
         self.dispatch.initInPlace(&.{
             .squad = &self.squad,
             .match = &self.match,
+            .ground = &self.ground,
             .stage = &self.stage,
-            .grounds = .{ &self.grounds[0], &self.grounds[1] },
-            .shift = skyline.shifting.shift,
+            .architect = &self.architect,
+            .parts = skyline.shifting.parts,
             .adviser = null,
             .drill = null,
         });
@@ -635,15 +778,17 @@ const Rehearsal = struct {
     }
 
     fn deinit(self: *Rehearsal) void {
-        for (&self.grounds) |*ground| ground.deinit(testing.allocator);
+        self.architect.deinit(testing.allocator);
+        self.ground.deinit(testing.allocator);
         testing.allocator.destroy(self);
     }
 
     fn step(self: *Rehearsal) ?Action {
-        // The director's half of the work, done here instead of on its
-        // thread so that a test runs as fast as it can.
-        const action = if (self.tick % THINK_TICKS == 0) self.dispatch.exchange(self.tick) else null;
+        // The other threads' half of the work, done here so that a test
+        // runs as fast as it can.
+        const action = if (self.tick % THINK_TICKS == 0) self.dispatch.exchange(self.tick).action else null;
         if (self.tick % THINK_TICKS == 0) self.dispatch.work();
+        if (self.architect.turn.load(.acquire) == .asked) self.architect.work();
         _ = self.stage.step(&.{ .host = &self.player, .peer_players = &self.peer_players, .decals = &self.decals });
         const dt = 1.0 / @as(f32, HZ);
         pawn.update(&self.player, &input_state.zero_command, dt, &self.bvh);
@@ -659,64 +804,95 @@ const Rehearsal = struct {
 test "director: a camper on the bridge gets a pincer, then the bridge splits; orders are checked" {
     const show = try Rehearsal.init();
     defer show.deinit();
-    const map = show.grounds[0].map;
     show.player.position = math.Vec3.init(2, 7.5, 4.5);
     var pincer: ?plays.Orders = null;
     var struck = false;
-    var split: ?u32 = null;
-    var held_beam: f32 = 0;
-    for (0..30 * HZ) |_| {
+    var asked: ?u32 = null;
+    for (0..40 * HZ) |_| {
         switch (show.step() orelse continue) {
             .march => return error.TestUnexpectedResult,
             .play => |orders| if (orders.plan.kind == .pincer and std.mem.eql(u8, "bridge", show.dispatch.director.laneName(orders.plan.place))) {
                 if (orders.step == .gather and pincer == null) pincer = orders;
                 if (orders.step == .go and pincer != null) struck = true;
             },
-            .shift => |move| if (split == null) {
-                try testing.expect(move.out);
-                split = show.tick;
-                held_beam = show.player.position.x();
+            .reshape => |layout| if (asked == null) {
+                try testing.expectEqual(1, layout[0]);
+                asked = show.tick;
             },
         }
-        if (split != null and struck and !show.stage.moving()) break;
+        if (struck and show.stage.target[0] == 1 and !show.stage.moving()) break;
     }
     var posts: u32 = 0;
     for (pincer.?.tasks[0..4]) |task| posts += @intFromBool(task.duty == .post);
     try testing.expectEqual(2, posts);
     try testing.expect(pincer.?.plan.by_lane != pincer.?.plan.place);
     try testing.expect(struck);
-    try testing.expect(split != null and show.stage.out);
+    try testing.expectEqual(1, show.stage.target[0]);
+    // Every bot now plans on that layout, and nobody fell off the roof.
+    try testing.expectEqual(show.architect.ground(), show.squad.ground);
+    try testing.expectEqual(show.stage.target, show.architect.played);
     // Carried along on the east half, still on the deck.
-    try testing.expectApproxEqAbs(held_beam + 4, show.player.position.x(), 0.05);
+    try testing.expectApproxEqAbs(@as(f32, 6), show.player.position.x(), 0.05);
     try testing.expect(show.player.position.z() > 4.4);
-    for (show.peer_players.players[0..4]) |*bot| try testing.expect(pathing.insideMap(map, bot.position));
+    for (show.peer_players.players[0..4]) |*bot| try testing.expect(pathing.insideMap(show.ground.map, bot.position));
 
-    show.player.position = math.Vec3.init(0, 3, 0.95);
-    for (0..40 * HZ) |_| {
-        _ = show.step();
-        if (!show.stage.out and !show.stage.moving()) break;
-    }
-    try testing.expectEqual(@as(f32, 0), show.stage.phase);
-    for (0..THINK_TICKS) |_| _ = show.step();
-    try testing.expectEqual(&show.grounds[0], show.squad.ground);
+    try expectIdeas(show);
     try expectCheckedAdvice(show);
+    try expectOrderSurvivesMove(show);
     try expectLossesAnswered(show);
     try expectDrillRun(show);
     try expectThreadAnswers(show);
 }
 
+/// With nothing else to go by the map is stirred now and then, never twice
+/// into a layout that failed, and never while it is busy.
+fn expectIdeas(show: *Rehearsal) !void {
+    var director: Director = undefined;
+    var state = quietMatch(show, &director);
+    var tried: [6]geom.Layout = undefined;
+    for (&tried, 0..) |*layout, count| {
+        for (0..60) |_| {
+            state.tick += THINK_TICKS;
+            state.busy = true;
+            if (director.think(&state)) |action| try testing.expect(action != .reshape);
+            state.tick += THINK_TICKS;
+            state.busy = false;
+            switch (director.think(&state) orelse continue) {
+                .reshape => |found| {
+                    layout.* = found;
+                    break;
+                },
+                else => {},
+            }
+        } else return error.TestUnexpectedResult;
+        try testing.expect(!std.meta.eql(layout.*, geom.AS_BUILT));
+        for (tried[0..count]) |*earlier| try testing.expect(!std.meta.eql(earlier.*, layout.*));
+        state.refusals += 1;
+    }
+    // Once the map has moved it rests, however long someone camps.
+    state.layout = tried[0];
+    state.foes[vitals.HOST_INDEX].position = math.Vec3.init(2, 7.5, 4.5);
+    const moved = state.tick + THINK_TICKS;
+    while (state.tick < moved + stages.MOVE_TICKS + SHIFT_REST_TICKS) {
+        state.tick += THINK_TICKS;
+        const action = director.think(&state) orelse continue;
+        if (action == .reshape) try testing.expect(state.tick >= moved + stages.MOVE_TICKS + SHIFT_REST_TICKS);
+    }
+}
+
 /// A fresh director over the rehearsal's ground, with nobody in sight.
 fn quietMatch(show: *Rehearsal, director: *Director) State {
-    director.initInPlace(&show.grounds[0], skyline.shifting.shift);
+    director.initInPlace(&show.ground, skyline.shifting.parts);
     var state = show.dispatch.state;
     assert(state.bot_count == 4);
     state.tick = 0;
-    state.out = false;
-    state.moving = false;
+    state.layout = geom.AS_BUILT;
+    state.busy = false;
+    state.refusals = 0;
     for (&state.foes) |*foe| foe.seen = false;
     // Running about, so that nobody counts as camping.
     state.foes[vitals.HOST_INDEX].position = math.Vec3.init(0, 30, 1);
-    for (state.bots[0..4]) |*bot| bot.* = .{ .position = show.grounds[0].map.spawns[1], .hp = vitals.MAX_HP, .ready = false };
+    for (state.bots[0..4]) |*bot| bot.* = .{ .position = show.ground.map.spawns[1], .hp = vitals.MAX_HP, .ready = false };
     return state;
 }
 
@@ -727,24 +903,34 @@ fn expectCheckedAdvice(show: *Rehearsal) !void {
     var director: Director = undefined;
     var state = quietMatch(show, &director);
     const push: plays.Plan = .{ .kind = .push, .place = 1, .by_lane = 2 };
-    try testing.expect(!director.advise(.{ .plan = .{ .kind = .push, .place = 99, .by_lane = 0 }, .shift = true, .made = 0 }, 0));
-    try testing.expect(!director.advise(.{ .plan = push, .shift = true, .made = 0 }, ADVICE_TICKS + 1));
-    try testing.expect(!director.advise(.{ .plan = push, .shift = true, .made = 9 }, 8));
+    const split = director.changeNamed("bridge=split").?;
+    try testing.expectEqual(Change{ .part = 0, .state = 1 }, split);
+    for ([_][]const u8{ "bridge", "bridge=", "bridge=gone", "moon=split", "=split" }) |text| try testing.expectEqual(null, director.changeNamed(text));
+    try testing.expect(!director.advise(.{ .plan = .{ .kind = .push, .place = 99, .by_lane = 0 }, .made = 0 }, 0));
+    try testing.expect(!director.advise(.{ .plan = push, .made = 0 }, ADVICE_TICKS + 1));
+    try testing.expect(!director.advise(.{ .plan = push, .made = 9 }, 8));
+    for ([_]Change{ .{ .part = 99, .state = 0 }, .{ .part = 0, .state = 2 } }) |change| {
+        try testing.expect(!director.advise(.{ .plan = push, .changes = .{ split, change, split }, .change_count = 2, .made = 0 }, 0));
+    }
     try testing.expectEqual(null, director.advice);
-    try testing.expect(!director.shift_wanted);
+    try testing.expectEqual(null, director.wanted);
 
     // Nobody has been seen, so on its own it searches.
     try testing.expectEqual(.hunt, director.think(&state).?.play.plan.kind);
-    try testing.expect(director.advise(.{ .plan = push, .shift = true, .made = 0 }, 0));
+    const pier = director.changeNamed("pier=up").?;
+    try testing.expect(director.advise(.{ .plan = push, .changes = .{ split, pier, split }, .change_count = 2, .made = 0 }, 0));
     state.tick += THINK_TICKS;
-    try testing.expect(director.think(&state).?.shift.out);
+    var wanted = geom.AS_BUILT;
+    wanted[split.part] = 1;
+    wanted[pier.part] = 1;
+    try testing.expectEqual(wanted, director.think(&state).?.reshape);
     state.tick += THINK_TICKS;
     try testing.expectEqual(push, director.think(&state).?.play.plan);
     for (state.bots[0..4]) |*bot| bot.ready = true;
     state.tick += HZ;
     try testing.expectEqual(plays.Step.go, director.think(&state).?.play.step);
     // The same place both ways makes no pincer, so the way in changes.
-    try testing.expect(director.advise(.{ .plan = .{ .kind = .pincer, .place = 1, .by_lane = 1 }, .shift = false, .made = state.tick }, state.tick));
+    try testing.expect(director.advise(.{ .plan = .{ .kind = .pincer, .place = 1, .by_lane = 1 }, .made = state.tick }, state.tick));
     try testing.expect(director.advice.?.plan.by_lane != 1);
     state.tick += THINK_TICKS;
     try testing.expectEqual(null, director.think(&state));
@@ -755,6 +941,35 @@ fn expectCheckedAdvice(show: *Rehearsal) !void {
     for (state.bots[0..2]) |*bot| bot.hp = vitals.MAX_HP;
     state.tick += THINK_TICKS;
     try testing.expectEqual(.pincer, director.think(&state).?.play.plan.kind);
+}
+
+/// An order that comes while another layout is on its way adds to that one
+/// and does not undo it. One that has waited too long is forgotten.
+fn expectOrderSurvivesMove(show: *Rehearsal) !void {
+    var director: Director = undefined;
+    var state = quietMatch(show, &director);
+    const push: plays.Plan = .{ .kind = .push, .place = 1, .by_lane = 2 };
+    const split = director.changeNamed("bridge=split").?;
+    const low = director.changeNamed("plaza=low").?;
+    for ([_]bool{ true, false }) |timely| {
+        director.initInPlace(&show.ground, skyline.shifting.parts);
+        state.tick = 0;
+        state.layout = geom.AS_BUILT;
+        _ = director.think(&state);
+        try testing.expect(director.advise(.{ .plan = push, .changes = .{ low, low, low }, .change_count = 1, .made = 0 }, 0));
+        state.layout[split.part] = @intCast(split.state);
+        var both = state.layout;
+        both[low.part] = @intCast(low.state);
+        state.busy = true;
+        state.tick = if (timely) THINK_TICKS else ADVICE_TICKS;
+        _ = director.think(&state);
+        state.busy = false;
+        state.tick += stages.MOVE_TICKS + SHIFT_REST_TICKS;
+        const action = director.think(&state);
+        const asked = action != null and action.? == .reshape;
+        try testing.expectEqual(timely, asked);
+        if (asked) try testing.expectEqual(both, action.?.reshape);
+    }
 }
 
 /// A commander hears where red dies, how its last play went and where blue
@@ -792,16 +1007,20 @@ fn expectLossesAnswered(show: *Rehearsal) !void {
 /// Every bot really walks the ordered path, in order, and shoots at nobody
 /// on the way, though the player stands in the middle of it.
 fn expectDrillRun(show: *Rehearsal) !void {
-    const ground = &show.grounds[0];
+    // Nothing moves during a drill, so it always runs on the map as built.
+    show.stage.jump(&geom.AS_BUILT);
+    show.architect.reset();
+    const ground = show.architect.ground();
+    show.squad.moveTo(ground);
     const director = &show.dispatch.director;
     assert(show.squad.ground == ground);
     try testing.expectError(error.UnknownPlace, drills.Drill.parse("bridge,moon", ground));
     const names = [_][]const u8{ "bridge", "tunnel", "underpass" };
-    director.initInPlace(ground, null);
+    director.initInPlace(&show.ground, &.{});
     director.drill = try .parse("bridge, tunnel,underpass", ground);
     show.squad.peaceful = true;
     defer show.squad.peaceful = false;
-    defer director.initInPlace(ground, skyline.shifting.shift);
+    defer director.initInPlace(&show.ground, skyline.shifting.parts);
     var legs: u32 = 0;
     for (0..90 * HZ) |_| {
         const action = show.step();
@@ -827,7 +1046,7 @@ fn expectThreadAnswers(show: *Rehearsal) !void {
     const dispatch = &show.dispatch;
     assert(dispatch.thread == null);
     _ = dispatch.exchange(show.tick);
-    try testing.expectEqual(null, dispatch.exchange(show.tick + THINK_TICKS));
+    try testing.expectEqual(null, dispatch.exchange(show.tick + THINK_TICKS).action);
     try testing.expectEqual(1, dispatch.late);
     try testing.expectEqual(show.tick, dispatch.state.tick);
     try dispatch.start();

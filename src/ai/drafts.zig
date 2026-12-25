@@ -36,7 +36,7 @@ pub const Checker = struct {
         accel.buildFromMesh(&self.bvh, map.vertices, map.indices);
         // Cheap, so it comes before exploring.
         if (spawnsInView(map, &self.bvh)) return .spawn_in_view;
-        pathing.explore(&self.routes, map, &self.bvh) catch return .too_big;
+        pathing.explore(&self.routes, map, &self.bvh, .{}) catch return .too_big;
         const report = &self.routes.report;
         if (report.escapes > 0) return .escape;
         if (report.sealed_spawns > 0) return .sealed_spawn;

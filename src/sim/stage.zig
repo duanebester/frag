@@ -1,9 +1,10 @@
-//! Moves the sliding pieces of a map during play.
+//! Moves the parts of a map during play, from one layout to another.
 //!
-//! There is one collision mesh and one tree over it. A move rewrites the
-//! pieces' vertices and refits the tree in place each tick, so shots,
-//! players and bots always meet the map as it is now. Everything that
-//! holds the map or its tree keeps the same pointer.
+//! A layout says which state every part is in, so any of them can change at
+//! once and the rest stay put. There is one collision mesh and one tree over
+//! it. A move rewrites the pieces' vertices and refits the tree in place each
+//! tick, so shots, players and bots always meet the map as it is now.
+//! Everything that holds the map or its tree keeps the same pointer.
 //!
 //! Nobody is ever crushed. People standing on a piece ride it, people in
 //! its way are pushed, and if that would leave someone inside a wall the
@@ -27,7 +28,7 @@ const HZ = limits.SIM_HZ;
 const CRACK: f32 = 0.02;
 const CRACK_TICKS: u32 = HZ * 3 / 10;
 pub const WARNING_TICKS: u32 = HZ * 3 / 2;
-const SLIDE_TICKS: u32 = HZ * 5 / 2;
+pub const SLIDE_TICKS: u32 = HZ * 5 / 2;
 pub const MOVE_TICKS: u32 = WARNING_TICKS + SLIDE_TICKS;
 /// Sounds repeat this often: an alarm, then the grinding of the slide.
 const ALARM_EVERY_TICKS: u32 = HZ / 2;
@@ -37,7 +38,9 @@ pub const SOUND_ID_GRIND: u8 = 7;
 /// Below the footfalls of a firefight nothing matters more than this.
 const SOUND_PRIORITY: u8 = 255;
 /// How far under the feet a piece still carries someone.
-const FOOTING_M: f32 = 0.12;
+pub const FOOTING_M: f32 = 0.12;
+/// How fast a slanted top slides people off, in metres per second.
+const SHED_M_S: f32 = 3;
 /// A piece this close to someone may touch them. More than any piece moves
 /// in a tick.
 const REACH_MARGIN_M: f32 = 0.2;
@@ -49,27 +52,30 @@ pub const Riders = struct {
     decals: *decal.DecalRing,
 };
 
-/// ~66 KiB. Heap-allocate it.
+/// ~70 KiB. Heap-allocate it.
 pub const Stage = struct {
     map: *const geom.BakedMap,
     bvh: *accel.Bvh,
     /// The moving vertices, inside the map's own.
     vertices: []geom.Vertex,
-    rest: [limits.MAX_PIECE_VERTICES]math.Vec3,
-    /// Each piece's two far corners at rest.
+    /// Those vertices as built.
+    built: [limits.MAX_PIECE_VERTICES]math.Vec3,
+    /// Each piece's two far corners as built.
     corners: [limits.MAX_MAP_PIECES][2]math.Vec3,
-    /// 0 with every piece at rest, 1 with all of them slid out.
-    phase: f32,
-    /// The phase one tick earlier, for drawing between ticks.
-    phase_before: f32,
-    /// Where the pieces are, or are heading.
-    out: bool,
+    /// The layouts the last move went between. Once it is over the map is
+    /// in `target`.
+    source: geom.Layout,
+    target: geom.Layout,
+    /// How far along that move is, 0 to 1.
+    progress: f32,
+    /// The same one tick earlier, for drawing between ticks.
+    progress_before: f32,
     /// Ticks into the current move; `MOVE_TICKS` when none is running.
     elapsed: u32,
     /// Ticks spent waiting for someone to get out of the way.
     waited: u32,
 
-    /// `vertices` are the map's, writable. The pieces must be at rest.
+    /// `vertices` are the map's, writable. The pieces must be where they were built.
     pub fn initInPlace(self: *Stage, map: *const geom.BakedMap, vertices: []geom.Vertex, bvh: *accel.Bvh) void {
         assert(map.pieces.len > 0);
         assert(vertices.ptr == map.vertices.ptr);
@@ -77,17 +83,18 @@ pub const Stage = struct {
         self.map = map;
         self.bvh = bvh;
         self.vertices = vertices[first..map.vertices.len];
-        assert(self.vertices.len <= self.rest.len);
-        for (self.rest[0..self.vertices.len], self.vertices) |*rest, vertex| rest.* = vertex.position;
+        assert(self.vertices.len <= self.built.len);
+        for (self.built[0..self.vertices.len], self.vertices) |*built, vertex| built.* = vertex.position;
         assert(map.pieces.len <= self.corners.len);
         for (map.pieces, self.corners[0..map.pieces.len]) |piece, *corners| {
-            const own = self.rest[piece.first_vertex - first ..][0..piece.vertex_count];
+            const own = self.built[piece.first_vertex - first ..][0..piece.vertex_count];
             corners.* = .{ own[0], own[0] };
             for (own) |position| corners.* = .{ corners[0].min(position), corners[1].max(position) };
         }
-        self.phase = 0;
-        self.phase_before = 0;
-        self.out = false;
+        self.source = geom.AS_BUILT;
+        self.target = geom.AS_BUILT;
+        self.progress = 1;
+        self.progress_before = 1;
         self.elapsed = MOVE_TICKS;
         self.waited = 0;
     }
@@ -97,38 +104,79 @@ pub const Stage = struct {
         return self.elapsed < MOVE_TICKS;
     }
 
-    /// Slide the pieces out or back. Only between moves.
-    pub fn send(self: *Stage, out: bool) void {
+    /// Start sliding to `layout`. Only between moves.
+    pub fn send(self: *Stage, layout: *const geom.Layout) void {
         assert(!self.moving());
-        assert(out != self.out);
-        self.out = out;
+        assert(!std.meta.eql(layout.*, self.target));
+        self.source = self.target;
+        self.target = layout.*;
+        self.progress = 0;
+        self.progress_before = 0;
         self.elapsed = 0;
         self.waited = 0;
     }
 
-    /// Put the pieces at `phase` with nobody around.
-    pub fn place(self: *Stage, phase: f32) void {
-        assert(phase >= 0);
-        assert(phase <= 1);
-        for (self.map.pieces) |piece| {
+    /// Put the map in `layout` at once, with nobody around.
+    pub fn jump(self: *Stage, layout: *const geom.Layout) void {
+        self.source = layout.*;
+        self.target = layout.*;
+        self.progress_before = 1;
+        self.elapsed = MOVE_TICKS;
+        self.place(1);
+        assert(!self.moving());
+    }
+
+    /// Where a piece stands, from where it was built, `progress` of the way
+    /// through the move.
+    pub fn offset(self: *const Stage, piece: *const geom.Piece, progress: f32) math.Vec3 {
+        assert(progress >= 0);
+        assert(progress <= 1);
+        const from = piece.offsets[self.source[piece.part]];
+        // Exact at both ends, or a map would creep a little with every move.
+        if (progress == 1) return piece.offsets[self.target[piece.part]];
+        return from.add(self.travel(piece).scale(progress));
+    }
+
+    /// How a piece carries whoever stands on it while the move gets `moved`
+    /// further, which takes `ticks`.
+    pub fn ride(self: *const Stage, piece: *const geom.Piece, moved: f32, ticks: f32) math.Vec3 {
+        assert(moved >= 0);
+        assert(ticks > 0);
+        const travelled = self.travel(piece).scale(moved);
+        if (travelled.lengthSquared() == 0) return travelled;
+        return travelled.add(piece.sheds.scale(SHED_M_S * ticks / HZ));
+    }
+
+    /// All a piece travels in this move. Zero when its part stays put.
+    pub fn travel(self: *const Stage, piece: *const geom.Piece) math.Vec3 {
+        assert(self.source[piece.part] < limits.MAX_PART_STATES);
+        assert(self.target[piece.part] < limits.MAX_PART_STATES);
+        return piece.offsets[self.target[piece.part]].sub(piece.offsets[self.source[piece.part]]);
+    }
+
+    /// Put every piece `progress` of the way through the move.
+    pub fn place(self: *Stage, progress: f32) void {
+        assert(progress >= 0);
+        assert(progress <= 1);
+        for (self.map.pieces) |*piece| {
             const first = piece.first_vertex - self.map.pieces[0].first_vertex;
-            const offset = piece.shift.scale(phase);
-            for (self.vertices[first..][0..piece.vertex_count], self.rest[first..][0..piece.vertex_count]) |*vertex, rest| {
-                vertex.position = rest.add(offset);
+            const at = self.offset(piece, progress);
+            for (self.vertices[first..][0..piece.vertex_count], self.built[first..][0..piece.vertex_count]) |*vertex, built| {
+                vertex.position = built.add(at);
             }
         }
         const first_index = self.map.pieces[0].first_index;
         accel.refit(self.bvh, @divExact(first_index, 3), @intCast(@divExact(self.map.indices.len - first_index, 3)));
-        self.phase = phase;
+        self.progress = progress;
     }
 
     /// Advance a tick. Returns the sound to play, if any.
     pub fn step(self: *Stage, riders: *const Riders) ?snapshot.AudioEvent {
-        self.phase_before = self.phase;
+        self.progress_before = self.progress;
         if (!self.moving()) return null;
-        const before = self.phase;
-        const next = phaseAt(self.elapsed + 1, self.out);
-        assert(next >= 0);
+        const before = self.progress;
+        const next = progressAt(self.elapsed + 1);
+        assert(next >= before);
 
         // Find who rides what before anything moves.
         var crew: Crew = .{ .count = 0 };
@@ -140,7 +188,7 @@ pub const Stage = struct {
         var carried: [limits.MAX_DECALS]math.Vec3 = undefined;
         for (marks, carried[0..marks.len]) |*mark, *motion| {
             const carrier = self.pieceUnder(mark.position.add(mark.normal.scale(0.05)), mark.normal.neg(), 0.1);
-            motion.* = if (carrier) |piece| piece.shift.scale(next - before) else math.Vec3.zero;
+            motion.* = if (carrier) |piece| self.travel(piece).scale(next - before) else math.Vec3.zero;
         }
 
         self.place(next);
@@ -155,17 +203,18 @@ pub const Stage = struct {
         return self.sound();
     }
 
-    /// Whether a piece, where it is now, is near enough to touch someone at
-    /// `position`.
+    /// Whether a moving piece is near enough to touch someone at `position`.
     fn reaches(self: *const Stage, position: math.Vec3) bool {
         assert(position.isFinite());
         assert(self.map.pieces.len > 0);
         const wide = pawn.PLAYER_RADIUS + REACH_MARGIN_M;
         const size = math.Vec3.init(wide, wide, pawn.PLAYER_HEIGHT * 0.5 + REACH_MARGIN_M);
-        for (self.map.pieces, self.corners[0..self.map.pieces.len]) |piece, corners| {
-            const offset = piece.shift.scale(self.phase);
-            const low = corners[0].add(offset).sub(size);
-            const high = corners[1].add(offset).add(size);
+        for (self.map.pieces, self.corners[0..self.map.pieces.len]) |*piece, corners| {
+            // One that stays put cannot squeeze anyone.
+            if (self.source[piece.part] == self.target[piece.part]) continue;
+            const at = self.offset(piece, self.progress);
+            const low = corners[0].add(at).sub(size);
+            const high = corners[1].add(at).add(size);
             const across = position.x() >= low.x() and position.x() <= high.x() and position.y() >= low.y() and position.y() <= high.y();
             if (across and position.z() >= low.z() and position.z() <= high.z()) return true;
         }
@@ -177,9 +226,9 @@ pub const Stage = struct {
         const tick = self.elapsed - 1;
         const warning = tick < WARNING_TICKS;
         const every = if (warning) ALARM_EVERY_TICKS else GRIND_EVERY_TICKS;
-        if ((if (warning) tick else tick - WARNING_TICKS) % every != 0) return null;
-        // From the first piece's nearest corner; they all move at once.
-        const at = self.vertices[0].position;
+        const since = if (warning) tick else tick - WARNING_TICKS;
+        if (since % every != 0) return null;
+        const at = self.sounding(@divExact(since, every));
         assert(at.isFinite());
         return .{
             .sound_id = if (warning) SOUND_ID_ALARM else SOUND_ID_GRIND,
@@ -191,8 +240,46 @@ pub const Stage = struct {
         };
     }
 
+    /// Where the next sound comes from. The moving pieces take turns, so
+    /// that everyone hears the one near them.
+    fn sounding(self: *const Stage, turn: u32) math.Vec3 {
+        assert(!std.meta.eql(self.source, self.target));
+        var movers: [limits.MAX_MAP_PIECES]u32 = undefined;
+        var count: u32 = 0;
+        for (self.map.pieces, 0..) |*piece, index| {
+            if (self.source[piece.part] == self.target[piece.part]) continue;
+            movers[count] = @intCast(index);
+            count += 1;
+        }
+        assert(count > 0);
+        const index = movers[turn % count];
+        const middle = self.corners[index][0].add(self.corners[index][1]).scale(0.5);
+        return middle.add(self.offset(&self.map.pieces[index], self.progress));
+    }
+
+    /// The piece that takes someone at `position` along, if there is one.
+    pub fn carrierOf(self: *const Stage, position: math.Vec3) ?*const geom.Piece {
+        assert(position.isFinite());
+        const half = pawn.PLAYER_HEIGHT * 0.5;
+        if (self.pieceUnder(position, math.Vec3.z_axis.neg(), half + FOOTING_M)) |piece| return piece;
+        // Someone hanging over the end of a slanted top is held by its edge,
+        // where the ray misses. It has to shed them too.
+        const feet = position.z() - half;
+        for (self.map.pieces, self.corners[0..self.map.pieces.len]) |*piece, corners| {
+            if (piece.sheds.lengthSquared() == 0) continue;
+            if (self.source[piece.part] == self.target[piece.part]) continue;
+            const at = self.offset(piece, self.progress);
+            const low = corners[0].add(at);
+            const high = corners[1].add(at);
+            if (feet < high.z() - pawn.PLAYER_HEIGHT * 0.5 or feet > high.z() + FOOTING_M) continue;
+            const over_x = position.x() > low.x() - pawn.PLAYER_RADIUS and position.x() < high.x() + pawn.PLAYER_RADIUS;
+            if (over_x and position.y() > low.y() - pawn.PLAYER_RADIUS and position.y() < high.y() + pawn.PLAYER_RADIUS) return piece;
+        }
+        return null;
+    }
+
     /// The piece a short ray meets first, if it meets one.
-    fn pieceUnder(self: *const Stage, from: math.Vec3, way: math.Vec3, reach_m: f32) ?*const geom.Piece {
+    pub fn pieceUnder(self: *const Stage, from: math.Vec3, way: math.Vec3, reach_m: f32) ?*const geom.Piece {
         assert(from.isFinite());
         assert(reach_m > 0);
         const hit = accel.traceRay(self.bvh, math.Ray.init(from, way), reach_m);
@@ -215,9 +302,8 @@ const Crew = struct {
     fn add(self: *Crew, stage: *const Stage, player: *pawn.Player) void {
         assert(self.count < MAX);
         assert(player.position.isFinite());
-        const down = math.Vec3.z_axis.neg();
         // Rising through the air is a jump, not a ride.
-        const carrier = if (player.velocity.z() > 0) null else stage.pieceUnder(player.position, down, pawn.PLAYER_HEIGHT * 0.5 + FOOTING_M);
+        const carrier = if (player.velocity.z() > 0) null else stage.carrierOf(player.position);
         self.members[self.count] = .{ .player = player, .position = player.position, .carrier = carrier };
         self.count += 1;
     }
@@ -228,15 +314,12 @@ const Crew = struct {
         assert(@abs(progress) <= 1);
         assert(self.count > 0);
         for (self.members[0..self.count]) |*member| {
-            const ride = if (member.carrier) |piece| piece.shift.scale(progress) else math.Vec3.zero;
+            const ride = if (member.carrier) |piece| stage.ride(piece, progress, 1) else math.Vec3.zero;
             // A tight corner of the map can wedge someone just as two
             // pieces would. Out of reach of them, that is no reason to
             // wait: one person there used to stop the map for good.
             if (member.carrier == null and !stage.reaches(member.position)) continue;
-            const settled = push(member.position, ride, bvh);
-            // Two walls closing in push back and forth and never let go.
-            if (push(settled.position, math.Vec3.zero, bvh).iterations_used == capsule.MAX_PUSH_ITERATIONS) return false;
-            member.player.position = settled.position;
+            member.player.position = shove(member.position, ride, bvh) orelse return false;
         }
         return true;
     }
@@ -250,21 +333,32 @@ const Crew = struct {
     }
 };
 
+/// Where someone ends up when what carries them moves by `ride` and
+/// everything else pushes them out of its way. Null when they have nowhere
+/// to go.
+pub fn shove(position: math.Vec3, ride: math.Vec3, bvh: *const accel.Bvh) ?math.Vec3 {
+    const settled = push(position, ride, bvh).position;
+    assert(settled.isFinite());
+    // Two walls closing in push back and forth and never let go.
+    if (push(settled, math.Vec3.zero, bvh).iterations_used == capsule.MAX_PUSH_ITERATIONS) return null;
+    return settled;
+}
+
 fn push(position: math.Vec3, motion: math.Vec3, bvh: *const accel.Bvh) capsule.MoveResult {
     assert(position.isFinite());
     assert(motion.isFinite());
     return capsule.moveAndSlide(position, motion, pawn.PLAYER_HEIGHT, pawn.PLAYER_RADIUS, bvh);
 }
 
-/// How far out the pieces are, `elapsed` ticks into a move.
-fn phaseAt(elapsed: u32, out: bool) f32 {
+/// How far along a move is after `elapsed` ticks.
+fn progressAt(elapsed: u32) f32 {
     assert(elapsed <= MOVE_TICKS);
     const travelled = if (elapsed <= WARNING_TICKS)
         CRACK * ease(elapsed, CRACK_TICKS)
     else
         CRACK + (1 - CRACK) * ease(elapsed - WARNING_TICKS, SLIDE_TICKS);
     assert(travelled <= 1);
-    return if (out) travelled else 1 - travelled;
+    return travelled;
 }
 
 fn ease(elapsed: u32, whole: u32) f32 {
@@ -282,8 +376,8 @@ const testing = std.testing;
 const bake = @import("../geom/bake.zig");
 const v = math.Vec3.init;
 
-/// A floor, a platform that slides along x toward a wall, and a block
-/// that rises out of the floor. The platform stops half a metre short of
+/// A floor, a platform that slides along x toward a wall, and two blocks
+/// that rise out of the floor. The second is a wall that sheds people. The platform stops half a metre short of
 /// the wall, less than a player is wide.
 const yard: bake.MapDesc = .{
     .brushes = &.{
@@ -295,11 +389,25 @@ const yard: bake.MapDesc = .{
     },
     .spawns = &.{v(-8, -8, 1)},
     .sun_dir = v(0, 0.6, -0.8),
-    .pieces = &.{
-        .{ .shift = v(4, 0, 0), .brushes = &.{.{ .box = .{ .min = v(-2, -2, 0.02), .max = v(2, 2, 1) } }} },
-        .{ .shift = v(0, 0, 1.52), .brushes = &.{.{ .box = .{ .min = v(-6, 4, -1.52), .max = v(-4, 6, -0.02) } }} },
+    .parts = &.{
+        .{ .name = "platform", .states = &.{ .{ .name = "near", .note = "" }, .{ .name = "far", .note = "" }, .{ .name = "aside", .note = "" } }, .pieces = &.{
+            .{ .offsets = &.{ v(4, 0, 0), v(0, 5, 0) }, .brushes = &.{.{ .box = .{ .min = v(-2, -2, 0.02), .max = v(2, 2, 1) } }} },
+        } },
+        .{ .name = "block", .states = &.{ .{ .name = "down", .note = "" }, .{ .name = "up", .note = "" } }, .pieces = &.{
+            .{ .offsets = &.{v(0, 0, 1.52)}, .brushes = &.{.{ .box = .{ .min = v(-6, 4, -1.52), .max = v(-4, 6, -0.02) } }} },
+        } },
+        .{ .name = "wall", .states = &.{ .{ .name = "down", .note = "" }, .{ .name = "up", .note = "" } }, .pieces = &.{
+            .{ .offsets = &.{v(0, 0, 3.02)}, .sheds = v(1, 0, 0), .brushes = &.{.{ .box = .{ .min = v(-5.2, -4, -3.02), .max = v(-4.8, -2, -0.02) } }} },
+        } },
     },
 };
+
+fn layoutOf(platform: u8, block: u8) geom.Layout {
+    var layout = geom.AS_BUILT;
+    layout[0] = platform;
+    layout[1] = block;
+    return layout;
+}
 
 const Rig = struct {
     pool: bake.MapPool,
@@ -341,8 +449,8 @@ test "stage: people and bullet holes ride a piece out and back" {
     decal.push(&rig.decals, .{ .position = v(2, 0, 0.5), .normal = v(1, 0, 0), .color = 0, .radius_metres = 0.05, .tick_spawned = 0 });
     decal.push(&rig.decals, .{ .position = v(-9, 0, 0), .normal = v(0, 0, 1), .color = 0, .radius_metres = 0.05, .tick_spawned = 0 });
 
-    for ([_]f32{ 4, 0 }, [_]bool{ true, false }) |offset, out| {
-        rig.stage.send(out);
+    for ([_]f32{ 4, 0 }, [_]u8{ 1, 0 }) |offset, state| {
+        rig.stage.send(&layoutOf(state, 0));
         for (0..MOVE_TICKS) |_| rig.step();
         try testing.expect(!rig.stage.moving());
         try testing.expectApproxEqAbs(start.x() + offset, rig.host.position.x(), 0.01);
@@ -360,16 +468,29 @@ test "stage: rising cover lifts whoever stands on it" {
     const rig = try Rig.init();
     defer testing.allocator.destroy(rig);
     rig.stand(v(-5, 5, 0.95));
-    rig.stage.send(true);
+    rig.stage.send(&layoutOf(1, 1));
     for (0..MOVE_TICKS) |_| rig.step();
     try testing.expectApproxEqAbs(@as(f32, 1.5 + 0.9), rig.host.position.z(), 0.01);
+}
+
+test "stage: a rising wall sheds whoever stands on it, or they could leave a roof from its top" {
+    const rig = try Rig.init();
+    defer testing.allocator.destroy(rig);
+    rig.stand(v(-5, -3, 0.95));
+    var layout = geom.AS_BUILT;
+    layout[2] = 1;
+    rig.stage.send(&layout);
+    for (0..MOVE_TICKS + HZ) |_| rig.step();
+    try testing.expect(!rig.stage.moving());
+    try testing.expect(rig.host.position.x() > -4.8);
+    try testing.expectApproxEqAbs(@as(f32, 0.9), rig.host.position.z(), 0.01);
 }
 
 test "stage: a move waits rather than crush someone, then finishes" {
     const rig = try Rig.init();
     defer testing.allocator.destroy(rig);
     rig.stand(v(6.05, 0, 0.95)); // Against the wall, in the platform's way.
-    rig.stage.send(true);
+    rig.stage.send(&layoutOf(1, 1));
     for (0..2 * MOVE_TICKS) |_| rig.step();
     try testing.expect(rig.stage.moving());
     try testing.expect(rig.stage.waited > HZ);
@@ -378,7 +499,7 @@ test "stage: a move waits rather than crush someone, then finishes" {
     rig.host.position = v(-8, -8, 0.95);
     for (0..MOVE_TICKS) |_| rig.step();
     try testing.expect(!rig.stage.moving());
-    try testing.expectEqual(@as(f32, 1), rig.stage.phase);
+    try testing.expectEqual(@as(f32, 1), rig.stage.progress);
 }
 
 test "stage: someone wedged far from every piece does not hold it up" {
@@ -387,8 +508,35 @@ test "stage: someone wedged far from every piece does not hold it up" {
     rig.host.position = v(-9.15, -4.5, 0.95);
     // The gap does wedge them, or this would prove nothing.
     try testing.expectEqual(capsule.MAX_PUSH_ITERATIONS, push(rig.host.position, math.Vec3.zero, &rig.bvh).iterations_used);
-    rig.stage.send(true);
+    rig.stage.send(&layoutOf(1, 1));
     for (0..MOVE_TICKS) |_| rig.step();
     try testing.expect(!rig.stage.moving());
     try testing.expectEqual(0, rig.stage.waited);
+}
+
+test "stage: one part changes while the rest stay, straight from any state to any other" {
+    const rig = try Rig.init();
+    defer testing.allocator.destroy(rig);
+    // Height of whatever lies under a spot.
+    const Probe = struct {
+        fn height(bvh: *const accel.Bvh, x: f32, y: f32) f32 {
+            return 8 - accel.traceRay(bvh, math.Ray.init(v(x, y, 8), v(0, 0, -1)), 20).t;
+        }
+    };
+    for ([_]geom.Layout{ layoutOf(1, 0), layoutOf(2, 0), layoutOf(2, 1), layoutOf(0, 1) }) |layout| {
+        const before = rig.stage.target;
+        rig.stage.send(&layout);
+        for (0..MOVE_TICKS) |_| {
+            rig.step();
+            const block = Probe.height(&rig.bvh, -5, 5);
+            if (layout[1] == before[1]) try testing.expectApproxEqAbs(@as(f32, if (layout[1] == 1) 1.5 else 0), block, 1e-3);
+        }
+        try testing.expect(!rig.stage.moving());
+        for ([_][2]f32{ .{ 0, -1 }, .{ 4, 0 }, .{ 0, 6 } }, 0..) |spot, state| {
+            const there: f32 = if (layout[0] == state) 1 else 0;
+            // The states overlap, so look where only one of them reaches.
+            const x = spot[0] + @as(f32, if (state == 1) 1.5 else -1.5);
+            try testing.expectApproxEqAbs(there, Probe.height(&rig.bvh, x, spot[1]), 1e-3);
+        }
+    }
 }

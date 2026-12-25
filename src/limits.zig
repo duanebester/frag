@@ -186,9 +186,19 @@ pub const MAX_MAP_SPAWNS: u32 = 32;
 pub const MAX_GUN_PIECES: u32 = 256;
 /// Largest gun file read. One line per box comes to about 60 KB.
 pub const MAX_GUN_FILE_BYTES: u32 = 256 * 1024;
-/// Sliding pieces in one map, and the collision vertices they may have
-/// between them. Every one is rewritten each tick of a move.
-pub const MAX_MAP_PIECES: u32 = 8;
+/// Parts of a map that change during play, such as a bridge that splits,
+/// and the states each can be in. Skyline has ten.
+pub const MAX_MAP_PARTS: u32 = 12;
+pub const MAX_PART_STATES: u32 = 3;
+/// Parts the director may change at once. More would be hard to follow.
+pub const MAX_PART_CHANGES: u32 = 3;
+/// The pieces all parts of one map are made of, and the collision vertices
+/// they may have between them. Every one is rewritten each tick of a move,
+/// and each is a draw call of its own in the scene and in the sun shadows.
+pub const MAX_MAP_PIECES: u32 = 32;
+/// Places the architect stands someone on to see where a rising or sinking
+/// piece takes them. Three parts of Skyline at once come to about 300.
+pub const MAX_LIFTED: u32 = 1024;
 pub const MAX_PIECE_VERTICES: u32 = 4096;
 /// Carved walls (`geom/carve.zig`). The splits cap is per 0.4 m tile, so
 /// only a tile that many cuts cross at once can reach it.
@@ -730,10 +740,11 @@ pub const MAX_TEAM_LEAD: u32 = 2;
 
 /// What goes to the language model and comes back. A question too long to
 /// fit is not asked, and a reply too long to fit is refused.
-pub const MAX_ADVISER_QUESTION_BYTES: u32 = 2048;
-pub const MAX_ADVISER_REQUEST_BYTES: u32 = 8192;
+pub const MAX_ADVISER_QUESTION_BYTES: u32 = 4096;
+pub const MAX_ADVISER_REQUEST_BYTES: u32 = 16 * 1024;
 pub const MAX_ADVISER_REPLY_BYTES: u32 = 32 * 1024;
-pub const MAX_ADVISER_NAME_BYTES: u32 = 32;
+/// A lane, or a part of the map and its state joined by a sign.
+pub const MAX_ADVISER_NAME_BYTES: u32 = 2 * MAX_ZONE_NAME_BYTES + 1;
 pub const MAX_ADVISER_REASON_BYTES: u32 = 160;
 /// The thoughts, and then an order of about 60 tokens.
 pub const MAX_ADVISER_TOKENS: u32 = 600;
