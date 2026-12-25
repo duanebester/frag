@@ -12,6 +12,10 @@
 //! first, on threads of its own, and the pieces move a fixed time after the
 //! director asked.
 //!
+//! A person may add pieces to the map and take them away. Those go through
+//! the same trial, one at a time with the director's, and move at the first
+//! beat after it.
+//!
 //! Orders always land on a beat, never the moment they are ready. The same
 //! match therefore gets them on the same ticks every time, as long as both
 //! keep up and no language model is involved.
@@ -19,6 +23,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const additions = @import("../geom/addition.zig");
 const advisers = @import("adviser.zig");
 const architects = @import("architect.zig");
 const directors = @import("director.zig");
@@ -63,6 +68,10 @@ pub const Beat = struct {
     action: ?directors.Action = null,
     /// The layout tried out before is on its way, or was no good.
     trial: enum { none, moves, refused } = .none,
+    /// What that trial was about.
+    plan: ?architects.Plan = null,
+    /// Whether a person asked for it.
+    by_hand: bool = false,
 };
 
 /// What a commander may ask of the map, in words such as `bridge=split`.
@@ -105,6 +114,7 @@ pub const Dispatch = struct {
     architect: ?*architects.Architect,
     /// When the architect was last asked, and the plans it had to refuse.
     trial_began: u32,
+    by_hand: bool,
     refusals: u32,
     /// Beats that found the director still thinking.
     late: u32,
@@ -144,6 +154,7 @@ pub const Dispatch = struct {
         self.stage = options.stage;
         self.architect = options.architect;
         self.trial_began = 0;
+        self.by_hand = false;
         self.refusals = 0;
         self.late = 0;
         self.state = self.observe(0);
@@ -182,18 +193,40 @@ pub const Dispatch = struct {
         return beat;
     }
 
+    /// Whether an edit could be tried out now.
+    pub fn free(self: *const Dispatch) bool {
+        const architect = self.architect orelse return false;
+        return architect.idle() and !self.stage.?.moving();
+    }
+
+    /// Try out an edit and make it if it works. Only when `free`. Called by
+    /// the game between two ticks. Returns why, when it is refused at once.
+    pub fn request(self: *Dispatch, edit: *const architects.Edit, t: u32) ?additions.Refusal {
+        assert(self.free());
+        assert(t >= self.trial_began);
+        if (self.architect.?.askEdit(edit)) |why| return why;
+        self.trial_began = t;
+        self.by_hand = true;
+        return null;
+    }
+
     /// Move to the layout that was tried out, or drop it.
     fn finishTrial(self: *Dispatch, t: u32, beat: *Beat) void {
         const architect = self.architect orelse return;
         const plan = architect.answer() orelse return;
         assert(t >= self.trial_began);
-        if (t - self.trial_began < TRIAL_TICKS) return;
-        if (!plan.sound) {
+        // Nobody replays what a person did, so that need not wait.
+        if (!self.by_hand and t - self.trial_began < TRIAL_TICKS) return;
+        beat.plan = plan.*;
+        beat.by_hand = self.by_hand;
+        if (plan.refusal != null) {
             architect.settle(false);
-            self.refusals += 1;
+            // The director takes every refusal it hears of for its own.
+            if (!self.by_hand) self.refusals += 1;
             beat.trial = .refused;
             return;
         }
+        if (plan.added) |*new| self.stage.?.adopt(&architect.stage, new.slot);
         self.stage.?.send(&plan.layout);
         architect.settle(true);
         // From now on the bots plan for the map as it will be. What rises is
@@ -213,6 +246,7 @@ pub const Dispatch = struct {
                 if (self.stage.?.moving() or !architect.idle() or same) return null;
                 architect.ask(layout);
                 self.trial_began = t;
+                self.by_hand = false;
             },
             .play => |*orders| self.assignAll(orders, t),
             .march => |march| for (0..squad.enemy_count) |index| {

@@ -140,6 +140,43 @@ pub const Canvas = struct {
         self.bevels(low, high, material, bevel);
     }
 
+    /// The next surfaces go where there was room kept for them, until
+    /// `leave`. What was drawn there before is forgotten.
+    pub const Place = struct { vertex: u32, index: u32, patch: u32 };
+
+    pub fn enter(self: *Canvas, place: Place) Place {
+        const before: Place = .{ .vertex = self.vertex_count, .index = self.index_count, .patch = self.patch_count };
+        assert(place.vertex <= self.vertices.len);
+        assert(place.patch <= self.patches.len);
+        self.vertex_count = place.vertex;
+        self.index_count = place.index;
+        self.patch_count = place.patch;
+        return before;
+    }
+
+    /// Keep room for one addition, empty for now.
+    pub fn reserve(self: *Canvas) void {
+        const vertices = limits.MAX_ADDITION_VERTICES;
+        const indices = limits.MAX_ADDITION_INDICES;
+        if (self.vertex_count + vertices > @min(self.vertices.len, self.light.len)) @panic("canvas vertices");
+        if (self.index_count + indices > self.indices.len) @panic("canvas indices");
+        if (self.patch_count + limits.MAX_ADDITION_PATCHES > self.patches.len) @panic("canvas patches");
+        @memset(self.vertices[self.vertex_count..][0..vertices], .{ .position = Vec3.zero, .normal = Vec3.zero });
+        @memset(self.indices[self.index_count..][0..indices], 0);
+        @memset(self.light[self.vertex_count..][0..vertices], 0);
+        self.clearPatches(self.patch_count);
+        self.vertex_count += vertices;
+        self.index_count += indices;
+        self.patch_count += limits.MAX_ADDITION_PATCHES;
+    }
+
+    /// Forget the surfaces of the addition whose first is `first`.
+    pub fn clearPatches(self: *Canvas, first: u32) void {
+        assert(first + limits.MAX_ADDITION_PATCHES <= self.patches.len);
+        assert(limits.MAX_ADDITION_PATCHES > 0);
+        @memset(self.patches[first..][0..limits.MAX_ADDITION_PATCHES], .{ .first = 0, .columns = 0, .rows = 0 });
+    }
+
     fn bevels(self: *Canvas, low: Vec3, high: Vec3, material: u8, bevel: f32) void {
         assert(bevel > 0);
         assert(material < limits.MAX_LIGHT_PATCHES);
@@ -203,7 +240,8 @@ pub const Canvas = struct {
     pub const LightOptions = struct {
         /// Toward the sun.
         sunlight: Vec3,
-        /// Vertices to light, from the first. Scenery comes last.
+        /// The first vertex to light, and how many. Scenery comes last.
+        first: u32,
         count: u32,
         /// Threads to share the work, this one included. One starts none.
         workers: u32,
@@ -216,10 +254,10 @@ pub const Canvas = struct {
     pub fn bakeLight(self: *Canvas, tree: *const accel.Bvh, options: LightOptions) !void {
         assert(tree.tri_count > 0);
         assert(options.sunlight.z() > 0);
-        assert(options.count <= self.vertex_count);
+        assert(options.first + options.count <= self.vertex_count);
         assert(options.workers > 0);
         assert(options.workers <= limits.LIGHT_WORKERS);
-        var job = Job{ .canvas = self, .tree = tree, .sunlight = options.sunlight, .count = options.count, .cancelled = options.cancelled, .next = .init(0), .rays = undefined };
+        var job = Job{ .canvas = self, .tree = tree, .sunlight = options.sunlight, .end = options.first + options.count, .cancelled = options.cancelled, .next = .init(options.first), .rays = undefined };
         for (&job.rays, 0..) |*ray, index| {
             const turn = @as(f32, @floatFromInt(@bitReverse(@as(u32, @intCast(index))) >> 8)) / (1 << 24);
             ray.* = occlusion.cosineHemisphereSample((ratio(index, limits.LIGHT_RAYS) + 0.5 / @as(f32, limits.LIGHT_RAYS)), turn);
@@ -238,6 +276,7 @@ pub const Canvas = struct {
     pub fn finishLight(self: *Canvas) void {
         assert(self.patch_count > 0);
         for (self.patches[0..self.patch_count]) |region| {
+            if (region.columns == 0) continue; // Room kept for an addition.
             if (region.loose) {
                 self.spreadLight(region);
                 continue;
@@ -321,18 +360,18 @@ const Job = struct {
     canvas: *Canvas,
     tree: *const accel.Bvh,
     sunlight: Vec3,
-    count: u32,
+    end: u32,
     cancelled: ?*const std.atomic.Value(bool),
     next: std.atomic.Value(u32),
     rays: [limits.LIGHT_RAYS]Vec3,
 
     fn run(self: *Job) void {
-        assert(self.count <= limits.MAX_DRAW_VERTICES);
+        assert(self.end <= limits.MAX_DRAW_VERTICES);
         for (0..limits.MAX_DRAW_VERTICES / CHUNK_VERTICES + 1) |_| {
             const first = self.next.fetchAdd(CHUNK_VERTICES, .monotonic);
-            if (first >= self.count) return;
+            if (first >= self.end) return;
             if (self.cancelled) |cancelled| if (cancelled.load(.acquire)) return;
-            for (first..@min(first + CHUNK_VERTICES, self.count)) |index| {
+            for (first..@min(first + CHUNK_VERTICES, self.end)) |index| {
                 self.canvas.samples[index] = gather(self.tree, &self.canvas.vertices[index], self.sunlight, &self.rays);
             }
         }
@@ -426,6 +465,20 @@ fn boxPoint(low: Vec3, high: Vec3, sides: [3]f32, face: usize, bevel: f32) Vec3 
         if (axis != face) value.* -= sides[axis] * bevel;
     }
     return Vec3.init(out[0], out[1], out[2]);
+}
+
+/// The most vertices `Canvas.box` can need for a box of this size. A wedge
+/// of that size needs fewer, arrows included.
+pub fn boxVerticesMax(size: Vec3) u32 {
+    assert(size.isFinite());
+    const sides: [4]f32 = size.v;
+    var along: [3]u32 = undefined;
+    for (&along, sides[0..3]) |*count, side| count.* = 1 + @as(u32, @intFromFloat(@ceil(side / LIGHT_SPACING_M)));
+    const faces = 2 * (along[0] * along[1] + along[1] * along[2] + along[2] * along[0]);
+    const edges = 4 * 2 * (along[0] + along[1] + along[2]);
+    const tips = 8 * 4;
+    assert(faces > 0);
+    return faces + edges + tips;
 }
 
 fn unit(axis: usize, side: f32) Vec3 {

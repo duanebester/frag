@@ -114,6 +114,7 @@ const pose_history = @import("sim/player_history.zig");
 const snapshot = @import("core/snapshot.zig");
 const stages = @import("sim/stage.zig");
 const architects = @import("ai/architect.zig");
+const builders = @import("engine/builder.zig");
 const tick = @import("sim/tick.zig");
 
 // The frame loop and the diagnostic /
@@ -542,6 +543,8 @@ pub const Engine = struct {
     relighter: ?skyline.Relighter,
     /// Runs the director on its own thread.
     dispatch: ?*dispatches.Dispatch,
+    /// Lets the player add to the map and take away again, with the director.
+    builder: builders.Builder,
     /// `--adviser` only.
     adviser: ?*advisers.Adviser,
 
@@ -870,7 +873,7 @@ fn lightMap(
     if (!moves) return surface;
     const stage = try gpa.create(stages.Stage);
     errdefer gpa.destroy(stage);
-    stage.initInPlace(maps.active, self.map_pool.vertices[0..maps.active.vertices.len], self.bvh);
+    stage.initInPlace(maps.active, self.map_pool.vertices[0..maps.active.vertices.len], self.map_pool.pieces[0..maps.active.pieces.len], self.bvh);
     self.relighter = try skyline.Relighter.init(gpa, canvas, &surface, description);
     self.stage = stage;
     return surface;
@@ -890,11 +893,16 @@ fn freeStage(self: *Engine, gpa: std.mem.Allocator) void {
 
 /// Light the drawn map for the next layout, into the buffer no frame reads.
 /// Runs on one of the architect's threads. Matches `architects.Light`.
-fn lightLayout(context: *anyopaque, tree: *const accel.Bvh, layout: *const geom.Layout, cancelled: *const std.atomic.Value(bool)) void {
+fn lightLayout(context: *anyopaque, tree: *const accel.Bvh, plan: *const architects.Plan, cancelled: *const std.atomic.Value(bool)) void {
     const self: *Engine = @ptrCast(@alignCast(context));
     assert(self.stage != null);
     assert(tree != self.bvh);
-    self.relighter.?.run(tree, layout, gfx_buffers.spareLight(&self.mesh), cancelled);
+    self.relighter.?.run(tree, &.{
+        .layout = &plan.layout,
+        .added = if (plan.added) |*new| new else null,
+        .out = gfx_buffers.spareLight(&self.mesh),
+        .cancelled = cancelled,
+    });
 }
 
 /// Allocate everything the sim writes each tick.
@@ -1261,6 +1269,7 @@ fn initCounters(self: *Engine) void {
     self.squad = null;
     self.explore_ns = 0;
     self.architect = null;
+    self.builder = .{};
     self.dispatch = null;
     self.adviser = null;
 

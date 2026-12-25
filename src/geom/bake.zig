@@ -24,6 +24,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const additions = @import("addition.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const geom = @import("comptime.zig");
@@ -141,6 +142,9 @@ pub const MapDesc = struct {
     updrafts: []const math.AABB = &.{},
     /// What the director can change during play.
     parts: []const Part = &.{},
+    /// Slots for things added during play (`geom/addition.zig`). The first
+    /// brush must be a floor to hide them in, with its top at zero.
+    additions: u32 = 0,
 };
 
 /// Something on a map that changes during play, such as a bridge that
@@ -175,7 +179,7 @@ pub const Piece = struct {
 
 pub fn pieceCount(desc: *const MapDesc) u32 {
     assert(desc.parts.len <= limits.MAX_MAP_PARTS);
-    var count: u32 = 0;
+    var count: u32 = desc.additions;
     for (desc.parts) |part| count += @intCast(part.pieces.len);
     assert(count <= limits.MAX_MAP_PIECES);
     return count;
@@ -296,7 +300,7 @@ fn validateCorners(min: math.Vec3, max: math.Vec3) BakeError!void {
     assert(min.z() < max.z());
 }
 
-fn validateBrush(brush: BrushDesc) BakeError!void {
+pub fn validateBrush(brush: BrushDesc) BakeError!void {
     switch (brush) {
         .box => |b| try validateCorners(b.min, b.max),
         .wedge => |w| try validateCorners(w.min, w.max),
@@ -382,7 +386,14 @@ fn validateParts(desc: *const MapDesc) BakeError!void {
             for (piece.brushes) |brush| try validateBrush(brush);
         }
     }
-    if (piece_total > limits.MAX_MAP_PIECES) return error.TooManyPieces;
+    if (desc.additions > limits.MAX_ADDITIONS) return error.TooManyPieces;
+    if (desc.additions > 0) {
+        // They come and go with the stage, which only maps with parts have.
+        if (desc.parts.len == 0) return error.BadPart;
+        const floor = if (desc.brushes[0] == .box) desc.brushes[0].box else return error.BadPart;
+        if (floor.max.z() != 0 or floor.min.z() > -0.2) return error.BadPart;
+    }
+    if (piece_total + desc.additions > limits.MAX_MAP_PIECES) return error.TooManyPieces;
     if (brush_total > limits.MAX_MAP_BRUSHES) return error.TooManyBrushes;
 }
 
@@ -625,6 +636,31 @@ pub fn stateOffsets(piece: *const Piece) [limits.MAX_PART_STATES]math.Vec3 {
     return offsets;
 }
 
+/// Lay out the empty slots for additions behind the pieces of the parts.
+/// Returns how many there are.
+fn bakeSlots(pool: *MapPool, desc: *const MapDesc, first_piece: u32, vertex_offset: *u32, index_offset: *u32) BakeError!u32 {
+    assert(first_piece + desc.additions <= pool.pieces.len);
+    for (0..desc.additions) |slot| {
+        const floor = desc.brushes[0].box;
+        const first_vertex = vertex_offset.*;
+        const first_index = index_offset.*;
+        for (0..limits.MAX_ADDITION_BLOCKS) |block| {
+            const brush = additions.parked(.{ .min = floor.min, .max = floor.max }, @intCast(slot), @intCast(block));
+            try emitBrush(&pool.carver, &pool.vertices, pool.indices[0..limits.MAX_INDICES_TOTAL], vertex_offset, index_offset, brush);
+        }
+        assert(vertex_offset.* - first_vertex == additions.SLOT_VERTICES);
+        pool.pieces[first_piece + slot] = .{
+            .part = @intCast(limits.MAX_MAP_PARTS + slot),
+            .offsets = @splat(math.Vec3.zero),
+            .first_vertex = first_vertex,
+            .vertex_count = vertex_offset.* - first_vertex,
+            .first_index = first_index,
+            .index_count = index_offset.* - first_index,
+        };
+    }
+    return desc.additions;
+}
+
 /// Validate `desc`, expand it into `pool`, and return the baked map.
 /// Runs once at init; on error the pool contents are unspecified and
 /// must not be used. The returned pointer lives as long as `pool`.
@@ -655,6 +691,7 @@ pub fn bake(pool: *MapPool, desc: *const MapDesc) BakeError!*const geom.BakedMap
         };
         piece_count += 1;
     };
+    piece_count += try bakeSlots(pool, desc, piece_count, &vertex_offset, &index_offset);
     if (vertex_offset - fixed_vertices > limits.MAX_PIECE_VERTICES) return error.TooManyVertices;
     const vertices = pool.vertices[0..vertex_offset];
     const indices = pool.indices[0..index_offset];

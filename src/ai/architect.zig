@@ -11,6 +11,10 @@
 //! and one lights. They start no others and allocate nothing. The game asks
 //! at one beat and looks for the answer at later ones.
 //!
+//! Adding and taking away single pieces goes through the same trial. Those
+//! come from a person or a model that does not know the map by heart, so a
+//! refusal says why.
+//!
 //! It keeps two grounds. The bots use one while the other learns the next
 //! layout, and then they trade places.
 
@@ -18,6 +22,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const accel = @import("../core/bvh.zig");
+const additions = @import("../geom/addition.zig");
 const advisers = @import("adviser.zig");
 const geom = @import("../geom/comptime.zig");
 const input_state = @import("../game/input_state.zig");
@@ -34,7 +39,7 @@ const POLL_MS: u32 = 10;
 /// the architect's.
 pub const Light = struct {
     context: *anyopaque,
-    run: *const fn (context: *anyopaque, tree: *const accel.Bvh, layout: *const geom.Layout, cancelled: *const std.atomic.Value(bool)) void,
+    run: *const fn (context: *anyopaque, tree: *const accel.Bvh, plan: *const Plan, cancelled: *const std.atomic.Value(bool)) void,
 };
 
 /// Who may touch the rest: the game in `idle` and `ready`, the threads in
@@ -43,9 +48,20 @@ const Turn = enum(u8) { idle, asked, ready };
 
 pub const Plan = struct {
     layout: geom.Layout,
-    /// Whether the game may move there.
-    sound: bool,
+    /// What the layout has that was never there before, if anything.
+    added: ?additions.Filling,
+    /// Why the game may not move there, or null when it may.
+    refusal: ?additions.Refusal,
 };
+
+/// One change to what stands on the map.
+pub const Edit = union(enum) {
+    add: additions.Addition,
+    /// The slot to empty.
+    remove: u32,
+};
+
+const NO_PLAN: Plan = .{ .layout = geom.AS_BUILT, .added = null, .refusal = null };
 
 /// About 1 MiB, and 60 more behind its pointers. Heap-allocate it.
 pub const Architect = struct {
@@ -61,6 +77,7 @@ pub const Architect = struct {
     /// The private copy of the map, and what moves its pieces.
     vertices: []geom.Vertex,
     map: geom.BakedMap,
+    pieces: [limits.MAX_MAP_PIECES]geom.Piece,
     bvh: *accel.Bvh,
     stage: stages.Stage,
 
@@ -92,17 +109,20 @@ pub const Architect = struct {
         self.workers = 1;
         self.current = 0;
         self.lifted_count = 0;
-        self.plan = .{ .layout = geom.AS_BUILT, .sound = true };
+        self.plan = NO_PLAN;
         self.played = geom.AS_BUILT;
 
         self.vertices = try gpa.dupe(geom.Vertex, map.vertices);
         errdefer gpa.free(self.vertices);
         self.map = map.*;
         self.map.vertices = self.vertices;
+        const pieces = self.pieces[0..map.pieces.len];
+        @memcpy(pieces, map.pieces);
+        self.map.pieces = pieces;
         self.bvh = try gpa.create(accel.Bvh);
         errdefer gpa.destroy(self.bvh);
         geom.buildTree(self.bvh, &self.map);
-        self.stage.initInPlace(&self.map, self.vertices, self.bvh);
+        self.stage.initInPlace(&self.map, self.vertices, pieces, self.bvh);
 
         self.second = try known.clone(gpa);
         self.grounds = .{ known, &self.second };
@@ -122,12 +142,12 @@ pub const Architect = struct {
         if (self.threads[0] != null) assert(self.turn.load(.acquire) != .asked);
         assert(self.workers > 0);
         self.turn.store(.idle, .release);
-        if (std.meta.eql(self.played, geom.AS_BUILT)) return;
-        self.stage.jump(&geom.AS_BUILT);
+        if (std.meta.eql(self.played, geom.AS_BUILT) and !self.stage.altered) return;
+        self.stage.restore();
         const known = self.spare().relearn(&self.map, self.bvh, .{ .workers = self.workers });
         assert(known); // `initInPlace` has seen this layout work.
         self.current = 1 - self.current;
-        self.plan = .{ .layout = geom.AS_BUILT, .sound = true };
+        self.plan = NO_PLAN;
         self.played = geom.AS_BUILT;
     }
 
@@ -168,10 +188,36 @@ pub const Architect = struct {
 
     /// Try out `layout`. Only when `idle`.
     pub fn ask(self: *Architect, layout: *const geom.Layout) void {
+        self.begin(&.{ .layout = layout.*, .added = null, .refusal = null });
+    }
+
+    fn begin(self: *Architect, plan: *const Plan) void {
         assert(self.idle());
-        assert(!std.meta.eql(layout.*, self.played));
-        self.plan = .{ .layout = layout.*, .sound = false };
+        assert(!std.meta.eql(plan.layout, self.played));
+        self.plan = plan.*;
+        // From here on the plan is the threads'.
         self.turn.store(.asked, .release);
+    }
+
+    /// Try out the map being played with one thing added or taken away.
+    /// Only when `idle`. Refused at once when no slot fits the edit.
+    pub fn askEdit(self: *Architect, edit: *const Edit) ?additions.Refusal {
+        assert(self.idle());
+        const standing = self.played[limits.MAX_MAP_PARTS..][0..self.stage.slot_count];
+        var plan: Plan = .{ .layout = self.played, .added = null, .refusal = null };
+        switch (edit.*) {
+            .add => |*what| {
+                const slot: u32 = @intCast(std.mem.indexOfScalar(u8, standing, 0) orelse return .slots);
+                plan.layout[stages.Stage.slotPart(slot)] = 1;
+                plan.added = .{ .slot = slot, .what = what.* };
+            },
+            .remove => |slot| {
+                if (slot >= standing.len or standing[slot] == 0) return .slots;
+                plan.layout[stages.Stage.slotPart(slot)] = 0;
+            },
+        }
+        self.begin(&plan);
+        return null;
     }
 
     /// The finished plan, or null while there is none. It stays until
@@ -187,7 +233,7 @@ pub const Architect = struct {
     pub fn settle(self: *Architect, moved: bool) void {
         assert(self.turn.load(.acquire) == .ready);
         if (moved) {
-            assert(self.plan.sound);
+            assert(self.plan.refusal == null);
             self.current = 1 - self.current;
             self.played = self.plan.layout;
         }
@@ -199,16 +245,29 @@ pub const Architect = struct {
     pub fn work(self: *Architect) void {
         assert(self.turn.load(.acquire) == .asked);
         assert(!self.dark.load(.acquire));
-        // A refused plan may have left the copy in another layout.
-        self.stage.jump(&self.played);
-        self.stage.target = self.plan.layout;
-        self.stage.place(0);
-        const crowd = self.gatherCrowd();
-        self.stage.jump(&self.plan.layout);
-        if (self.threads[1] != null) self.dark.store(true, .release);
-        if (crowd) |people| self.plan.sound = self.spare().relearn(&self.map, self.bvh, .{ .workers = self.workers, .crowd = people, .cancelled = &self.stopping });
+        self.plan.refusal = self.examine();
         while (self.dark.load(.acquire) and !self.stopping.load(.acquire)) advisers.nap(POLL_MS);
         self.turn.store(.ready, .release);
+    }
+
+    fn examine(self: *Architect) ?additions.Refusal {
+        // A refused plan may have left the copy in another layout.
+        self.stage.jump(&self.played);
+        if (self.plan.added) |*new| {
+            const corners = self.stage.corners[0..self.map.pieces.len];
+            if (new.what.misfit(&self.map, corners, &self.played)) |why| return why;
+            self.stage.fill(new.slot, &new.what);
+            geom.buildTree(self.bvh, &self.map);
+        }
+        assert(!self.stage.moving());
+        self.stage.target = self.plan.layout;
+        self.stage.place(0);
+        const crowd = self.gatherCrowd() orelse return .trap;
+        self.stage.jump(&self.plan.layout);
+        if (self.threads[1] != null) self.dark.store(true, .release);
+        const ground_known = self.spare().relearn(&self.map, self.bvh, .{ .workers = self.workers, .crowd = crowd, .cancelled = &self.stopping });
+        if (ground_known) return null;
+        return if (self.spare().routes.report.escapes > 0) .escape else .trap;
     }
 
     /// Everywhere someone could be once the pieces have moved: where they
@@ -315,7 +374,7 @@ fn lighter(self: *Architect) void {
     assert(self.bvh.tri_count > 0);
     while (!self.stopping.load(.acquire)) {
         if (self.dark.load(.acquire)) {
-            light.run(light.context, self.bvh, &self.plan.layout, &self.stopping);
+            light.run(light.context, self.bvh, &self.plan, &self.stopping);
             self.dark.store(false, .release);
         }
         advisers.nap(POLL_MS);
@@ -361,6 +420,7 @@ const yard: bake.MapDesc = .{
     .spawns = &.{ v(-6, 0, 1), v(6, 0, 1) },
     .zones = &.{.{ .name = "south", .bounds_min = v(-3, -9, 0), .bounds_max = v(3, -4, 3) }},
     .sun_dir = v(0, 0.6, -0.8),
+    .additions = 2,
     .parts = &.{
         part("cover", &.{.{ .offsets = &.{v(0, 0, 1.1)}, .brushes = &.{block(v(-7, 5, -1.1), v(-5, 6, -0.02))} }}),
         // Shuts the doorway. No spawn is cut off and no zone lost, but
@@ -379,7 +439,7 @@ fn attempt(architect: *Architect, state: [4]u8) bool {
     architect.ask(&layout);
     assert(architect.answer() == null);
     architect.work();
-    return architect.answer().?.sound;
+    return architect.answer().?.refusal == null;
 }
 
 test "architect: refuses a layout that shuts someone in or lets them ride out, though every spawn is fine" {
@@ -420,4 +480,91 @@ test "architect: refuses a layout that shuts someone in or lets them ride out, t
     // Another match starts on the map as built.
     architect.reset();
     try testing.expectEqual(null, pathing.placeAt(architect.ground().routes, top));
+}
+
+fn attemptEdit(architect: *Architect, edit: Edit) ?additions.Refusal {
+    if (architect.askEdit(&edit)) |why| return why;
+    assert(architect.answer() == null);
+    architect.work();
+    return architect.answer().?.refusal;
+}
+
+test "architect: adds pieces to the game's map and takes them away, and says why it will not" {
+    // The game's own stage and tree take part, as in `Dispatch`: what counts
+    // is what a shot meets there.
+    const gpa = testing.allocator;
+    const pool = try gpa.create(bake.MapPool);
+    defer gpa.destroy(pool);
+    const tree = try gpa.create(accel.Bvh);
+    defer gpa.destroy(tree);
+    const stage = try gpa.create(stages.Stage);
+    defer gpa.destroy(stage);
+    const map = try bake.bake(pool, &yard);
+    geom.buildTree(tree, map);
+    stage.initInPlace(map, pool.vertices[0..map.vertices.len], pool.pieces[0..map.pieces.len], tree);
+    var known = try tactics.Ground.init(gpa, map, tree);
+    defer known.deinit(gpa);
+    const architect = try gpa.create(Architect);
+    defer gpa.destroy(architect);
+    try architect.initInPlace(gpa, &known);
+    defer architect.deinit(gpa);
+    architect.workers = limits.EXPLORE_WORKERS;
+    const Probe = struct {
+        fn height(bvh: *const accel.Bvh, x: f32, y: f32) f32 {
+            return 8 - accel.traceRay(bvh, math.Ray.init(v(x, y, 8), v(0, 0, -1)), 9).t;
+        }
+        fn move(game: *stages.Stage, from: *Architect) void {
+            const plan = from.answer().?;
+            if (plan.added) |*new| game.adopt(&from.stage, new.slot);
+            game.jump(&plan.layout);
+            from.settle(true);
+        }
+    };
+
+    const original = try gpa.dupe(geom.Vertex, map.vertices);
+    defer gpa.free(original);
+
+    // From these steps the wall of the yard is one jump away.
+    try testing.expectEqual(.escape, attemptEdit(architect, .{ .add = additions.Shape.steps.at(v(5.8, 0, 0), .x) }));
+    architect.settle(false);
+    // It fills the doorway, and the room behind it has no other.
+    var plug = additions.Shape.wall.at(v(0, -2.75, 0), .y);
+    plug.blocks[0].box = .{ .min = v(-1, -3, 0), .max = v(1, -2.5, 4) };
+    plug.count = 1;
+    try testing.expectEqual(.blocked, attemptEdit(architect, .{ .add = plug }));
+    architect.settle(false);
+    // Refusals leave the game's map alone, and the slot free.
+    try testing.expectApproxEqAbs(@as(f32, 0), Probe.height(tree, 7, 0), 1e-3);
+
+    try testing.expectEqual(null, attemptEdit(architect, .{ .add = additions.Shape.cover.at(v(5, -6, 0), .y) }));
+    Probe.move(stage, architect);
+    try testing.expectApproxEqAbs(@as(f32, 1.1), Probe.height(tree, 5, -6), 1e-3);
+    try testing.expect(pathing.placeAt(architect.ground().routes, v(5, -6, 1.1 + pawn.PLAYER_HEIGHT * 0.5)) != null);
+    try testing.expectEqual(null, attemptEdit(architect, .{ .add = additions.Shape.wall.at(v(-5, -6, 0), .y) }));
+    Probe.move(stage, architect);
+    try testing.expectApproxEqAbs(@as(f32, 2.7), Probe.height(tree, -5, -6), 0.05);
+    try testing.expectApproxEqAbs(@as(f32, 1.1), Probe.height(tree, 5, -6), 1e-3);
+    try testing.expectEqual(.slots, attemptEdit(architect, .{ .add = additions.Shape.cover.at(v(0, -7, 0), .x) }));
+
+    try testing.expectEqual(null, attemptEdit(architect, .{ .remove = 0 }));
+    Probe.move(stage, architect);
+    try testing.expectApproxEqAbs(@as(f32, 0), Probe.height(tree, 5, -6), 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 2.7), Probe.height(tree, -5, -6), 0.05);
+    try testing.expectEqual(.slots, attemptEdit(architect, .{ .remove = 0 }));
+    // The slot takes another shape at another place.
+    try testing.expectEqual(null, attemptEdit(architect, .{ .add = additions.Shape.cover.at(v(5, 0, 0), .x) }));
+    Probe.move(stage, architect);
+    try testing.expectApproxEqAbs(@as(f32, 1.1), Probe.height(tree, 5, 0), 1e-3);
+
+    // The next match starts without any of it, down to what lies under the
+    // floor. Otherwise a replay would begin on a different map.
+    stage.restore();
+    architect.reset();
+    for ([_][]const geom.Vertex{ map.vertices, architect.map.vertices }) |vertices| {
+        for (original, vertices) |*before, *after| try testing.expectEqual(before.*, after.*);
+    }
+    for ([_][2]f32{ .{ 5, 0 }, .{ -5, -6 } }) |spot| {
+        try testing.expectApproxEqAbs(@as(f32, 0), Probe.height(tree, spot[0], spot[1]), 1e-3);
+        try testing.expectApproxEqAbs(@as(f32, 0), Probe.height(architect.bvh, spot[0], spot[1]), 1e-3);
+    }
 }

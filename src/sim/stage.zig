@@ -6,6 +6,9 @@
 //! tick, so shots, players and bots always meet the map as it is now.
 //! Everything that holds the map or its tree keeps the same pointer.
 //!
+//! It also fills the slots a map keeps for additions (`geom/addition.zig`).
+//! That happens under the floor. Rising and sinking are moves like any other.
+//!
 //! Nobody is ever crushed. People standing on a piece ride it, people in
 //! its way are pushed, and if that would leave someone inside a wall the
 //! whole move waits, like an elevator door.
@@ -14,6 +17,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const accel = @import("../core/bvh.zig");
+const additions = @import("../geom/addition.zig");
 const capsule = @import("../core/capsule.zig");
 const decal = @import("decal_ring.zig");
 const geom = @import("../geom/comptime.zig");
@@ -52,12 +56,20 @@ pub const Riders = struct {
     decals: *decal.DecalRing,
 };
 
-/// ~70 KiB. Heap-allocate it.
+/// ~95 KiB. Heap-allocate it.
 pub const Stage = struct {
     map: *const geom.BakedMap,
     bvh: *accel.Bvh,
     /// The moving vertices, inside the map's own.
     vertices: []geom.Vertex,
+    /// The map's own pieces, writable. Only slots ever change.
+    pieces: []geom.Piece,
+    /// How many of them are slots, at the end.
+    slot_count: u32,
+    /// The slots' vertices while empty.
+    parked: [limits.MAX_ADDITIONS][additions.SLOT_VERTICES]geom.Vertex,
+    /// Whether any slot is not as the map was built.
+    altered: bool,
     /// Those vertices as built.
     built: [limits.MAX_PIECE_VERTICES]math.Vec3,
     /// Each piece's two far corners as built.
@@ -75,28 +87,105 @@ pub const Stage = struct {
     /// Ticks spent waiting for someone to get out of the way.
     waited: u32,
 
-    /// `vertices` are the map's, writable. The pieces must be where they were built.
-    pub fn initInPlace(self: *Stage, map: *const geom.BakedMap, vertices: []geom.Vertex, bvh: *accel.Bvh) void {
+    /// `vertices` and `pieces` are the map's, writable. The pieces must be where they were built.
+    pub fn initInPlace(self: *Stage, map: *const geom.BakedMap, vertices: []geom.Vertex, pieces: []geom.Piece, bvh: *accel.Bvh) void {
         assert(map.pieces.len > 0);
         assert(vertices.ptr == map.vertices.ptr);
+        assert(pieces.ptr == map.pieces.ptr);
         const first = map.pieces[0].first_vertex;
         self.map = map;
         self.bvh = bvh;
         self.vertices = vertices[first..map.vertices.len];
+        self.pieces = pieces;
         assert(self.vertices.len <= self.built.len);
         for (self.built[0..self.vertices.len], self.vertices) |*built, vertex| built.* = vertex.position;
         assert(map.pieces.len <= self.corners.len);
-        for (map.pieces, self.corners[0..map.pieces.len]) |piece, *corners| {
-            const own = self.built[piece.first_vertex - first ..][0..piece.vertex_count];
-            corners.* = .{ own[0], own[0] };
-            for (own) |position| corners.* = .{ corners[0].min(position), corners[1].max(position) };
-        }
+        for (0..map.pieces.len) |index| self.measure(@intCast(index));
+        const slots = map.slots();
+        self.slot_count = @intCast(slots.len);
+        for (slots, self.parked[0..slots.len]) |*slot, *parked| parked.* = self.vertices[slot.first_vertex - first ..][0..additions.SLOT_VERTICES].*;
+        self.altered = false;
         self.source = geom.AS_BUILT;
         self.target = geom.AS_BUILT;
         self.progress = 1;
         self.progress_before = 1;
         self.elapsed = MOVE_TICKS;
         self.waited = 0;
+    }
+
+    /// Note a piece's far corners.
+    fn measure(self: *Stage, index: u32) void {
+        const piece = &self.map.pieces[index];
+        assert(piece.vertex_count > 0);
+        const own = self.built[piece.first_vertex - self.map.pieces[0].first_vertex ..][0..piece.vertex_count];
+        var corners = [2]math.Vec3{ own[0], own[0] };
+        for (own) |position| corners = .{ corners[0].min(position), corners[1].max(position) };
+        assert(corners[0].isFinite());
+        self.corners[index] = corners;
+    }
+
+    /// The part a slot moves as, whose state 1 is standing.
+    pub fn slotPart(slot: u32) u32 {
+        assert(slot < limits.MAX_ADDITIONS);
+        return limits.MAX_MAP_PARTS + slot;
+    }
+
+    fn slotPiece(self: *const Stage, slot: u32) u32 {
+        assert(slot < self.slot_count);
+        const index = self.map.pieces.len - self.slot_count + slot;
+        assert(self.map.pieces[index].slot().? == slot);
+        return @intCast(index);
+    }
+
+    /// Lay `what` ready under the floor. Only for an empty slot, between
+    /// moves. The tree keeps its shape from before, so build it again.
+    pub fn fill(self: *Stage, slot: u32, what: *const additions.Addition) void {
+        var shape: [additions.SLOT_VERTICES]geom.Vertex = undefined;
+        what.write(&shape);
+        self.lay(slot, &shape, .{ .rise = what.rise(), .sheds = what.sheds });
+        self.altered = true;
+        assert(self.offset(&self.map.pieces[self.slotPiece(slot)], 1).lengthSquared() == 0);
+    }
+
+    fn lay(self: *Stage, slot: u32, shape: *const [additions.SLOT_VERTICES]geom.Vertex, options: struct { rise: f32, sheds: math.Vec3 }) void {
+        assert(!self.moving());
+        assert(self.target[slotPart(slot)] == 0);
+        const index = self.slotPiece(slot);
+        const piece = &self.pieces[index];
+        piece.offsets = @splat(math.Vec3.zero);
+        piece.offsets[1] = math.Vec3.init(0, 0, options.rise);
+        piece.sheds = options.sheds;
+        const first = piece.first_vertex - self.map.pieces[0].first_vertex;
+        @memcpy(self.vertices[first..][0..shape.len], shape);
+        for (self.built[first..][0..shape.len], shape) |*built, vertex| built.* = vertex.position;
+        self.measure(index);
+    }
+
+    /// Take over an addition that `trial` holds, a stage over a copy of this
+    /// map, together with the tree built for it. Quick enough for a tick.
+    pub fn adopt(self: *Stage, trial: *const Stage, slot: u32) void {
+        assert(trial != self);
+        assert(trial.vertices.len == self.vertices.len);
+        const piece = &trial.map.pieces[trial.slotPiece(slot)];
+        const first = piece.first_vertex - trial.map.pieces[0].first_vertex;
+        var shape: [additions.SLOT_VERTICES]geom.Vertex = trial.vertices[first..][0..additions.SLOT_VERTICES].*;
+        for (&shape, trial.built[first..][0..shape.len]) |*vertex, built| vertex.position = built;
+        self.lay(slot, &shape, .{ .rise = piece.offsets[1].z(), .sheds = piece.sheds });
+        self.altered = true;
+        accel.copyShape(self.bvh, trial.bvh);
+        self.place(1);
+    }
+
+    /// Back to the map as built, with every slot empty.
+    pub fn restore(self: *Stage) void {
+        self.jump(&geom.AS_BUILT);
+        self.waited = 0;
+        if (!self.altered) return;
+        for (self.parked[0..self.slot_count], 0..) |*shape, slot| self.lay(@intCast(slot), shape, .{ .rise = 0, .sheds = math.Vec3.zero });
+        // Built the same way every time, so that a replay meets the same tree.
+        geom.buildTree(self.bvh, self.map);
+        self.altered = false;
+        assert(!self.moving());
     }
 
     pub fn moving(self: *const Stage) bool {
@@ -421,7 +510,7 @@ const Rig = struct {
         errdefer testing.allocator.destroy(self);
         const map = try bake.bake(&self.pool, &yard);
         geom.buildTree(&self.bvh, map);
-        self.stage.initInPlace(map, self.pool.vertices[0..map.vertices.len], &self.bvh);
+        self.stage.initInPlace(map, self.pool.vertices[0..map.vertices.len], self.pool.pieces[0..map.pieces.len], &self.bvh);
         pawn.initInPlace(&self.host, v(-8, -8, 0), 0);
         decal.initInPlace(&self.decals);
         return self;
@@ -538,4 +627,43 @@ test "stage: one part changes while the rest stay, straight from any state to an
             try testing.expectApproxEqAbs(there, Probe.height(&rig.bvh, x, spot[1]), 1e-3);
         }
     }
+}
+
+test "stage: an addition is refused for what stands in the way now, what would later, and a side's own ground" {
+    const pool = try testing.allocator.create(bake.MapPool);
+    defer testing.allocator.destroy(pool);
+    const tree = try testing.allocator.create(accel.Bvh);
+    defer testing.allocator.destroy(tree);
+    const stage = try testing.allocator.create(Stage);
+    defer testing.allocator.destroy(stage);
+    const map = try bake.bake(pool, &@import("../maps/skyline.zig").shifting);
+    geom.buildTree(tree, map);
+    stage.initInPlace(map, pool.vertices[0..map.vertices.len], pool.pieces[0..map.pieces.len], tree);
+
+    const Case = struct { shape: additions.Shape, spot: math.Vec3, facing: geom.RisingAxis = .x, expected: ?additions.Refusal };
+    for ([_]Case{
+        .{ .shape = .cover, .spot = v(5, -8.8, 0), .expected = null },
+        // Under the bridge there is room for cover but not for a deck.
+        .{ .shape = .cover, .spot = v(0.2, 7.5, 0), .expected = null },
+        .{ .shape = .bridge, .spot = v(-3, 7.5, 0), .expected = .blocked },
+        // The drum stands there.
+        .{ .shape = .cover, .spot = v(0, -2, 0), .expected = .blocked },
+        // Only a wall that is still down does, and it may come up.
+        .{ .shape = .cover, .spot = v(3.6, -6.3, 0), .expected = .blocked },
+        .{ .shape = .cover, .spot = v(-22, -8.5, 0), .expected = .base },
+        .{ .shape = .cover, .spot = v(80, 0, 0), .expected = .outside },
+    }) |case| {
+        const what = case.shape.at(case.spot, case.facing);
+        try testing.expectEqual(case.expected, what.misfit(map, stage.corners[0..map.pieces.len], &geom.AS_BUILT));
+    }
+    // Standing flush against the pylon of the bridge is fine.
+    var flush = additions.Shape.cover.at(v(5, 5.7, 0), .x);
+    flush.blocks[0].box = .{ .min = v(5, 5.35, 0), .max = v(7.4, 6.1, 1.1) };
+    try testing.expectEqual(null, flush.misfit(map, stage.corners[0..map.pieces.len], &geom.AS_BUILT));
+
+    var bad = additions.Shape.cover.at(v(5, -8.8, 0), .x);
+    bad.blocks[0].box.max = v(std.math.nan(f32), 0, 1);
+    try testing.expectEqual(.shape, bad.misfit(map, stage.corners[0..map.pieces.len], &geom.AS_BUILT));
+    bad.count = 0;
+    try testing.expectEqual(.shape, bad.misfit(map, stage.corners[0..map.pieces.len], &geom.AS_BUILT));
 }

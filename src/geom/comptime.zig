@@ -133,8 +133,9 @@ pub const Zone = struct {
     bounds_max: math.Vec3,
 };
 
-/// The state of each of a map's moving parts. All zero is the map as built.
-pub const Layout = [limits.MAX_MAP_PARTS]u8;
+/// The state of each of a map's moving parts, then 1 for each slot that holds
+/// an addition. All zero is the map as built.
+pub const Layout = [limits.MAX_MAP_PARTS + limits.MAX_ADDITIONS]u8;
 pub const AS_BUILT: Layout = @splat(0);
 
 /// Brushes that slide together during play. Their vertices and indices are
@@ -151,6 +152,13 @@ pub const Piece = struct {
     vertex_count: u32,
     first_index: u32,
     index_count: u32,
+
+    /// Which slot for additions this piece is, or null for a part's.
+    pub fn slot(self: *const Piece) ?u32 {
+        assert(self.part < limits.MAX_MAP_PARTS + limits.MAX_ADDITIONS);
+        assert(self.index_count % 3 == 0);
+        return if (self.part < limits.MAX_MAP_PARTS) null else self.part - limits.MAX_MAP_PARTS;
+    }
 };
 
 /// The product of `bake()`. Slices point into `.rodata`.
@@ -177,6 +185,27 @@ pub const BakedMap = struct {
     pieces: []const Piece = &.{},
     /// Its lifts (`core/updraft.zig`).
     updrafts: []const math.AABB = &.{},
+
+    /// Whether anyone comes to life in `zone`.
+    pub fn isBase(self: *const BakedMap, zone: *const Zone) bool {
+        assert(self.spawns.len > 0);
+        for (self.spawns) |spawn| {
+            assert(spawn.isFinite());
+            const inside_x = spawn.x() >= zone.bounds_min.x() and spawn.x() <= zone.bounds_max.x();
+            const inside_y = spawn.y() >= zone.bounds_min.y() and spawn.y() <= zone.bounds_max.y();
+            if (inside_x and inside_y) return true;
+        }
+        return false;
+    }
+
+    /// The pieces that are slots for additions. They come last.
+    pub fn slots(self: *const BakedMap) []const Piece {
+        var first = self.pieces.len;
+        while (first > 0 and self.pieces[first - 1].slot() != null) first -= 1;
+        assert(self.pieces.len - first <= limits.MAX_ADDITIONS);
+        if (first < self.pieces.len) assert(self.pieces[first].slot().? == 0);
+        return self.pieces[first..];
+    }
 };
 
 /// Build what bodies and shots meet on `map`. The tree borrows from the map.

@@ -77,6 +77,9 @@ const KEY_S: u16 = 0x01;
 const KEY_D: u16 = 0x02;
 const KEY_F: u16 = 0x03;
 const KEY_G: u16 = 0x05;
+const KEY_X: u16 = 0x07;
+const KEY_V: u16 = 0x09;
+const KEY_B: u16 = 0x0B;
 const KEY_W: u16 = 0x0D;
 const KEY_R: u16 = 0x0F;
 const KEY_T: u16 = 0x11;
@@ -89,6 +92,9 @@ const KEY_ESC: u16 = 0x35;
 // =============================================================================
 // Held state
 // =============================================================================
+
+/// Changing the map by hand.
+pub const Build = enum { add, remove, next_shape };
 
 /// Live held-state of the keys + mouse buttons we care about, plus
 /// the accumulated mouse delta since the last `takeFrame`. Lives
@@ -120,6 +126,9 @@ pub const InputState = struct {
     /// The player wants the other side. The engine clears it once it has
     /// passed that on; the sim never sees it.
     side_tapped: bool,
+    /// The last building key pressed. The engine clears it once it has acted
+    /// (`engine/builder.zig`); the sim never sees it.
+    build_tapped: ?Build,
 
     // Mouse buttons. `held_mouse_left` drives the fire input:
     // `takeFrame` maps it onto `FrameCommand.fire`, which the weapon
@@ -188,6 +197,7 @@ pub fn initInPlace(self: *InputState) void {
     self.reload_tapped = false;
     self.held_stats = false;
     self.side_tapped = false;
+    self.build_tapped = null;
     self.held_mouse_left = false;
     self.zoomed = false;
     self.weapon = .rifle;
@@ -308,6 +318,9 @@ fn applyKeyDown(self: *InputState, ke: input.KeyEvent) void {
             self.reload_tapped = true;
         },
         KEY_T => self.side_tapped = true,
+        KEY_B => self.build_tapped = .add,
+        KEY_X => self.build_tapped = .remove,
+        KEY_V => self.build_tapped = .next_shape,
         KEY_TAB => self.held_stats = true,
         KEY_ESC => applyEscape(self),
         else => {},

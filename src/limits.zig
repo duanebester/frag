@@ -192,6 +192,19 @@ pub const MAX_MAP_PARTS: u32 = 12;
 pub const MAX_PART_STATES: u32 = 3;
 /// Parts the director may change at once. More would be hard to follow.
 pub const MAX_PART_CHANGES: u32 = 3;
+/// Things that can be added to a map during play (`geom/addition.zig`). Each
+/// slot is a piece, so it counts toward `MAX_MAP_PIECES` even while empty.
+/// Boxes in one of them, and how far those may reach.
+pub const MAX_ADDITIONS: u32 = 8;
+pub const MAX_ADDITION_BLOCKS: u32 = 4;
+pub const MAX_ADDITION_SPAN_M: f32 = 16;
+pub const MAX_ADDITION_HEIGHT_M: f32 = 5;
+/// Room kept for drawing each one. The largest ready-made shape takes about
+/// half of it, and eight slots cost 2 MiB of vertices and lights. A box has 26 surfaces.
+pub const MAX_ADDITION_VERTICES: u32 = 4096;
+/// Six per cell of a grid, which has fewer cells than vertices.
+pub const MAX_ADDITION_INDICES: u32 = 6 * MAX_ADDITION_VERTICES;
+pub const MAX_ADDITION_PATCHES: u32 = 128;
 /// The pieces all parts of one map are made of, and the collision vertices
 /// they may have between them. Every one is rewritten each tick of a move,
 /// and each is a draw call of its own in the scene and in the sun shadows.

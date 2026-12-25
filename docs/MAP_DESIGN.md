@@ -80,6 +80,8 @@ Almost any part of a map may move, but the landmark, the ramps and the two ends 
 
 A piece is either low enough to stand on or it has a slanted top that slides people off. A tall flat top beside the edge of the roof is a way out. Yellow and dark gray stripes should mark the edge of a piece that can move, so you can spot it before the alarm; those are not drawn yet. A move may open or close a route but must never trap anyone or leave a side with a single way out. Ranked maps do not move.
 
+A piece added during play follows the same rules. It rises from the floor through empty space, never touches where a part could move, and keeps out of both ends. Yellow tops mark steps, as they do everywhere.
+
 ## The rules can check themselves
 
 Generated maps are already rejected if a player can escape, get stuck or see an enemy spawn. The generator's own test checks color and height the same way: one yellow landmark, team color only on its own half, nothing but pillars on the ground between 1.2 and 2.9 m. Every planned jump is also made with the real movement code: it must work 0.3 and 0.8 m before the edge, and a wide one must fail 2 m before it.

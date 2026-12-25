@@ -213,6 +213,27 @@ pub fn turnLight(self: *StaticMesh) void {
     assert(self.light_source != self.light_target);
 }
 
+/// Draw the slot of `piece` with what `vertices` and `indices` hold for it
+/// from now on. Call it just before the `turnLight` it rises with. No frame
+/// in flight reads that room: a slot stays empty for the seconds a trial
+/// takes, and until now it lay under the floor.
+pub fn loadAddition(self: *StaticMesh, piece: *const geom.Piece, vertices: []const mesh.Vertex, indices: []const u32) void {
+    assert(piece.slot() != null);
+    assert(piece.index_count > 0);
+    const own = for (self.pieces[0..self.piece_count]) |*known| {
+        if (known.part == piece.part) break known;
+    } else unreachable; // `attachLight` was told of every slot.
+    assert(own.first_vertex == piece.first_vertex);
+    own.* = piece.*;
+    const all: [*]mesh.Vertex = @ptrCast(@alignCast(objc.msg0(?*anyopaque, self.vertex_buffer, objc.sel("contents")).?));
+    const order: [*]u32 = @ptrCast(@alignCast(objc.msg0(?*anyopaque, self.index_buffer, objc.sel("contents")).?));
+    @memcpy(all[piece.first_vertex..][0..piece.vertex_count], vertices[piece.first_vertex..][0..piece.vertex_count]);
+    @memcpy(order[piece.first_index..][0..piece.index_count], indices[piece.first_index..][0..piece.index_count]);
+    // No light means buried, so the shader takes the new light at once.
+    const light: [*][2]f32 = @ptrCast(@alignCast(objc.msg0(?*anyopaque, self.lights[self.light_target], objc.sel("contents")).?));
+    @memset(light[piece.first_vertex..][0..piece.vertex_count], .{ 0, 0 });
+}
+
 /// Draw a mesh with pieces: the fixed parts, then each piece where it is.
 pub fn drawPieces(self: *const StaticMesh, encoder: objc.Id, motions: *const Motions) void {
     assert(encoder != null);
@@ -224,7 +245,8 @@ pub fn drawPieces(self: *const StaticMesh, encoder: objc.Id, motions: *const Mot
         assert(piece.first_index >= from);
         drawRange(self, encoder, from, piece.first_index - from, fixed);
         drawRange(self, encoder, piece.first_index, piece.index_count, math.Vec4.fromVec3(offset, motions.blend));
-        from = piece.first_index + piece.index_count;
+        // The rest of a slot's room holds nothing to draw.
+        from = piece.first_index + if (piece.slot() == null) piece.index_count else limits.MAX_ADDITION_INDICES;
     }
     drawRange(self, encoder, from, self.index_count - from, fixed);
 }

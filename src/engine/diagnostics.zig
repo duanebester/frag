@@ -49,7 +49,7 @@ pub fn logDirector(self: *const Engine, beat: *const dispatches.Beat) void {
     const seconds = @as(f32, @floatFromInt(self.sim.tick_index)) / limits.SIM_HZ;
     switch (beat.trial) {
         .none => {},
-        .refused => std.debug.print("[map] {d:.1} s: refused, someone could get out or get stuck\n", .{seconds}),
+        .refused => std.debug.print("[map] {d:.1} s: refused: {s}\n", .{ seconds, @tagName(beat.plan.?.refusal.?) }),
         .moves => logLayout(self, "moves to", &self.stage.?.target, seconds),
     }
     switch (beat.action orelse return) {
@@ -78,6 +78,9 @@ fn logLayout(self: *const Engine, verb: []const u8, layout: *const geom.Layout, 
     assert(parts.len <= layout.len);
     std.debug.print("[map] {d:.1} s: {s}", .{ seconds, verb });
     for (parts, layout[0..parts.len]) |*part, state| if (state != 0) std.debug.print(" {s}={s}", .{ part.name, part.states[state].name });
+    var added: u32 = 0;
+    for (layout[limits.MAX_MAP_PARTS..]) |state| added += state;
+    if (added > 0) std.debug.print(" +{d} added", .{added});
     std.debug.print("{s}\n", .{if (std.meta.eql(layout.*, geom.AS_BUILT)) " the map as built" else ""});
 }
 

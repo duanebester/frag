@@ -52,6 +52,9 @@ zig build run -Doptimize=ReleaseFast -- --skyline --windowed --bots 0
 # Fight on a Skyline that rearranges itself: ten parts rise, sink and slide
 zig build run -Doptimize=ReleaseFast -- --director --windowed
 
+# In that match, B adds a piece where you look, V picks its shape (cover, wall,
+# steps, ramp or bridge) and X takes away an added piece you look at
+
 # Four against four on a new rooftop; it prints the seed, so you can play it again
 zig build run -Doptimize=ReleaseFast -- --map random --windowed
 
@@ -93,7 +96,9 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
                        or regroup together. It thinks on its own thread.
                        Offline it plays
                        skyline_shifting, where it also changes ten parts of
-                       the map during the match, unless --map says otherwise
+                       the map during the match, unless --map says otherwise.
+                       There you can also build: B adds, V picks the shape,
+                       X removes. Up to eight pieces stand at once
   --adviser HOST:PORT  let a local language model command the red team, over
                        the chat protocol llama-server speaks. It thinks
                        briefly, then picks the next team play and may change

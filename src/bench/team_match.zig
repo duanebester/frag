@@ -14,13 +14,18 @@
 //! as it would when its thread is slow. In the game it runs on that thread;
 //! here it answers in place, so the same seed gives the same match.
 //!
+//! In half of the matches someone builds: they add pieces all over the map
+//! and take them away again, sensibly placed or not.
+//!
 //! The checks keep their own score, clock and list of sides, and compare
 //! them with the game's after every tick.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
+const accel = @import("../core/bvh.zig");
 const ai_bot = @import("../ai/bot.zig");
+const additions = @import("../geom/addition.zig");
 const architects = @import("../ai/architect.zig");
 const geom = @import("../geom/comptime.zig");
 const damage = @import("../sim/systems/damage.zig");
@@ -67,7 +72,10 @@ const BLOCKED_TICKS_MAX: u32 = 20 * HZ;
 /// Someone standing farther than this from every place the explorer reached
 /// is where it said nobody could be. Places are half a metre apart.
 const STRANDED_M: f32 = 1.5;
+/// Spots a builder looks at before settling for whatever comes next.
+const LOOKS_MAX: u32 = 24;
 
+const REFUSALS = std.meta.tags(additions.Refusal).len;
 pub const PLAY_KINDS = std.meta.tags(plays.Kind).len;
 
 comptime {
@@ -95,7 +103,7 @@ pub const Yard = struct {
         if (desc.parts.len == 0) return self;
 
         const stage = try gpa.create(stages.Stage);
-        stage.initInPlace(course.map, course.pool.vertices[0..course.map.vertices.len], course.bvh);
+        stage.initInPlace(course.map, course.pool.vertices[0..course.map.vertices.len], course.pool.pieces[0..course.map.pieces.len], course.bvh);
         const architect = try gpa.create(architects.Architect);
         try architect.initInPlace(gpa, ground);
         // Nobody is playing meanwhile, so it may use every core.
@@ -135,6 +143,8 @@ pub const Conditions = struct {
     commander: bool,
     /// Beats out of 100 that find the director still thinking.
     late_percent: u32,
+    /// Whether someone adds pieces to the map and takes them away.
+    builder: bool,
 };
 
 pub fn conditionsFrom(yard: *const Yard, seed: u64) Conditions {
@@ -151,6 +161,7 @@ pub fn conditionsFrom(yard: *const Yard, seed: u64) Conditions {
         .zone = ground.lanes[rng.next_u32_below(&random, ground.lane_count)],
         .commander = rng.next_u32_below(&random, 2) == 0,
         .late_percent = if (rng.next_u32_below(&random, 3) == 0) 60 else 5,
+        .builder = false,
     };
     // Half of all matches are the ones people play: four against four.
     if (rng.next_u32_below(&random, 2) == 0) {
@@ -158,6 +169,7 @@ pub fn conditionsFrom(yard: *const Yard, seed: u64) Conditions {
         conditions.teammates = TEAMMATES_MAX;
     }
     conditions.time_limit_ticks = (15 + rng.next_u32_below(&random, 60)) * HZ;
+    conditions.builder = ground.map.slots().len > 0 and rng.next_u32_below(&random, 2) == 0;
     assert(conditions.zone < ground.map.zones.len);
     return conditions;
 }
@@ -189,6 +201,16 @@ pub const Outcome = struct {
     changes_max: u32 = 0,
     /// Bit s of entry p is set once part p has been sent to state s.
     states: geom.Layout = @splat(0),
+    /// Pieces added and taken away, and edits refused for each reason.
+    added: u32 = 0,
+    removed: u32 = 0,
+    edits_refused: [REFUSALS]u32 = @splat(0),
+    /// Most additions that stood at once.
+    standing_max: u32 = 0,
+    /// Times a shot did not meet an addition that stands, or met one that
+    /// was taken away.
+    phantoms: u32 = 0,
+    phantom_at: ?math.Vec3 = null,
     /// Seconds on which someone stood where the bots' map has no place.
     stranded: u32 = 0,
     stranded_at: ?math.Vec3 = null,
@@ -237,8 +259,12 @@ const Match = struct {
     planner: pathing.Planner,
     /// What the person walks on: the squad's ground, whichever that is.
     ground: *const tactics.Ground,
-    /// The person's choices, and the commander's.
-    randoms: [2]rng.Rng,
+    /// The person's choices, the commander's and the builder's.
+    randoms: [3]rng.Rng,
+    /// What the builder has standing in each slot.
+    additions: [limits.MAX_ADDITIONS]?additions.Addition,
+    /// What they are taking away.
+    removing: ?additions.Addition,
     book: Book,
     outcome: Outcome,
 
@@ -269,8 +295,7 @@ pub fn run(gpa: std.mem.Allocator, yard: *Yard, seed: u64, ticks: u32) !Outcome 
     assert(maps.active == yard.course.map);
     // The last match may have left the map anywhere.
     if (yard.stage) |stage| {
-        stage.jump(&geom.AS_BUILT);
-        stage.waited = 0;
+        stage.restore();
         yard.architect.?.reset();
     }
 
@@ -301,6 +326,7 @@ pub fn run(gpa: std.mem.Allocator, yard: *Yard, seed: u64, ticks: u32) !Outcome 
         _ = vopr.checkPlaces(yard.course, &self.book.positions, &server.sim, &self.outcome.places);
         watchProgress(self);
         findStranded(self);
+        findPhantoms(self);
         if (soak_peer.soakPeerLatestPublished(server)) |snap| {
             self.outcome.fingerprint = std.hash.XxHash3.hash(self.outcome.fingerprint, std.mem.asBytes(snap));
         }
@@ -316,6 +342,8 @@ noinline fn matchInitInPlace(self: *Match, yard: *Yard, server: *soak_peer.SoakP
     self.outcome = .{ .fingerprint = seed };
     self.ground = yard.known();
     self.walker.initInPlace();
+    self.additions = @splat(null);
+    self.removing = null;
     var state = seed ^ 0x3A57_3A57;
     for (&self.randoms) |*random| rng.initInPlace(random, rng.splitMix64(&state));
 
@@ -368,7 +396,13 @@ noinline fn matchInitInPlace(self: *Match, yard: *Yard, server: *soak_peer.SoakP
         .adviser = null,
         .drill = null,
     });
-    self.book = .{
+    self.book = emptyBook(&conditions);
+}
+
+fn emptyBook(conditions: *const Conditions) Book {
+    assert(conditions.time_limit_ticks > 0);
+    assert(conditions.frag_limit > 0);
+    return .{
         .seen = 0,
         .frags = @splat(0),
         .deaths = @splat(0),
@@ -424,11 +458,15 @@ fn direct(self: *Match, t: u32) void {
         const asked = architect.turn.load(.acquire) == .asked;
         if (asked and rng.next_u32_below(random, 8) == 0) architect.work();
     }
+    if (self.conditions.builder) build(self, t);
     const beat = dispatch.exchange(t);
+    if (beat.by_hand) noteEdit(self, &beat);
     switch (beat.trial) {
         .none => {},
-        .refused => self.outcome.refused += 1,
-        .moves => {
+        .refused => if (!beat.by_hand) {
+            self.outcome.refused += 1;
+        },
+        .moves => if (!beat.by_hand) {
             const stage = self.yard.stage.?;
             self.outcome.moves += 1;
             for (&self.outcome.states, stage.target) |*seen, state| seen.* |= @as(u8, 1) << @intCast(state);
@@ -443,6 +481,75 @@ fn direct(self: *Match, t: u32) void {
         .march => unreachable, // Only a drill marches.
     }
     assert(dispatch.turn.load(.acquire) == .director);
+}
+
+/// Now and then, ask for something new or for something to go.
+fn build(self: *Match, t: u32) void {
+    const dispatch = &self.dispatch;
+    const random = &self.randoms[2];
+    const stage = self.yard.stage.?;
+    assert(stage.slot_count > 0);
+    if (!dispatch.free() or rng.next_u32_below(random, 10) != 0) return;
+    // Sometimes the slot is empty, which has to be refused.
+    var slot = rng.next_u32_below(random, stage.slot_count);
+    if (rng.next_u32_below(random, 4) != 0) for (0..stage.slot_count) |_| {
+        if (self.additions[slot] != null) break;
+        slot = (slot + 1) % stage.slot_count;
+    };
+    var edit: architects.Edit = .{ .remove = slot };
+    if (rng.next_u32_below(random, 3) != 0) {
+        edit = .{ .add = anyShape(self) };
+        // Most builders look first. A few do not, which has to be refused.
+        const map = self.yard.course.map;
+        if (rng.next_u32_below(random, 6) != 0) for (0..LOOKS_MAX) |_| {
+            if (edit.add.misfit(map, stage.corners[0..map.pieces.len], &stage.target) == null) break;
+            edit.add = anyShape(self);
+        };
+    }
+    if (dispatch.request(&edit, t)) |why| {
+        assert(why == .slots);
+        self.outcome.edits_refused[@backingInt(why)] += 1;
+    }
+}
+
+fn anyShape(self: *Match) additions.Addition {
+    const map = self.yard.course.map;
+    const random = &self.randoms[2];
+    assert(map.bounds_min.x() < map.bounds_max.x());
+    const x = rng.next_range_f32(random, map.bounds_min.x(), map.bounds_max.x());
+    const y = rng.next_range_f32(random, map.bounds_min.y(), map.bounds_max.y());
+    const shapes = std.enums.values(additions.Shape);
+    const shape = shapes[rng.next_u32_below(random, shapes.len)];
+    const facing = std.enums.values(geom.RisingAxis)[rng.next_u32_below(random, 4)];
+    assert(shapes.len > 1);
+    return shape.at(math.Vec3.init(x, y, 0), facing);
+}
+
+/// Enter the end of a trial the builder asked for.
+fn noteEdit(self: *Match, beat: *const dispatches.Beat) void {
+    const plan = &beat.plan.?;
+    const outcome = &self.outcome;
+    assert(self.conditions.builder);
+    if (plan.refusal) |why| {
+        outcome.edits_refused[@backingInt(why)] += 1;
+        return;
+    }
+    if (plan.added) |*new| {
+        assert(self.additions[new.slot] == null);
+        self.additions[new.slot] = new.what;
+        outcome.added += 1;
+    } else {
+        var gone: ?u32 = null;
+        for (self.additions, plan.layout[limits.MAX_MAP_PARTS..], 0..) |known, state, slot| {
+            if (known != null and state == 0) gone = @intCast(slot);
+        }
+        self.removing = self.additions[gone.?];
+        self.additions[gone.?] = null;
+        outcome.removed += 1;
+    }
+    var standing: u32 = 0;
+    for (self.additions) |known| standing += @intFromBool(known != null);
+    outcome.standing_max = @max(outcome.standing_max, standing);
 }
 
 /// One order from a commander that knows little, about the state the
@@ -683,6 +790,39 @@ fn findStranded(self: *Match) void {
     }
 }
 
+/// Once a second, with the map at rest, shoot down at every box the builder
+/// has standing. Then shoot where the last one taken away stood.
+fn findPhantoms(self: *Match) void {
+    const t: u32 = @intCast(self.server.sim.tick_index);
+    const stage = self.yard.stage orelse return;
+    if (t % HZ != 0 or stage.moving()) return;
+    for (&self.additions) |*known| if (known.*) |*what| {
+        assert(what.count > 0);
+        for (what.blocks[0..what.count]) |*block| if (block.* == .box and !hitsTop(self, block)) notePhantom(self, block);
+    };
+    if (self.removing) |*what| {
+        // Its first box is the lowest, so nothing else of it hides that.
+        for (what.blocks[0..what.count]) |*block| if (block.* == .box and hitsTop(self, block)) notePhantom(self, block);
+        self.removing = null;
+    }
+}
+
+fn hitsTop(self: *const Match, block: *const map_bake.BrushDesc) bool {
+    const box = block.box;
+    const middle = box.min.add(box.max).scale(0.5);
+    const from = math.Vec3.init(middle.x(), middle.y(), box.max.z() + 0.05);
+    assert(from.isFinite());
+    assert(box.max.z() > 0.2);
+    return accel.traceRay(self.yard.course.bvh, math.Ray.init(from, math.Vec3.z_axis.neg()), 0.1).hit;
+}
+
+fn notePhantom(self: *Match, block: *const map_bake.BrushDesc) void {
+    assert(block.* == .box);
+    self.outcome.phantoms += 1;
+    if (self.outcome.phantom_at == null) self.outcome.phantom_at = block.box.max;
+    assert(self.outcome.phantoms > 0);
+}
+
 /// The first invariant `outcome` breaks, or null when it holds them all.
 pub fn violation(outcome: *const Outcome) ?[]const u8 {
     assert(outcome.orders_refused <= outcome.orders);
@@ -698,6 +838,8 @@ pub fn violation(outcome: *const Outcome) ?[]const u8 {
     if (outcome.questions_cut != 0) return "the match did not fit in the commander's question";
     if (outcome.stuck_ticks > STUCK_TICKS) return "a bot got stuck on its way somewhere";
     if (outcome.stranded != 0) return "someone stood where the map has no way back";
+    if (outcome.phantoms != 0) return "an added piece was missing, or one taken away was still there";
+    if (outcome.edits_refused[@backingInt(additions.Refusal.shape)] != 0) return "a ready-made shape could not be built";
     if (outcome.changes_max > limits.MAX_PART_CHANGES) return "too much of the map changed at once";
     if (outcome.blocked_ticks > BLOCKED_TICKS_MAX) return "the map never finished its move";
     return null;

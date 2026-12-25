@@ -70,7 +70,9 @@ const snapshot = @import("../core/snapshot.zig");
 const teams = @import("../sim/teams.zig");
 const tick = @import("../sim/tick.zig");
 
+const builder = @import("builder.zig");
 const diagnostics = @import("diagnostics.zig");
+const dispatches = @import("../ai/dispatch.zig");
 
 const engine_root = @import("../engine.zig");
 const Engine = engine_root.Engine;
@@ -272,6 +274,7 @@ fn runInputPhase(self: *Engine) u64 {
     // returned at the end of the phase.
     const drain = drainInputRingIntoState(&self.input_ring, &self.input_state);
     if (self.input_state.quit_requested) self.running = false;
+    builder.press(self, clock.nowNanoseconds());
     syncMouseCapture(self);
 
     // 2. Resize check. AppKit may have resized the drawable since
@@ -312,7 +315,8 @@ fn runTicks(self: *Engine, now_ns: u64, frame_cmd: *const commands.FrameCommand)
         if (self.sim.tick_index % directors.THINK_TICKS == 0) if (self.dispatch) |dispatch| {
             const beat = dispatch.exchange(@intCast(self.sim.tick_index));
             // The new light is ready, and fades in as the pieces move.
-            if (beat.trial == .moves) gfx_buffers.turnLight(&self.mesh);
+            if (beat.trial == .moves) showLayout(self, &beat);
+            builder.hear(&self.builder, &beat, now_ns);
             diagnostics.logDirector(self, &beat);
         };
         tick.tickRunOne(&self.sim, &per_tick_cmd);
@@ -326,6 +330,17 @@ fn runTicks(self: *Engine, now_ns: u64, frame_cmd: *const commands.FrameCommand)
     tick.tickFinish(&self.sim, now_ns, ticks_run);
     assert(ticks_run <= limits.MAX_SUBSTEPS_PER_FRAME);
     return ticks_run;
+}
+
+/// Draw the map in its new layout from now on, with whatever it adds.
+fn showLayout(self: *Engine, beat: *const dispatches.Beat) void {
+    assert(beat.trial == .moves);
+    assert(beat.plan != null);
+    if (beat.plan.?.added) |*new| {
+        const canvas = self.relighter.?.canvas;
+        gfx_buffers.loadAddition(&self.mesh, self.relighter.?.slotPiece(new.slot), canvas.vertices, canvas.indices);
+    }
+    gfx_buffers.turnLight(&self.mesh);
 }
 
 /// Bring the OS mouse capture in line with `input_state.look_captured`,
@@ -1256,7 +1271,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
             .joining => "CONNECTING TO THE SERVER",
             .playing => null,
             .rejoining => "CONNECTION LOST. RECONNECTING",
-        } else null,
+        } else builder.notice(&self.builder, now_ns),
         .letters = &self.glyph_atlas.letters,
     });
     assert(self.hud.instance_count > 0);

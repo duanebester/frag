@@ -4,6 +4,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
+const additions = @import("../geom/addition.zig");
 const accel = @import("../core/bvh.zig");
 const bake = @import("../geom/bake.zig");
 const carve = @import("../geom/carve.zig");
@@ -46,6 +47,7 @@ pub const shifting = map: {
         .spawn_yaws = desc.spawn_yaws,
         .sun_dir = desc.sun_dir,
         .look = .skyline,
+        .additions = limits.MAX_ADDITIONS,
         .zones = desc.zones ++ &[_]geom.Zone{
             .{ .name = "plaza", .bounds_min = v(-10, -7.5, 0), .bounds_max = v(10, 4.5, 3) },
             .{ .name = "north", .bounds_min = v(-10, 10.8, 0), .bounds_max = v(10, 19, 3) },
@@ -395,9 +397,22 @@ pub const Surface = struct {
     /// The drawn vertices and indices of each of the map's pieces.
     pieces: [limits.MAX_MAP_PIECES]geom.Piece = undefined,
     piece_count: u32 = 0,
-    /// How many of the vertices are the roof. The city comes after them.
+    /// How many of the vertices are the roof, room for additions included.
+    /// The city comes after them.
     roof_count: u32 = 0,
 };
+
+/// How many of a drawn map's vertices are the map as built. Room for
+/// additions comes after them.
+fn builtCount(pieces: []const geom.Piece, roof_count: u32) u32 {
+    var count = roof_count;
+    for (pieces) |*piece| if (piece.slot() != null) {
+        count = @min(count, piece.first_vertex);
+    };
+    assert(count > 0);
+    assert(count <= roof_count);
+    return count;
+}
 
 /// Draw any rooftop `map`. Its first brush is the roof. `canvas` is scratch
 /// memory, unless a `Relighter` takes it over.
@@ -411,7 +426,8 @@ pub fn finish(canvas: *surfaces.Canvas, map: *const bake.MapDesc, pool: *bake.Ma
     var surface: Surface = .{ .vertices = &.{}, .indices = &.{}, .light = &.{} };
     surface.piece_count = try compose(canvas, &pool.carver, map, &surface.pieces);
     surface.roof_count = canvas.vertex_count;
-    try canvas.bakeLight(tree, .{ .sunlight = map.sun_dir.neg(), .count = canvas.vertex_count, .workers = limits.LIGHT_WORKERS });
+    const built = builtCount(surface.pieces[0..surface.piece_count], surface.roof_count);
+    try canvas.bakeLight(tree, .{ .sunlight = map.sun_dir.neg(), .first = 0, .count = built, .workers = limits.LIGHT_WORKERS });
     canvas.finishLight();
     city(canvas);
     ambient.count = canvas.vertex_count;
@@ -437,6 +453,8 @@ pub const Relighter = struct {
     pieces: [limits.MAX_MAP_PIECES]geom.Piece,
     piece_count: u32,
     roof_count: u32,
+    /// The first surface of the first slot.
+    slot_patch: u32,
     sunlight: Vec3,
     /// The pieces' vertices as built, one run after another.
     built: []Vec3,
@@ -446,12 +464,15 @@ pub const Relighter = struct {
         assert(surface.vertices.ptr == canvas.vertices.ptr);
         const first = surface.pieces[0].first_vertex;
         const built = try gpa.alloc(Vec3, surface.roof_count - first);
+        var slots: u32 = 0;
+        for (surface.pieces[0..surface.piece_count]) |*piece| slots += @intFromBool(piece.slot() != null);
         for (built, canvas.vertices[first..surface.roof_count]) |*position, *vertex| position.* = vertex.position;
         return .{
             .canvas = canvas,
             .pieces = surface.pieces,
             .piece_count = surface.piece_count,
             .roof_count = surface.roof_count,
+            .slot_patch = canvas.patch_count - slots * limits.MAX_ADDITION_PATCHES,
             .sunlight = map.sun_dir.neg(),
             .built = built,
         };
@@ -463,22 +484,86 @@ pub const Relighter = struct {
         self.* = undefined;
     }
 
-    /// `tree` must hold the map in `layout`. Starts no threads, so it takes
-    /// a second or two; run it away from the game.
-    pub fn run(self: *Relighter, tree: *const accel.Bvh, layout: *const geom.Layout, out: [][2]f32, cancelled: *const std.atomic.Value(bool)) void {
+    pub const Options = struct {
+        layout: *const geom.Layout,
+        /// What the layout has that was never drawn before, if anything.
+        added: ?*const additions.Filling,
+        out: [][2]f32,
+        cancelled: *const std.atomic.Value(bool),
+    };
+
+    /// `tree` must hold the map in that layout. Starts no threads, so it
+    /// takes a second or two; run it away from the game.
+    pub fn run(self: *Relighter, tree: *const accel.Bvh, options: *const Options) void {
+        const out = options.out;
+        const cancelled = options.cancelled;
         assert(self.piece_count > 0);
         assert(out.len == self.canvas.vertex_count);
+        if (options.added) |new| self.redraw(new);
+        self.stand(options.layout);
+        // The game takes new pieces from the canvas and moves them itself.
+        defer self.stand(&geom.AS_BUILT);
+        self.light(tree, 0, builtCount(self.pieces[0..self.piece_count], self.roof_count), cancelled);
+        for (self.pieces[0..self.piece_count]) |*piece| {
+            if (piece.slot() != null) self.light(tree, piece.first_vertex, piece.vertex_count, cancelled);
+        }
+        if (cancelled.load(.acquire)) return;
+        self.canvas.finishLight();
+        packLight(self.canvas, out);
+    }
+
+    /// Put every piece where it stands in `layout`.
+    fn stand(self: *Relighter, layout: *const geom.Layout) void {
         const first = self.pieces[0].first_vertex;
+        assert(first + self.built.len == self.roof_count);
+        assert(self.piece_count > 0);
         for (self.pieces[0..self.piece_count]) |*piece| {
             const at = piece.offsets[layout[piece.part]];
             for (self.canvas.vertices[piece.first_vertex..][0..piece.vertex_count], self.built[piece.first_vertex - first ..][0..piece.vertex_count]) |*vertex, built| {
                 vertex.position = built.add(at);
             }
         }
-        self.canvas.bakeLight(tree, .{ .sunlight = self.sunlight, .count = self.roof_count, .workers = 1, .cancelled = cancelled }) catch unreachable; // Only starting a thread can fail.
-        if (cancelled.load(.acquire)) return;
-        self.canvas.finishLight();
-        packLight(self.canvas, out);
+    }
+
+    fn light(self: *Relighter, tree: *const accel.Bvh, first: u32, count: u32, cancelled: *const std.atomic.Value(bool)) void {
+        assert(first + count <= self.roof_count);
+        assert(tree.tri_count > 0);
+        if (count == 0) return;
+        self.canvas.bakeLight(tree, .{ .sunlight = self.sunlight, .first = first, .count = count, .workers = 1, .cancelled = cancelled }) catch unreachable; // Only starting a thread can fail.
+    }
+
+    /// The drawn vertices and indices of a slot.
+    pub fn slotPiece(self: *Relighter, slot: u32) *geom.Piece {
+        for (self.pieces[0..self.piece_count]) |*piece| {
+            if (piece.slot()) |own| if (own == slot) return piece;
+        }
+        unreachable; // The architect only fills slots the map has.
+    }
+
+    /// Draw an addition into its slot's room, under the floor.
+    fn redraw(self: *Relighter, new: *const additions.Filling) void {
+        const canvas = self.canvas;
+        const piece = self.slotPiece(new.slot);
+        const patch = self.slot_patch + new.slot * limits.MAX_ADDITION_PATCHES;
+        canvas.clearPatches(patch);
+        const before = canvas.enter(.{ .vertex = piece.first_vertex, .index = piece.first_index, .patch = patch });
+        for (new.what.blocks[0..new.what.count]) |*brush| switch (brush.*) {
+            .box => |b| canvas.box(b.min, b.max, @backingInt(b.material), @backingInt(b.material)),
+            .wedge => |w| drawRamp(canvas, w.min, w.max, w.rising_axis, @backingInt(w.material)),
+            else => unreachable, // `Addition.misfit` lets nothing else through.
+        };
+        const after = canvas.enter(before);
+        piece.vertex_count = after.vertex - piece.first_vertex;
+        piece.index_count = after.index - piece.first_index;
+        assert(piece.vertex_count <= limits.MAX_ADDITION_VERTICES);
+        assert(piece.index_count <= limits.MAX_ADDITION_INDICES);
+        assert(after.patch - patch <= limits.MAX_ADDITION_PATCHES);
+        piece.offsets = @splat(Vec3.zero);
+        piece.offsets[1] = v(0, 0, new.what.rise());
+        const first = self.pieces[0].first_vertex;
+        for (self.built[piece.first_vertex - first ..][0..piece.vertex_count], canvas.vertices[piece.first_vertex..][0..piece.vertex_count]) |*built, *vertex| {
+            built.* = vertex.position.sub(piece.offsets[1]);
+        }
     }
 };
 
@@ -511,6 +596,18 @@ fn compose(canvas: *surfaces.Canvas, carver: *carve.Carver, map: *const bake.Map
         };
         count += 1;
     };
+    for (0..map.additions) |slot| {
+        pieces[count] = .{
+            .part = @intCast(limits.MAX_MAP_PARTS + slot),
+            .offsets = @splat(Vec3.zero),
+            .first_vertex = canvas.vertex_count,
+            .vertex_count = 0,
+            .first_index = canvas.index_count,
+            .index_count = 0,
+        };
+        canvas.reserve();
+        count += 1;
+    }
     return count;
 }
 
@@ -534,26 +631,30 @@ fn draw(canvas: *surfaces.Canvas, carver: *carve.Carver, brush: *const Brush, to
             );
         },
         .carved => |*wall| try canvas.carved(carver, wall),
-        .wedge => |w| {
-            const solid = geom.wedgeMesh(w.min, w.max, w.rising_axis);
-            // Skip the first quad, which rests on the ground.
-            for ([_][4]u32{ .{ 4, 5, 6, 7 }, .{ 8, 9, 10, 11 }, .{ 12, 13, 14, 12 }, .{ 15, 16, 17, 15 } }) |face| {
-                var corners: [4]Vec3 = undefined;
-                for (&corners, face) |*corner, index| corner.* = solid.vertices[index].position;
-                canvas.flat(corners, solid.vertices[face[0]].normal, material);
-            }
-            // Arrows mark a way up. Steeper than this is not one.
-            const run = if (w.rising_axis == .x or w.rising_axis == .minus_x) w.max.x() - w.min.x() else w.max.y() - w.min.y();
-            if (w.max.z() - w.min.z() < run) for (0..limits.MAX_RAMP_ARROWS) |index| {
-                const arms = geom.rampArrow(w.min, w.max, w.rising_axis, @intCast(index)) orelse break;
-                for (arms) |arm| canvas.flat(
-                    .{ arm[0].position, arm[1].position, arm[2].position, arm[3].position },
-                    arm[0].normal,
-                    @backingInt(bake.Material.runner),
-                );
-            };
-        },
+        .wedge => |w| drawRamp(canvas, w.min, w.max, w.rising_axis, material),
     }
+}
+
+fn drawRamp(canvas: *surfaces.Canvas, low: Vec3, high: Vec3, rising_axis: geom.RisingAxis, material: u8) void {
+    assert(material < surfaces.SCENERY_MATERIAL);
+    assert(low.z() < high.z());
+    const solid = geom.wedgeMesh(low, high, rising_axis);
+    // Skip the first quad, which rests on the ground.
+    for ([_][4]u32{ .{ 4, 5, 6, 7 }, .{ 8, 9, 10, 11 }, .{ 12, 13, 14, 12 }, .{ 15, 16, 17, 15 } }) |face| {
+        var corners: [4]Vec3 = undefined;
+        for (&corners, face) |*corner, index| corner.* = solid.vertices[index].position;
+        canvas.flat(corners, solid.vertices[face[0]].normal, material);
+    }
+    // Arrows mark a way up. Steeper than this is not one.
+    const run = if (rising_axis == .x or rising_axis == .minus_x) high.x() - low.x() else high.y() - low.y();
+    if (high.z() - low.z() < run) for (0..limits.MAX_RAMP_ARROWS) |index| {
+        const arms = geom.rampArrow(low, high, rising_axis, @intCast(index)) orelse break;
+        for (arms) |arm| canvas.flat(
+            .{ arm[0].position, arm[1].position, arm[2].position, arm[3].position },
+            arm[0].normal,
+            @backingInt(bake.Material.runner),
+        );
+    };
 }
 
 /// Light strips recessed between the bridge ribs, too thin to touch.
@@ -725,5 +826,60 @@ test "Skyline: the visual mesh hides nothing solid and leaves the routes open" {
         }
         try testing.expect(position.y() >= 7);
         try testing.expect(position.z() > deck + 0.8);
+    }
+}
+
+test "Skyline: an addition is drawn where it stands" {
+    // The drawn and the solid shape are made separately and moved by the
+    // same offset. Compare them where they wait and once they are up.
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const pool = try gpa.create(bake.MapPool);
+    defer gpa.destroy(pool);
+    const tree = try gpa.create(accel.Bvh);
+    defer gpa.destroy(tree);
+    const ambient = try gpa.create(occlusion.AoPool);
+    defer gpa.destroy(ambient);
+    const canvas = try gpa.create(surfaces.Canvas);
+    defer gpa.destroy(canvas);
+    const map = try bake.bake(pool, &shifting);
+    geom.buildTree(tree, map);
+    occlusion.initInPlace(ambient);
+    const surface = try finish(canvas, &shifting, pool, tree, ambient);
+    var relighter = try Relighter.init(gpa, canvas, &surface, &shifting);
+    defer relighter.deinit(gpa);
+    const out = try gpa.alloc([2]f32, surface.vertices.len);
+    defer gpa.free(out);
+
+    var layout = geom.AS_BUILT;
+    // The light itself is not the question, and takes seconds.
+    const cancelled: std.atomic.Value(bool) = .init(true);
+    for (std.enums.values(additions.Shape), 0..) |shape, slot| {
+        const new: additions.Filling = .{ .slot = @intCast(slot), .what = shape.at(v(3, -9, 0), .minus_y) };
+        layout[limits.MAX_MAP_PARTS + slot] = 1;
+        relighter.run(tree, &.{ .layout = &layout, .added = &new, .out = out, .cancelled = &cancelled });
+        var solid: [additions.SLOT_VERTICES]geom.Vertex = undefined;
+        new.what.write(&solid);
+        const piece = relighter.slotPiece(new.slot);
+        var low = [2]Vec3{ v(99, 99, 99), v(99, 99, 99) };
+        var high = [2]Vec3{ low[0].neg(), low[0].neg() };
+        for (&solid) |*vertex| {
+            low[0] = low[0].min(vertex.position);
+            high[0] = high[0].max(vertex.position);
+        }
+        for (canvas.vertices[piece.first_vertex..][0..piece.vertex_count]) |*vertex| {
+            low[1] = low[1].min(vertex.position);
+            high[1] = high[1].max(vertex.position);
+        }
+        try testing.expectApproxEqAbs(-new.what.rise() + new.what.top(), high[1].z(), 0.03);
+        for ([_]Vec3{ high[0].sub(high[1]), low[0].sub(low[1]) }, 0..) |apart, end| {
+            try testing.expect(@abs(apart.x()) < 1e-3 and @abs(apart.y()) < 1e-3);
+            // Only the solid ramp has a skirt.
+            if (end == 0 or shape != .ramp) try testing.expect(@abs(apart.z()) < 0.03);
+        }
+        try testing.expectApproxEqAbs(new.what.rise(), piece.offsets[1].z(), 1e-6);
+        for (canvas.indices[piece.first_index..][0..piece.index_count]) |index| {
+            try testing.expect(index >= piece.first_vertex and index < piece.first_vertex + piece.vertex_count);
+        }
     }
 }

@@ -392,6 +392,7 @@ comptime {
     _ = @import("sim/weapons.zig");
     _ = @import("sim/decal_ring.zig");
     _ = @import("sim/stage.zig");
+    _ = @import("geom/addition.zig");
 
     // Phase 7 Pass 7.4 — FX render pass (decals + tracers + muzzle
     // flash). The tracer ring is the SimState-owned accumulator

@@ -103,7 +103,7 @@ pub const Ground = struct {
 
         var self: Ground = .{ .map = map, .bvh = bvh, .routes = routes, .views = views, .view_memory = view_memory, .lanes = undefined, .lane_count = 0 };
         for (map.zones, 0..) |*zone, index| {
-            if (holdsSpawn(map, zone)) continue;
+            if (map.isBase(zone)) continue;
             if (self.lane_count == limits.MAX_LANES) return error.TooManyLanes;
             self.lanes[self.lane_count] = @intCast(index);
             self.lane_count += 1;
@@ -148,17 +148,6 @@ pub const Ground = struct {
         return true;
     }
 };
-
-fn holdsSpawn(map: *const geom.BakedMap, zone: *const geom.Zone) bool {
-    assert(map.spawns.len > 0);
-    for (map.spawns) |spawn| {
-        assert(spawn.isFinite());
-        const inside_x = spawn.x() >= zone.bounds_min.x() and spawn.x() <= zone.bounds_max.x();
-        const inside_y = spawn.y() >= zone.bounds_min.y() and spawn.y() <= zone.bounds_max.y();
-        if (inside_x and inside_y) return true;
-    }
-    return false;
-}
 
 /// Look from every place at an even grid of points at chest height. The
 /// explored places would not do as targets: they are not mirrored, so one

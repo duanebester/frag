@@ -322,6 +322,18 @@ pub fn refit(self: *Bvh, first_tri: u32, tri_count: u32) void {
     }
 }
 
+/// Take over how `source` groups its triangles. Both must be trees over the
+/// same triangle list, though the triangles may stand elsewhere, so every
+/// box is out of date until the next `refit`. Copying is far quicker than
+/// building, which lets another thread do the building.
+pub fn copyShape(self: *Bvh, source: *const Bvh) void {
+    assert(self != source);
+    assert(self.tri_count == source.tri_count);
+    self.node_count = source.node_count;
+    @memcpy(self.nodes[0..source.node_count], source.nodes[0..source.node_count]);
+    @memcpy(self.tri_indices[0..source.tri_count], source.tri_indices[0..source.tri_count]);
+}
+
 // =============================================================================
 // Build helpers
 // =============================================================================
