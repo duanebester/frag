@@ -83,7 +83,10 @@ const maps = @import("maps/maps.zig");
 const accel = @import("core/bvh.zig");
 const clock = @import("platform/clock.zig");
 const limits = @import("limits.zig");
+const math = @import("core/math.zig");
 const network = @import("net/net.zig");
+const pawn = @import("game/player.zig");
+const peers = @import("sim/peer_players.zig");
 const socket = @import("platform/socket.zig");
 const soak_peer = @import("bench/soak_peer.zig");
 const tick = @import("sim/tick.zig");
@@ -316,10 +319,36 @@ fn runSoakPass(
     std.debug.print("  handshake OK at tick {d}; running {d} soak ticks...\n", .{ hand.final_tick, SOAK_TICKS });
 
     // 4. Run the soak.
+    soak_peer.reconcilePeerPlayersHarness(server);
+    formRing(&server.sim, n_clients);
     try drainSoakTicks(server, clients, hand.final_tick, records);
 
     // 5. Correctness invariants.
     try assertSoakInvariants(server, n_clients, records);
+}
+
+/// Stand everybody in a ring in the open, each facing the one opposite.
+/// Joining puts people out of each other's sight, and these bots never aim,
+/// so from there no shot would ever hit and the soak would skip that work.
+fn formRing(sim: *tick.SimState, n_clients: u32) void {
+    assert(n_clients >= 1);
+    assert(n_clients < limits.MAX_NET_PLAYERS);
+    // Open floor on the arena, between the west spawn wall and the middle.
+    const center = math.Vec3.init(-15, 0, 0);
+    const radius_m: f32 = 3;
+    const step = 2 * std.math.pi / @as(f32, @floatFromInt(n_clients + 1));
+    for (0..n_clients + 1) |index| {
+        const angle = step * @as(f32, @floatFromInt(index));
+        const outward = math.Vec3.init(@cos(angle), @sin(angle), 0);
+        const spot = center.add(outward.scale(radius_m));
+        const inward_yaw = angle + std.math.pi;
+        if (index == 0) {
+            pawn.initInPlace(&sim.player, spot, inward_yaw);
+        } else {
+            assert(sim.peer_players.?.state[index - 1] == .active);
+            peers.peerActivate(sim.peer_players.?, @intCast(index - 1), spot, inward_yaw);
+        }
+    }
 }
 
 fn buildServer(

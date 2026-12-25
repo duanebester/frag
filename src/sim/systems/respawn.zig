@@ -7,9 +7,9 @@
 //! to the freshly-respawned pose. The two leaf helpers reset a peer
 //! slot or the host respectively.
 //!
-//! Spawn picker: round-robins over `maps.active.spawns` keyed by
-//! `slot + respawn_count[slot]` so two players dying at the same
-//! instant don't pile up on one spawn (CLAUDE rule 16: say why).
+//! A round starts with everyone on a spot of their own. Whoever returns
+//! during one gets the safest spot (`safestSpot`), because a fixed order
+//! puts people in front of whoever waits for them.
 //!
 //! A network client never runs that walk: the server decides when its
 //! player dies and returns, and `adoptOwnPlayer` takes that in.
@@ -17,10 +17,13 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const accel = @import("../../core/bvh.zig");
 const vitals = @import("../health.zig");
 const damage = @import("damage.zig");
 const grenade = @import("grenade.zig");
 const limits = @import("../../limits.zig");
+const maps = @import("../../maps/maps.zig");
+const math = @import("../../core/math.zig");
 const peers = @import("../peer_players.zig");
 const pawn = @import("../../game/player.zig");
 const snapshot = @import("../../core/snapshot.zig");
@@ -36,13 +39,8 @@ const SimState = tick.SimState;
 /// `player.initInPlace` (host) so the respawned player starts
 /// at full HP, zero velocity, on the ground.
 ///
-/// Spawn picker: round-robins over `maps.active.spawns` keyed
-/// by `slot + respawn_count[slot]`, so a peer that dies twice
-/// alternates between the two box-map spawns. CLAUDE rule 16:
-/// the rotation matters because two peers respawning at the
-/// same instant would otherwise pile up at the same spawn.
-///
-/// CLAUDE rule 5: 32 lines.
+/// One after another, so that two who return in the same tick see each
+/// other's spots taken.
 pub fn applyRespawns(self: *SimState) void {
     assert(damage.mayHurt(self));
     const tick_u32: u32 = @intCast(self.tick_index & 0xFFFF_FFFF);
@@ -60,14 +58,14 @@ pub fn applyRespawns(self: *SimState) void {
             self.peer_respawn_delay_ticks,
         );
         if (!ready) continue;
-        respawnPeerSlot(self, i);
+        respawnPeerSlot(self, i, .mid_round);
         vitals.completeRespawn(&self.health, i);
         assert(vitals.isAlive(&self.health, i));
     }
 
     // Host slot.
     if (self.host_plays and vitals.isRespawnReady(&self.health, vitals.HOST_INDEX, tick_u32)) {
-        respawnHost(self);
+        respawnHost(self, .mid_round);
         vitals.completeRespawn(&self.health, vitals.HOST_INDEX);
         assert(vitals.isAlive(&self.health, vitals.HOST_INDEX));
     }
@@ -96,7 +94,7 @@ fn grantWishes(self: *SimState, table: *teams.Teams, tick_u32: u32) void {
         clearScore(self, slot);
         table.sit(slot, side, &here);
         if (vitals.isAlive(&self.health, slot)) {
-            if (slot == vitals.HOST_INDEX) respawnHost(self) else respawnPeerSlot(self, slot);
+            if (slot == vitals.HOST_INDEX) respawnHost(self, .mid_round) else respawnPeerSlot(self, slot, .mid_round);
             vitals.healthResetSlot(&self.health, slot);
         }
         assert(table.sides[slot] == side);
@@ -161,9 +159,7 @@ pub fn adoptOwnPlayer(self: *SimState, player: *const snapshot.PlayerSnapshot, s
 /// `completeRespawn` asserts the slot is dead and bumps the monotonic
 /// `respawns_total` counter — neither of which should fire for a
 /// player who never died. `healthResetSlot` restores full HP and
-/// clears the death tick without touching the counters, and it
-/// preserves each slot's `respawn_count` so the spawn-picker rotation
-/// carries across rounds (no two-round spawn-camp).
+/// clears the death tick without touching the counters.
 ///
 /// CLAUDE rule 5: 20 lines.
 pub fn respawnAllSlots(self: *SimState) void {
@@ -178,11 +174,11 @@ pub fn respawnAllSlots(self: *SimState) void {
     }
     var i: u32 = 0;
     while (i < limits.MAX_NET_PLAYERS) : (i += 1) {
-        respawnPeerSlot(self, i); // no-op for inactive / no-peers slots.
+        respawnPeerSlot(self, i, .round_start); // no-op for inactive / no-peers slots.
         vitals.healthResetSlot(&self.health, i);
     }
     if (self.host_plays) {
-        respawnHost(self);
+        respawnHost(self, .round_start);
         vitals.healthResetSlot(&self.health, vitals.HOST_INDEX);
     }
 
@@ -212,10 +208,8 @@ pub fn admitPeer(self: *SimState, slot: u32) void {
     assert(pp.state[slot] != .active);
     clearScore(self, slot);
     if (self.teams) |table| table.join(slot, &playing(self));
-    // `healthResetSlot` keeps the slot's respawn count, so that the spawns
-    // keep rotating when a slot changes hands.
     pp.state[slot] = .active;
-    respawnPeerSlot(self, slot);
+    respawnPeerSlot(self, slot, .mid_round);
     vitals.healthResetSlot(&self.health, slot);
     assert(pp.state[slot] == .active);
 }
@@ -239,60 +233,94 @@ fn clearScore(self: *SimState, slot: u32) void {
     assert(self.match.frags[slot] == 0);
 }
 
-/// Reset peer slot `slot` to a fresh spawn pose + weapon. Only
-/// the active-slot branch does work; an inactive slot (peer
-/// disconnected while dead) is left alone — a future
-/// `peerActivate` will reset the pose on reconnect, and the
-/// matching `healthResetSlot` (in `engine.reconcilePeerPlayers`)
-/// will reset HP.
-///
-/// CLAUDE rule 5: 18 lines.
-fn respawnPeerSlot(self: *SimState, slot: u32) void {
+const Moment = enum { round_start, mid_round };
+
+/// Put an active peer at a new spot with a fresh weapon. A slot whose player
+/// left while dead is left alone.
+fn respawnPeerSlot(self: *SimState, slot: u32, moment: Moment) void {
     assert(slot < limits.MAX_NET_PLAYERS);
     const pp = self.peer_players orelse return;
     if (pp.state[slot] != .active) return;
-
-    // Spawn-picker offset: per-slot respawn count provides
-    // deterministic rotation across deaths. Wrap into the
-    // box-map's spawn array length via the picker.
-    const offset = self.health.respawn_count[slot];
-    if (self.teams) |table| {
-        const spot = table.spotFor(slot, offset);
-        peers.peerActivate(pp, slot, spot.position, spot.yaw);
-    } else {
-        const spawn = peers.peerSpawnForSlot(slot +% offset);
-        peers.peerActivate(pp, slot, spawn.xy, spawn.yaw);
-    }
+    const spot = switch (moment) {
+        .round_start => spotInTurn(self, slot, 0),
+        .mid_round => safestSpot(self, slot),
+    };
+    peers.peerActivate(pp, slot, spot.position, spot.yaw);
 
     // Post: peer is alive at the new spawn with a fresh weapon.
     assert(pp.state[slot] == .active);
     assert(pp.weapons[slot].shots_fired == 0);
 }
 
-/// Reset the host's pose + weapon to a fresh spawn. Mirrors
-/// `respawnPeerSlot` but for the local player: writes to
-/// `self.player` and `self.weapon` directly (the host has no
-/// `PeerPlayers` row — the local player IS the engine's primary
-/// player capsule).
-///
-/// CLAUDE rule 5: 12 lines.
-fn respawnHost(self: *SimState) void {
-    // Same picker logic as `respawnPeerSlot` — the host gets a
-    // deterministic spawn rotation based on its own respawn
-    // count. The host conceptually owns "slot 0" of the spawn
-    // round-robin; `respawn_count[HOST_INDEX]` increments on
-    // each commit.
-    const offset = self.health.respawn_count[vitals.HOST_INDEX];
-    if (self.teams) |table| {
-        const spot = table.spotFor(vitals.HOST_INDEX, offset);
-        pawn.initInPlace(&self.player, spot.position, spot.yaw);
-    } else {
-        const spawn = peers.peerSpawnForSlot(offset);
-        pawn.initInPlace(&self.player, spawn.xy, spawn.yaw);
-    }
+/// The same for the player at this machine, who has no peer slot.
+fn respawnHost(self: *SimState, moment: Moment) void {
+    const spot = switch (moment) {
+        .round_start => spotInTurn(self, vitals.HOST_INDEX, 0),
+        .mid_round => safestSpot(self, vitals.HOST_INDEX),
+    };
+    pawn.initInPlace(&self.player, spot.position, spot.yaw);
     weapons.initInPlace(&self.weapon);
 
     // Post: local player is alive at the new spawn with a fresh weapon.
     assert(self.weapon.shots_fired == 0);
     assert(self.player.on_ground);
+}
+
+/// The spots `who` may use, in an order that starts at their own seat.
+fn spotInTurn(self: *const SimState, who: u32, turn: u32) teams.Spot {
+    assert(who < vitals.HEALTH_TABLE_SIZE);
+    if (self.teams) |table| return table.spotFor(who, turn);
+    // Without sides the host counts as slot 0.
+    const spawn = peers.peerSpawnForSlot((if (who == vitals.HOST_INDEX) 0 else who) +% turn);
+    assert(spawn.xy.isFinite());
+    return .{ .position = spawn.xy, .yaw = spawn.yaw };
+}
+
+/// An enemy at least this far away is no worse than one at the other end.
+const SAFE_DISTANCE_M: f32 = 20;
+
+/// Where `who` returns. The turn moves on with every life, and the first of
+/// several equally good spots wins, so nobody returns to one place each time.
+fn safestSpot(self: *const SimState, who: u32) teams.Spot {
+    assert(who < vitals.HEALTH_TABLE_SIZE);
+    const count: u32 = if (self.teams) |table| table.spot_counts[@backingInt(table.sides[who])] else @intCast(maps.active.spawns.len);
+    assert(count > 0);
+    const first = self.health.respawn_count[who];
+    var best = spotInTurn(self, who, first);
+    var best_score = spotScore(self, who, best.position);
+    for (1..count) |step| {
+        const spot = spotInTurn(self, who, first +% @as(u32, @intCast(step)));
+        const score = spotScore(self, who, spot.position);
+        if (score <= best_score) continue;
+        best = spot;
+        best_score = score;
+    }
+    return best;
+}
+
+/// The distance to the nearest enemy, up to where it stops mattering. A spot
+/// that an enemy sees is worse than any that none does, and one that is taken
+/// is worse still.
+fn spotScore(self: *const SimState, who: u32, spawn: math.Vec3) f32 {
+    assert(spawn.isFinite());
+    var nearest = SAFE_DISTANCE_M;
+    var seen = false;
+    var taken = false;
+    const eye = math.Vec3.init(spawn.x(), spawn.y(), pawn.PLAYER_HEIGHT * 0.5 + pawn.EYE_HEIGHT_FROM_CENTER);
+    for (playing(self), 0..) |here, index| {
+        const other: u32 = @intCast(index);
+        if (!here or other == who or !vitals.isAlive(&self.health, other)) continue;
+        const them = if (other == vitals.HOST_INDEX) &self.player else &self.peer_players.?.players[other];
+        const aside_x = them.position.x() - spawn.x();
+        const aside_y = them.position.y() - spawn.y();
+        if (aside_x * aside_x + aside_y * aside_y < 4 * pawn.PLAYER_RADIUS * pawn.PLAYER_RADIUS) taken = true;
+        if (teams.allied(self.teams, who, other)) continue;
+        const way = eye.sub(pawn.eyePosition(them));
+        const distance = way.length();
+        nearest = @min(nearest, distance);
+        if (seen or distance < 0.1) continue;
+        seen = !accel.traceRay(self.bvh, math.Ray.init(pawn.eyePosition(them), way.scale(1 / distance)), distance).hit;
+    }
+    assert(nearest <= SAFE_DISTANCE_M);
+    return nearest - (if (seen) 2 * SAFE_DISTANCE_M else 0) - (if (taken) 4 * SAFE_DISTANCE_M else 0);
 }

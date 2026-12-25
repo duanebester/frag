@@ -221,10 +221,9 @@ pub const HealthState = struct {
     /// `regenerate` waits `REGEN_DELAY_TICKS` past it before refilling.
     last_damage_tick: [HEALTH_TABLE_SIZE]u32,
 
-    /// Per-slot count of completed respawns since init. Sim's
-    /// respawn helper reads this as the spawn-picker offset so
-    /// a peer that dies twice rotates through both spawn points
-    /// deterministically. Wraps at 2^32 — way past v1's session
+    /// Per-slot count of completed respawns since init. Among
+    /// equally safe spots, `systems/respawn.zig` takes turns by
+    /// this count. Wraps at 2^32 — way past v1's session
     /// length.
     respawn_count: [HEALTH_TABLE_SIZE]u32,
 

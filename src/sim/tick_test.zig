@@ -2895,6 +2895,96 @@ test "teams: a player changes sides on coming back to life, not in mid-life" {
     try testing.expectEqual(0, table.score(&sim.match, .west));
 }
 
+/// A wall with room to hide behind, seen from the origin.
+const hideout = @import("../geom/comptime.zig").bake(.{
+    .brushes = &.{
+        @import("../geom/comptime.zig").box(math.Vec3.init(-30, -30, -0.5), math.Vec3.init(30, 30, 0)),
+        @import("../geom/comptime.zig").box(math.Vec3.init(6, -4, 0), math.Vec3.init(6.5, 4, 3)),
+    },
+    .spawns = &.{ math.Vec3.init(-9, 0, 1), math.Vec3.init(9, 0, 1) },
+    .sun_dir = math.Vec3.init(0.3, 0.4, -0.866),
+});
+
+test "respawn: out of sight first, then away from enemies, and never on top of somebody" {
+    const teams = @import("teams.zig");
+    var rig = try TestRig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    const sim = &rig.sim;
+    accel.buildFromMesh(rig.bvh, hideout.vertices, hideout.indices);
+    const pp = try allocPeerPlayers(testing.allocator);
+    defer testing.allocator.destroy(pp);
+    simAttachPeerPlayers(sim, pp, null, null);
+    var table: teams.Teams = undefined;
+    table.initInPlace(.{ .first_slot = 31, .enemies = 0, .teammates = 0 });
+    table.addSpot(.west, .{ .position = math.Vec3.init(-9, 0, 1), .yaw = 0 });
+    // In the open and furthest from the host at the origin, then two behind
+    // the wall.
+    const open = math.Vec3.init(12, 14, 1);
+    const near = math.Vec3.init(9, 0, 1);
+    const far = math.Vec3.init(13, 0, 1);
+    for ([_]math.Vec3{ open, near, far }) |position| table.addSpot(.east, .{ .position = position, .yaw = 0 });
+    sim.teams = &table;
+    pawn.initInPlace(&sim.player, math.Vec3.zero, 0);
+
+    // Each one who joins takes the best spot that is left. The one after
+    // them finds all three taken, and still comes back.
+    for ([_]math.Vec3{ far, near, open }, 1..) |spot, slot| {
+        table.wishes[slot] = .east;
+        table.wishes[slot + 8] = .west;
+        // The west keeps up, so that the east has room.
+        respawn.admitPeer(sim, @intCast(slot + 8));
+        pp.players[slot + 8].position = math.Vec3.init(0, 0, pawn.PLAYER_HEIGHT * 0.5);
+        respawn.admitPeer(sim, @intCast(slot));
+        try testing.expectEqual(.east, table.sides[slot]);
+        try testing.expectApproxEqAbs(spot.x(), pp.players[slot].position.x(), 0.01);
+        try testing.expectApproxEqAbs(spot.y(), pp.players[slot].position.y(), 0.01);
+    }
+
+    // With the west far away, both hidden spots are as good, and take turns.
+    for ([_]u32{ 9, 10, 11 }) |slot| pp.players[slot].position = math.Vec3.init(-28, 0, pawn.PLAYER_HEIGHT * 0.5);
+    sim.player.position = math.Vec3.init(-28, 0, pawn.PLAYER_HEIGHT * 0.5);
+    respawn.retirePeer(sim, 2);
+    respawn.retirePeer(sim, 3);
+    var used: [2]bool = .{ false, false };
+    for (0..6) |life| {
+        respawn.retirePeer(sim, 1);
+        sim.health.respawn_count[1] = @intCast(life);
+        respawn.admitPeer(sim, 1);
+        const x = pp.players[1].position.x();
+        try testing.expect(@abs(pp.players[1].position.y()) < 0.01);
+        used[@intFromBool(x > 11)] = true;
+    }
+    try testing.expect(used[0]);
+    try testing.expect(used[1]);
+}
+
+test "respawn: a round starts with teammates on different spots, however often each has died" {
+    const teams = @import("teams.zig");
+    var rig = try TestRig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    const sim = &rig.sim;
+    const pp = try allocPeerPlayers(testing.allocator);
+    defer testing.allocator.destroy(pp);
+    simAttachPeerPlayers(sim, pp, null, null);
+    var table: teams.Teams = undefined;
+    table.initInPlace(.{ .first_slot = 0, .enemies = 4, .teammates = 3 });
+    for (0..4) |index| {
+        const y: f32 = @floatFromInt(2 * index);
+        table.addSpot(.west, .{ .position = math.Vec3.init(-9, y, 1), .yaw = 0 });
+        table.addSpot(.east, .{ .position = math.Vec3.init(9, y, 1), .yaw = 0 });
+    }
+    sim.teams = &table;
+    for (0..7) |slot| {
+        pp.state[slot] = .active;
+        // Seat plus lives used to be the same for all of a side.
+        sim.health.respawn_count[slot] = 7 - table.seats[slot];
+    }
+    respawn.respawnAllSlots(sim);
+    for (0..7) |a| for (0..a) |b| {
+        try testing.expect(pp.players[a].position.sub(pp.players[b].position).length() > 1);
+    };
+}
+
 /// The host and a peer in slot 3 facing each other `gap_m` apart, both
 /// holding the melee button. Nobody shoots.
 fn swingAtEachOther(rig: *TestRig, pp: *peers.PeerPlayers, stub: *FireWithViewTickStub, gap_m: f32) void {
