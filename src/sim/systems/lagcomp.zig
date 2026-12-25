@@ -72,9 +72,6 @@ pub fn buildLagcompCapsules(
     // means live targets", not "no history means no targets".
     const hist = self.player_history orelse return packLiveCapsulesForPeerFirer(self, pp, firer_slot, out);
 
-    // Only a server keeps history, and servers have no teams yet. The
-    // rewound path below would let teammates shoot each other.
-    assert(self.teams == null);
     const view_tick = pp.last_input_view_tick[firer_slot];
     const outcome = pose_history.playerHistoryRewind(hist, view_tick);
     const rewind_slot: *const pose_history.PlayerHistorySlot = switch (outcome) {
@@ -100,7 +97,7 @@ pub fn buildLagcompCapsules(
     assert(firer_slot < snapshot.PLAYER_ID_HOST);
     const firer_id_u8: u8 = @intCast(firer_slot);
 
-    return packCapsulesFromSlot(rewind_slot, firer_id_u8, out);
+    return packCapsulesFromSlot(rewind_slot, self.teams, firer_id_u8, out);
 }
 
 /// Everybody as an online client draws them this frame, by wire id. Its
@@ -111,13 +108,15 @@ pub const Shown = struct {
     count: u32,
 };
 
-/// The hit volumes of everybody shown but the firer.
-pub fn packShownCapsules(shown: *const Shown, firer_id: u8, out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget) u32 {
+/// The hit volumes of everybody shown but the firer and its teammates.
+pub fn packShownCapsules(shown: *const Shown, table: ?*const teams.Teams, firer_id: u8, out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget) u32 {
     assert(shown.count <= limits.MAX_PLAYERS);
     assert(firer_id != snapshot.PLAYER_ID_NONE);
     var count: u32 = 0;
     for (shown.positions[0..shown.count], shown.ids[0..shown.count]) |position, id| {
-        if (id != firer_id) appendPlayerHitboxes(out, &count, position, id);
+        if (id == firer_id) continue;
+        if (teams.allied(table, vitals.healthIndexForId(firer_id), vitals.healthIndexForId(id))) continue;
+        appendPlayerHitboxes(out, &count, position, id);
     }
     return count;
 }
@@ -253,6 +252,7 @@ fn packLiveCapsulesForPeerFirer(
 /// CLAUDE rule 5: 22 lines.
 fn packCapsulesFromSlot(
     rewind_slot: *const pose_history.PlayerHistorySlot,
+    table: ?*const teams.Teams,
     firer_id: u8,
     out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
 ) u32 {
@@ -270,6 +270,8 @@ fn packCapsulesFromSlot(
         // an assertion-equivalent invariant for free.)
         if (id == firer_id) continue;
         if (id == snapshot.PLAYER_ID_NONE) continue;
+        // By the sides of now, like the damage that follows.
+        if (teams.allied(table, firer_id, vitals.healthIndexForId(id))) continue;
 
         const p = &rewind_slot.players[i];
         // Cast `id` (a u8 with `PLAYER_ID_HOST = 0xFE` sentinel)

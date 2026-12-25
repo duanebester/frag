@@ -178,7 +178,8 @@ fn writePlayers(self: *const SimState, buf: *snapshot.WorldSnapshot) void {
     // connected. Existing renderer code reads `players[0]` for the
     // camera; that invariant must hold across all modes.
     writePlayerZero(self, buf);
-    buf.player_ids[0] = snapshot.PLAYER_ID_HOST;
+    // A host that nobody plays is nobody to the readers.
+    buf.player_ids[0] = if (self.host_plays) snapshot.PLAYER_ID_HOST else snapshot.PLAYER_ID_NONE;
 
     // Walk in ascending slot order so a peer's snapshot index is
     // deterministic given the connection-table snapshot. CLAUDE
@@ -232,7 +233,7 @@ fn writePlayers(self: *const SimState, buf: *snapshot.WorldSnapshot) void {
     while (trailing < limits.MAX_PLAYERS) : (trailing += 1) {
         buf.player_ids[trailing] = snapshot.PLAYER_ID_NONE;
     }
-    assert(buf.player_ids[0] == snapshot.PLAYER_ID_HOST);
+    if (self.host_plays) assert(buf.player_ids[0] == snapshot.PLAYER_ID_HOST);
 }
 
 /// Encode one peer's `Player` + `Weapon` + HP into a

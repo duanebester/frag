@@ -299,7 +299,7 @@ noinline fn matchInitInPlace(self: *Match, yard: *Yard, server: *soak_peer.SoakP
     sim.peer_respawn_delay_ticks = vitals.BOT_RESPAWN_DELAY_TICKS;
     sim.stage = yard.stage;
     if (conditions.teammates > 0) {
-        self.table.initInPlace(conditions.enemies, conditions.teammates);
+        self.table.initInPlace(.{ .first_slot = 0, .enemies = conditions.enemies, .teammates = conditions.teammates });
         ai_bot.findTeamSpots(&self.table, yard.course.bvh);
         sim.teams = &self.table;
     }

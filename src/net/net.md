@@ -56,6 +56,12 @@ the flagged findings have been executed.
   - Otherwise exemplary as a split-out suite: bodies moved verbatim per rule 24 (the header states the contract); tests are grouped and descriptively named by scenario (init / end-to-end / input / `netLookupInputForSim` / `netReconcileLocal` / `findMySlotByClientId`); the spin-until-connected helper is hard-capped by `STEP_RETRY_CAP` (L48, rule 4); positive-form invariants are stated in nearly every test comment (rule 11); no local helper re-implements production encode/decode logic — encode goes through `input_packet.encodeInput`, keeping the tests honest.
 - **Status:** CLEANED
 
+## `net/match_board.zig` (rank 4)
+
+- **Does:** Packs the match into 32 bytes of every snapshot: sides, phase, leader, kill limit, the kills of people who left, and four rows of the score table. The tick says which rows, so nothing is acknowledged or repeated.
+- **Interface:** `write`, `read`, `clear`, `BOARD_BYTES`. The match itself is a `teams.Board`.
+- **Used by:** `net/server.zig` (`serverNoteMatch`, publishing) and `net/client.zig` (decoding, `clientBoard`).
+
 ## `net/snapshot_delta.zig` (1721 lines, rank 4)
 
 - **Does:** Encodes a `WorldSnapshot.players[]` payload into a UDP-ready byte blob, optionally delta-encoded against a baseline snapshot the receiver still holds, and decodes it back. Pure, allocation-free functions over caller-supplied buffers (CLAUDE rule 2), with a field-level change mask so an unchanged field costs one bit not 4+ bytes, and bit-exact (not `approxEqAbs`) field comparison so two senders with identical f32 inputs always emit byte-identical wire blobs (determinism, PLAN decision 11).

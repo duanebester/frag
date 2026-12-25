@@ -55,6 +55,13 @@ pub fn find(name: []const u8) ?*const map_bake.MapDesc {
     return null;
 }
 
+/// Whether teams can play `desc`: its spawns alternate between two ends.
+/// Generated maps are laid out like Skyline.
+pub fn hasTwoEnds(desc: *const map_bake.MapDesc) bool {
+    assert(desc.spawns.len > 0);
+    return desc == &skyline.desc or desc == &skyline.shifting or desc.look == .rooftop;
+}
+
 var activated: bool = false;
 
 /// Install the startup-baked map. Called once, at init, before the

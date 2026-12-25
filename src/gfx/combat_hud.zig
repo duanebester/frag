@@ -179,7 +179,7 @@ pub const View = struct {
     /// Where the camera is and which way it looks this frame.
     eye: math.Vec3,
     yaw: f32,
-    /// Null on a network client: the server does not send the score.
+    /// Null on a network client that has not heard from its server yet.
     match: ?*const match.MatchState,
     teams: ?*const teams.Teams,
     /// Left to throw.
@@ -254,15 +254,13 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
         appendHealth(self.health, &canvas);
         appendGrenades(view.grenades, &canvas);
         if (view.world) |world| appendRadar(self, &canvas, view, world);
-    } else if (self.killer != NOBODY) {
+    } else if (self.killer != NOBODY and !(view.match != null and view.match.?.phase == .over)) {
+        // The result covers its place.
         appendKiller(self.killer, &canvas, view.teams);
     }
     if (view.show_stats) appendFeed(self, &canvas, view);
     if (view.notice) |words| appendNotice(words, &canvas);
-    const state = view.match orelse {
-        if (view.show_stats) canvas.centred(.small, "THE SERVER DOES NOT SEND THE SCORE YET", canvas.width * 0.5, 40 * canvas.unit, paint(WHITE, 1));
-        return;
-    };
+    const state = view.match orelse return;
     if (view.show_stats or state.phase == .over) {
         appendScore(state, &canvas, view.teams);
         if (view.world) |world| appendTable(state, &canvas, view.teams, world);
@@ -760,7 +758,7 @@ test "everything at once fits the instances set aside for it" {
     defer testing.allocator.destroy(rig);
     const you: u8 = vitals.HOST_INDEX;
     var sides: teams.Teams = undefined;
-    sides.initInPlace(16, 16);
+    sides.initInPlace(.{ .first_slot = 0, .enemies = 16, .teammates = 16 });
     for (0..ARCS) |index| {
         var hit = hitOn(you, @intCast(index), math.Vec3.init(1, 1, 0));
         hit.killed = true;
@@ -834,7 +832,7 @@ test "radar: friends green and always there, enemies red and only when they run 
     defer testing.allocator.destroy(world);
     // Slot 0 is an enemy and slot 1 a teammate.
     var sides: teams.Teams = undefined;
-    sides.initInPlace(1, 1);
+    sides.initInPlace(.{ .first_slot = 0, .enemies = 1, .teammates = 1 });
     world.player_count = 3;
     world.players[1].transform.position = math.Vec3.init(10, 0, 0); // ahead
     world.players[2].transform.position = math.Vec3.init(0, -10, 0); // right

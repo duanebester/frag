@@ -79,6 +79,8 @@ const peers = @import("../sim/peer_players.zig");
 const pose_history = @import("../sim/player_history.zig");
 const snapshot = @import("../core/snapshot.zig");
 const socket = @import("../platform/socket.zig");
+const respawn = @import("../sim/systems/respawn.zig");
+const teams = @import("../sim/teams.zig");
 const tick = @import("../sim/tick.zig");
 const input_state = @import("../game/input_state.zig");
 const tracer = @import("../sim/tracer_ring.zig");
@@ -126,6 +128,8 @@ pub const SoakPeer = struct {
     snapshots: *snapshot.Snapshots,
     component_ids: components.Ids,
     sim: tick.SimState,
+    /// `sim.teams` points here in a match with teams.
+    teams: teams.Teams,
 
     // -- Static geometry (borrowed; not owned) --------------------------
     /// Shared `*const Bvh` — the harness builds the box-map BVH
@@ -253,6 +257,12 @@ noinline fn soakPeerInitInPlaceOn(
         spawn.yaw,
     );
     self.sim.tick_index = start_tick;
+    self.teams.initInPlace(.{ .first_slot = limits.MAX_NET_PLAYERS, .enemies = 0, .teammates = 0 });
+    if (cfg.has_teams) {
+        assert(cfg.mode == .server);
+        ai_bot.findTeamSpots(&self.teams, bvh);
+        self.sim.teams = &self.teams;
+    }
 
     // 6. Net + bot driver. Driver seeding is mixed with the slot
     // so each peer in the run produces an independent command
@@ -491,11 +501,9 @@ pub fn reconcilePeerPlayersHarness(self: *SoakPeer) void {
         const conn_connected = ns.transport.connections[slot].state == .connected;
         const peer_active = pp.state[slot] == .active;
         if (conn_connected and !peer_active) {
-            const spawn = peers.peerSpawnForSlot(slot);
-            peers.peerActivate(pp, slot, spawn.xy, spawn.yaw);
-            vitals.healthResetSlot(&self.sim.health, slot);
+            respawn.admitPeer(&self.sim, slot);
         } else if (!conn_connected and peer_active) {
-            peers.peerDeactivate(pp, slot);
+            respawn.retirePeer(&self.sim, slot);
         }
         // else: stable; no-op.
     }

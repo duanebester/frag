@@ -37,9 +37,11 @@ const grenade = @import("../sim/systems/grenade.zig");
 const hit_feed = @import("hit_feed.zig");
 const input_packet = @import("input_packet.zig");
 const input_state = @import("../game/input_state.zig");
+const match_board = @import("match_board.zig");
 const packet = @import("packet.zig");
 const snapshot_delta = @import("snapshot_delta.zig");
 const snapshot_history = @import("snapshot_history.zig");
+const teams = @import("../sim/teams.zig");
 const transport = @import("transport.zig");
 
 const reconcile = @import("reconcile.zig");
@@ -147,6 +149,8 @@ pub fn forgetConnection(self: *NetState) void {
     self.counters.latest_decoded_tick = 0;
     self.last_input_send_tick = 0;
     self.hit_next = 0;
+    match_board.clear(&self.board);
+    self.board_tick = 0;
     // They name slots of the old connection.
     self.hits_taken = self.hits_heard.total;
     self.throws_taken = self.throws_heard.total;
@@ -212,6 +216,11 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
     // Before the delta, which may fail for want of its baseline: the
     // server takes this packet as proof that its hits arrived.
     hearHits(self, &feed);
+    if (feed.rest.len < snapshot_delta.HEADER_BYTES + match_board.BOARD_BYTES) {
+        self.counters.delta_decode_errors_total += 1;
+        return;
+    }
+    const delta_bytes = feed.rest.len - match_board.BOARD_BYTES;
     const baseline_tick = std.mem.readInt(u32, payload[4..8], .little);
     const baseline_opt: ?*const snapshot.WorldSnapshot = if (baseline_tick == 0)
         null
@@ -223,10 +232,15 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
     // means the server is delta-encoding against a baseline we
     // don't have — counter it and drop, the next snapshot's
     // larger delta will recover us.
-    snapshot_delta.decodeDelta(feed.rest, baseline_opt, dst) catch {
+    snapshot_delta.decodeDelta(feed.rest[0..delta_bytes], baseline_opt, dst) catch {
         self.counters.delta_decode_errors_total += 1;
         return;
     };
+    match_board.read(feed.rest[delta_bytes..][0..match_board.BOARD_BYTES], delta_tick, &self.board) catch {
+        self.counters.delta_decode_errors_total += 1;
+        return;
+    };
+    self.board_tick = delta_tick;
 
     // Fully decoded: publish it. The old snapshot becomes the next
     // decode's scratch, so this is a pointer swap, not a 75 KiB copy.
@@ -282,6 +296,23 @@ pub fn clientNextHit(self: *NetState) ?combat_log.Hit {
     hit.attacker = ownView(hit.attacker, own_id);
     hit.victim = ownView(hit.victim, own_id);
     return hit;
+}
+
+/// The match, with this client's player in `HOST_INDEX`. Null until the
+/// server has said something about it.
+pub fn clientBoard(self: *const NetState) ?teams.Board {
+    assert(self.mode == .client);
+    if (self.board_tick == 0) return null;
+    if (!self.client_handshake.response_received) return null;
+    const own_id: u8 = @intCast(self.client_handshake.response.client_id);
+    var board = self.board;
+    const own = vitals.HOST_INDEX;
+    std.mem.swap(u16, &board.state.frags[own], &board.state.frags[own_id]);
+    std.mem.swap(u16, &board.state.deaths[own], &board.state.deaths[own_id]);
+    if (board.sides) |*sides| std.mem.swap(teams.Side, &sides[own], &sides[own_id]);
+    board.state.leader_slot = ownView(@intCast(board.state.leader_slot), own_id);
+    assert(board.state.leader_slot < vitals.HEALTH_TABLE_SIZE);
+    return board;
 }
 
 /// The next throw that the client has not shown yet, once the moment it

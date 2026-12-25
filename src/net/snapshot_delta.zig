@@ -51,7 +51,7 @@
 //!   [ Per-encoded-player block, in slot-index ascending order ]
 //!     changed_mask   : u8   (which fields are present in this block)
 //!       bit 0 (FIELD_POSITION) : 3 × i32 = 12 B   (1/4096 m units)
-//!       bit 1 (FIELD_ROTATION) : 1 × u64 = 8 B    (smallest-three)
+//!       bit 1 (FIELD_ROTATION) : 1 × u48 = 6 B    (smallest-three)
 //!       bit 2 (FIELD_VELOCITY) : 3 × i16 = 6 B    (1/256 m/s units)
 //!       bit 3 (FIELD_HEALTH)   : 1 × u16 = 2 B
 //!       bit 4 (FIELD_FLAGS)    : 1 × u16 = 2 B
@@ -63,9 +63,9 @@
 //!
 //! Worst case size (full snapshot, 32 players, all fields):
 //!   `16 (header) + 32 (player_ids) +
-//!    32 × (1 + 12 + 8 + 6 + 2 + 2 + 2 + 2 + 4)`
-//!   `= 16 + 32 + 32 × 39`
-//!   `= 1296 B`
+//!    32 × (1 + 12 + 6 + 6 + 2 + 2 + 2 + 2 + 4)`
+//!   `= 16 + 32 + 32 × 37`
+//!   `= 1232 B`
 //!
 //! Comfortably under `MAX_PACKET_PAYLOAD_BYTES = 1376 B`. Asserted
 //! at comptime so a future field bump that breaks the budget
@@ -140,8 +140,8 @@ const IDS_BYTES: u32 = limits.MAX_PLAYERS;
 pub const PLAYER_BLOCKS_OFFSET: u32 = HEADER_BYTES + IDS_BYTES;
 
 /// Maximum bytes a single player block can occupy (changed_mask=0xFF,
-/// every field present). 1 (mask) + 12 + 8 + 6 + 2 + 2 + 2 + 2 + 4 = 39.
-const MAX_PLAYER_BLOCK_BYTES: u32 = 1 + 12 + 8 + 6 + 2 + 2 + 2 + 2 + 4;
+/// every field present). 1 (mask) + 12 + 6 + 6 + 2 + 2 + 2 + 2 + 4 = 37.
+const MAX_PLAYER_BLOCK_BYTES: u32 = 1 + 12 + 6 + 6 + 2 + 2 + 2 + 2 + 4;
 
 /// Hard cap on an encoded delta blob. Pinned for the per-packet
 /// budget assertion below. CLAUDE rule 4.
@@ -152,11 +152,11 @@ comptime {
     // Sized the per-player block by hand; assert the maths still
     // adds up so a future field-list edit can't drift the constants
     // out of sync.
-    assert(MAX_PLAYER_BLOCK_BYTES == 39);
+    assert(MAX_PLAYER_BLOCK_BYTES == 37);
     assert(IDS_BYTES == 32);
     assert(PLAYER_BLOCKS_OFFSET == 48);
-    assert(MAX_DELTA_BYTES == 16 + 32 + 32 * 39);
-    assert(MAX_DELTA_BYTES == 1296);
+    assert(MAX_DELTA_BYTES == 16 + 32 + 32 * 37);
+    assert(MAX_DELTA_BYTES == 1232);
     // Wire-MTU budget (CLAUDE rule 7, back-of-envelope). The delta
     // payload travels behind a 24-byte packet header (`net/packet.zig`),
     // so we need `HEADER_BYTES + payload <= MAX_PACKET_BYTES`. The
@@ -380,8 +380,9 @@ fn writePlayerBlock(
         w += 12;
     }
     if ((changed_mask & FIELD_ROTATION) != 0) {
-        std.mem.writeInt(u64, out[w..][0..8], quantise.encodeQuat(p.transform.rotation), .little);
-        w += 8;
+        // The packing leaves the top two bytes empty.
+        std.mem.writeInt(u48, out[w..][0..6], @intCast(quantise.encodeQuat(p.transform.rotation)), .little);
+        w += 6;
     }
     if ((changed_mask & FIELD_VELOCITY) != 0) {
         std.mem.writeInt(i16, out[w..][0..2], quantise.encodeVel(p.velocity.linear.x()), .little);
@@ -558,10 +559,10 @@ fn readPlayerBlock(
         r += 12;
     }
     if ((changed_mask & FIELD_ROTATION) != 0) {
-        const packed_q = std.mem.readInt(u64, buf[r..][0..8], .little);
+        const packed_q = std.mem.readInt(u48, buf[r..][0..6], .little);
         if (!quantise.isPackedQuat(packed_q)) return DecodeError.BadRotation;
         p.transform.rotation = quantise.decodeQuat(packed_q);
-        r += 8;
+        r += 6;
     }
     if ((changed_mask & FIELD_VELOCITY) != 0) {
         const vx = std.mem.readInt(i16, buf[r..][0..2], .little);
@@ -607,7 +608,7 @@ fn readPlayerBlock(
 inline fn blockFieldBytes(changed_mask: u8) u32 {
     var n: u32 = 0;
     if ((changed_mask & FIELD_POSITION) != 0) n += 12;
-    if ((changed_mask & FIELD_ROTATION) != 0) n += 8;
+    if ((changed_mask & FIELD_ROTATION) != 0) n += 6;
     if ((changed_mask & FIELD_VELOCITY) != 0) n += 6;
     if ((changed_mask & FIELD_HEALTH) != 0) n += 2;
     if ((changed_mask & FIELD_FLAGS) != 0) n += 2;
@@ -804,10 +805,9 @@ test "MAX_DELTA_BYTES sized to fit MAX_PACKET_PAYLOAD_BYTES" {
     // Asserted in comptime above; this test surfaces the value at
     // run time for a future bump to be visible in test output.
     //
-    // Pass 8.7.4: bumped from 1264 to 1296 with the addition of
-    // the 32-byte `player_ids` block (`IDS_BYTES`). Still well
-    // under the 1376-byte packet payload budget.
-    try testing.expectEqual(@as(u32, 1296), MAX_DELTA_BYTES);
+    // The match board and the hit feed share what it leaves of the
+    // 1376-byte packet payload budget.
+    try testing.expectEqual(@as(u32, 1232), MAX_DELTA_BYTES);
     try testing.expect(MAX_DELTA_BYTES <= limits.MAX_PACKET_PAYLOAD_BYTES);
 }
 
@@ -1004,11 +1004,11 @@ test "round-trip: player_count increase encodes new slot with FIELD_ALL" {
 
     var buf: [MAX_DELTA_BYTES]u8 = undefined;
     const n = try encodeDelta(latest, baseline, &buf);
-    // Header (16) + one full per-player block (39 = mask byte +
-    // every field) = 39. `MAX_PLAYER_BLOCK_BYTES` already counts
+    // Header (16) + one full per-player block (37 = mask byte +
+    // every field) = 37. `MAX_PLAYER_BLOCK_BYTES` already counts
     // the mask byte, so the constant slots in directly.
     //
-    // Total: 16 (header) + 32 (ids block) + 39 (block) = 87.
+    // Total: 16 (header) + 32 (ids block) + 37 (block) = 85.
     try testing.expectEqual(PLAYER_BLOCKS_OFFSET + MAX_PLAYER_BLOCK_BYTES, n);
     // present_mask = bit 2 only.
     try testing.expectEqual(@as(u32, 1 << 2), std.mem.readInt(u32, buf[12..16], .little));

@@ -7,6 +7,9 @@
 //!
 //! Fighters are numbered like the health table: bots and clients by slot,
 //! and the player at this machine as `vitals.HOST_INDEX`.
+//!
+//! On a server people come and go. Whoever joins gets the smaller side, and
+//! the kills of whoever leaves stay with theirs.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -29,18 +32,26 @@ pub const Teams = struct {
     seats: [vitals.HEALTH_TABLE_SIZE]u32,
     spots: [2][limits.MAX_TEAM_SPOTS]Spot,
     spot_counts: [2]u32,
+    /// Kills this round by people who have left, by side.
+    kills_left: [2]u16,
 
-    /// The host and `teammates` bots in the west against `enemies` bots in
-    /// the east. The enemies have the first slots. Spots come after, with
-    /// `addSpot`.
-    pub fn initInPlace(self: *Teams, enemies: u32, teammates: u32) void {
-        assert(enemies + teammates <= vitals.HOST_INDEX);
+    pub const Bots = struct { first_slot: u32, enemies: u32, teammates: u32 };
+
+    /// The host and the `teammates` bots in the west against the `enemies`
+    /// bots in the east. The enemies come first among the bots' slots. The
+    /// slots before those are for people, who get a side when they `join`.
+    /// Spots come after, with `addSpot`.
+    pub fn initInPlace(self: *Teams, bots: Bots) void {
+        assert(bots.first_slot + bots.enemies + bots.teammates <= vitals.HOST_INDEX);
         self.spot_counts = .{ 0, 0 };
+        self.kills_left = .{ 0, 0 };
+        const first_teammate = bots.first_slot + bots.enemies;
         for (&self.sides, &self.seats, 0..) |*side, *seat, index| {
             const slot: u32 = @intCast(index);
-            side.* = if (slot < enemies) .east else .west;
+            const enemy = slot >= bots.first_slot and slot < first_teammate;
+            side.* = if (enemy) .east else .west;
             // The host has the first western seat.
-            seat.* = if (slot < enemies) slot else slot - enemies + 1;
+            seat.* = if (enemy) slot - bots.first_slot else if (slot >= first_teammate) slot - first_teammate + 1 else 0;
         }
         self.seats[vitals.HOST_INDEX] = 0;
         assert(self.sides[vitals.HOST_INDEX] == .west);
@@ -55,6 +66,25 @@ pub const Teams = struct {
         count.* += 1;
     }
 
+    /// Put a new player on the smaller side, in the first seat nobody there
+    /// has. Even sides give the west one more. `playing` tells who is in the
+    /// match without them.
+    pub fn join(self: *Teams, slot: u32, playing: *const [vitals.HEALTH_TABLE_SIZE]bool) void {
+        assert(slot < vitals.HOST_INDEX);
+        assert(!playing[slot]);
+        var counts: [2]u32 = .{ 0, 0 };
+        var seats_taken: [2]u64 = .{ 0, 0 };
+        for (self.sides, self.seats, playing) |side, seat, here| {
+            if (!here) continue;
+            counts[@backingInt(side)] += 1;
+            seats_taken[@backingInt(side)] |= @as(u64, 1) << @intCast(seat);
+        }
+        const side: Side = if (counts[@backingInt(Side.east)] < counts[@backingInt(Side.west)]) .east else .west;
+        self.sides[slot] = side;
+        self.seats[slot] = @ctz(~seats_taken[@backingInt(side)]);
+        assert(self.seats[slot] <= counts[@backingInt(side)]);
+    }
+
     /// Where `who` starts its life number `life`, counting from 0.
     pub fn spotFor(self: *const Teams, who: u32, life: u32) Spot {
         assert(who < self.sides.len);
@@ -65,11 +95,11 @@ pub const Teams = struct {
 
     pub fn score(self: *const Teams, state: *const match.MatchState, side: Side) u32 {
         comptime assert(match.FRAG_TABLE_SIZE == vitals.HEALTH_TABLE_SIZE);
-        var total: u32 = 0;
+        var total: u32 = self.kills_left[@backingInt(side)];
         for (state.frags, self.sides) |frags, its_side| {
             if (its_side == side) total += frags;
         }
-        assert(total <= @as(u32, match.FRAG_TABLE_SIZE) * std.math.maxInt(u16));
+        assert(total <= @as(u32, match.FRAG_TABLE_SIZE + 1) * std.math.maxInt(u16));
         return total;
     }
 
@@ -91,6 +121,15 @@ pub const Teams = struct {
     }
 };
 
+/// The match as a server tells it, by the server's slots.
+pub const Board = struct {
+    state: match.MatchState,
+    /// Null while everyone fights for themselves.
+    sides: ?[vitals.HEALTH_TABLE_SIZE]Side,
+    /// See `Teams.kills_left`.
+    kills_left: [2]u16,
+};
+
 /// Whether two different fighters are on the same side. Nobody is without
 /// teams.
 pub fn allied(teams: ?*const Teams, a: u32, b: u32) bool {
@@ -104,7 +143,7 @@ const testing = std.testing;
 
 test "teams: a side wins together, and everyone keeps to their own end" {
     var teams: Teams = undefined;
-    teams.initInPlace(4, 3);
+    teams.initInPlace(.{ .first_slot = 0, .enemies = 4, .teammates = 3 });
     const west: Spot = .{ .position = math.Vec3.init(-25, 0, 1), .yaw = 0 };
     const east: Spot = .{ .position = math.Vec3.init(25, 0, 1), .yaw = 0 };
     for (0..3) |_| teams.addSpot(.west, west);
@@ -127,4 +166,32 @@ test "teams: a side wins together, and everyone keeps to their own end" {
     try testing.expectEqual(null, teams.victorySlot(&state));
     state.frags[4] = 1;
     try testing.expectEqual(5, teams.victorySlot(&state));
+}
+
+test "teams: whoever joins evens the sides out, and never takes a seat that is in use" {
+    var teams: Teams = undefined;
+    // Three enemy bots and a friendly one in the last slots.
+    teams.initInPlace(.{ .first_slot = 27, .enemies = 3, .teammates = 1 });
+    var playing: [vitals.HEALTH_TABLE_SIZE]bool = @splat(false);
+    for ([_]u32{ 27, 28, 29, 30, vitals.HOST_INDEX }) |slot| playing[slot] = true;
+    try testing.expectEqual(.east, teams.sides[29]);
+    try testing.expectEqual(.west, teams.sides[30]);
+    // The west has two against three. Then it is even, and the west goes first.
+    for ([_]Side{ .west, .west, .east, .west }, 0..) |side, slot| {
+        teams.join(@intCast(slot), &playing);
+        playing[slot] = true;
+        try testing.expectEqual(side, teams.sides[slot]);
+    }
+    for (0..vitals.HEALTH_TABLE_SIZE) |a| {
+        for (0..a) |b| {
+            if (!playing[a] or !playing[b] or teams.sides[a] != teams.sides[b]) continue;
+            try testing.expect(teams.seats[a] != teams.seats[b]);
+        }
+    }
+    // The first two leave. Their side is short of two, and their seats are free.
+    playing[0] = false;
+    playing[1] = false;
+    teams.join(1, &playing);
+    try testing.expectEqual(.west, teams.sides[1]);
+    try testing.expectEqual(2, teams.seats[1]);
 }

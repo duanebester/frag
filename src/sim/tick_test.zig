@@ -2757,7 +2757,7 @@ test "teams: shots pass through a teammate into the enemy behind, and a kill sen
     simAttachPeerPlayers(&rig.sim, pp, null, null);
 
     var table: teams.Teams = undefined;
-    table.initInPlace(1, 1);
+    table.initInPlace(.{ .first_slot = 0, .enemies = 1, .teammates = 1 });
     table.addSpot(.west, .{ .position = math.Vec3.init(-9, 0, 1), .yaw = 0 });
     table.addSpot(.east, .{ .position = math.Vec3.init(9, 0, 1), .yaw = 0 });
     rig.sim.teams = &table;
@@ -2783,6 +2783,64 @@ test "teams: shots pass through a teammate into the enemy behind, and a kill sen
     try testing.expectApproxEqAbs(9, pp.players[enemy].position.x(), 0.1);
     try testing.expectApproxEqAbs(-9, pp.players[friend].position.x(), 0.1);
     try testing.expectApproxEqAbs(-9, rig.sim.player.position.x(), 0.1);
+}
+
+test "teams: a slot changes hands without its score, and the side keeps the kills" {
+    // One enemy bot in slot 5. People join, score, leave and are replaced,
+    // on a server whose own player sits out.
+    const teams = @import("teams.zig");
+    var rig = try TestRig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    const sim = &rig.sim;
+    const pp = try allocPeerPlayers(testing.allocator);
+    defer testing.allocator.destroy(pp);
+    peers.peerActivate(pp, 5, math.Vec3.init(6, 0, 1), std.math.pi);
+    simAttachPeerPlayers(sim, pp, null, null);
+    var table: teams.Teams = undefined;
+    table.initInPlace(.{ .first_slot = 5, .enemies = 1, .teammates = 0 });
+    table.addSpot(.west, .{ .position = math.Vec3.init(-9, 0, 1), .yaw = 0 });
+    table.addSpot(.east, .{ .position = math.Vec3.init(9, 0, 1), .yaw = 0 });
+    sim.teams = &table;
+    respawn.benchHost(sim);
+
+    // The benched host does not count, so the west is one short.
+    respawn.admitPeer(sim, 0);
+    try testing.expectEqual(.west, table.sides[0]);
+    try testing.expectApproxEqAbs(-9, pp.players[0].position.x(), 0.1);
+    for (0..3) |_| sim.match.recordFrag(0, 5);
+    respawn.retirePeer(sim, 0);
+    try testing.expectEqual(0, sim.match.frags[0]);
+    try testing.expectEqual(3, table.score(&sim.match, .west));
+    respawn.admitPeer(sim, 0);
+    respawn.admitPeer(sim, 1);
+    respawn.retirePeer(sim, 0);
+    respawn.admitPeer(sim, 0);
+    try testing.expectEqual(3, table.score(&sim.match, .west));
+    try testing.expectEqual(0, table.score(&sim.match, .east));
+
+    // The round ends. Shooting is over, and whoever leaves stays on the
+    // board, until someone else needs the slot.
+    sim.match.frag_limit = 4;
+    sim.match.recordFrag(0, 5);
+    tickOnce(sim, TICK_PERIOD_S, &input_state.zero_command);
+    try testing.expectEqual(.over, sim.match.phase);
+    pp.last_input_cmd[5].fire = 1;
+    for (0..20) |_| tickOnce(sim, TICK_PERIOD_S, &input_state.zero_command);
+    try testing.expectEqual(0, pp.weapons[5].shots_fired);
+    respawn.retirePeer(sim, 0);
+    try testing.expectEqual(1, sim.match.frags[0]);
+    respawn.admitPeer(sim, 0);
+    try testing.expectEqual(0, sim.match.frags[0]);
+    try testing.expectEqual(4, table.score(&sim.match, .west));
+
+    // The next round starts from nothing, still without the host.
+    for (0..limits.MATCH_OVER_TICKS) |_| tickOnce(sim, TICK_PERIOD_S, &input_state.zero_command);
+    try testing.expectEqual(.live, sim.match.phase);
+    try testing.expectEqual(0, table.score(&sim.match, .west));
+    try testing.expect(!vitals.isAlive(&sim.health, vitals.HOST_INDEX));
+    const latest = snapshot.renderClaim(rig.snapshots).latest;
+    try testing.expectEqual(snapshot.PLAYER_ID_NONE, latest.player_ids[0]);
+    try testing.expectEqual(4, latest.player_count);
 }
 
 /// The host and a peer in slot 3 facing each other `gap_m` apart, both
@@ -2844,7 +2902,7 @@ test "melee: misses out of reach, behind, a teammate, and from the dead" {
         var stub: FireWithViewTickStub = .{ .target_slot = 999, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
         simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), fireWithViewTickLookupFn);
         var sides: @import("teams.zig").Teams = undefined;
-        sides.initInPlace(0, 4);
+        sides.initInPlace(.{ .first_slot = 0, .enemies = 0, .teammates = 4 });
         if (case.allies) rig.sim.teams = &sides;
         if (case.dead) {
             rig.sim.health.hp[vitals.HOST_INDEX] = 0;
@@ -2877,7 +2935,7 @@ test "grenade: hurts the enemy it lands by, not a teammate, and scores the kill 
         var stub: FireWithViewTickStub = .{ .target_slot = 999, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
         simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), fireWithViewTickLookupFn);
         var sides: @import("teams.zig").Teams = undefined;
-        sides.initInPlace(0, 4);
+        sides.initInPlace(.{ .first_slot = 0, .enemies = 0, .teammates = 4 });
         if (allies) rig.sim.teams = &sides;
         rig.sim.health.hp[3] = 10;
         throwAndWait(&rig);

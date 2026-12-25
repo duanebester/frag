@@ -32,7 +32,7 @@ below is **CLEANED** (audited, with actions done or deliberately triaged).
 ## `gfx/combat_hud.zig` (rank 3)
 
 - **Does:** Shows how the fight is going. In play: one bar for body and shield, a dot per grenade, a radar, and an arc towards each attacker. While `Tab` is held: score, kills and deaths, and the kill feed. The radar reaches 25 m, always shows teammates, and shows enemies while they run or shoot and for a second after. `observe` reads the simulation's combat log once per frame; `append` draws on top of `gfx/hud.zig`'s elements.
-- **Interface:** `CombatHud`, `View`, `append`. A network client passes no match state, because the server does not send the score. It passes no teams either, so its radar shows everyone in red. The world it passes comes from `net/playback.zig`.
+- **Interface:** `CombatHud`, `View`, `append`. A network client passes the match its server described (`referee.adopt`), or none before it has heard of one. The world it passes comes from `net/playback.zig`.
 - **Used by:** `engine.zig` and `engine/frame_loop.zig`.
 
 ## `gfx/glyphs.zig` (rank 3)

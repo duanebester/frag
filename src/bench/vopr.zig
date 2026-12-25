@@ -50,6 +50,7 @@ const network = @import("../net/net.zig");
 const pathing = @import("../ai/routes.zig");
 const peers = @import("../sim/peer_players.zig");
 const pawn = @import("../game/player.zig");
+const referee = @import("../sim/systems/match.zig");
 const respawn = @import("../sim/systems/respawn.zig");
 const rng = @import("../core/rng.zig");
 const script = @import("scenario.zig");
@@ -110,6 +111,8 @@ pub const Course = struct {
     bvh: *accel.Bvh,
     routes: *pathing.Routes,
     visited: []bool,
+    /// See `maps.hasTwoEnds`. Online matches here have teams then.
+    two_ends: bool,
 
     pub fn init(gpa: std.mem.Allocator, desc: *const map_bake.MapDesc) !Course {
         const pool = try gpa.create(map_bake.MapPool);
@@ -131,7 +134,7 @@ pub const Course = struct {
         maps.activate(map);
         assert(maps.active == map);
         assert(visited.len > 0);
-        return .{ .pool = pool, .map = map, .bvh = bvh, .routes = routes, .visited = visited };
+        return .{ .pool = pool, .map = map, .bvh = bvh, .routes = routes, .visited = visited, .two_ends = maps.hasTwoEnds(desc) };
     }
 
     pub fn visitedCount(self: *const Course) u32 {
@@ -165,6 +168,8 @@ pub const Conditions = struct {
     messy: bool,
     /// Someone sends the server forged packets.
     vandal: bool,
+    /// Kills that win a round. Few, so that most matches see one end.
+    frag_limit: u16,
 };
 
 pub const Outcome = struct {
@@ -188,6 +193,12 @@ pub const Outcome = struct {
     clients_misled: u32,
     /// Clients whose own deaths, or being alive now, differ from the server's.
     clients_undead: u32,
+    /// Client-ticks with other sides, phase or leader than the server had,
+    /// and clients with another score table at the end.
+    boards_wrong: u64,
+    boards_checked: u64,
+    /// Rounds that somebody won.
+    rounds_won: u64,
     /// Hits compared for that.
     hits_heard: u64,
     /// See `Judge`.
@@ -270,6 +281,7 @@ pub fn conditionsFrom(scenario: *const script.Scenario, seed: u64) Conditions {
         },
         .messy = messy,
         .vandal = messy and rng.next_u32_below(&random, 2) == 0,
+        .frag_limit = @intCast(2 + rng.next_u32_below(&random, 6)),
     };
 }
 
@@ -289,8 +301,10 @@ pub fn run(gpa: std.mem.Allocator, course: *Course, scenario: *const script.Scen
         .mode = .server,
         .listen_endpoint = .{ .host_addr = 0, .host_port = 0, ._pad = 0 },
         .connect_endpoint = std.mem.zeroes(socket.Endpoint),
+        .has_teams = course.two_ends,
     }, 0, seed, sim_net, 0);
     defer soak_peer.soakPeerDeinit(server);
+    server.sim.match.frag_limit = conditions.frag_limit;
 
     const crowd = try gpa.create(crowds.Crowd);
     defer gpa.destroy(crowd);
@@ -414,6 +428,37 @@ const Judge = struct {
     /// had no grenade for in that place.
     blasts_felt: u64 = 0,
     blasts_unseen: u64 = 0,
+    /// The heads of the server's last boards, by tick.
+    posted: [BOARDS_KEPT]u64 = @splat(0),
+    boards_wrong: u64 = 0,
+    boards_checked: u64 = 0,
+    rounds_won: u64 = 0,
+    was_over: bool = false,
+
+    /// Keep what the server says about the match in the snapshot of `t`.
+    fn post(self: *Judge, board: *const teams.Board, t: u64) void {
+        assert(board.state.frag_limit > 0);
+        self.posted[t % BOARDS_KEPT] = headOf(board);
+        const over = board.state.phase == .over;
+        self.rounds_won += @intFromBool(over and !self.was_over);
+        self.was_over = over;
+    }
+
+    /// Hold the match in each client's simulation against the server's in
+    /// the snapshot the client has it from.
+    fn readBoards(self: *Judge, crowd: *const crowds.Crowd) void {
+        assert(crowd.count <= self.heard.len);
+        const newest = crowd.server.sim.tick_index;
+        for (crowd.seats[0..crowd.count]) |*person| {
+            const client = person.client orelse continue;
+            const tick_index = client.net.board_tick;
+            if (tick_index == 0 or tick_index + BOARDS_KEPT <= newest) continue;
+            if (!client.net.client_handshake.response_received) continue;
+            const shown = serversView(client);
+            self.boards_checked += 1;
+            self.boards_wrong += @intFromBool(headOf(&shown) != self.posted[tick_index % BOARDS_KEPT]);
+        }
+    }
 
     /// Take in what the clients heard this tick.
     fn listen(self: *Judge, crowd: *const crowds.Crowd) void {
@@ -436,7 +481,7 @@ const Judge = struct {
     }
 
     /// At the end, when nothing is under way any more.
-    fn compare(self: *const Judge, crowd: *const crowds.Crowd, messy: bool, outcome: *Outcome) void {
+    fn compare(self: *Judge, crowd: *const crowds.Crowd, messy: bool, outcome: *Outcome) void {
         assert(crowd.server.is_host);
         for (crowd.seats[0..crowd.count], self.heard[0..crowd.count]) |*person, *heard| {
             const id = clientPlayerId(person.client orelse continue);
@@ -454,11 +499,19 @@ const Judge = struct {
             const alive = vitals.isAlive(health, vitals.HOST_INDEX);
             const alive_there = vitals.isAlive(&crowd.server.sim.health, id);
             outcome.clients_undead += @intFromBool(!agrees or alive != alive_there);
+            const shown = serversView(person.client.?);
+            const state = &crowd.server.sim.match;
+            const same_kills = std.mem.eql(u16, &shown.state.frags, &state.frags);
+            const same_deaths = std.mem.eql(u16, &shown.state.deaths, &state.deaths);
+            self.boards_wrong += @intFromBool(!same_kills or !same_deaths);
             outcome.hits_heard += heard.count;
             outcome.clients_misled += @intFromBool(missed or dealt.count != heard.count or dealt.sum != heard.sum);
         }
         outcome.blasts_felt = self.blasts_felt;
         outcome.blasts_unseen = self.blasts_unseen;
+        outcome.boards_wrong = self.boards_wrong;
+        outcome.boards_checked = self.boards_checked;
+        outcome.rounds_won = self.rounds_won;
         assert(outcome.clients_misled <= crowd.count);
     }
 
@@ -474,6 +527,7 @@ const Judge = struct {
             if (state != .active) account.* = .{};
         }
         while (sim.combat.next(&self.combat_seen)) |hit| {
+            self.tally.invalid += @intFromBool(teams.allied(sim.teams, hit.attacker, hit.victim));
             for (&self.dealt, 0..) |*account, slot| account.add(&hit, @intCast(slot));
             switch (hit.kind) {
                 .body, .head => {},
@@ -489,6 +543,45 @@ const Judge = struct {
         }
     }
 };
+
+/// Longer than any snapshot is on its way.
+const BOARDS_KEPT = 256;
+
+/// Everything a board says at once, unlike the score table.
+fn headOf(board: *const teams.Board) u64 {
+    var hash: std.hash.XxHash3 = .init(1);
+    std.hash.autoHash(&hash, board.sides);
+    std.hash.autoHash(&hash, board.kills_left);
+    std.hash.autoHash(&hash, board.state.phase);
+    std.hash.autoHash(&hash, board.state.phase_started_tick);
+    std.hash.autoHash(&hash, board.state.leader_slot);
+    std.hash.autoHash(&hash, board.state.frag_limit);
+    return hash.final();
+}
+
+/// The match in a client's simulation, with its own player and the server's
+/// back in the slots they have on the server.
+fn serversView(client: *const soak_peer.SoakPeer) teams.Board {
+    const own = clientPlayerId(client);
+    assert(own < limits.MAX_NET_PLAYERS);
+    const sim = &client.sim;
+    var board: teams.Board = .{ .state = sim.match, .sides = null, .kills_left = .{ 0, 0 } };
+    for (&board.state.frags, &board.state.deaths, 0..) |*kills, *deaths, index| {
+        const slot: u32 = @intCast(index);
+        const from = if (slot == own) vitals.HOST_INDEX else if (slot == vitals.HOST_INDEX) own else slot;
+        kills.* = sim.match.frags[from];
+        deaths.* = sim.match.deaths[from];
+        if (from == sim.match.leader_slot) board.state.leader_slot = slot;
+    }
+    if (sim.teams) |table| {
+        var sides = table.sides;
+        sides[own] = table.sides[vitals.HOST_INDEX];
+        sides[vitals.HOST_INDEX] = table.sides[own];
+        board.sides = sides;
+        board.kills_left = table.kills_left;
+    }
+    return board;
+}
 
 /// Peer-ticks simulated with their own input, and without it.
 fn inputLookups(server: *const soak_peer.SoakPeer) [2]u64 {
@@ -603,6 +696,7 @@ fn stepTick(
             .me = &client.sim.player,
             .world = client.net.latest_decoded,
             .my_id = clientPlayerId(client),
+            .teams = server.sim.teams,
         });
         soak_peer.soakPeerClientStep(client, &command);
 
@@ -618,20 +712,25 @@ fn stepTick(
         const view_tick = client.net.counters.latest_decoded_tick;
         while (network.clientNextThrow(client.net, view_tick)) |throw| grenade.showThrow(&client.sim, &throw, view_tick - throw.tick);
         if (network.clientPlayer(client.net)) |player| respawn.adoptOwnPlayer(&client.sim, player, client.net.counters.latest_decoded_tick);
+        if (network.clientBoard(client.net)) |board| referee.adopt(&client.sim, &client.teams, &board);
         _ = soak_peer.soakPeerDrainAudio(client);
     }
 
     judge.listen(crowd);
+    judge.readBoards(crowd);
 
     const command = commandFor(course, cast, 0, director, .{
         .me = &server.sim.player,
         .world = soak_peer.soakPeerLatestPublished(server),
         .my_id = snapshot.PLAYER_ID_HOST,
+        .teams = server.sim.teams,
     });
     tick.tickOnce(&server.sim, tick.TICK_PERIOD_S, &command);
     judge.look(&server.sim);
     network.netTick(server.net, t, null);
     network.serverNoteFight(server.net, &server.sim.combat, &server.sim.grenades.throws);
+    network.serverNoteMatch(server.net, &server.sim.match, server.sim.teams);
+    judge.post(&server.net.board, server.sim.tick_index - 1);
     if (soak_peer.soakPeerLatestPublished(server)) |snap| network.serverPublishToPeers(server.net, snap, t);
     soak_peer.reconcilePeerPlayersHarness(server);
     _ = soak_peer.soakPeerDrainAudio(server);
@@ -642,6 +741,8 @@ const View = struct {
     me: *const pawn.Player,
     world: ?*const snapshot.WorldSnapshot,
     my_id: u8,
+    /// By the server's slots, like `my_id`.
+    teams: ?*const teams.Teams,
 };
 
 /// A bot's command this tick: follow its route, and in a fight aim and
@@ -669,7 +770,7 @@ fn commandFor(course: *const Course, cast: *Cast, seat: u32, director: ?*const D
     // outside it, so a `go_to` keeps roaming the zone until all are in.
     if (push.arrived) walker.goal = null;
 
-    const target = if (fighting) nearestTarget(world, view.my_id, view.me.position, null) else null;
+    const target = if (fighting) nearestTarget(world, view.my_id, view.me.position, view.teams) else null;
     var command = fightCommand(view.me, target);
     // Every third player brings the sniper, so both weapons meet the network.
     if (seat % 3 == 1) command.weapon = .sniper;
@@ -779,6 +880,9 @@ fn outcomeOf(crowd: *const crowds.Crowd, server_fingerprint: u64) Outcome {
         .clients_unseen = 0,
         .clients_misled = 0,
         .clients_undead = 0,
+        .boards_wrong = 0,
+        .boards_checked = 0,
+        .rounds_won = 0,
         .hits_heard = 0,
         .blasts_felt = 0,
         .blasts_unseen = 0,
@@ -858,6 +962,7 @@ pub fn violation(outcome: *const Outcome, conditions: *const Conditions) ?[]cons
     if (outcome.places.in_wall != 0) return "a player was inside something solid";
     if (outcome.step_unfinished != null) return "a player never reached the zone it was sent to";
     if (outcome.clients_misled != 0) return "a client did not hear of exactly the hits it dealt and took";
+    if (outcome.boards_wrong != 0) return "a client disagrees with the server about the sides, the round or the score";
     if (outcome.clients_undead != 0) return "a client disagrees with the server about its own death";
     // News of a grenade can come after its blast when the line was cut, and
     // whoever joins hears nothing of those already in the air.

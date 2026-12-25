@@ -48,6 +48,8 @@ const gfx_viewmodel = @import("../gfx/viewmodel.zig");
 const gfx_shaders = @import("../gfx/shaders.zig");
 const damage = @import("../sim/systems/damage.zig");
 const grenade = @import("../sim/systems/grenade.zig");
+const referee = @import("../sim/systems/match.zig");
+const rifle = @import("../geom/rifle.zig");
 const respawn = @import("../sim/systems/respawn.zig");
 const vitals = @import("../sim/health.zig");
 const weapons = @import("../sim/weapons.zig");
@@ -309,6 +311,7 @@ fn runTicks(self: *Engine, now_ns: u64, frame_cmd: *const commands.FrameCommand)
         if (ns.mode != .server) continue;
         const latest = snapshot.renderClaim(self.snapshots).latest;
         network.serverNoteFight(ns, &self.sim.combat, &self.sim.grenades.throws);
+        network.serverNoteMatch(ns, &self.sim.match, self.sim.teams);
         network.netTick(ns, @intCast(self.sim.tick_index), latest);
     }
     tick.tickFinish(&self.sim, now_ns, ticks_run);
@@ -486,6 +489,7 @@ fn driveClient(self: *Engine, ns: *network.NetState, history: *input_log.InputHi
     const view_tick = self.others.?.viewTick();
     while (network.clientNextThrow(ns, view_tick)) |throw| grenade.showThrow(&self.sim, &throw, view_tick - throw.tick);
     if (network.clientPlayer(ns)) |player| respawn.adoptOwnPlayer(&self.sim, player, ns.counters.latest_decoded_tick);
+    if (network.clientBoard(ns)) |board| referee.adopt(&self.sim, &self.teams, &board);
 }
 
 /// Frame phase 3 — render. Builds the HUD + per-pass contexts from the
@@ -536,7 +540,13 @@ fn runRenderPhase(
     const fx_ctx = uploadFx(self, &fx_uniforms);
     const peer_uniforms = peerUniforms(self, uniforms.view_proj);
     const peer_ctx = uploadPeers(self, &peer_uniforms);
-    const viewmodel_uniforms = gfx_viewmodel.uniforms(&self.viewmodel, &camera, aspect, maps.active.sun_dir);
+    var viewmodel_uniforms = gfx_viewmodel.uniforms(&self.viewmodel, &camera, aspect, maps.active.sun_dir);
+    // Red players wear red. A gun with an accent of its own keeps it.
+    const accent = &viewmodel_uniforms.tints[@backingInt(rifle.Material.accent)];
+    if (self.sim.teams) |table| {
+        const plain = std.meta.eql(accent.*, rifle.TINTS[@backingInt(rifle.Material.accent)]);
+        if (plain and table.sides[vitals.HOST_INDEX] == .east) accent.* = rifle.RED_ACCENT;
+    }
     const viewmodel_ctx = gfx_frame.ViewmodelContext{
         .pso = &self.viewmodel_pso,
         .mesh = &self.viewmodel_mesh,
@@ -611,6 +621,7 @@ fn advanceOthers(self: *Engine, now_ns: u64) void {
         .audio_events = self.sim.audio_events,
         // The next tick publishes them.
         .tick_index = self.sim.tick_index,
+        .teams = self.sim.teams,
     });
 }
 
@@ -735,7 +746,8 @@ fn updateHud(self: *Engine, now_ns: u64, host_dead: bool) void {
         .hitmarker_headshot = self.last_hit_was_headshot,
         .hitmarker_kill = self.last_hit_killed,
         .histogram = self.input_state.held_stats,
-        .dead = host_dead,
+        // The result takes the place of the respawn bar.
+        .dead = host_dead and self.sim.match.phase == .live,
         .respawn_remaining = respawn_remaining,
     });
 }
@@ -1158,7 +1170,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
         .height_px = @floatCast(self.renderer.drawable_pixels.height),
         .eye = self.sim.player.position,
         .yaw = self.view_yaw,
-        .match = if (client == null) &self.sim.match else null,
+        .match = if (client != null and client.?.board_tick == 0) null else &self.sim.match,
         .teams = self.sim.teams,
         .grenades = self.sim.weapon.grenades,
         .rounds = self.sim.weapon.rounds,
@@ -1179,8 +1191,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
 /// Reconcile sim's `peer_players` with the transport's connection
 /// table for Pass 8.7.2. For each connection slot:
 ///   * `connected` and `peer_players[slot].state == inactive`:
-///     activate at the box-map spawn picked by
-///     `peer_players.peerSpawnForSlot`.
+///     bring the player into the match (`respawn.admitPeer`).
 ///   * not `connected` (pending / disconnected / invalid) and
 ///     `peer_players[slot].state == active`: deactivate so the
 ///     next snapshot drops the peer.
@@ -1204,18 +1215,9 @@ fn reconcilePeerPlayers(self: *Engine, ns: *const network.NetState) void {
         const conn_connected = ns.transport.connections[slot].state == .connected;
         const peer_active = pp.state[slot] == .active;
         if (conn_connected and !peer_active) {
-            const spawn = peers.peerSpawnForSlot(slot);
-            peers.peerActivate(pp, slot, spawn.xy, spawn.yaw);
-            // Pass 8.7.10 — reset the peer's HP table entry on
-            // a fresh activation. Without this, a slot whose
-            // prior occupant died and disconnected mid-respawn
-            // would carry the dead state into the new
-            // connection. `healthResetSlot` preserves the
-            // per-slot `respawn_count` so the spawn-picker
-            // rotation continues across slot reuse.
-            vitals.healthResetSlot(&self.sim.health, slot);
+            respawn.admitPeer(&self.sim, slot);
         } else if (!conn_connected and peer_active) {
-            peers.peerDeactivate(pp, slot);
+            respawn.retirePeer(&self.sim, slot);
         }
         // else: stable; no-op.
     }

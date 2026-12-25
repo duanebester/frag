@@ -824,7 +824,7 @@ test "findTeamSpots: a full team starts at its own end with room between" {
     const bvh = try activeMapBvhForTest();
     defer testing.allocator.destroy(bvh);
     var table: teams.Teams = undefined;
-    table.initInPlace(4, 3);
+    table.initInPlace(.{ .first_slot = 0, .enemies = 4, .teammates = 3 });
     findTeamSpots(&table, bvh);
     for (0..table.sides.len) |index| {
         const spot = table.spotFor(@intCast(index), 0);

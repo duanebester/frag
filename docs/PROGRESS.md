@@ -271,7 +271,9 @@ Grouped by area, most game-relevant first. None blocks Milestone 2.
   seeds one client sends forged packets. Only an outage of about 5 s may cost
   somebody the connection. Everyone must be back and in step at the end, and
   must have heard of exactly the hits they dealt and took (steady matches
-  check that too). It found a server crash from one forged input,
+  check that too). On maps with two ends both kinds have teams and rounds to 2
+  to 7 kills. Every client's sides, phase, leader and limit must match the
+  server's for that very snapshot, and its score table must match at the end. It found a server crash from one forged input,
   a client crash from one damaged snapshot, and a client that jumped twice to
   the server's clock and ended 36 s ahead because its line failed just after it
   joined. It does not restart the server in the middle of a match; a test in
@@ -364,8 +366,8 @@ Non-obvious rules learned the hard way. Read before touching these areas.
 - Only the server's word marks a hit online. `net/hit_feed.zig` repeats each
   hit at the end of every snapshot until the client confirms one. The client
   must read those hits even from a snapshot it cannot decode, because the
-  server takes the packet itself as proof. The largest snapshot plus the feed
-  fills the packet to the last byte.
+  server takes the packet itself as proof. The largest snapshot, the board and
+  the feed leave 32 bytes of the packet.
 - Grenades are not sent, throws are, in the same feed. A throw starts on a
   grid that fits in the packet, so client and server fly it alike to the last
   bit. Anything that changes `grenade.fly` or the map on one side only breaks
@@ -377,6 +379,14 @@ Non-obvious rules learned the hard way. Read before touching these areas.
 - A `handshake_request` carries no usable ack: its sender has received
   nothing. Reading one promoted clients whose answer was lost, and they kept
   snapshots and hit numbers from a stay the server had already ended.
+- The match rides between the snapshot and the hit feed (`net/match_board.zig`):
+  state, repeated every time. A client never runs the referee. It takes phase,
+  sides and score over with `referee.adopt`. The score table arrives four rows
+  at a time, so it can trail the kill feed by 70 ms.
+- `respawn.admitPeer` and `retirePeer` are the only way into and out of a
+  match. They pick the side, empty the slot's row and bank its kills.
+- Nobody plays the host on a dedicated server. `respawn.benchHost` keeps it
+  dead, and its snapshot id is `PLAYER_ID_NONE`.
 - Other people's shots are not sent. `net/gunfire.zig` fires a copy when a
   shown player's `shots_fired` rises. It must never hurt anyone.
 - On a client `HOST_INDEX` means its own player, and on the wire the

@@ -204,7 +204,7 @@ module below is **CLEANED** (audited, with actions done or deliberately triaged)
 
 ## `sim/systems/respawn.zig` (111 lines, rank 3)
 
-- **Does:** The top-of-tick walk extracted from `tick.zig` that revives every dead slot whose death-tick + delay has elapsed; called _first_ each tick so this tick's input applies to the freshly-respawned pose. Two leaves reset a peer slot or the host. A network client skips the walk; `adoptOwnPlayer` puts the server's word on its health, grenades and rounds into its sim instead.
+- **Does:** The top-of-tick walk extracted from `tick.zig` that revives every dead slot whose death-tick + delay has elapsed; called _first_ each tick so this tick's input applies to the freshly-respawned pose. Two leaves reset a peer slot or the host. A network client skips the walk; `adoptOwnPlayer` puts the server's word on its health, grenades and rounds into its sim instead. On a server `admitPeer` and `retirePeer` bring people into the match and out of it, and `benchHost` keeps an unplayed host out.
 - **Interface:** pub fn `applyRespawns` (→`void`); private `resetPeerSlot`/`resetHost`. 5 asserts / 3 fns.
 - **Used by:** `sim/tick.zig` only.
 - **Cleanup:**

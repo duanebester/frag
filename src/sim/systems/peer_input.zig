@@ -102,9 +102,12 @@ fn applyOnePeerInput(
     // rationale block as the host gate — see the longer comment
     // there for why the override sits at the call site rather
     // than inside `weapons.update`. CLAUDE rule 11: positive form.
-    const peer_alive = vitals.isAlive(&self.health, slot);
+    //
+    // The result screen disarms everyone too. A client learns of it a
+    // moment late, and may still be shooting.
+    const armed = vitals.isAlive(&self.health, slot) and self.match.phase == .live;
     var cmd = pp.last_input_cmd[slot];
-    if (!peer_alive) {
+    if (!armed) {
         cmd.fire = 0;
         cmd.melee = 0;
         cmd.grenade = 0;

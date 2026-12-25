@@ -75,6 +75,8 @@ const combat_log = @import("../sim/combat_log.zig");
 const handshake = @import("handshake.zig");
 const grenade = @import("../sim/systems/grenade.zig");
 const hit_feed = @import("hit_feed.zig");
+const match_board = @import("match_board.zig");
+const teams = @import("../sim/teams.zig");
 const input_ring = @import("input_ring.zig");
 const snapshot_delta = @import("snapshot_delta.zig");
 const snapshot_history = @import("snapshot_history.zig");
@@ -325,6 +327,13 @@ pub const NetState = struct {
     /// Client: the number of the first event not received yet.
     hit_next: u32,
 
+    // -- Match -----------------------------------------------------------
+    /// Server: the match as of the last tick, for the next snapshot.
+    /// Client: the match as the server told it, by the server's slots.
+    board: teams.Board,
+    /// Client: the snapshot `board` is from, 0 before the first.
+    board_tick: u32,
+
     // -- Heap-allocated payloads ----------------------------------------
     /// Engine-level snapshot history keyed by tick. Server records
     /// every published snapshot into it; encoder reads it via
@@ -348,8 +357,8 @@ pub const NetState = struct {
 
     // -- Reusable wire buffers (avoid `[1400]u8` stack frames on the   -
     //    hot path; CLAUDE rule 14) -------------------------------------
-    /// Buffer for the encoded snapshot delta and the hits behind it.
-    wire_buf: [snapshot_delta.MAX_DELTA_BYTES + hit_feed.MAX_FEED_BYTES]u8 align(8),
+    /// Buffer for the encoded snapshot delta, the match and the hits.
+    wire_buf: [snapshot_delta.MAX_DELTA_BYTES + match_board.BOARD_BYTES + hit_feed.MAX_FEED_BYTES]u8 align(8),
 
     // -- Counters -------------------------------------------------------
     counters: Counters,
@@ -722,6 +731,7 @@ pub fn netTick(
 // `net` module and calling `net.<fn>`.
 
 pub const serverNoteFight = server.serverNoteFight;
+pub const serverNoteMatch = server.serverNoteMatch;
 pub const serverPublishToPeers = server.serverPublishToPeers;
 pub const netLookupInputForSim = server.netLookupInputForSim;
 
@@ -731,6 +741,7 @@ pub const clientTakeTickCorrection = client.clientTakeTickCorrection;
 pub const clientPlayer = client.clientPlayer;
 pub const clientNextHit = client.clientNextHit;
 pub const clientNextThrow = client.clientNextThrow;
+pub const clientBoard = client.clientBoard;
 pub const Link = client.Link;
 pub const clientLink = client.clientLink;
 pub const netReconcileLocal = client.netReconcileLocal;

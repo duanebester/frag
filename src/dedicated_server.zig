@@ -9,8 +9,8 @@
 //! peers, in the order the VOPR and bot soak already test.
 //!
 //! It reuses the bot soak's headless peer (`bench/soak_peer.zig`) over
-//! a real UDP socket. The host slot still exists in the match (sim
-//! keeps one local player); here it stands idle at its spawn.
+//! a real UDP socket. The simulation always has a local player, which sits
+//! out the match here (`respawn.benchHost`).
 //!
 //! Usage:
 //!   frag-server [PORT] [--loss FRACTION]
@@ -29,6 +29,7 @@ const maps = @import("maps/maps.zig");
 const net_cli = @import("net/cli.zig");
 const network = @import("net/net.zig");
 const clock = @import("platform/clock.zig");
+const respawn = @import("sim/systems/respawn.zig");
 const soak_peer = @import("bench/soak_peer.zig");
 const tick = @import("sim/tick.zig");
 
@@ -37,11 +38,12 @@ const STATUS_INTERVAL_TICKS: u32 = limits.SIM_HZ;
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const config = parseServerArgs(init.arena.allocator(), args) catch |err| {
+    var config = parseServerArgs(init.arena.allocator(), args) catch |err| {
         std.debug.print("frag-server: {s}\nusage: frag-server [PORT] [--loss FRACTION]\n", .{@errorName(err)});
         std.process.exit(2);
     };
     assert(config.mode == .server);
+    config.has_teams = maps.hasTwoEnds(maps.default_desc);
     clock.init();
 
     // Same rule as the game: allocate at init, then prove nothing does
@@ -59,6 +61,7 @@ pub fn main(init: std.process.Init) !void {
 
     const server = try gpa.create(soak_peer.SoakPeer);
     try soak_peer.soakPeerInitInPlace(server, gpa, bvh, config, 0, 0x5E2_7E2);
+    respawn.benchHost(&server.sim);
     std.debug.print(
         "frag-server: listening on UDP port {d}, {d} Hz, map verts={d}\n",
         .{ config.listen_endpoint.host_port, limits.SIM_HZ, maps.active.vertices.len },
@@ -128,6 +131,7 @@ fn serverStep(server: *soak_peer.SoakPeer, t: u32) void {
     const now_tick: u32 = @intCast(server.sim.tick_index);
     network.netTick(server.net, now_tick, null);
     network.serverNoteFight(server.net, &server.sim.combat, &server.sim.grenades.throws);
+    network.serverNoteMatch(server.net, &server.sim.match, server.sim.teams);
     if (soak_peer.soakPeerLatestPublished(server)) |latest| {
         network.serverPublishToPeers(server.net, latest, now_tick);
     }

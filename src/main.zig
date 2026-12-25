@@ -112,11 +112,10 @@ fn fillTeams(net_config: *net_cli.Config, map: *const map_bake.MapDesc) !void {
     if ((net_config.mode == .offline or net_config.director) and !net_config.bots_explicit) {
         net_config.bot_count = BOTS_DEFAULT;
     }
-    const on_skyline = map == maps.find("skyline").? or map == maps.find("skyline_shifting").?;
-    // Generated maps are Skyline's size and have its two ends.
-    // Sides exist offline only, because clients do not know them yet.
-    const has_sides = net_config.mode == .offline and (on_skyline or map.look == .rooftop);
-    if (has_sides and net_config.drill == null and net_config.bot_count > 0 and !net_config.teammates_explicit) {
+    // On a server the people who join are the teammates, so it adds no bots
+    // to their side by itself.
+    net_config.has_teams = net_config.mode == .server and maps.hasTwoEnds(map);
+    if (net_config.mode == .offline and maps.hasTwoEnds(map) and net_config.drill == null and net_config.bot_count > 0 and !net_config.teammates_explicit) {
         net_config.teammate_count = @min(SKYLINE_TEAMMATES_DEFAULT, net_cli.MAX_TEAM_BOTS -| net_config.bot_count);
     }
     if (net_config.teammate_count > 0 and net_config.bot_count + net_config.teammate_count > net_cli.MAX_TEAM_BOTS) {
@@ -205,7 +204,7 @@ fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
             "  --gun NAME                hold another gun: battle_rifle, carbine, honey_badger, fix (10x scope) or your own .zon file\n" ++
             "  --map NAME                play another map offline; a wrong name lists them all\n" ++
             "  --map SEED                play the generated map with that number; random picks one\n" ++
-            "  --teammates N             N bots on your side (offline; 3 on Skyline and generated maps, 0 elsewhere)\n" ++
+            "  --teammates N             N bots on your side (3 offline on Skyline and generated maps, 0 elsewhere)\n" ++
             "  --skyline                 the same as --map skyline\n" ++
             "  --offline                 single-player (default)\n" ++
             "  --server [{d}]            listen on UDP/IPv4 (default port {d})\n" ++

@@ -61,6 +61,9 @@ pub const TINTS: [MATERIAL_COUNT]math.Vec4 = .{
     math.Vec4.init(0.020, 0.070, 0.130, 0), // glass
 };
 
+/// The accent of the red team.
+pub const RED_ACCENT: math.Vec4 = math.Vec4.init(0.80, 0.04, 0.03, 0);
+
 pub const Gun = struct {
     pieces: []const Piece,
     /// The palm of the hand that holds the front.

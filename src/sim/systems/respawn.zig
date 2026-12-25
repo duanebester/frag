@@ -64,7 +64,7 @@ pub fn applyRespawns(self: *SimState) void {
     }
 
     // Host slot.
-    if (vitals.isRespawnReady(&self.health, vitals.HOST_INDEX, tick_u32)) {
+    if (self.host_plays and vitals.isRespawnReady(&self.health, vitals.HOST_INDEX, tick_u32)) {
         respawnHost(self);
         vitals.completeRespawn(&self.health, vitals.HOST_INDEX);
         assert(vitals.isAlive(&self.health, vitals.HOST_INDEX));
@@ -129,13 +129,67 @@ pub fn respawnAllSlots(self: *SimState) void {
         respawnPeerSlot(self, i); // no-op for inactive / no-peers slots.
         vitals.healthResetSlot(&self.health, i);
     }
-    respawnHost(self);
-    vitals.healthResetSlot(&self.health, vitals.HOST_INDEX);
+    if (self.host_plays) {
+        respawnHost(self);
+        vitals.healthResetSlot(&self.health, vitals.HOST_INDEX);
+    }
 
     // Post: full HP at both ends of the table (CLAUDE rule 3 — sample
     // a peer slot and the host slot, the two distinct index regions).
     assert(self.health.hp[0] == vitals.MAX_HP);
-    assert(self.health.hp[vitals.HOST_INDEX] == vitals.MAX_HP);
+    if (self.host_plays) assert(self.health.hp[vitals.HOST_INDEX] == vitals.MAX_HP);
+}
+
+/// Take the host out of the match for good. Nobody plays it on a dedicated
+/// server, and an idle body would be free kills for one side.
+pub fn benchHost(self: *SimState) void {
+    assert(self.host_plays);
+    assert(damage.mayHurt(self));
+    self.host_plays = false;
+    self.health.hp[vitals.HOST_INDEX] = 0;
+    // 0 would mean alive.
+    self.health.death_tick[vitals.HOST_INDEX] = 1;
+    assert(!vitals.isAlive(&self.health, vitals.HOST_INDEX));
+}
+
+/// Bring somebody who just connected into the match: on the smaller side,
+/// at full health, with no kills or deaths.
+pub fn admitPeer(self: *SimState, slot: u32) void {
+    const pp = self.peer_players.?;
+    assert(slot < limits.MAX_NET_PLAYERS);
+    assert(pp.state[slot] != .active);
+    clearScore(self, slot);
+    if (self.teams) |teams| {
+        var playing: [vitals.HEALTH_TABLE_SIZE]bool = @splat(false);
+        for (pp.state, playing[0..limits.MAX_NET_PLAYERS]) |state, *here| here.* = state == .active;
+        playing[vitals.HOST_INDEX] = self.host_plays;
+        teams.join(slot, &playing);
+    }
+    // `healthResetSlot` keeps the slot's respawn count, so that the spawns
+    // keep rotating when a slot changes hands.
+    pp.state[slot] = .active;
+    respawnPeerSlot(self, slot);
+    vitals.healthResetSlot(&self.health, slot);
+    assert(pp.state[slot] == .active);
+}
+
+/// Take somebody who left out of the match.
+pub fn retirePeer(self: *SimState, slot: u32) void {
+    const pp = self.peer_players.?;
+    assert(pp.state[slot] == .active);
+    peers.peerDeactivate(pp, slot);
+    // The final score stands until the next round.
+    if (self.match.phase == .live) clearScore(self, slot);
+    assert(pp.state[slot] != .active);
+}
+
+/// Empty a slot's row for the next player. The kills stay with the side.
+fn clearScore(self: *SimState, slot: u32) void {
+    assert(slot < limits.MAX_NET_PLAYERS);
+    if (self.teams) |teams| teams.kills_left[@backingInt(teams.sides[slot])] +|= self.match.frags[slot];
+    self.match.frags[slot] = 0;
+    self.match.deaths[slot] = 0;
+    assert(self.match.frags[slot] == 0);
 }
 
 /// Reset peer slot `slot` to a fresh spawn pose + weapon. Only

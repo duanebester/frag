@@ -233,7 +233,10 @@ pub const SimState = struct {
     stage: ?*stages.Stage,
 
     /// Who is on whose side. Null while everyone fights for themselves.
-    teams: ?*const teams.Teams,
+    teams: ?*teams.Teams,
+    /// Whether anyone plays as the host. Nobody does on a dedicated server
+    /// (`respawn.benchHost`).
+    host_plays: bool,
 
     /// Lock-free SPSC ring of audio events (Pass 7.5.1). Borrowed
     /// pointer; the engine heap-allocates the 12 KiB ring once at
@@ -478,6 +481,7 @@ pub fn simInitInPlace(
     self.grenades.initInPlace();
     self.stage = null;
     self.teams = null;
+    self.host_plays = true;
     // Hit-feedback #1 — local-player connect counter starts at 0 so
     // the render watcher's first observation is a clean baseline,
     // and stays 0 across every headless run (no `.capsule` hit ever
@@ -675,7 +679,7 @@ fn packHostFireCapsules(
     if (!weapons.willFire(&self.weapon, host_cmd.fire)) return 0;
 
     const count = if (self.shown) |shown|
-        lagcomp.packShownCapsules(shown, snapshot.PLAYER_ID_HOST, out)
+        lagcomp.packShownCapsules(shown, self.teams, snapshot.PLAYER_ID_HOST, out)
     else
         lagcomp.packLivePeerCapsules(self, out);
     assert(count <= limits.MAX_HIT_CAPSULES);
@@ -747,9 +751,10 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // limit-reaching kill flips `.live → .over` on the same tick it
     // landed. O(1) bookkeeping on the common tick; the round reset on
     // the `.over → .live` edge is the only heavier path (re-poses
-    // every slot, rare). No-op for the snapshot bytes — `match` is
-    // never serialised — so the replay determinism gate is untouched.
-    referee.advance(self);
+    // every slot, rare). No-op for the snapshot bytes, so the replay
+    // determinism gate is untouched. A client has the referee's decisions
+    // from the server (`referee.adopt`).
+    if (damage.mayHurt(self)) referee.advance(self);
 
     movement.integrateMovingCollidables(self.world, self.ids, dt_seconds);
 

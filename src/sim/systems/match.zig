@@ -22,9 +22,11 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const damage = @import("damage.zig");
 const limits = @import("../../limits.zig");
 const match = @import("../../game/match.zig");
 const respawn = @import("respawn.zig");
+const sides = @import("../teams.zig");
 const tick = @import("../tick.zig");
 
 const SimState = tick.SimState;
@@ -67,6 +69,25 @@ pub fn advance(self: *SimState) void {
     if (next == .live) assert(self.match.phase == .over);
     applyTransition(self, next, winner, now_tick);
     assert(self.match.phase == next);
+}
+
+/// Take over what the server says about the match, with this client's own
+/// player as `HOST_INDEX`. `table` holds the sides while there are any.
+pub fn adopt(self: *SimState, table: *sides.Teams, board: *const sides.Board) void {
+    assert(!damage.mayHurt(self));
+    assert(board.state.frag_limit > 0);
+    // Everyone is back at their end, and whatever was in the air is gone.
+    const new_round = board.state.phase == .live and board.state.phase_started_tick != self.match.phase_started_tick;
+    if (new_round) self.grenades.clear();
+    self.match = board.state;
+    if (board.sides) |news| {
+        table.sides = news;
+        table.kills_left = board.kills_left;
+        self.teams = table;
+    } else {
+        self.teams = null;
+    }
+    assert(self.match.phase == board.state.phase);
 }
 
 /// Apply a phase change: run the destination phase's one entry side
@@ -119,6 +140,7 @@ fn roundReset(self: *SimState) void {
     @memset(self.match.frags[0..], 0);
     @memset(self.match.deaths[0..], 0);
     self.match.leader_slot = 0;
+    if (self.teams) |teams| teams.kills_left = .{ 0, 0 };
 
     // Post: no stale frag/death row survives into the new round
     // (CLAUDE rule 21 — buffer bleed). Sample both ends of the table
@@ -163,6 +185,7 @@ fn initRefereeRig(frag_limit: u16) !*SimState {
     self.match.initInPlace(frag_limit, 0);
     self.peer_players = null;
     self.teams = null;
+    self.host_plays = true;
     self.tick_index = 0;
     return self;
 }

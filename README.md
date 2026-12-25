@@ -111,11 +111,13 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
   --bots N             spawn N AI bots, offline (0–32) or on a server
                        (0–30, taken from the client slots). A client never
                        runs bots; it sees them as players
-  --teammates N        N bots on your side (offline only): 3 by default on
-                       Skyline, 0 elsewhere. With any, there are two teams:
-                       each spawns at its own end, shots pass through
-                       teammates, and the first side to 30 kills wins. The
-                       score reads your team's kills, your deaths, theirs
+  --teammates N        N bots on your side: offline 3 by default on Skyline,
+                       0 elsewhere. With any, there are two teams: each
+                       spawns at its own end, shots pass through teammates,
+                       and the first side to 30 kills wins. A server always
+                       has two teams: its own player is blue, --bots are red,
+                       --teammates blue, and whoever joins gets the smaller
+                       side
 ```
 
 Examples:
@@ -123,6 +125,7 @@ Examples:
 ```sh
 zig build run -- --bots 8                 # offline deathmatch vs 8 bots
 zig build run -- --server                 # host a LAN server
+zig build run -- --server --bots 4 --teammates 1  # you and a bot, against four
 zig build run -- --client 192.168.1.10:0  # connect to a server
 zig build run -- --server --loss 0.05     # host with 5% synthetic loss
 ```

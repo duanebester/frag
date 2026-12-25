@@ -114,9 +114,12 @@ pub const Config = struct {
     bot_count: u32 = 0,
     /// An empty rooftop is useful for inspecting routes and baked shadows.
     bots_explicit: bool = false,
-    /// `--teammates N`: bots on the player's side, offline. With any, the
-    /// match has two teams and `bot_count` is the other one.
+    /// `--teammates N`: bots in the west, with the player. The other bots
+    /// are in the east. Offline, none means no teams.
     teammate_count: u32 = 0,
+    /// Server only: the match has two teams, and whoever joins gets the
+    /// smaller one. `main` decides by the map.
+    has_teams: bool = false,
     teammates_explicit: bool = false,
     /// `--map NAME`, or null for the default map. `main` looks it up.
     map: ?[]const u8 = null,
@@ -145,8 +148,8 @@ pub const MAX_TEAM_BOTS: u32 = limits.MAX_PLAYERS - 1;
 pub fn firstBotSlot(config: *const Config) u32 {
     assert(config.mode != .client);
     if (config.mode == .offline) return 0;
-    assert(config.bot_count <= MAX_SERVER_BOTS);
-    return limits.MAX_PLAYERS - 1 - config.bot_count;
+    assert(config.bot_count + config.teammate_count <= MAX_SERVER_BOTS);
+    return limits.MAX_PLAYERS - 1 - config.bot_count - config.teammate_count;
 }
 
 /// Default `Config` for the offline path. Mirrors what `parseArgs`
@@ -388,10 +391,8 @@ fn parseValue(cfg: *Config, flag: ValueFlag, value: []const u8) ParseError!void 
 fn checkConfig(cfg: *const Config) ParseError!void {
     // Checked after the loop so that flags work in any order. The server
     // runs the bots and their director; a client stays slim.
-    if (cfg.mode == .client and (cfg.bot_count > 0 or cfg.director)) return ParseError.ConflictingModes;
-    if (cfg.mode == .server and cfg.bot_count > MAX_SERVER_BOTS) return ParseError.BadBotCount;
-    // Clients could not tell the sides apart: snapshots do not carry them.
-    if (cfg.teammate_count > 0 and cfg.mode != .offline) return ParseError.ConflictingModes;
+    if (cfg.mode == .client and (cfg.bot_count > 0 or cfg.teammate_count > 0 or cfg.director)) return ParseError.ConflictingModes;
+    if (cfg.mode == .server and cfg.bot_count + cfg.teammate_count > MAX_SERVER_BOTS) return ParseError.BadBotCount;
     if (cfg.teammate_count > 0 and cfg.bot_count + cfg.teammate_count > MAX_TEAM_BOTS) return ParseError.BadBotCount;
     // A drill has one team and a fixed plan, so nobody else gives orders.
     if (cfg.drill != null and (cfg.mode != .offline or cfg.adviser != null or cfg.teammate_count > 0)) return ParseError.ConflictingModes;
@@ -737,11 +738,14 @@ test "parseArgs: --bots 0 + --server is allowed (no conflict at zero)" {
     try testing.expectEqual(@as(u32, 0), cfg.bot_count);
 }
 
-test "parseArgs: --teammates fits beside the enemies and stays offline" {
+test "parseArgs: --teammates fits beside the enemies, offline and on a server" {
     const cfg = try parseArgs(&.{ "frag", "--teammates", "15", "--bots", "16" });
     try testing.expectEqual(15, cfg.teammate_count);
     try testing.expectError(ParseError.BadBotCount, parseArgs(&.{ "frag", "--teammates", "16", "--bots", "16" }));
-    try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--server", "--teammates", "1" }));
+    const server = try parseArgs(&.{ "frag", "--server", "--teammates", "3", "--bots", "4" });
+    try testing.expectEqual(24, firstBotSlot(&server));
+    try testing.expectError(ParseError.BadBotCount, parseArgs(&.{ "frag", "--server", "--teammates", "15", "--bots", "16" }));
+    try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--client", "127.0.0.1:24816", "--teammates", "1" }));
 }
 
 test "--windowed sets the flag in any position" {

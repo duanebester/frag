@@ -695,7 +695,7 @@ test "squad: teams fight each other from their own ends, and spare their own" {
     defer drill.deinit();
     const map = drill.ground.map;
     var table: teams.Teams = undefined;
-    table.initInPlace(3, 3);
+    table.initInPlace(.{ .first_slot = 0, .enemies = 3, .teammates = 3 });
     for (map.spawns, 0..) |spawn, index| table.addSpot(if (index % 2 == 0) .west else .east, .{ .position = spawn, .yaw = 0 });
     for (0..6) |slot| {
         const spot = table.spotFor(@intCast(slot), 0);

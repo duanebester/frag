@@ -38,9 +38,12 @@ const hit_feed = @import("hit_feed.zig");
 const input_packet = @import("input_packet.zig");
 const input_ring = @import("input_ring.zig");
 const input_state = @import("../game/input_state.zig");
+const match = @import("../game/match.zig");
+const match_board = @import("match_board.zig");
 const packet = @import("packet.zig");
 const snapshot_delta = @import("snapshot_delta.zig");
 const snapshot_history = @import("snapshot_history.zig");
+const teams = @import("../sim/teams.zig");
 const transport = @import("transport.zig");
 
 const net = @import("net.zig");
@@ -182,6 +185,18 @@ pub fn serverNoteFight(self: *NetState, fight: *const combat_log.CombatLog, thro
     }
 }
 
+/// Keep the match for the next snapshot. Call before publishing the tick it
+/// belongs to.
+pub fn serverNoteMatch(self: *NetState, state: *const match.MatchState, table: ?*const teams.Teams) void {
+    assert(self.mode == .server);
+    assert(state.frag_limit > 0);
+    self.board = .{
+        .state = state.*,
+        .sides = if (table) |sides| sides.sides else null,
+        .kills_left = if (table) |sides| sides.kills_left else .{ 0, 0 },
+    };
+}
+
 /// Server's per-tick broadcast. Records the latest snapshot into
 /// the history, then walks the connection table; for every
 /// connected peer, picks a baseline, encodes a delta, sends it,
@@ -276,8 +291,10 @@ fn publishToPeer(
     if (c.latest_acked_received_anything) {
         if (baseline_ring.lookup(&self.baseline_rings[peer], c.latest_acked_outgoing_sequence)) |tick| feed.confirm(tick);
     }
-    const written = delta_bytes + feed.write(@intCast(latest_snapshot.tick), self.wire_buf[delta_bytes..]);
-    comptime assert(snapshot_delta.MAX_DELTA_BYTES + hit_feed.MAX_FEED_BYTES <= limits.MAX_PACKET_PAYLOAD_BYTES);
+    match_board.write(&self.board, @intCast(latest_snapshot.tick), self.wire_buf[delta_bytes..][0..match_board.BOARD_BYTES]);
+    const feed_at = delta_bytes + match_board.BOARD_BYTES;
+    const written = feed_at + feed.write(@intCast(latest_snapshot.tick), self.wire_buf[feed_at..]);
+    assert(written <= limits.MAX_PACKET_PAYLOAD_BYTES);
 
     // Snapshot the sequence we'll send under so we can record
     // the (sequence, tick) pair after a successful send. The

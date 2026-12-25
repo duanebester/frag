@@ -75,7 +75,7 @@ const Options = struct {
     messy: bool = false,
 };
 
-/// `online` is players over a bad network, everyone for themselves. `teams`
+/// `online` is players over a bad network. `teams`
 /// is the offline game: two sides of bots, the director and a moving map.
 const Match = enum { online, teams };
 
@@ -328,8 +328,8 @@ fn runAndCheck(gpa: std.mem.Allocator, course: *vopr.Course, scenario: *const sc
         return false;
     }
     std.debug.print(
-        "ok  delivered={d} dropped={d} hits={d} swings={d} blasts={d} deaths={d} prediction_error={d:.4}m\n",
-        .{ first.delivered, first.dropped, first.hits.checked, first.hits.swings, first.hits.blasts, first.deaths_total, first.prediction_error_m_max },
+        "ok  delivered={d} dropped={d} hits={d} swings={d} blasts={d} deaths={d} rounds={d} prediction_error={d:.4}m\n",
+        .{ first.delivered, first.dropped, first.hits.checked, first.hits.swings, first.hits.blasts, first.deaths_total, first.rounds_won, first.prediction_error_m_max },
     );
     if (conditions.messy) printCrowd(&first);
     people.joins += first.crowd.joins;

@@ -519,7 +519,8 @@ pub const Engine = struct {
     /// exploring a map takes most of a second.
     ground: ?tactics.Ground,
     squad: ?*squads.Squad,
-    /// Set up only when the player has teammates; `sim.teams` points here.
+    /// Who is on whose side. `sim.teams` points here in a match with teams,
+    /// and on a client the server fills it in.
     teams: teams.Teams,
     explore_ns: u64,
 
@@ -667,6 +668,7 @@ pub noinline fn initInPlace(
     initTimers(self);
 
     try initNet(self, gpa, net_config);
+    initTeams(self, &net_config);
     if (self.bot_count > 0) try initBots(self, gpa, &net_config, description);
 
     showAndCapture(self);
@@ -1339,6 +1341,20 @@ fn initNet(self: *Engine, gpa: std.mem.Allocator, net_config: net_cli.Config) !v
     }
 }
 
+fn initTeams(self: *Engine, net_config: *const net_cli.Config) void {
+    assert(self.sim.teams == null);
+    self.teams.initInPlace(.{
+        .first_slot = if (net_config.mode == .client) 0 else net_cli.firstBotSlot(net_config),
+        .enemies = net_config.bot_count,
+        .teammates = net_config.teammate_count,
+    });
+    if (net_config.teammate_count == 0 and !net_config.has_teams) return;
+    assert(net_config.mode != .client);
+    // The host already stands on the first western spot.
+    ai_bot.findTeamSpots(&self.teams, self.bvh);
+    self.sim.teams = &self.teams;
+}
+
 /// Bots take player slots that nobody else will, and the squad
 /// answers for them wherever sim asks for a peer's input. A server that
 /// failed to open its socket has fallen back to offline by now, but its
@@ -1352,12 +1368,6 @@ fn initBots(
     assert(self.bot_count > 0);
     assert(net_config.mode != .client);
     const first_slot = net_cli.firstBotSlot(net_config);
-    if (net_config.teammate_count > 0) {
-        // The host already stands on the first western spot.
-        self.teams.initInPlace(net_config.bot_count, net_config.teammate_count);
-        ai_bot.findTeamSpots(&self.teams, self.bvh);
-        self.sim.teams = &self.teams;
-    }
     activateBotPeerSlots(self, first_slot);
     try initBotsInPlace(self, gpa, first_slot);
     tick.simAttachPeerPlayers(&self.sim, self.peer_players, @ptrCast(self), lookupPeerInput);
