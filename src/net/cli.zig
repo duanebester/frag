@@ -38,6 +38,7 @@ const assert = std.debug.assert;
 
 const limits = @import("../limits.zig");
 const socket = @import("../platform/socket.zig");
+const teams = @import("../sim/teams.zig");
 
 // =============================================================================
 // Defaults
@@ -121,6 +122,9 @@ pub const Config = struct {
     /// smaller one. `main` decides by the map.
     has_teams: bool = false,
     teammates_explicit: bool = false,
+    /// `--side blue` or `--side red`: where the player at this machine wants
+    /// to be, online. Null takes the smaller side.
+    side: ?teams.Side = null,
     /// `--map NAME`, or null for the default map. `main` looks it up.
     map: ?[]const u8 = null,
     /// `--gun NAME` or `--gun FILE`, or null for the battle rifle. Any mode
@@ -189,6 +193,8 @@ pub const ParseError = error{
     /// exceeded `MAX_BOTS = MAX_NET_PLAYERS`. Valid range is
     /// `[0, MAX_BOTS]`.
     BadBotCount,
+    /// `--side` was neither `blue` nor `red`.
+    BadSide,
 };
 
 // =============================================================================
@@ -316,6 +322,7 @@ const ValueFlag = enum {
     @"--gun",
     @"--bots",
     @"--teammates",
+    @"--side",
 };
 
 /// Flags that stand alone. Returns whether `arg` was one of them.
@@ -384,6 +391,13 @@ fn parseValue(cfg: *Config, flag: ValueFlag, value: []const u8) ParseError!void 
             cfg.teammate_count = try parseBotCount(value);
             cfg.teammates_explicit = true;
         },
+        // Named by the colours people see.
+        .@"--side" => cfg.side = if (std.mem.eql(u8, value, "blue"))
+            .west
+        else if (std.mem.eql(u8, value, "red"))
+            .east
+        else
+            return ParseError.BadSide,
     }
 }
 
@@ -396,6 +410,8 @@ fn checkConfig(cfg: *const Config) ParseError!void {
     if (cfg.teammate_count > 0 and cfg.bot_count + cfg.teammate_count > MAX_TEAM_BOTS) return ParseError.BadBotCount;
     // A drill has one team and a fixed plan, so nobody else gives orders.
     if (cfg.drill != null and (cfg.mode != .offline or cfg.adviser != null or cfg.teammate_count > 0)) return ParseError.ConflictingModes;
+    // Offline the bots of both sides are set up around a blue player.
+    if (cfg.side != null and cfg.mode == .offline) return ParseError.ConflictingModes;
     // Until the handshake includes map identity, peers must use the default map.
     if (cfg.map != null and cfg.mode != .offline) return ParseError.ConflictingModes;
 }
@@ -746,6 +762,14 @@ test "parseArgs: --teammates fits beside the enemies, offline and on a server" {
     try testing.expectEqual(24, firstBotSlot(&server));
     try testing.expectError(ParseError.BadBotCount, parseArgs(&.{ "frag", "--server", "--teammates", "15", "--bots", "16" }));
     try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--client", "127.0.0.1:24816", "--teammates", "1" }));
+}
+
+test "parseArgs: --side names a colour, online only" {
+    try testing.expectEqual(null, (try parseArgs(&.{ "frag", "--server" })).side);
+    try testing.expectEqual(.east, (try parseArgs(&.{ "frag", "--side", "red", "--client", "127.0.0.1:24816" })).side.?);
+    try testing.expectEqual(.west, (try parseArgs(&.{ "frag", "--server", "--side", "blue" })).side.?);
+    try testing.expectError(ParseError.BadSide, parseArgs(&.{ "frag", "--server", "--side", "green" }));
+    try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--side", "red" }));
 }
 
 test "--windowed sets the flag in any position" {

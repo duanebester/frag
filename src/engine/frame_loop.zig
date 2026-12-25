@@ -66,12 +66,16 @@ const network = @import("../net/net.zig");
 const input_log = @import("../sim/input_history.zig");
 const peers = @import("../sim/peer_players.zig");
 const snapshot = @import("../core/snapshot.zig");
+const teams = @import("../sim/teams.zig");
 const tick = @import("../sim/tick.zig");
 
 const diagnostics = @import("diagnostics.zig");
 
 const engine_root = @import("../engine.zig");
 const Engine = engine_root.Engine;
+
+/// How long the answer to a press of the side key stays.
+const SIDE_NOTE_NS: u64 = 3 * std.time.ns_per_s;
 
 /// Run one frame. Returns false when the engine should stop (e.g. the
 /// user hit Cmd+Q and AppKit is unwinding).
@@ -382,7 +386,12 @@ fn runSimPhase(self: *Engine) u64 {
         assert(ticks_run <= limits.MAX_SUBSTEPS_PER_FRAME);
     }
 
-    if (self.net) |ns| driveNetwork(self, ns);
+    if (self.net) |ns| {
+        askForSide(self, ns, now_ns);
+        driveNetwork(self, ns);
+    }
+    // Offline there is nothing to ask.
+    self.input_state.side_tapped = false;
 
     // perf lever 4 — advance the render-rate view angle
     // off this frame's input, decoupled from the tick. Done *after* the
@@ -447,6 +456,46 @@ fn driveNetwork(self: *Engine, ns: *network.NetState) void {
         // on stable-state frames (the 90%+ case).
         reconcilePeerPlayers(self, ns);
     }
+}
+
+/// Turn a press of the side key into a wish for the side the player is not
+/// on. Another press takes it back.
+fn askForSide(self: *Engine, ns: *network.NetState, now_ns: u64) void {
+    assert(self.net == ns);
+    assert(now_ns > 0);
+    if (!self.input_state.side_tapped) return;
+    const table = self.sim.teams orelse return;
+    const wanted = ns.side_wish orelse table.sides[vitals.HOST_INDEX];
+    ns.side_wish = wanted.other();
+    self.side_asked_ns = now_ns;
+}
+
+/// What to tell an online player about changing sides, if anything: how a
+/// wish stands just after they made it and while they are dead, and the key
+/// for it beside the score. The rest of the time the screen stays empty.
+fn sideNote(self: *const Engine, world: ?*const snapshot.WorldSnapshot, now_ns: u64) ?[]const u8 {
+    const ns = self.net orelse return null;
+    const table = self.sim.teams orelse return null;
+    const latest = world orelse return null;
+    assert(latest.player_count <= limits.MAX_PLAYERS);
+    const own = table.sides[vitals.HOST_INDEX];
+    const wish = ns.side_wish orelse own;
+    const stats = self.input_state.held_stats;
+    if (wish == own) {
+        if (!stats) return null;
+        return if (own == .west) "T: SWITCH TO RED" else "T: SWITCH TO BLUE";
+    }
+    const just_asked = self.side_asked_ns > 0 and now_ns -| self.side_asked_ns < SIDE_NOTE_NS;
+    const dead = self.sim.health.hp[vitals.HOST_INDEX] == 0;
+    if (!stats and !just_asked and !dead) return null;
+    var here: teams.Playing = @splat(false);
+    for (latest.player_ids[0..latest.player_count]) |id| {
+        if (id != snapshot.PLAYER_ID_NONE) here[vitals.healthIndexForId(id)] = true;
+    }
+    if (table.roomFor(vitals.HOST_INDEX, wish, &here)) {
+        return if (wish == .west) "YOU JOIN BLUE AT YOUR NEXT RESPAWN" else "YOU JOIN RED AT YOUR NEXT RESPAWN";
+    }
+    return if (wish == .west) "BLUE IS FULL. YOU JOIN WHEN IT HAS ROOM" else "RED IS FULL. YOU JOIN WHEN IT HAS ROOM";
 }
 
 /// The client half of the network drive: send inputs, then correct the
@@ -1178,6 +1227,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
         .scope = gfx_viewmodel.scopeShare(&self.viewmodel),
         .world = world,
         .show_stats = self.input_state.held_stats,
+        .side_note = sideNote(self, world, now_ns),
         .notice = if (client) |ns| switch (network.clientLink(ns)) {
             .joining => "CONNECTING TO THE SERVER",
             .playing => null,
@@ -1205,6 +1255,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
 fn reconcilePeerPlayers(self: *Engine, ns: *const network.NetState) void {
     assert(ns.mode == .server);
     const pp = self.peer_players;
+    if (self.sim.teams) |table| network.serverPassWishes(ns, table);
 
     // Cap the scan at the transport's high-water mark; slots
     // beyond it have never been brought up by the connection

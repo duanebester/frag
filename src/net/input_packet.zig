@@ -38,6 +38,9 @@
 //!     weapon         : u8    (`WeaponKind`)
 //!     grenade        : u8    (0 or 1)
 //!     reload         : u8    (0 or 1)
+//!
+//!   [ Wish (1 B) ]
+//!     side           : u8    (0 none, 1 west, 2 east)
 //! ```
 //!
 //! Pass 8.7.7 changed the byte at offset 24 from a `f32` slot
@@ -93,6 +96,7 @@ const limits = @import("../limits.zig");
 const packet = @import("packet.zig");
 const input_state = @import("../game/input_state.zig");
 const snapshot = @import("../core/snapshot.zig");
+const teams = @import("../sim/teams.zig");
 
 // =============================================================================
 // Wire-format constants
@@ -103,6 +107,25 @@ const snapshot = @import("../core/snapshot.zig");
 /// A future change to `FrameCommand`'s layout must bump this and
 /// the comptime checks below.
 pub const INPUT_PAYLOAD_BYTES: u32 = 32;
+
+/// What a client sends: its command, then the side it wishes to be on. The
+/// wish rides in every packet, so a lost one cannot lose it. It is no part of
+/// the command, because prediction never needs it.
+pub const PACKET_PAYLOAD_BYTES: u32 = INPUT_PAYLOAD_BYTES + 1;
+
+pub fn encodeWish(wish: ?teams.Side) u8 {
+    const side = wish orelse return 0;
+    return 1 + @as(u8, @backingInt(side));
+}
+
+/// Any other value is no wish, so nothing here can be malformed.
+pub fn decodeWish(byte: u8) ?teams.Side {
+    return switch (byte) {
+        1 => .west,
+        2 => .east,
+        else => null,
+    };
+}
 
 comptime {
     // Two assertions per CLAUDE rule 3, each recording an
@@ -116,7 +139,7 @@ comptime {
     // packet header is accounted for. Sourced from `limits.zig`
     // and `packet.zig` rather than bare literals so an MTU or
     // header-size change lights this up (CLAUDE rule 4/11).
-    assert(INPUT_PAYLOAD_BYTES + packet.HEADER_BYTES <= limits.MAX_PACKET_BYTES);
+    assert(PACKET_PAYLOAD_BYTES + packet.HEADER_BYTES <= limits.MAX_PACKET_BYTES);
 }
 
 // =============================================================================
@@ -348,6 +371,14 @@ test "encode/decode round-trip preserves every field bit-exactly" {
     try testing.expectEqual(.rifle, (try decodeInput(&buf)).weapon);
     try testing.expectEqual(original.grenade, decoded.grenade);
     try testing.expectEqual(original.reload, decoded.reload);
+}
+
+test "a wish for a side survives the wire, and nonsense is no wish" {
+    for ([_]?teams.Side{ null, .west, .east }) |wish| {
+        try testing.expectEqual(wish, decodeWish(encodeWish(wish)));
+    }
+    try testing.expectEqual(null, decodeWish(3));
+    try testing.expectEqual(null, decodeWish(255));
 }
 
 test "encode writes exactly INPUT_PAYLOAD_BYTES into a larger buffer" {

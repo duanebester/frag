@@ -45,6 +45,7 @@ const snapshot_delta = @import("snapshot_delta.zig");
 const snapshot_history = @import("snapshot_history.zig");
 const teams = @import("../sim/teams.zig");
 const transport = @import("transport.zig");
+const vitals = @import("../sim/health.zig");
 
 const net = @import("net.zig");
 const NetState = net.NetState;
@@ -92,6 +93,7 @@ pub fn serverHandler(
                     baseline_ring.init(&self.baseline_rings[slot]);
                     input_ring.inputRingInitInPlace(&self.input_rings[slot]);
                     self.hit_feeds[slot].init();
+                    self.peer_wishes[slot] = .{ .side = null, .tick = 0 };
                 }
             }
         },
@@ -139,10 +141,14 @@ fn serverRecordInput(
     assert(self.mode == .server);
     assert(conn_index < limits.MAX_NET_CONNECTIONS);
 
-    // Decode the 32-byte body. NonFinite / size mismatch → drop
+    // Decode the command and the wish after it. NonFinite / size mismatch → drop
     // and bump the counter. CLAUDE rule 17: every error is
     // handled, never silently swallowed.
-    const cmd = input_packet.decodeInput(payload) catch {
+    if (payload.len != input_packet.PACKET_PAYLOAD_BYTES) {
+        self.counters.input_decode_errors_total += 1;
+        return;
+    }
+    const cmd = input_packet.decodeInput(payload[0..input_packet.INPUT_PAYLOAD_BYTES]) catch {
         self.counters.input_decode_errors_total += 1;
         return;
     };
@@ -155,6 +161,10 @@ fn serverRecordInput(
         self.counters.inputs_dropped_early_total += 1;
         return;
     }
+
+    // Even an input too late to be played says what its player wants.
+    const wish = &self.peer_wishes[conn_index];
+    if (tick > wish.tick) wish.* = .{ .side = input_packet.decodeWish(payload[input_packet.INPUT_PAYLOAD_BYTES]), .tick = tick };
 
     const ring = &self.input_rings[conn_index];
     const outcome = input_ring.inputRingRecord(ring, tick, cmd);
@@ -183,6 +193,18 @@ pub fn serverNoteFight(self: *NetState, fight: *const combat_log.CombatLog, thro
             if (peer.state == .connected and throw.owner != slot) self.hit_feeds[slot].push(&.{ .throw = throw });
         }
     }
+}
+
+/// Tell the simulation which side everybody wishes for. Call before letting
+/// new peers into the match, so that they start on their side.
+pub fn serverPassWishes(self: *const NetState, table: *teams.Teams) void {
+    assert(self.mode == .server);
+    assert(self.transport.connection_high_water <= limits.MAX_NET_CONNECTIONS);
+    // Bots have the slots past the high water mark, and no wishes.
+    for (table.wishes[0..self.transport.connection_high_water], self.peer_wishes[0..self.transport.connection_high_water]) |*wish, peer| {
+        wish.* = peer.side;
+    }
+    table.wishes[vitals.HOST_INDEX] = self.side_wish;
 }
 
 /// Keep the match for the next snapshot. Call before publishing the tick it

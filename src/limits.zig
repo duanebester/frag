@@ -724,6 +724,10 @@ pub const MAX_DRILL_LEGS: u32 = 16;
 /// Starting spots per side. A bigger team shares them.
 pub const MAX_TEAM_SPOTS: u32 = 16;
 
+/// How many more players than the other a side may have after somebody chose
+/// it. One would mean that nobody could ever leave even sides.
+pub const MAX_TEAM_LEAD: u32 = 2;
+
 /// What goes to the language model and comes back. A question too long to
 /// fit is not asked, and a reply too long to fit is refused.
 pub const MAX_ADVISER_QUESTION_BYTES: u32 = 2048;

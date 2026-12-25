@@ -328,8 +328,8 @@ fn runAndCheck(gpa: std.mem.Allocator, course: *vopr.Course, scenario: *const sc
         return false;
     }
     std.debug.print(
-        "ok  delivered={d} dropped={d} hits={d} swings={d} blasts={d} deaths={d} rounds={d} prediction_error={d:.4}m\n",
-        .{ first.delivered, first.dropped, first.hits.checked, first.hits.swings, first.hits.blasts, first.deaths_total, first.rounds_won, first.prediction_error_m_max },
+        "ok  delivered={d} dropped={d} hits={d} swings={d} blasts={d} deaths={d} rounds={d} moves={d} refusals={d} prediction_error={d:.4}m\n",
+        .{ first.delivered, first.dropped, first.hits.checked, first.hits.swings, first.hits.blasts, first.deaths_total, first.rounds_won, first.sides.moves, first.sides.refusals, first.prediction_error_m_max },
     );
     if (conditions.messy) printCrowd(&first);
     people.joins += first.crowd.joins;

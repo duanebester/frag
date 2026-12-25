@@ -78,6 +78,7 @@ const KEY_F: u16 = 0x03;
 const KEY_G: u16 = 0x05;
 const KEY_W: u16 = 0x0D;
 const KEY_R: u16 = 0x0F;
+const KEY_T: u16 = 0x11;
 const KEY_TAB: u16 = 0x30;
 const KEY_SPACE: u16 = 0x31;
 const KEY_ESC: u16 = 0x35;
@@ -113,6 +114,9 @@ pub const InputState = struct {
     /// Shows the score and the players. Drawn by `gfx/combat_hud.zig`; the
     /// sim never sees it.
     held_stats: bool,
+    /// The player wants the other side. The engine clears it once it has
+    /// passed that on; the sim never sees it.
+    side_tapped: bool,
 
     // Mouse buttons. `held_mouse_left` drives the fire input:
     // `takeFrame` maps it onto `FrameCommand.fire`, which the weapon
@@ -177,6 +181,7 @@ pub fn initInPlace(self: *InputState) void {
     self.held_reload = false;
     self.reload_tapped = false;
     self.held_stats = false;
+    self.side_tapped = false;
     self.held_mouse_left = false;
     self.zoomed = false;
     self.weapon = .rifle;
@@ -290,6 +295,7 @@ fn applyKeyDown(self: *InputState, ke: input.KeyEvent) void {
             self.held_reload = true;
             self.reload_tapped = true;
         },
+        KEY_T => self.side_tapped = true,
         KEY_TAB => self.held_stats = true,
         KEY_ESC => applyEscape(self),
         else => {},

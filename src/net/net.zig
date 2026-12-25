@@ -280,6 +280,8 @@ pub const InputTiming = struct {
 /// Total: ~71 KiB inline, so it lives on the heap itself. The `SnapshotHistory` (≈ 4.8 MiB) and
 /// the client's `latest_decoded` (≈ 75 KiB) live behind heap
 /// pointers; CLAUDE rule 14 (no >50 KiB structs on the stack).
+pub const PeerWish = struct { side: ?teams.Side, tick: u32 };
+
 pub const NetState = struct {
     // -- Identity --------------------------------------------------------
     mode: cli.Mode,
@@ -333,6 +335,13 @@ pub const NetState = struct {
     board: teams.Board,
     /// Client: the snapshot `board` is from, 0 before the first.
     board_tick: u32,
+
+    /// The side the player at this machine wishes for, on a client or a
+    /// server. It outlives a lost connection.
+    side_wish: ?teams.Side,
+    /// Server: the same for each peer, by connection slot, and the tick of
+    /// the input that said so. An older one that arrives late does not count.
+    peer_wishes: [limits.MAX_NET_CONNECTIONS]PeerWish,
 
     // -- Heap-allocated payloads ----------------------------------------
     /// Engine-level snapshot history keyed by tick. Server records
@@ -507,6 +516,7 @@ noinline fn initInPlaceOn(
     self.hits_taken = 0;
     self.throws_heard.initInPlace();
     self.throws_taken = 0;
+    self.side_wish = config.side;
 
     // 3. SnapshotHistory — heap-allocated on both server and client
     //    (see field doc).
@@ -608,6 +618,7 @@ fn initTransport(
 /// client also allocates the server's connection slot and queues
 /// the first `handshake_request`.
 fn initHandshake(self: *NetState, config: cli.Config, now_tick: u32) InitError!void {
+    self.peer_wishes = @splat(.{ .side = null, .tick = 0 });
     assert(config.mode != .offline);
     switch (config.mode) {
         .server => handshake.serverInit(
@@ -732,6 +743,7 @@ pub fn netTick(
 
 pub const serverNoteFight = server.serverNoteFight;
 pub const serverNoteMatch = server.serverNoteMatch;
+pub const serverPassWishes = server.serverPassWishes;
 pub const serverPublishToPeers = server.serverPublishToPeers;
 pub const netLookupInputForSim = server.netLookupInputForSim;
 

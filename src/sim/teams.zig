@@ -8,8 +8,10 @@
 //! Fighters are numbered like the health table: bots and clients by slot,
 //! and the player at this machine as `vitals.HOST_INDEX`.
 //!
-//! On a server people come and go. Whoever joins gets the smaller side, and
-//! the kills of whoever leaves stay with theirs.
+//! On a server people come and go. Whoever joins gets the side they wish
+//! for, or else the smaller one, and the kills of whoever leaves stay with
+//! theirs. A wish may come later too; `systems/respawn.zig` decides when it
+//! is granted.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -22,7 +24,17 @@ const vitals = @import("health.zig");
 
 /// Named for the ends of the map, whose colours the teams wear. Spawns
 /// alternate between them, west first.
-pub const Side = enum(u1) { west = 0, east = 1 };
+pub const Side = enum(u1) {
+    west = 0,
+    east = 1,
+
+    pub fn other(self: Side) Side {
+        return if (self == .west) .east else .west;
+    }
+};
+
+/// Who is in the match, by slot.
+pub const Playing = [vitals.HEALTH_TABLE_SIZE]bool;
 
 pub const Spot = struct { position: math.Vec3, yaw: f32 };
 
@@ -34,6 +46,9 @@ pub const Teams = struct {
     spot_counts: [2]u32,
     /// Kills this round by people who have left, by side.
     kills_left: [2]u16,
+    /// The side each person asked for, null if they do not mind. It stands
+    /// until they ask for something else.
+    wishes: [vitals.HEALTH_TABLE_SIZE]?Side,
 
     pub const Bots = struct { first_slot: u32, enemies: u32, teammates: u32 };
 
@@ -45,6 +60,7 @@ pub const Teams = struct {
         assert(bots.first_slot + bots.enemies + bots.teammates <= vitals.HOST_INDEX);
         self.spot_counts = .{ 0, 0 };
         self.kills_left = .{ 0, 0 };
+        self.wishes = @splat(null);
         const first_teammate = bots.first_slot + bots.enemies;
         for (&self.sides, &self.seats, 0..) |*side, *seat, index| {
             const slot: u32 = @intCast(index);
@@ -66,23 +82,50 @@ pub const Teams = struct {
         count.* += 1;
     }
 
-    /// Put a new player on the smaller side, in the first seat nobody there
-    /// has. Even sides give the west one more. `playing` tells who is in the
-    /// match without them.
-    pub fn join(self: *Teams, slot: u32, playing: *const [vitals.HEALTH_TABLE_SIZE]bool) void {
+    /// Put a new player on the side they wish for, or on the smaller one if
+    /// they have no wish or it has no room. Even sides give the west one
+    /// more. `playing` tells who is in the match without them.
+    pub fn join(self: *Teams, slot: u32, playing: *const Playing) void {
         assert(slot < vitals.HOST_INDEX);
         assert(!playing[slot]);
+        const counts = self.countOthers(slot, playing);
+        const smaller: Side = if (counts[@backingInt(Side.east)] < counts[@backingInt(Side.west)]) .east else .west;
+        const wish = self.wishes[slot] orelse smaller;
+        self.sit(slot, if (hasRoom(counts, wish)) wish else smaller, playing);
+    }
+
+    /// Whether `slot` could be on `side` without making it too large.
+    pub fn roomFor(self: *const Teams, slot: u32, side: Side, playing: *const Playing) bool {
+        assert(slot < vitals.HEALTH_TABLE_SIZE);
+        return hasRoom(self.countOthers(slot, playing), side);
+    }
+
+    /// The players of each side, `slot` left out.
+    pub fn countOthers(self: *const Teams, slot: u32, playing: *const Playing) [2]u32 {
+        assert(slot < vitals.HEALTH_TABLE_SIZE);
         var counts: [2]u32 = .{ 0, 0 };
-        var seats_taken: [2]u64 = .{ 0, 0 };
-        for (self.sides, self.seats, playing) |side, seat, here| {
-            if (!here) continue;
-            counts[@backingInt(side)] += 1;
-            seats_taken[@backingInt(side)] |= @as(u64, 1) << @intCast(seat);
+        for (self.sides, playing, 0..) |side, here, index| {
+            if (here and index != slot) counts[@backingInt(side)] += 1;
         }
-        const side: Side = if (counts[@backingInt(Side.east)] < counts[@backingInt(Side.west)]) .east else .west;
+        assert(counts[0] + counts[1] < vitals.HEALTH_TABLE_SIZE);
+        return counts;
+    }
+
+    fn hasRoom(counts: [2]u32, side: Side) bool {
+        assert(counts[0] + counts[1] < vitals.HEALTH_TABLE_SIZE);
+        return counts[@backingInt(side)] + 1 <= counts[@backingInt(side.other())] + limits.MAX_TEAM_LEAD;
+    }
+
+    /// Give `slot` the first seat on `side` that nobody there has.
+    pub fn sit(self: *Teams, slot: u32, side: Side, playing: *const Playing) void {
+        assert(slot < vitals.HEALTH_TABLE_SIZE);
+        var taken: u64 = 0;
+        for (self.sides, self.seats, playing, 0..) |its_side, seat, here, index| {
+            if (here and index != slot and its_side == side) taken |= @as(u64, 1) << @intCast(seat);
+        }
         self.sides[slot] = side;
-        self.seats[slot] = @ctz(~seats_taken[@backingInt(side)]);
-        assert(self.seats[slot] <= counts[@backingInt(side)]);
+        self.seats[slot] = @ctz(~taken);
+        assert(self.seats[slot] < vitals.HEALTH_TABLE_SIZE);
     }
 
     /// Where `who` starts its life number `life`, counting from 0.
@@ -205,4 +248,28 @@ test "teams: whoever joins evens the sides out, and never takes a seat that is i
     teams.join(1, &playing);
     try testing.expectEqual(.west, teams.sides[1]);
     try testing.expectEqual(2, teams.seats[1]);
+}
+
+test "teams: a wish is granted until the side would be too large" {
+    var teams: Teams = undefined;
+    teams.initInPlace(.{ .first_slot = 31, .enemies = 0, .teammates = 0 });
+    var playing: Playing = @splat(false);
+    // Everybody wants the east. The third would be three against nobody.
+    for ([_]Side{ .east, .east, .west, .east, .west }, 0..) |side, index| {
+        const slot: u32 = @intCast(index);
+        teams.wishes[slot] = .east;
+        teams.join(slot, &playing);
+        playing[slot] = true;
+        try testing.expectEqual(side, teams.sides[slot]);
+    }
+    // Three against two. One more would make it four against one.
+    try testing.expect(!teams.roomFor(2, .east, &playing));
+    try testing.expect(teams.roomFor(0, .west, &playing));
+    // Even sides let one go.
+    playing[0] = false;
+    try testing.expect(teams.roomFor(2, .east, &playing));
+    teams.sit(2, .east, &playing);
+    // The seat that slot 0 left.
+    try testing.expectEqual(0, teams.seats[2]);
+    try testing.expect(!teams.roomFor(4, .east, &playing));
 }

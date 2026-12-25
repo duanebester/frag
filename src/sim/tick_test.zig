@@ -2843,6 +2843,73 @@ test "teams: a slot changes hands without its score, and the side keeps the kill
     try testing.expectEqual(4, latest.player_count);
 }
 
+test "teams: a player changes sides on coming back to life, not in mid-life" {
+    // People in slots 0 to 2 on a server whose own player sits out.
+    const teams = @import("teams.zig");
+    var rig = try TestRig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    const sim = &rig.sim;
+    const pp = try allocPeerPlayers(testing.allocator);
+    defer testing.allocator.destroy(pp);
+    simAttachPeerPlayers(sim, pp, null, null);
+    var table: teams.Teams = undefined;
+    table.initInPlace(.{ .first_slot = 31, .enemies = 0, .teammates = 0 });
+    table.addSpot(.west, .{ .position = math.Vec3.init(-9, 0, 1), .yaw = 0 });
+    table.addSpot(.east, .{ .position = math.Vec3.init(9, 0, 1), .yaw = 0 });
+    sim.teams = &table;
+    respawn.benchHost(sim);
+
+    // With nobody to fight, the move is immediate.
+    respawn.admitPeer(sim, 0);
+    try testing.expectEqual(.west, table.sides[0]);
+    table.wishes[0] = .east;
+    tickOnce(sim, TICK_PERIOD_S, &input_state.zero_command);
+    try testing.expectEqual(.east, table.sides[0]);
+    try testing.expectApproxEqAbs(9, pp.players[0].position.x(), 0.1);
+
+    // Slot 1 joins the west and slot 2 the side of its choice. Then slot 1
+    // wants to follow, which would leave nobody to fight.
+    respawn.admitPeer(sim, 1);
+    table.wishes[2] = .west;
+    respawn.admitPeer(sim, 2);
+    try testing.expectEqual(.west, table.sides[1]);
+    try testing.expectEqual(.west, table.sides[2]);
+    sim.match.recordFrag(1, 0);
+    sim.match.recordFrag(1, 0);
+    table.wishes[1] = .east;
+    for (0..64) |_| tickOnce(sim, TICK_PERIOD_S, &input_state.zero_command);
+    try testing.expectEqual(.west, table.sides[1]);
+
+    // Dying is not enough: they move when they return, with a clean row, and
+    // the west keeps the kills.
+    const now: u32 = @intCast(sim.tick_index);
+    _ = vitals.applyDamage(&sim.health, 1, vitals.MAX_HP, now);
+    for (0..64) |_| tickOnce(sim, TICK_PERIOD_S, &input_state.zero_command);
+    try testing.expectEqual(.west, table.sides[1]);
+    for (0..vitals.RESPAWN_DELAY_TICKS) |_| tickOnce(sim, TICK_PERIOD_S, &input_state.zero_command);
+    try testing.expect(vitals.isAlive(&sim.health, 1));
+    try testing.expectEqual(.east, table.sides[1]);
+    try testing.expectApproxEqAbs(9, pp.players[1].position.x(), 0.1);
+    try testing.expectEqual(0, sim.match.frags[1]);
+    try testing.expectEqual(2, table.score(&sim.match, .west));
+
+    // On the result screen nobody moves, whoever comes back to life. The
+    // new round grants the wish.
+    table.wishes[0] = .west;
+    sim.match.frag_limit = 2;
+    const later: u32 = @intCast(sim.tick_index);
+    _ = vitals.applyDamage(&sim.health, 0, vitals.MAX_HP, later);
+    for (0..limits.MATCH_OVER_TICKS - 8) |_| tickOnce(sim, TICK_PERIOD_S, &input_state.zero_command);
+    try testing.expectEqual(.over, sim.match.phase);
+    try testing.expect(vitals.isAlive(&sim.health, 0));
+    try testing.expectEqual(.east, table.sides[0]);
+    for (0..16) |_| tickOnce(sim, TICK_PERIOD_S, &input_state.zero_command);
+    try testing.expectEqual(.live, sim.match.phase);
+    try testing.expectEqual(.west, table.sides[0]);
+    try testing.expectApproxEqAbs(-9, pp.players[0].position.x(), 0.1);
+    try testing.expectEqual(0, table.score(&sim.match, .west));
+}
+
 /// The host and a peer in slot 3 facing each other `gap_m` apart, both
 /// holding the melee button. Nobody shoots.
 fn swingAtEachOther(rig: *TestRig, pp: *peers.PeerPlayers, stub: *FireWithViewTickStub, gap_m: f32) void {

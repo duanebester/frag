@@ -55,6 +55,7 @@ const respawn = @import("../sim/systems/respawn.zig");
 const rng = @import("../core/rng.zig");
 const script = @import("scenario.zig");
 const sim_network = @import("../net/sim_network.zig");
+const side_check = @import("side_check.zig");
 const snapshot = @import("../core/snapshot.zig");
 const soak_peer = @import("soak_peer.zig");
 const socket = @import("../platform/socket.zig");
@@ -218,6 +219,7 @@ pub const Outcome = struct {
     /// Inputs the server could not read.
     refused_inputs: u64,
     crowd: crowds.Tally,
+    sides: side_check.Tally,
     /// Player-ticks spent off the map or inside something solid.
     places: PlaceTally,
     /// Bit i is set when someone entered the map's zone i.
@@ -369,6 +371,7 @@ fn play(
         if (messy) {
             if (playing) try crowd.step(t) else try crowd.settle(t);
         }
+        if (playing) crowd.wish();
         stepTick(course, cast, crowd, &judge, t, if (playing) &director else null);
         const seen = checkPlaces(course, &cast.positions, &server.sim, &places);
         zones_visited |= seen.zones;
@@ -420,6 +423,7 @@ const Judge = struct {
     log: damage.HitLog,
     combat_seen: u64,
     tally: HitTally,
+    sides: side_check.SideCheck = .{},
     /// The server's side by slot, since that slot's player joined.
     dealt: [limits.MAX_NET_PLAYERS]Account,
     /// The clients' side by crowd seat, since the client last joined.
@@ -490,6 +494,8 @@ const Judge = struct {
             if (crowd.server.net.hit_feeds[id].dropped_total > 0) continue;
             // Throws are in no account, but every event has a number.
             const missed = person.client.?.net.hit_next != crowd.server.net.hit_feeds[id].next;
+            const wish = crowd.server.net.peer_wishes[id].side;
+            self.sides.tally.unheard += @intFromBool(wish != person.client.?.net.side_wish);
             const dealt = &self.dealt[id];
             const health = &person.client.?.sim.health;
             const died = health.deaths_total - heard.deaths_before;
@@ -503,7 +509,9 @@ const Judge = struct {
             const state = &crowd.server.sim.match;
             const same_kills = std.mem.eql(u16, &shown.state.frags, &state.frags);
             const same_deaths = std.mem.eql(u16, &shown.state.deaths, &state.deaths);
-            self.boards_wrong += @intFromBool(!same_kills or !same_deaths);
+            // A round that began just now is still news on its way.
+            const known = crowd.server.sim.tick_index - state.phase_started_tick >= BOARD_NEWS_TICKS;
+            self.boards_wrong += @intFromBool(known and (!same_kills or !same_deaths));
             outcome.hits_heard += heard.count;
             outcome.clients_misled += @intFromBool(missed or dealt.count != heard.count or dealt.sum != heard.sum);
         }
@@ -512,6 +520,7 @@ const Judge = struct {
         outcome.boards_wrong = self.boards_wrong;
         outcome.boards_checked = self.boards_checked;
         outcome.rounds_won = self.rounds_won;
+        outcome.sides = self.sides.tally;
         assert(outcome.clients_misled <= crowd.count);
     }
 
@@ -520,6 +529,7 @@ const Judge = struct {
     fn look(self: *Judge, sim: *const tick.SimState) void {
         assert(self.log.count <= self.log.records.len);
         assert(self.combat_seen <= sim.combat.total);
+        self.sides.look(sim);
         self.tally.checked += self.log.count;
         self.tally.invalid += hit_check.countInvalid(sim, &self.log, null);
         self.log.count = 0;
@@ -546,6 +556,9 @@ const Judge = struct {
 
 /// Longer than any snapshot is on its way.
 const BOARDS_KEPT = 256;
+/// The whole score table goes around in nine snapshots, and the network is
+/// perfect when this counts.
+const BOARD_NEWS_TICKS = 10 * limits.SNAPSHOT_SEND_INTERVAL_TICKS + 4;
 
 /// Everything a board says at once, unlike the score table.
 fn headOf(board: *const teams.Board) u64 {
@@ -869,6 +882,7 @@ fn outcomeOf(crowd: *const crowds.Crowd, server_fingerprint: u64) Outcome {
         .refused_inputs = server.net.counters.input_decode_errors_total,
         .corrupted = sim_net.counters.corrupted_total,
         .crowd = crowd.tally,
+        .sides = .{},
         .calm_hit = 0,
         .calm_missed = 0,
         .queue_full = sim_net.counters.queue_full_total,
@@ -963,6 +977,7 @@ pub fn violation(outcome: *const Outcome, conditions: *const Conditions) ?[]cons
     if (outcome.step_unfinished != null) return "a player never reached the zone it was sent to";
     if (outcome.clients_misled != 0) return "a client did not hear of exactly the hits it dealt and took";
     if (outcome.boards_wrong != 0) return "a client disagrees with the server about the sides, the round or the score";
+    if (outcome.sides.wrong() != 0) return "somebody changed sides, or was kept from it, against the rules";
     if (outcome.clients_undead != 0) return "a client disagrees with the server about its own death";
     // News of a grenade can come after its blast when the line was cut, and
     // whoever joins hears nothing of those already in the air.

@@ -197,7 +197,7 @@ fn printMapNames(unknown: []const u8) void {
 fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
     const program = if (args.len > 0) args[0] else "frag";
     std.debug.print(
-        "error: {s}\nusage: {s} [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--teammates N] [--map NAME | --skyline] [--gun NAME] [--director]\n" ++
+        "error: {s}\nusage: {s} [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--teammates N] [--side blue|red] [--map NAME | --skyline] [--gun NAME] [--director]\n" ++
             "  --adviser HOST:PORT       --director, with a local language model's advice (llama-server)\n" ++
             "  --director                offline or server: bots are led; offline, Skyline splits its bridge\n" ++
             "  --drill PLACES            bots only walk this path, such as bridge,tunnel,plaza; nobody shoots\n" ++
@@ -205,6 +205,7 @@ fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
             "  --map NAME                play another map offline; a wrong name lists them all\n" ++
             "  --map SEED                play the generated map with that number; random picks one\n" ++
             "  --teammates N             N bots on your side (3 offline on Skyline and generated maps, 0 elsewhere)\n" ++
+            "  --side blue|red           the side you want, online; T switches in the game\n" ++
             "  --skyline                 the same as --map skyline\n" ++
             "  --offline                 single-player (default)\n" ++
             "  --server [{d}]            listen on UDP/IPv4 (default port {d})\n" ++

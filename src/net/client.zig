@@ -395,6 +395,7 @@ pub fn clientSendInput(
         self.counters.input_send_errors_total += 1;
         return;
     };
+    self.wire_buf[written] = input_packet.encodeWish(self.side_wish);
     // The transport assigns this sequence inside `transportSendTo`.
     // Logged so the server's ack can be mapped back to this tick.
     const sequence = c.outgoing_sequence;
@@ -402,7 +403,7 @@ pub fn clientSendInput(
         &self.transport,
         conn_index,
         .input,
-        self.wire_buf[0..written],
+        self.wire_buf[0 .. written + 1],
         predicted_tick,
     ) catch {
         self.counters.input_send_errors_total += 1;

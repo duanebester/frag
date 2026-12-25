@@ -522,6 +522,8 @@ pub const Engine = struct {
     /// Who is on whose side. `sim.teams` points here in a match with teams,
     /// and on a client the server fills it in.
     teams: teams.Teams,
+    /// When the player last asked for a side with the key, 0 for never.
+    side_asked_ns: u64,
     explore_ns: u64,
 
     /// `--director` only. The stage moves the map's pieces, if it has any,
@@ -1126,6 +1128,7 @@ fn initHud(self: *Engine) !void {
     gfx_rg.graphInitInPlace(&self.graph);
     gfx_hud.initInPlace(&self.hud);
     self.combat_hud.initInPlace();
+    self.side_asked_ns = 0;
     self.steps.initInPlace();
     try self.glyph_atlas.initInPlace(self.renderer.device, @floatCast(self.renderer.drawable_pixels.height));
     self.resize_count = 0;

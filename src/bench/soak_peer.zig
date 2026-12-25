@@ -495,6 +495,7 @@ pub fn reconcilePeerPlayersHarness(self: *SoakPeer) void {
     const ns = self.net;
     assert(ns.mode == .server);
     const pp = self.peer_players;
+    if (self.sim.teams) |table| network.serverPassWishes(ns, table);
 
     var slot: u32 = 0;
     while (slot < ns.transport.connection_high_water) : (slot += 1) {

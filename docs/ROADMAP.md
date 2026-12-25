@@ -27,7 +27,7 @@ Skyline is four against four: you and three blue bots start in the west, four re
 
 With `--director`, the red bots play as one team. They gather, then push through one lane or pin you from the front while others come round, and they fall back together after losses. Settle in one place and you get the pincer; stay on the bridge and the bridge splits. With `--adviser`, a language model on this machine commands them: it picks the plays and decides when the ground moves.
 
-Online matches have two teams as well. Whoever joins gets the smaller side, and every player sees the same score, kills, deaths and result as the server.
+Online matches have two teams as well. Whoever joins gets the smaller side or the one they ask for, and every player sees the same score, kills, deaths and result as the server.
 
 Two gaps matter most. Online play has only Skyline, because the server does not yet tell clients which map it runs. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
 
@@ -50,7 +50,7 @@ Online match state (stage 2) can proceed alongside these. Avatars (stage 9) can 
 
 ## 2. Make every client agree about the match
 
-- [x] Send sides, phase, scores and the winner to clients. Each snapshot carries all but the score table, which goes around every nine snapshots (70 ms), so a lost packet needs no repeat. Someone who joins gets the smaller side, and the kills of someone who leaves stay with theirs. VOPR compares every client's match with the server's on every tick. Server and clients must be the same build.
+- [x] Send sides, phase, scores and the winner to clients. Each snapshot carries all but the score table, which goes around every nine snapshots (70 ms), so a lost packet needs no repeat. Someone who joins gets the smaller side unless they ask for one, and the kills of someone who leaves stay with theirs. VOPR compares every client's match with the server's on every tick. Server and clients must be the same build.
 - [x] Show other people's grenades on a client. The server reports each throw in 15 bytes, repeated until it is confirmed, and the client flies it bounce for bounce to the same blast. VOPR checks that nobody is hurt by a grenade they were not shown.
 - [ ] Pick spawns deterministically. Reject occupied positions, prefer hidden candidates, then rank distance and recent use. Test simultaneous spawns and the case where every point is exposed.
 - [ ] Add a scripted fight to the loopback soak. Require shield recharge, kills, respawns, victory and reset with 0% and 5% loss. Check both client views against the server. The current random-input soak passed both runs with zero respawns.
@@ -160,7 +160,8 @@ Next to try: a different arena each round, and prepared walls that break. Ranked
 - [ ] Accept structured specifications from people or an external model through the same compiler.
 - [x] Put two teams at opposite ends of the map, offline (`sim/teams.zig`). Each side respawns at home, cannot hurt its own and wins on its combined kills. A tie at the limit plays on until one side leads.
 - [x] Send the sides to clients, so a server can host teams.
-- [ ] Let people choose a side, and move someone when enough people leave to make the sides uneven.
+- [x] Let people choose a side online, with `--side` or `T` in the game. A move waits for the next respawn, so it is no way out of a fight, and no side may get more than two players larger. The kills stay with the side they were made for.
+- [ ] Move someone when enough people leave to make the sides uneven.
 - [ ] Add a duel mode with sides, so a match can show whether one side of a map wins more.
 - [x] Build the scoring and a test for it. `zig build map-score -Doptimize=ReleaseFast` plays duels between every pairing of styles on the arena, Skyline and 14 deliberately broken copies. The broken maps must rank last, or the search would optimize for the wrong thing.
 - [x] Teach the duel bots to use cover. Once their shield is gone they run to the nearest place the other player cannot see, heal there, then come back. Every style sidesteps in close fights; when only rushers did, holders lost two fights in three on Skyline.

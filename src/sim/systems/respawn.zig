@@ -25,6 +25,7 @@ const peers = @import("../peer_players.zig");
 const pawn = @import("../../game/player.zig");
 const snapshot = @import("../../core/snapshot.zig");
 const tick = @import("../tick.zig");
+const teams = @import("../teams.zig");
 const weapons = @import("../weapons.zig");
 
 const SimState = tick.SimState;
@@ -45,6 +46,7 @@ const SimState = tick.SimState;
 pub fn applyRespawns(self: *SimState) void {
     assert(damage.mayHurt(self));
     const tick_u32: u32 = @intCast(self.tick_index & 0xFFFF_FFFF);
+    if (self.teams) |table| grantWishes(self, table, tick_u32);
 
     // Walk peer slots first, then the host slot. Order matters
     // only for the diagnostic counter — every respawn that fires
@@ -69,6 +71,47 @@ pub fn applyRespawns(self: *SimState) void {
         vitals.completeRespawn(&self.health, vitals.HOST_INDEX);
         assert(vitals.isAlive(&self.health, vitals.HOST_INDEX));
     }
+}
+
+/// Move everybody who wishes for the other side, has room there and is about
+/// to come back to life. A move in mid-life would be a way out of any fight.
+/// It is allowed while nobody is on the other side, because then there is no
+/// fight, and nobody to end the life either.
+fn grantWishes(self: *SimState, table: *teams.Teams, tick_u32: u32) void {
+    assert(self.teams == table);
+    assert(damage.mayHurt(self));
+    // The final score stands. The next round grants every wish it can.
+    if (self.match.phase != .live) return;
+    const here = playing(self);
+    for (table.wishes, 0..) |wish, index| {
+        const slot: u32 = @intCast(index);
+        const side = wish orelse continue;
+        if (!here[slot] or side == table.sides[slot]) continue;
+        const delay = if (slot == vitals.HOST_INDEX) vitals.RESPAWN_DELAY_TICKS else self.peer_respawn_delay_ticks;
+        const returning = vitals.isRespawnReadyWithDelay(&self.health, slot, tick_u32, delay);
+        const alone = table.countOthers(slot, &here)[@backingInt(side)] == 0;
+        if (!returning and !alone) continue;
+        if (!table.roomFor(slot, side, &here)) continue;
+        // As if they left and joined: their kills stay where they were made.
+        clearScore(self, slot);
+        table.sit(slot, side, &here);
+        if (vitals.isAlive(&self.health, slot)) {
+            if (slot == vitals.HOST_INDEX) respawnHost(self) else respawnPeerSlot(self, slot);
+            vitals.healthResetSlot(&self.health, slot);
+        }
+        assert(table.sides[slot] == side);
+    }
+}
+
+/// Who is in the match, dead or alive.
+fn playing(self: *const SimState) teams.Playing {
+    var here: teams.Playing = @splat(false);
+    if (self.peer_players) |pp| {
+        for (pp.state, here[0..limits.MAX_NET_PLAYERS]) |state, *one| one.* = state == .active;
+    }
+    here[vitals.HOST_INDEX] = self.host_plays;
+    assert(here.len == vitals.HEALTH_TABLE_SIZE);
+    return here;
 }
 
 /// Take over what the server says about this client's own player: health,
@@ -124,6 +167,15 @@ pub fn adoptOwnPlayer(self: *SimState, player: *const snapshot.PlayerSnapshot, s
 ///
 /// CLAUDE rule 5: 20 lines.
 pub fn respawnAllSlots(self: *SimState) void {
+    if (self.teams) |table| {
+        const here = playing(self);
+        for (table.wishes, 0..) |wish, index| {
+            const slot: u32 = @intCast(index);
+            const side = wish orelse continue;
+            if (!here[slot] or side == table.sides[slot]) continue;
+            if (table.roomFor(slot, side, &here)) table.sit(slot, side, &here);
+        }
+    }
     var i: u32 = 0;
     while (i < limits.MAX_NET_PLAYERS) : (i += 1) {
         respawnPeerSlot(self, i); // no-op for inactive / no-peers slots.
@@ -152,19 +204,14 @@ pub fn benchHost(self: *SimState) void {
     assert(!vitals.isAlive(&self.health, vitals.HOST_INDEX));
 }
 
-/// Bring somebody who just connected into the match: on the smaller side,
-/// at full health, with no kills or deaths.
+/// Bring somebody who just connected into the match: on the side they wish
+/// for or the smaller one, at full health, with no kills or deaths.
 pub fn admitPeer(self: *SimState, slot: u32) void {
     const pp = self.peer_players.?;
     assert(slot < limits.MAX_NET_PLAYERS);
     assert(pp.state[slot] != .active);
     clearScore(self, slot);
-    if (self.teams) |teams| {
-        var playing: [vitals.HEALTH_TABLE_SIZE]bool = @splat(false);
-        for (pp.state, playing[0..limits.MAX_NET_PLAYERS]) |state, *here| here.* = state == .active;
-        playing[vitals.HOST_INDEX] = self.host_plays;
-        teams.join(slot, &playing);
-    }
+    if (self.teams) |table| table.join(slot, &playing(self));
     // `healthResetSlot` keeps the slot's respawn count, so that the spawns
     // keep rotating when a slot changes hands.
     pp.state[slot] = .active;
@@ -185,8 +232,8 @@ pub fn retirePeer(self: *SimState, slot: u32) void {
 
 /// Empty a slot's row for the next player. The kills stay with the side.
 fn clearScore(self: *SimState, slot: u32) void {
-    assert(slot < limits.MAX_NET_PLAYERS);
-    if (self.teams) |teams| teams.kills_left[@backingInt(teams.sides[slot])] +|= self.match.frags[slot];
+    assert(slot < vitals.HEALTH_TABLE_SIZE);
+    if (self.teams) |table| table.kills_left[@backingInt(table.sides[slot])] +|= self.match.frags[slot];
     self.match.frags[slot] = 0;
     self.match.deaths[slot] = 0;
     assert(self.match.frags[slot] == 0);
@@ -209,8 +256,8 @@ fn respawnPeerSlot(self: *SimState, slot: u32) void {
     // deterministic rotation across deaths. Wrap into the
     // box-map's spawn array length via the picker.
     const offset = self.health.respawn_count[slot];
-    if (self.teams) |teams| {
-        const spot = teams.spotFor(slot, offset);
+    if (self.teams) |table| {
+        const spot = table.spotFor(slot, offset);
         peers.peerActivate(pp, slot, spot.position, spot.yaw);
     } else {
         const spawn = peers.peerSpawnForSlot(slot +% offset);
@@ -236,8 +283,8 @@ fn respawnHost(self: *SimState) void {
     // round-robin; `respawn_count[HOST_INDEX]` increments on
     // each commit.
     const offset = self.health.respawn_count[vitals.HOST_INDEX];
-    if (self.teams) |teams| {
-        const spot = teams.spotFor(vitals.HOST_INDEX, offset);
+    if (self.teams) |table| {
+        const spot = table.spotFor(vitals.HOST_INDEX, offset);
         pawn.initInPlace(&self.player, spot.position, spot.yaw);
     } else {
         const spawn = peers.peerSpawnForSlot(offset);

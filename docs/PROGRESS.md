@@ -273,7 +273,8 @@ Grouped by area, most game-relevant first. None blocks Milestone 2.
   must have heard of exactly the hits they dealt and took (steady matches
   check that too). On maps with two ends both kinds have teams and rounds to 2
   to 7 kills. Every client's sides, phase, leader and limit must match the
-  server's for that very snapshot, and its score table must match at the end. It found a server crash from one forged input,
+  server's for that very snapshot, and its score table must match at the end. People keep asking for a side, and `bench/side_check.zig`
+  holds every move and refusal against the rules. It found a server crash from one forged input,
   a client crash from one damaged snapshot, and a client that jumped twice to
   the server's clock and ended 36 s ahead because its line failed just after it
   joined. It does not restart the server in the middle of a match; a test in
@@ -385,6 +386,11 @@ Non-obvious rules learned the hard way. Read before touching these areas.
   at a time, so it can trail the kill feed by 70 ms.
 - `respawn.admitPeer` and `retirePeer` are the only way into and out of a
   match. They pick the side, empty the slot's row and bank its kills.
+- The side a player wishes for is one byte after the command in every input
+  packet, so losing packets cannot lose it. The server grants it in
+  `respawn.zig`: on joining, on a respawn, at a new round, or at once while
+  nobody is on the other side. The wish stands until the player changes it,
+  also through a reconnect.
 - Nobody plays the host on a dedicated server. `respawn.benchHost` keeps it
   dead, and its snapshot id is `PLAYER_ID_NONE`.
 - Other people's shots are not sent. `net/gunfire.zig` fires a copy when a

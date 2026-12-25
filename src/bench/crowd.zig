@@ -7,6 +7,8 @@
 //! nobody here helps it. Some people had the game open long before the
 //! server started, so their clocks are ahead of it.
 //!
+//! Everybody, the server's own player too, now and then asks for a side.
+//!
 //! The crowd also judges every lost connection: only a long outage may cost
 //! somebody their place.
 
@@ -25,6 +27,7 @@ const sim_network = @import("../net/sim_network.zig");
 const snapshot = @import("../core/snapshot.zig");
 const soak_peer = @import("soak_peer.zig");
 const socket = @import("../platform/socket.zig");
+const teams = @import("../sim/teams.zig");
 const transport = @import("../net/transport.zig");
 
 /// An outage this long may cost the connection: the timeout, less the
@@ -74,6 +77,8 @@ pub const Crowd = struct {
     server: *soak_peer.SoakPeer,
     seed: u64,
     random: rng.Rng,
+    /// For the sides people ask for.
+    whims: rng.Rng,
     count: u32,
     seats: [script.MAX_CLIENTS]Seat,
     vandal: ?Vandal,
@@ -97,6 +102,7 @@ pub const Crowd = struct {
         self.seed = seed;
         // Its own stream, so comings and goings do not shift the routes.
         rng.initInPlace(&self.random, seed ^ 0xC203_DC20_3DC2_03DC);
+        rng.initInPlace(&self.whims, seed ^ 0x51DE_0F_51DE_0F);
         self.count = count;
         self.seats = @splat(.{ .client = null, .next_tick = 0, .link_back_tick = null, .excused_until = 0, .losses_judged = 0 });
         self.vandal = null;
@@ -123,6 +129,7 @@ pub const Crowd = struct {
             .mode = .client,
             .listen_endpoint = std.mem.zeroes(socket.Endpoint),
             .connect_endpoint = try transport.transportLocalEndpoint(&self.server.net.transport),
+            .side = self.whim(),
         }, index + 1, self.seed, self.sim_net, start_tick);
         seat.client = client;
         seat.link_back_tick = null;
@@ -152,6 +159,25 @@ pub const Crowd = struct {
         seat.client = null;
         seat.link_back_tick = null;
         assert(seat.client == null);
+    }
+
+    /// Half the people do not mind where they play.
+    fn whim(self: *Crowd) ?teams.Side {
+        assert(self.count > 0);
+        if (rng.next_u32_below(&self.whims, 2) == 0) return null;
+        return if (rng.next_u32_below(&self.whims, 2) == 0) .west else .east;
+    }
+
+    /// One tick of people changing their minds, each about every 5 s.
+    pub fn wish(self: *Crowd) void {
+        assert(self.server.is_host);
+        const often = 5 * limits.SIM_HZ;
+        if (rng.next_u32_below(&self.whims, often) == 0) self.server.net.side_wish = self.whim();
+        for (self.seats[0..self.count]) |*seat| {
+            if (rng.next_u32_below(&self.whims, often) != 0) continue;
+            const side = self.whim();
+            if (seat.client) |client| client.net.side_wish = side;
+        }
     }
 
     /// Half the people are there at the start. The rest trickle in.
@@ -292,10 +318,11 @@ const Vandal = struct {
         // Pure noise is nearly always refused, so half the inputs are
         // moves a client could make, at times it could not.
         if (kind == .input) {
-            length = input_packet.INPUT_PAYLOAD_BYTES;
+            length = input_packet.PACKET_PAYLOAD_BYTES;
             if (rng.next_u32_below(random, 2) == 0) {
                 const move = self.command(t);
-                length = input_packet.encodeInput(move, &payload) catch unreachable; // The buffer is twice the size.
+                // The byte after it stays noise, which is any wish at all.
+                _ = input_packet.encodeInput(move, &payload) catch unreachable; // The buffer is twice the size.
             }
         }
         var wire: [packet.HEADER_BYTES + payload.len]u8 = undefined;

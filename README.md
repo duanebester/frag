@@ -69,7 +69,7 @@ by `zig build run`):
 
 ```
 frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--teammates N]
-     [--map NAME | --map SEED | --skyline] [--gun NAME | --gun FILE]
+     [--side blue|red] [--map NAME | --map SEED | --skyline] [--gun NAME | --gun FILE]
      [--director] [--adviser HOST:PORT] [--drill PLACES] [--windowed]
 
   --map NAME           play another map (offline only): skyline_shifting, or a
@@ -118,7 +118,10 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
                        more, they play on until one side leads. A server
                        always has two teams: its own player is blue, --bots
                        are red, --teammates blue, and whoever joins gets the
-                       smaller side
+                       smaller side unless they choose one
+  --side blue|red      the side you want online, as a client or a server.
+                       You get it unless it would then have over two players
+                       more than the other. T changes your mind in the game
 ```
 
 Examples:
@@ -128,6 +131,7 @@ zig build run -- --bots 8                 # offline deathmatch vs 8 bots
 zig build run -- --server                 # host a LAN server
 zig build run -- --server --bots 4 --teammates 1  # you and a bot, against four
 zig build run -- --client 192.168.1.10:0  # connect to a server
+zig build run -- --client 192.168.1.10:24816 --side red  # join the red side
 zig build run -- --server --loss 0.05     # host with 5% synthetic loss
 ```
 
@@ -145,6 +149,7 @@ A bad flag prints a usage hint and exits before touching Metal or AppKit.
 | Right mouse or `G` | Throw a grenade, two per life |
 | `F`              | Melee, with a short lunge       |
 | `R`              | Reload; an empty rifle reloads by itself |
+| `T`              | Online: switch sides at your next respawn; again to stay |
 | `Tab` (hold)     | Score, players, kill feed and frame times |
 | `Esc` / `Cmd+Q`  | Quit                            |
 
