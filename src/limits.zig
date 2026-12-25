@@ -210,6 +210,8 @@ pub const MAX_CARVE_POINTS: u32 = 1 << 16;
 /// before it counts as a fault in the generator, and what one may hold.
 pub const MAX_MAP_ATTEMPTS: u32 = 16;
 pub const MAX_GENERATED_BRUSHES: u32 = 384;
+/// Jumps one half of a generated map is built around.
+pub const MAX_MAP_LEAPS: u32 = 6;
 pub const MAX_GENERATED_CUTS: u32 = 48;
 /// Arrows painted up one ramp. A longer ramp spaces them out.
 pub const MAX_RAMP_ARROWS: u32 = 8;

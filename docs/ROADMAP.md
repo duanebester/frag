@@ -102,7 +102,9 @@ A scenario looks like this:
 
 ## 4. Generate routes before architecture
 
-- [x] Turn a seeded arena specification (lanes, elevation, cover, connections) into brushes, zones and spawn poses. Reproduce each layout from its version and seed. Reject invalid layouts within a fixed attempt budget. `maps/generate.zig` turns a seed into a plan and a plan into brushes. `ai/drafts.zig` explores each layout with the real movement code, and tries the next one if a player could leave the roof, get stuck, miss a zone or see an enemy spawn from their own. Of 360 seeds, 83% passed with their first layout and none needed more than five of the 16 allowed. A test holds every layout to the color and height rules in `docs/MAP_DESIGN.md`.
+- [x] Turn a seeded arena specification (lanes, elevation, cover, connections) into brushes, zones and spawn poses. Reproduce each layout from its version and seed. Reject invalid layouts within a fixed attempt budget. `maps/generate.zig` turns a seed into a plan and a plan into brushes. `ai/drafts.zig` explores each layout with the real movement code, and tries the next one if a player could leave the roof, get stuck, miss a zone or see an enemy spawn from their own. Of 360 seeds, 88% passed with their first layout and none needed more than three of the 16 allowed. A test holds every layout to the color and height rules in `docs/MAP_DESIGN.md`.
+- [x] Reward good jumping. Every generated map has a climb from the middle to the bridge that takes about a third of the ramp's time, and a second line of pillars across a plaza or between two lanes. `drafts.leapFault` makes each jump with the real movement code and turns down a layout where one is out of reach or too easy.
+- [ ] Give Skyline lines of its own, and have people judge whether the gaps feel right.
 - [ ] Generate more than one family of maps. Every layout has three straight lanes between two ends, so they differ in what fills the lanes, not in how the routes connect.
 - [ ] Use white structure, grey recesses, yellow arrows and trims on traversal routes, blue and red team ends and contrasting player silhouettes. Keep skyline detail outside combat sightlines. Test the rooftop duel and a second layout with different engagement distances.
 
@@ -186,7 +188,7 @@ Use the score to reject maps with no cover or a useless lane. It cannot yet judg
 
 ### Search many maps for good ones
 
-- [x] Generate a map from a seed, then reject bad layouts with the explorer before playing a match. `map-score` and `vopr` accept seeds as map names. Seeds 1 to 16 score 0.39 to 0.58, where Skyline scores 0.59; pacing is almost always the lowest part. Fairness runs from 0.53 to 0.99 although the halves mirror each other, and the map at 0.53 scores 0.88 and 0.96 when the matches are drawn again. Much of that number is chance, so the search must score a map on several seeds.
+- [x] Generate a map from a seed, then reject bad layouts with the explorer before playing a match. `map-score` and `vopr` accept seeds as map names. Seeds 1 to 16 score 0.33 to 0.61, where Skyline scores 0.59; pacing is almost always the lowest part. Fairness runs from 0.75 to 0.99 although the halves mirror each other. Much of that number is chance, so the search must score a map on several seeds.
 - [ ] Score the survivors, then play them through VOPR.
 - [ ] Keep the best of each kind, such as tight, open and vertical, then vary those and repeat. One overall score would return many copies of the same map.
 - [ ] Have people playtest the finalists before any layout becomes ranked. Bots cannot judge whether a map is fun or readable.

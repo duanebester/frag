@@ -82,7 +82,7 @@ pub const HEAD_CENTER_Z_OFFSET_M = figure.HEAD_CENTER_Z_OFFSET_M;
 pub const EYE_HEIGHT_FROM_CENTER: f32 = 0.7;
 
 /// Horizontal run speed in m/s, the speed the wish velocity asks for.
-const WALK_SPEED_M_S: f32 = 6.0;
+pub const WALK_SPEED_M_S: f32 = 6.0;
 
 /// Ground acceleration toward the wish velocity, m/s². 60 reaches full
 /// speed, and stops from it, in 0.1 s (13 ticks). That is Halo's

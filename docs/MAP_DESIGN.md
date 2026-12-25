@@ -25,11 +25,30 @@ A player is 1.8 m tall, sees from 1.6 m and gains about 1.65 m from a jump. Thos
 | Height | Promise to the player |
 | --- | --- |
 | 1.1 m | Shoot over it, hide behind it when hurt, jump onto it |
-| 3 m | Blocks the view, and nobody gets on top, even from low cover |
+| 3 m | Blocks the view, and nobody gets on top, even from low cover. Only a line of pillars leads up there |
 | 3.25 to 3.75 m | A high route, always reached by a marked ramp |
 | 1.9 m above the highest route | The edge of the map: nobody gets out |
 
-New maps avoid anything between 1.2 and 3 m. It looks climbable, and whether it is depends on what stands next to it, which is how players escaped the early generated maps. Skyline has a few walls of 2.2 to 2.7 m. They stay, because the map explorer has checked every spot on it and nobody can get out.
+New maps avoid anything between 1.2 and 3 m, except the round pillars below. It looks climbable, and whether it is depends on what stands next to it, which is how players escaped the early generated maps. Skyline has a few walls of 2.2 to 2.7 m. They stay, because the map explorer has checked every spot on it and nobody can get out.
+
+## Good jumpers get shorter ways
+
+**Everyone can walk everywhere that matters, and a player who jumps well gets there sooner.** Each generated map has a climb from the ground in the middle to the bridge: low cover, a pillar, the deck. It takes 1.3 to 2.1 s where the ramp takes 3.9 to 4.8 s (seeds 0 to 11).
+
+- A round white pillar is always a place to land. Nothing else that low is round.
+- A gap is as wide as a runner clears who jumps anywhere in the last metre, about a sixth of a second:
+
+| Landing is | Gap, edge to edge | Perfect jump |
+| --- | --- | --- |
+| 0.5 m lower | 5.5 m | 6.5 m |
+| Level | 5 m | 6 m |
+| 0.5 m higher | 4.5 m | 5.4 m |
+| 1 m higher | 3.75 m | 4.5 m |
+| 1.3 m higher | 3.05 m | 3.8 m |
+
+- A miss drops the player to the ground, never off the map or into a pit.
+- Pillars stay unmarked, because yellow is for the way that everyone can take.
+- Beside a plaza the climb carries on across it. On other maps a second line runs over the open strip between two lanes.
 
 ## Every map offers a real choice of routes
 
@@ -54,7 +73,7 @@ A piece is either low enough to stand on or it has a slanted top that slides peo
 
 ## The rules can check themselves
 
-Generated maps are already rejected if a player can escape, get stuck or see an enemy spawn. The generator's own test checks color and height the same way: one yellow landmark, team color only on its own half, nothing on the ground between 1.2 and 2.9 m.
+Generated maps are already rejected if a player can escape, get stuck or see an enemy spawn. The generator's own test checks color and height the same way: one yellow landmark, team color only on its own half, nothing but pillars on the ground between 1.2 and 2.9 m. Every planned jump is also made with the real movement code: it must work 0.3 and 0.8 m before the edge, and a wide one must fail 2 m before it.
 
 ## Every map is a white rooftop by day, for now
 

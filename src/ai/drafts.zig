@@ -13,13 +13,14 @@ const bake = @import("../geom/bake.zig");
 const clock = @import("../platform/clock.zig");
 const generate = @import("../maps/generate.zig");
 const geom = @import("../geom/comptime.zig");
+const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const pathing = @import("routes.zig");
 const pawn = @import("../game/player.zig");
 
 /// Why a layout was turned down.
-pub const Fault = enum { rejected_by_bake, too_big, escape, sealed_spawn, trap, unreachable_zone, spawn_in_view };
+pub const Fault = enum { rejected_by_bake, too_big, escape, sealed_spawn, trap, unreachable_zone, spawn_in_view, leap_too_far, leap_too_easy };
 
 /// About 66 MiB of memory for checking layouts, to free afterwards.
 pub const Checker = struct {
@@ -47,6 +48,48 @@ pub const Checker = struct {
     }
 };
 
+/// Takeoffs that must work, in metres before the edge, and one that must
+/// not: a gap that forgives everything is no reason to learn a jump.
+const LEAP_EARLY_M = [_]f32{ 0.3, 0.8 };
+const LEAP_TOO_EARLY_M: f32 = 2;
+/// Only gaps this wide are meant to be hard. Shorter ones ask for height.
+const LEAP_HARD_M: f32 = 2.9;
+
+/// Try the jumps `draft` was built around. Call it right after `faultIn`,
+/// which leaves the baked map behind.
+pub fn leapFault(checker: *const Checker, draft: *const generate.Draft) ?Fault {
+    assert(draft.leap_count > 0);
+    assert(checker.bvh.tri_count > 0);
+    for (draft.leaps[0..draft.leap_count]) |*leap| {
+        for (LEAP_EARLY_M) |early| if (!lands(&checker.bvh, leap, early)) return .leap_too_far;
+        if (leap.gap >= LEAP_HARD_M and lands(&checker.bvh, leap, LEAP_TOO_EARLY_M)) return .leap_too_easy;
+    }
+    return null;
+}
+
+/// Whether a runner who jumps `early` metres before the edge gets there.
+fn lands(bvh: *const accel.Bvh, leap: *const generate.Leap, early: f32) bool {
+    assert(@abs(leap.way.length() - 1) < 1e-3);
+    assert(early >= 0);
+    const half = pawn.PLAYER_HEIGHT * 0.5;
+    var player: pawn.Player = undefined;
+    pawn.initInPlace(&player, leap.edge, std.math.atan2(leap.way.y(), leap.way.x()));
+    player.position = leap.edge.sub(leap.way.scale(early)).add(math.Vec3.init(0, 0, half));
+    player.velocity = leap.way.scale(pawn.WALK_SPEED_M_S);
+    var command = input_state.zero_command;
+    command.move_forward = 1;
+    command.jump = 1;
+    for (0..2 * limits.SIM_HZ) |_| {
+        pawn.update(&player, &command, 1.0 / @as(f32, limits.SIM_HZ), bvh);
+        command.jump = 0;
+        if (!player.on_ground) continue;
+        // Someone may touch the far edge first and then slide up over it.
+        const along = player.position.sub(leap.edge).dot(leap.way);
+        if (along > leap.gap - pawn.PLAYER_RADIUS and @abs(player.position.z() - half - leap.edge.z() - leap.rise) < 0.05) return true;
+    }
+    return false;
+}
+
 /// Whether someone who just spawned can see an enemy spawn. Spawns
 /// alternate between the sides.
 fn spawnsInView(map: *const geom.BakedMap, bvh: *const accel.Bvh) bool {
@@ -62,13 +105,14 @@ fn spawnsInView(map: *const geom.BakedMap, bvh: *const accel.Bvh) bool {
     return false;
 }
 
-/// Fill `draft` with the first sound layout for `seed`.
+/// Fill `draft` with the first layout for `seed` that is sound and whose
+/// jumps work.
 pub fn settle(checker: *Checker, draft: *generate.Draft, seed: u64) error{NoSoundLayout}!void {
     comptime assert(limits.MAX_MAP_ATTEMPTS > 1);
     for (0..limits.MAX_MAP_ATTEMPTS) |attempt| {
         generate.build(draft, &generate.planFrom(seed, @intCast(attempt)));
         assert(draft.desc.look.outdoors());
-        if (checker.faultIn(&draft.desc) == null) return;
+        if (checker.faultIn(&draft.desc) == null and leapFault(checker, draft) == null) return;
     }
     return error.NoSoundLayout;
 }
@@ -117,6 +161,13 @@ test "drafts: seeds settle on sound maps, and faults are named" {
     for (0..3) |seed| {
         try settle(checker, draft, seed);
         try testing.expectEqual(seed, draft.plan.seed);
+        // Its jumps hold up, and the check does notice one that would have
+        // to go higher.
+        try testing.expectEqual(null, leapFault(checker, draft));
+        const real = draft.leaps[0];
+        draft.leaps[0].rise += 0.3;
+        try testing.expectEqual(Fault.leap_too_far, leapFault(checker, draft).?);
+        draft.leaps[0] = real;
     }
     var open = draft.desc;
     var kept: [limits.MAX_GENERATED_BRUSHES]bake.BrushDesc = undefined;

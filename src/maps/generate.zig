@@ -17,6 +17,10 @@
 //!     over an edge, so tall things stand `CLIMB_M` above low ones. From the
 //!     bridge players can hop along the tops of the cover, so every wall and
 //!     the long edges stand that far above the deck.
+//!   * Every map has lines for people who jump well. One climbs from the
+//!     ground in the middle to the bridge, where walkers go round by a ramp.
+//!     Round white pillars mark them, and each gap is as wide as a runner
+//!     clears who jumps up to a metre early.
 //!
 //! They do not prove a map sound. `ai/drafts.zig` explores each layout and
 //! asks for the next attempt when a player could leave it or get stuck.
@@ -45,7 +49,7 @@ const Brush = bake.BrushDesc;
 
 /// Part of every map's identity. Raise it with any change that gives an old
 /// seed a different map.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 pub const LANES: u32 = 3;
 const SPAWNS: u32 = 4;
@@ -62,6 +66,9 @@ const CLIMB_M: f32 = 1.9;
 /// Low enough to shoot over, and high enough to hide behind when hurt.
 const LOW_COVER_M: f32 = 1.1;
 const TALL_COVER_M: f32 = LOW_COVER_M + CLIMB_M;
+/// Pillars to land on. Nothing else this low is round, so a player who sees
+/// one knows that a jump leads there.
+pub const PILLAR_RADIUS_M: f32 = 0.7;
 /// Solid part of a long edge, below its posts.
 const RAIL_M: f32 = 1;
 
@@ -78,7 +85,28 @@ pub const Kind = enum {
 const KINDS = @typeInfo(Kind).@"enum".field_names.len;
 
 /// What stands between two lanes.
-pub const Divider = enum { open, planters, fins };
+pub const Divider = enum {
+    open,
+    planters,
+    fins,
+    /// Pillars that rise from the middle towards either gate.
+    pillars,
+    /// Low cover, a pillar and then the bridge. Only beside a bridge.
+    climb,
+};
+/// The ones any two lanes can have between them.
+const PLAIN_DIVIDERS: u32 = 4;
+
+/// A jump the map was built around, for `ai/drafts.zig` to try.
+pub const Leap = struct {
+    /// The last spot to take off from, at foot height.
+    edge: Vec3,
+    /// Unit vector along the floor.
+    way: Vec3,
+    /// Where it leads: how high, and how far from `edge` the landing starts.
+    rise: f32,
+    gap: f32,
+};
 
 pub const Place = enum { south, middle, north };
 
@@ -159,7 +187,7 @@ pub fn planFrom(seed: u64, attempt: u32) Plan {
             .arcade => pick(&random, 5, 6.5),
         };
         lane.* = .{ .kind = kind, .place = @fromBackingInt(@intCast(index)), .low_y = y, .high_y = y + width, .half_length = 0, .height = 0, .variant = rng.next_u32_below(&random, 12) };
-        y += width + if (index + 1 < LANES) pick(&random, 3, 4.5) else outside;
+        y += width + if (index + 1 < LANES) pick(&random, 3.25, 4.5) else outside;
     }
     // Lane content is short in y, and spawns need room behind the gates.
     const spare = @max(0, 31 - y);
@@ -170,7 +198,11 @@ pub fn planFrom(seed: u64, attempt: u32) Plan {
         lane.high_y += shift;
         setSize(lane, &random, plan.reach(), plan.safe_height);
     }
-    for (&plan.dividers) |*divider| divider.* = @fromBackingInt(@intCast(rng.next_u32_below(&random, 3)));
+    for (&plan.dividers) |*divider| divider.* = @fromBackingInt(@intCast(rng.next_u32_below(&random, PLAIN_DIVIDERS)));
+    const climb = climbDivider(&plan.lanes);
+    plan.dividers[climb] = .climb;
+    // The climb goes on across a plaza. Elsewhere the other line is here.
+    if (!besidePlaza(&plan.lanes, climb)) plan.dividers[1 - climb] = .pillars;
     assert(plan.lanes[LANES - 1].high_y <= plan.half_y + 1e-3);
     return plan;
 }
@@ -186,6 +218,48 @@ fn pickKinds(random: *rng.Rng) [LANES]Kind {
     }
     assert(std.mem.findScalar(Kind, &kinds, .bridge) != null);
     return kinds;
+}
+
+fn bridgeIndex(lanes: *const [LANES]Lane) u32 {
+    for (lanes, 0..) |*lane, index| if (lane.kind == .bridge) return @intCast(index);
+    unreachable; // `pickKinds` always picks one.
+}
+
+/// Whether the arch and ramps are on the north side of the bridge. They keep
+/// to the side of the parapet, or to either side in the middle of the map.
+fn archNorth(lane: *const Lane) bool {
+    assert(lane.kind == .bridge);
+    return switch (lane.place) {
+        .south => false,
+        .middle => lane.variant % 2 == 0,
+        .north => true,
+    };
+}
+
+/// The divider on the open side of the bridge.
+fn climbDivider(lanes: *const [LANES]Lane) u32 {
+    const bridge = bridgeIndex(lanes);
+    const divider = if (archNorth(&lanes[bridge])) bridge - 1 else bridge;
+    assert(divider < LANES - 1);
+    return divider;
+}
+
+fn besidePlaza(lanes: *const [LANES]Lane, divider: u32) bool {
+    assert(divider + 1 < LANES);
+    return lanes[divider].kind == .plaza or lanes[divider + 1].kind == .plaza;
+}
+
+/// Edge to edge, the gap that a runner clears who jumps anywhere in the last
+/// metre. A perfect jump goes about a metre farther. Measured with
+/// `pawn.update`; `drafts.leapFault` notices when that changes.
+fn leapGap(rise: f32) f32 {
+    const measured = [_][2]f32{ .{ -0.5, 5.5 }, .{ 0, 5 }, .{ 0.5, 4.5 }, .{ 0.75, 4.1 }, .{ 1, 3.75 }, .{ 1.2, 3.3 }, .{ 1.3, 3.05 }, .{ 1.4, 2.55 } };
+    assert(rise >= measured[0][0]);
+    assert(rise <= measured[measured.len - 1][0]);
+    for (measured[0 .. measured.len - 1], measured[1..]) |low, high| {
+        if (rise <= high[0]) return std.math.lerp(low[1], high[1], (rise - low[0]) / (high[0] - low[0]));
+    }
+    unreachable; // The last entry is the highest rise.
 }
 
 /// Quarter metres keep edges lined up and numbers readable in a map file.
@@ -229,6 +303,8 @@ pub const Draft = struct {
     zones: [LANES + 3]geom.Zone,
     spawns: [SPAWNS]Vec3,
     spawn_yaws: [SPAWNS]f32,
+    leaps: [limits.MAX_MAP_LEAPS]Leap,
+    leap_count: u32,
 
     fn add(self: *Draft, brush: Brush) void {
         assert(self.brush_count < self.brushes.len);
@@ -258,6 +334,21 @@ pub const Draft = struct {
         self.add(.{ .cylinder = .{ .center = center, .radius = radius, .height = height, .segments = segments, .material = material } });
     }
 
+    /// A pillar to land on, and its mirror image.
+    fn pillars(self: *Draft, x: f32, y: f32, height: f32) void {
+        assert(x > PILLAR_RADIUS_M);
+        assert(height > LOW_COVER_M);
+        for ([_]f32{ -x, x }) |center| self.column(v(center, y, 0), PILLAR_RADIUS_M, height, .plain);
+    }
+
+    /// Note a jump on the east side. The west has its mirror image.
+    fn leap(self: *Draft, jump: Leap) void {
+        assert(self.leap_count < self.leaps.len);
+        assert(jump.gap > 0);
+        self.leaps[self.leap_count] = jump;
+        self.leap_count += 1;
+    }
+
     fn wall(self: *Draft, low: Vec3, high: Vec3, first_cut: u32) void {
         assert(first_cut <= self.cut_count);
         assert(self.cut_count - first_cut <= limits.MAX_WALL_CUTS);
@@ -285,6 +376,7 @@ pub noinline fn build(self: *Draft, plan: *const Plan) void {
     self.brush_count = 0;
     self.cut_count = 0;
     self.zone_count = 0;
+    self.leap_count = 0;
     placeSpawns(self);
     // The roof comes first: `skyline.finish` paves the first brush.
     self.box(v(-plan.half_x, -plan.half_y, -0.5), v(plan.half_x, plan.half_y, 0), .plain);
@@ -307,6 +399,7 @@ pub noinline fn build(self: *Draft, plan: *const Plan) void {
     };
     assert(self.brush_count > 0);
     assert(self.zone_count >= 2 + LANES);
+    assert(self.leap_count >= 2);
 }
 
 fn placeSpawns(self: *Draft) void {
@@ -383,8 +476,8 @@ fn addGates(self: *Draft) void {
     }
 }
 
-/// Low planters or tall fins between two lanes. Both leave room to change
-/// lanes everywhere else.
+/// What stands between two lanes. All of it leaves room to change lanes
+/// everywhere else.
 fn addDivider(self: *Draft, divider: Divider, index: u32) void {
     assert(index + 1 < LANES);
     const below = &self.plan.lanes[index];
@@ -401,7 +494,70 @@ fn addDivider(self: *Draft, divider: Divider, index: u32) void {
         .fins => for ([_]f32{ 2.25, 6.5, far + 1 }) |x| {
             self.pair(v(x - 0.3, y - 0.6, 0), v(x + 0.3, y + 0.6, TALL_COVER_M), .plain);
         },
+        .pillars => addPillarLine(self, y),
+        .climb => addClimb(self, index),
     }
+}
+
+/// A line of jumps from the middle towards both gates, over everyone's
+/// heads. It starts on low cover and ends as high as tall cover.
+fn addPillarLine(self: *Draft, y: f32) void {
+    assert(self.plan.reach() > 12);
+    assert(@abs(y) < self.plan.half_y);
+    self.box(v(-1, y - 0.5, 0), v(1, y + 0.5, LOW_COVER_M), .plain);
+    var edge = v(1, y, LOW_COVER_M);
+    for ([_]f32{ 2.1, TALL_COVER_M, TALL_COVER_M }) |height| {
+        const rise = height - edge.z();
+        const gap = leapGap(rise);
+        const x = edge.x() + gap + PILLAR_RADIUS_M;
+        if (x + PILLAR_RADIUS_M > self.plan.reach()) break;
+        self.pillars(x, y, height);
+        self.leap(.{ .edge = edge, .way = Vec3.x_axis, .rise = rise, .gap = gap });
+        edge = v(x + PILLAR_RADIUS_M, y, height);
+    }
+}
+
+/// Where the climb reaches the bridge: past the portal, which would be in
+/// the way.
+fn climbX(bridge: *const Lane) f32 {
+    assert(bridge.kind == .bridge);
+    const x = portalX(bridge) + 0.6 + PILLAR_RADIUS_M + 0.6;
+    assert(x < bridge.half_length);
+    return x;
+}
+
+/// From low cover in the middle to a pillar and up to the bridge. Beside a
+/// plaza a second pillar carries on across it.
+fn addClimb(self: *Draft, index: u32) void {
+    const below = &self.plan.lanes[index];
+    const above = &self.plan.lanes[index + 1];
+    const bridge = if (below.kind == .bridge) below else above;
+    assert(bridge.kind == .bridge);
+    // Away from the bridge, and where its side is.
+    const away: f32 = if (below.kind == .bridge) 1 else -1;
+    const side = if (below.kind == .bridge) below.high_y else above.low_y;
+    const plaza = besidePlaza(&self.plan.lanes, index);
+    const strip = above.low_y - below.high_y;
+    const x = climbX(bridge);
+    const height = (LOW_COVER_M + bridge.height) / 2;
+    const rise = height - LOW_COVER_M;
+    const gap = leapGap(rise);
+    // Lanes can lie farther apart than anyone jumps up.
+    const y = side + away * @min(strip / 2 + @as(f32, if (plaza) 0.6 else 0), PILLAR_RADIUS_M + gap);
+    self.pillars(x, y, height);
+
+    const start = x - PILLAR_RADIUS_M - gap;
+    assert(start > 0.6);
+    const low = v(start - 1.5, y - 0.5, 0);
+    const high = v(start, y + 0.5, LOW_COVER_M);
+    // Too close to the middle for two, it is one.
+    if (low.x() > 0.5) self.pair(low, high, .plain) else self.box(v(-start, low.y(), 0), high, .plain);
+    self.leap(.{ .edge = v(start, y, LOW_COVER_M), .way = Vec3.x_axis, .rise = rise, .gap = gap });
+    self.leap(.{ .edge = v(x, y - away * PILLAR_RADIUS_M, height), .way = v(0, -away, 0), .rise = rise, .gap = @abs(y - side) - PILLAR_RADIUS_M });
+    if (!plaza) return;
+    const over = leapGap(TALL_COVER_M - height);
+    self.pillars(x, y + away * (2 * PILLAR_RADIUS_M + over), TALL_COVER_M);
+    self.leap(.{ .edge = v(x, y + away * PILLAR_RADIUS_M, height), .way = v(0, away, 0), .rise = TALL_COVER_M - height, .gap = over });
 }
 
 /// Open ground. The landmark breaks the view from gate to gate, and every
@@ -415,8 +571,11 @@ fn addPlaza(self: *Draft, lane: *const Lane) void {
     const near: f32 = if (lane.variant < 6) 1 else -1;
     const inside = spread - 2.1;
     const tall: f32 = if (lane.variant % 3 == 0) TALL_COVER_M else LOW_COVER_M;
-    addCover(self, lane.half_length * 0.42, y + near * inside, .{ .half_x = 1.3, .half_y = 0.55, .height = LOW_COVER_M, .colored = true });
-    addCover(self, lane.half_length * 0.55, y - near * inside * 0.8, .{ .half_x = 0.6, .half_y = 1.2, .height = tall, .colored = false });
+    // Pillars that cross the plaza take the place of the nearest cover.
+    const crossed = besidePlaza(&self.plan.lanes, climbDivider(&self.plan.lanes));
+    const first = if (crossed) climbX(&self.plan.lanes[bridgeIndex(&self.plan.lanes)]) + 3.4 else lane.half_length * 0.42;
+    addCover(self, first, y + near * inside, .{ .half_x = 1.3, .half_y = 0.55, .height = LOW_COVER_M, .colored = true });
+    if (!crossed) addCover(self, lane.half_length * 0.55, y - near * inside * 0.8, .{ .half_x = 0.6, .half_y = 1.2, .height = tall, .colored = false });
     addCover(self, lane.half_length * 0.86, y + near * inside * 0.45, .{ .half_x = 0.6, .half_y = 1.3, .height = TALL_COVER_M, .colored = false });
     self.zone("plaza", v(-lane.half_length * 0.7, lane.low_y, 0), v(lane.half_length * 0.7, lane.high_y, 3));
 }
@@ -482,13 +641,7 @@ fn addBridge(self: *Draft, lane: *const Lane) void {
     const below = deck - SLAB_M;
     assert(below > 2.3);
     assert(high - low > RAMP_WIDTH_M + 2);
-    // The arch and the ramps keep to the side of the parapet, or to either
-    // side when the bridge runs down the middle.
-    const north = switch (lane.place) {
-        .south => false,
-        .middle => lane.variant % 2 == 0,
-        .north => true,
-    };
+    const north = archNorth(lane);
     const ledge = if (north) high - 0.3 else low + 0.3;
     const ramp_low = if (north) high - 0.6 - RAMP_WIDTH_M else low + 0.6;
 
@@ -498,7 +651,7 @@ fn addBridge(self: *Draft, lane: *const Lane) void {
     self.add(.{ .wedge = .{ .min = v(end, ramp_low, 0), .max = v(foot, ramp_low + RAMP_WIDTH_M, deck), .rising_axis = .minus_x } });
 
     // Portals give the deck cover and mark it from afar.
-    const mast = end * 0.55;
+    const mast = portalX(lane);
     const top = deck + 5.4;
     for ([_][2]f32{ .{ low + 0.6, low + 1.3 }, .{ high - 1.3, high - 0.6 } }) |side| {
         self.pair(v(mast - 0.6, side[0], 0), v(mast + 0.6, side[1], below), .plain);
@@ -516,6 +669,12 @@ fn addBridge(self: *Draft, lane: *const Lane) void {
     }
     self.zone("bridge", v(-end, low, deck), v(end, high, deck + 3));
     self.zone("underpass", v(-end, low, 0), v(end, high, below));
+}
+
+fn portalX(bridge: *const Lane) f32 {
+    assert(bridge.kind == .bridge);
+    assert(bridge.half_length > 5);
+    return bridge.half_length * 0.55;
 }
 
 /// A tied arch along the deck's edge, with its hangers. It must be steep
@@ -704,6 +863,8 @@ fn expectDesignRules(brushes: []const Brush) !void {
         }
         // Whatever stands on the ground is clearly low or clearly tall.
         if (low.z() > 0) continue;
+        // Only a pillar to land on may stand in between.
+        if (brush.* == .cylinder and brush.cylinder.radius == PILLAR_RADIUS_M) continue;
         const top = stackTop(brushes, high, low.add(high).scale(0.5));
         try testing.expect(top <= 1.2 or top >= RAIL_M + CLIMB_M - 1e-3);
     }
