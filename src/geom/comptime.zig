@@ -45,6 +45,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const accel = @import("../core/bvh.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const mesh = @import("../core/mesh.zig");
@@ -174,7 +175,18 @@ pub const BakedMap = struct {
     spawn_yaws: []const f32,
     /// Always the last vertices and indices of the map, in order.
     pieces: []const Piece = &.{},
+    /// Its lifts (`core/updraft.zig`).
+    updrafts: []const math.AABB = &.{},
 };
+
+/// Build what bodies and shots meet on `map`. The tree borrows from the map.
+pub fn buildTree(tree: *accel.Bvh, map: *const BakedMap) void {
+    assert(map.updrafts.len <= limits.MAX_MAP_UPDRAFTS);
+    accel.initInPlace(tree);
+    accel.buildFromMesh(tree, map.vertices, map.indices);
+    tree.updrafts = map.updrafts;
+    assert(tree.tri_count * 3 == map.indices.len);
+}
 
 // =============================================================================
 // box(min, max)
@@ -409,6 +421,18 @@ pub fn rampArrow(min_corner: math.Vec3, max_corner: math.Vec3, rising_axis: Risi
         arrowArm(.{ left_end, tip, tip.add(band), left_end.add(band) }, normal),
         arrowArm(.{ tip, right_end, right_end.add(band), tip.add(band) }, normal),
     };
+}
+
+/// The square painted on the floor of a lift, to be seen from above. It is
+/// drawn but never collided with.
+pub fn updraftPad(column: *const math.AABB) [4]Vertex {
+    assert(column.min.x() < column.max.x());
+    assert(column.min.y() < column.max.y());
+    const z = column.min.z() + ARROW_LIFT_M;
+    return arrowArm(.{
+        math.Vec3.init(column.min.x(), column.min.y(), z), math.Vec3.init(column.max.x(), column.min.y(), z),
+        math.Vec3.init(column.max.x(), column.max.y(), z), math.Vec3.init(column.min.x(), column.max.y(), z),
+    }, math.Vec3.z_axis);
 }
 
 /// Distance from one arrow to the next, up the slope.

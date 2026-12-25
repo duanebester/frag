@@ -33,8 +33,7 @@ pub const Checker = struct {
         assert(desc.brushes.len > 0);
         assert(desc.spawns.len > 1);
         const map = bake.bake(&self.pool, desc) catch return .rejected_by_bake;
-        accel.initInPlace(&self.bvh);
-        accel.buildFromMesh(&self.bvh, map.vertices, map.indices);
+        geom.buildTree(&self.bvh, map);
         // Cheap, so it comes before exploring.
         if (spawnsInView(map, &self.bvh)) return .spawn_in_view;
         pathing.explore(&self.routes, map, &self.bvh, .{}) catch return .too_big;

@@ -29,6 +29,7 @@ const snapshot = @import("../../core/snapshot.zig");
 const sounds = @import("../../audio/sounds.zig");
 const teams = @import("../teams.zig");
 const tick = @import("../tick.zig");
+const updraft = @import("../../core/updraft.zig");
 const vitals = @import("../health.zig");
 const weapons = @import("../weapons.zig");
 
@@ -341,7 +342,10 @@ fn isPresent(self: *const SimState, id: u8) bool {
 pub fn fly(grenade: *Grenade, bvh: *const accel.Bvh, dt_seconds: f32) f32 {
     assert(grenade.position.isFinite());
     assert(!grenade.burst);
-    grenade.velocity = grenade.velocity.add(math.Vec3.init(0, 0, -GRAVITY_M_S2 * dt_seconds));
+    // Lifts carry grenades too, to clear the top before following.
+    const fall = grenade.velocity.z();
+    const lifted = updraft.carries(bvh.updrafts, grenade.position, fall);
+    grenade.velocity.v[2] = if (lifted) updraft.rise(fall, dt_seconds) else fall - GRAVITY_M_S2 * dt_seconds;
     var left_s = dt_seconds;
     var hardest: f32 = 0;
     for (0..CONTACTS_MAX) |_| {
@@ -595,6 +599,25 @@ test "throw: goes where the crosshair points, however the thrower moves" {
         try testing.expect(running.x() > standing.x());
         try testing.expectApproxEqAbs(@as(f32, 0), running.y(), 1e-4);
     }
+}
+
+test "fly: a grenade dropped in a lift comes out above it" {
+    // It must outlast its fuse in the air, or it would go off at the bottom
+    // among its thrower's friends.
+    const bvh = try testMap();
+    defer testing.allocator.destroy(bvh);
+    bvh.updrafts = &.{.{ .min = math.Vec3.init(-1, -1, 0), .max = math.Vec3.init(1, 1, 3) }};
+    var inside: Grenade = .{ .position = math.Vec3.init(0, 0, 1), .velocity = math.Vec3.init(0, 0, -8), .owner = 0, .lit = false, .left = FLIGHT_TICKS_MAX, .burst = false };
+    var beside = inside;
+    beside.position.v[0] = 1.5;
+    var highest: f32 = 0;
+    for (0..HZ) |_| {
+        _ = fly(&inside, bvh, 1.0 / @as(f32, HZ));
+        _ = fly(&beside, bvh, 1.0 / @as(f32, HZ));
+        highest = @max(highest, inside.position.z());
+    }
+    try testing.expect(highest > 4.5);
+    try testing.expect(beside.position.z() < 1);
 }
 
 test "throw: never starts on the far side of a wall" {

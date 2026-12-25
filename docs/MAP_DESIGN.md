@@ -11,7 +11,7 @@ A person can copy Skyline by eye. The generator can only follow a rule that is w
 | White and pale gray | Structure, no message | Walls, floors, ramps, bridges, cover in the middle |
 | Blue | Blue's side | Blue's spawn walls and the cover in its half |
 | Red | Red's side | Red's spawn walls and the cover in its half |
-| Yellow | This way up, or the landmark in the middle | Arrows on ramps, the edge of a high route, the top of the one landmark |
+| Yellow | This way up, or the landmark in the middle | Arrows on ramps, the floor and air of a lift, the edge of a high route, the top of the one landmark |
 | Dark gray with a bright visor | A person | Players only, never scenery |
 
 Team color shows where you are on the map, so it must stay on its own half. A piece in the exact middle is white.
@@ -49,6 +49,15 @@ New maps avoid anything between 1.2 and 3 m, except the round pillars below. It 
 - A miss drops the player to the ground, never off the map or into a pit.
 - Pillars stay unmarked, because yellow is for the way that everyone can take.
 - Beside a plaza the climb carries on across it. On other maps a second line runs over the open strip between two lanes.
+
+## A lift is quick, loud and exposed
+
+A lift is a column of air: step in, and it throws you onto a high floor. It takes under a second where a ramp takes three or four. The price is that everyone near hears it, and that you come out in the open with your feet a metre above the floor. Grenades ride it too.
+
+- End the air 1.5 m below the high floor. Riders fly on for 3.4 m, so lower strands them and higher throws them over walls.
+- Wall the shaft on every side but the way in. In an open one a quarter of the bots drifted out.
+- Keep the edge of the map far from the top, because a rider flies farther than any jump from the ground. The map explorer rejects the map if somebody can get out.
+- The game paints the square under it and draws the air in yellow by itself, on every map.
 
 ## Every map offers a real choice of routes
 

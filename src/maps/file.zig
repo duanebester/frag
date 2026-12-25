@@ -11,6 +11,7 @@
 //!         .spawns = .{ .{ -6, 0, 1 }, .{ 6, 0, 1 } },
 //!         .sun_dir = .{ 0.3, 0.4, -0.866 },
 //!         .zones = .{ .{ .name = "mid", .min = .{ -2, -2, 0 }, .max = .{ 2, 2, 3 } } },
+//!         .updrafts = .{ .{ .min = .{ -5, 0, 0 }, .max = .{ -3, 2, 3 } } }, // lifts
 //!     }
 //!
 //! This module only reads the text. `bake.bake` still judges the numbers,
@@ -46,12 +47,15 @@ const Opening = struct { min: Point, max: Point, along: carve.Along = .y, rise: 
 
 const Area = struct { name: []const u8, min: Point, max: Point };
 
+const Column = struct { min: Point, max: Point };
+
 const Text = struct {
     brushes: []const Shape,
     spawns: []const Point,
     spawn_yaws: []const f32 = &.{},
     sun_dir: Point,
     zones: []const Area = &.{},
+    updrafts: []const Column = &.{},
 };
 
 /// Read a map. Everything in the result lives in `arena`. On
@@ -76,6 +80,8 @@ pub fn parse(
     for (zones, text.zones) |*zone, area| {
         zone.* = .{ .name = area.name, .bounds_min = vector(area.min), .bounds_max = vector(area.max) };
     }
+    const updrafts = try arena.alloc(math.AABB, text.updrafts.len);
+    for (updrafts, text.updrafts) |*updraft, column| updraft.* = .{ .min = vector(column.min), .max = vector(column.max) };
     assert(brushes.len == text.brushes.len);
     assert(spawns.len == text.spawns.len);
     return .{
@@ -84,6 +90,7 @@ pub fn parse(
         .spawn_yaws = text.spawn_yaws,
         .sun_dir = vector(text.sun_dir),
         .zones = zones,
+        .updrafts = updrafts,
     };
 }
 
@@ -151,6 +158,7 @@ test "map file: text becomes the same map as the description it mirrors" {
         \\    .spawns = .{.{ -6, 2, 1 }},
         \\    .sun_dir = .{ 0, 0.6, -0.8 },
         \\    .zones = .{.{ .name = "mid", .min = .{ -2, -1, 0 }, .max = .{ 2, 1, 3 } }},
+        \\    .updrafts = .{.{ .min = .{ -5, 1, 0 }, .max = .{ -3, 2, 4 } }},
         \\}
     , &diagnostics);
     try bake.validate(&desc);
@@ -166,6 +174,8 @@ test "map file: text becomes the same map as the description it mirrors" {
     }, desc.brushes[3].carved.cuts[0]);
     try testing.expectEqual(math.Vec3.init(-6, 2, 1), desc.spawns[0]);
     try testing.expectEqualStrings("mid", desc.zones[0].name);
+    try testing.expectEqual(math.Vec3.init(-5, 1, 0), desc.updrafts[0].min);
+    try testing.expectEqual(math.Vec3.init(-3, 2, 4), desc.updrafts[0].max);
 
     try testing.expectError(error.ParseZon, parse(testing.allocator, arena.allocator(), ".{ .brushs = .{} }", &diagnostics));
 }

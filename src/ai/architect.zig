@@ -101,8 +101,7 @@ pub const Architect = struct {
         self.map.vertices = self.vertices;
         self.bvh = try gpa.create(accel.Bvh);
         errdefer gpa.destroy(self.bvh);
-        accel.initInPlace(self.bvh);
-        accel.buildFromMesh(self.bvh, self.map.vertices, self.map.indices);
+        geom.buildTree(self.bvh, &self.map);
         self.stage.initInPlace(&self.map, self.vertices, self.bvh);
 
         self.second = try known.clone(gpa);
@@ -389,8 +388,7 @@ test "architect: refuses a layout that shuts someone in or lets them ride out, t
     const tree = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(tree);
     const map = try bake.bake(pool, &yard);
-    accel.initInPlace(tree);
-    accel.buildFromMesh(tree, map.vertices, map.indices);
+    geom.buildTree(tree, map);
     var known = try tactics.Ground.init(testing.allocator, map, tree);
     defer known.deinit(testing.allocator);
     const architect = try testing.allocator.create(Architect);

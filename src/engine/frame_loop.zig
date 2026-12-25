@@ -585,7 +585,7 @@ fn runRenderPhase(
     advanceOthers(self, now_ns);
     updateHud(self, now_ns, host_dead);
     updateCombatHud(self, now_ns);
-    if (self.sim.initialised) self.steps.listen(everyone(self, now_ns).latest, self.sim.audio_events);
+    if (self.sim.initialised) self.steps.listen(everyone(self, now_ns).latest, self.bvh.updrafts, self.sim.audio_events);
 
     // 6. The pass contexts live on this stack; the graph keeps their
     // addresses. `now_ns` predates `tickAdvance`, so interpolation agrees
@@ -1071,6 +1071,7 @@ fn produceFxFrame(self: *Engine, now_ns: u64, camera: *const gfx_camera.Camera) 
         .peers = self.peer_frame.instances[0..self.peer_frame.instance_count],
         .teams = self.sim.teams,
         .barrel_shift = gfx_viewmodel.barrelShift(&self.viewmodel, camera),
+        .updrafts = self.bvh.updrafts,
     });
 }
 

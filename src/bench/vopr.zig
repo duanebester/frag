@@ -123,8 +123,7 @@ pub const Course = struct {
 
         const bvh = try gpa.create(accel.Bvh);
         errdefer gpa.destroy(bvh);
-        accel.initInPlace(bvh);
-        accel.buildFromMesh(bvh, map.vertices, map.indices);
+        geom.buildTree(bvh, map);
 
         const routes = try gpa.create(pathing.Routes);
         errdefer gpa.destroy(routes);

@@ -79,6 +79,7 @@ const builtin = @import("builtin");
 
 const bench_util = @import("bench/util.zig");
 const ai_bot = @import("ai/bot.zig");
+const geom = @import("geom/comptime.zig");
 const maps = @import("maps/maps.zig");
 const accel = @import("core/bvh.zig");
 const clock = @import("platform/clock.zig");
@@ -202,11 +203,10 @@ pub fn main(init: std.process.Init) !void {
     const t_bvh_start = clock.nowNanoseconds();
     const bvh = try gpa.create(accel.Bvh);
     defer gpa.destroy(bvh);
-    accel.initInPlace(bvh);
     // The active map, the one players spawn and respawn on
     // (`peerSpawnForSlot`). A different map here put bots inside the
     // wrong geometry and the soak stopped landing hits.
-    accel.buildFromMesh(bvh, maps.active.vertices, maps.active.indices);
+    geom.buildTree(bvh, maps.active);
     const bvh_ns = clock.nowNanoseconds() - t_bvh_start;
     {
         const m = bench_util.fmtNs(bvh_ns);

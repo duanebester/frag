@@ -750,8 +750,7 @@ const Rehearsal = struct {
         const self = try testing.allocator.create(Rehearsal);
         errdefer testing.allocator.destroy(self);
         const map = try map_bake.bake(&self.pool, &skyline.shifting);
-        accel.initInPlace(&self.bvh);
-        accel.buildFromMesh(&self.bvh, map.vertices, map.indices);
+        geom.buildTree(&self.bvh, map);
         self.stage.initInPlace(map, self.pool.vertices[0..map.vertices.len], &self.bvh);
         self.ground = try tactics.Ground.init(testing.allocator, map, &self.bvh);
         errdefer self.ground.deinit(testing.allocator);

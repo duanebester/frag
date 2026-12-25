@@ -42,6 +42,7 @@ const geom = @import("../geom/comptime.zig");
 const input_state = @import("input_state.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
+const updraft = @import("../core/updraft.zig");
 
 // =============================================================================
 // Figure dimensions — re-exported from `geom/figure.zig`
@@ -269,7 +270,7 @@ pub fn initInPlace(self: *Player, spawn_xy: math.Vec3, yaw: f32) void {
 ///   3. Build target horizontal velocity from `cmd.move_*`, or dash
 ///      while a melee swing opens.
 ///   4. Apply the jump impulse if a jump is due (`takeJump`).
-///   5. Apply gravity, unless the player walks.
+///   5. Apply gravity, unless the player walks or a lift carries them.
 ///   6. Compute motion vector and pass to `capsule.moveAndSlide`,
 ///      which integrates position and resolves penetrations against
 ///      the static BVH.
@@ -312,14 +313,15 @@ pub fn update(
 
     // 4. Vertical: jump impulse.
     const late_ticks = takeJump(self, cmd.jump > 0.5);
-    const walking = self.on_ground and late_ticks == null;
+    const lifted = updraft.carries(bvh.updrafts, self.position, self.velocity.z());
+    const walking = self.on_ground and late_ticks == null and !lifted;
     // A late jump gets the speed it would have left had it been on time, so
     // it stays below that jump's arc and never reaches farther. Full speed
     // would add half a metre, enough to jump off maps that are safe now.
     var vz = if (late_ticks) |late| JUMP_SPEED_M_S - GRAVITY_M_S2 * dt_seconds * @as(f32, @floatFromInt(late)) else self.velocity.z();
     // 5. Gravity, in the air only. On the ground it would press the
     // capsule into a slope, and the push back out would carry it downhill.
-    vz = if (walking) 0 else vz - GRAVITY_M_S2 * dt_seconds;
+    vz = if (lifted) updraft.rise(vz, dt_seconds) else if (walking) 0 else vz - GRAVITY_M_S2 * dt_seconds;
 
     self.velocity = math.Vec3.init(horizontal.x(), horizontal.y(), vz);
 
@@ -1024,6 +1026,36 @@ test "standing on a ramp does not creep down it" {
     try testing.expect(p.on_ground);
     for (0..256) |_| update(&p, &input_state.zero_command, 1.0 / 128.0, bvh);
     try testing.expect(p.position.sub(rest).length() < 1e-3);
+}
+
+test "a lift carries feet a metre above a floor 1.5 m over its top" {
+    // Maps are built to this height. Lower strands riders below the floor,
+    // and higher throws them over walls the map relies on. Whoever jumps in,
+    // falls in, or barely sinks into the top must get there too, and soon.
+    const bvh = try emptyBvh();
+    defer testing.allocator.destroy(bvh);
+    bvh.updrafts = &.{.{ .min = math.Vec3.init(-1, -1, 0), .max = math.Vec3.init(1, 1, 3) }};
+    const floor = 4.5;
+    for ([_]struct { height: f32, speed: f32, jump: f32 }{
+        .{ .height = 0.9, .speed = 0, .jump = 0 },
+        .{ .height = 0.9, .speed = 0, .jump = 1 },
+        .{ .height = 2.9, .speed = -7, .jump = 0 },
+        .{ .height = 3, .speed = -0.1, .jump = 0 },
+    }) |entry| {
+        var p: Player = undefined;
+        initInPlace(&p, math.Vec3.zero, 0);
+        p.position = math.Vec3.init(0, 0, entry.height);
+        p.velocity = math.Vec3.init(0, 0, entry.speed);
+        p.on_ground = entry.speed == 0;
+        var cmd = input_state.zero_command;
+        cmd.jump = entry.jump;
+        var feet: f32 = 0;
+        for (0..256) |_| {
+            update(&p, &cmd, 1.0 / 128.0, bvh);
+            feet = @max(feet, p.position.z() - PLAYER_HEIGHT * 0.5);
+        }
+        try testing.expectApproxEqAbs(floor + 1, feet, 0.15);
+    }
 }
 
 /// Step off into empty air and press jump for the one tick `press`. Writes

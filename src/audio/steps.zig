@@ -1,4 +1,4 @@
-//! Footsteps, jumps and landings.
+//! Footsteps, jumps, landings and rides on a lift.
 //!
 //! They are worked out from the snapshots a machine draws and not sent by
 //! the simulation, so a network client hears everyone it sees without a
@@ -16,6 +16,7 @@ const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const snapshot = @import("../core/snapshot.zig");
 const sounds = @import("sounds.zig");
+const updraft = @import("../core/updraft.zig");
 
 /// Half of the stride that the runners and the rifle's bob are drawn with.
 const STEP_LENGTH_M: f32 = 1.3;
@@ -31,6 +32,8 @@ const Feet = struct {
     /// Who this slot held last time, `PLAYER_ID_NONE` for nobody.
     id: u8,
     on_ground: bool,
+    /// In a lift.
+    riding: bool,
     position: math.Vec3,
     vertical_speed: f32,
     /// Ground covered since the last step.
@@ -41,22 +44,25 @@ pub const Steps = struct {
     feet: [limits.MAX_PLAYERS]Feet,
 
     pub fn initInPlace(self: *Steps) void {
-        for (&self.feet) |*feet| feet.* = .{ .id = snapshot.PLAYER_ID_NONE, .on_ground = true, .position = math.Vec3.zero, .vertical_speed = 0, .walked_m = 0 };
+        for (&self.feet) |*feet| feet.* = .{ .id = snapshot.PLAYER_ID_NONE, .on_ground = true, .riding = false, .position = math.Vec3.zero, .vertical_speed = 0, .walked_m = 0 };
         assert(self.feet[0].id == snapshot.PLAYER_ID_NONE);
     }
 
     /// Compare `world` with the last one and push the sounds in between.
     /// Call from the thread that runs the simulation, the ring's one
     /// producer. Hearing the same snapshot twice adds nothing.
-    pub fn listen(self: *Steps, world: *const snapshot.WorldSnapshot, ring: *event_ring.AudioEventRing) void {
+    pub fn listen(self: *Steps, world: *const snapshot.WorldSnapshot, updrafts: []const math.AABB, ring: *event_ring.AudioEventRing) void {
         assert(world.player_count <= limits.MAX_PLAYERS);
         for (self.feet[0..world.player_count], world.players[0..world.player_count], world.player_ids[0..world.player_count], 0..) |*feet, *player, id, slot| {
-            const sound = hear(feet, player, id, slot == 0) orelse continue;
+            const sound = hear(feet, player, updrafts, .{ .id = id, .own = slot == 0 }) orelse continue;
             const at = player.transform.position;
             // A full ring counts its own losses, and a step is no loss.
             _ = event_ring.push(ring, .{
                 .sound_id = sound,
-                .voice_priority = if (sound == sounds.SOUND_ID_LAND) sounds.LAND_VOICE_PRIORITY else sounds.STEP_VOICE_PRIORITY,
+                .voice_priority = switch (sound) {
+                    sounds.SOUND_ID_LAND, sounds.SOUND_ID_LIFT => sounds.LAND_VOICE_PRIORITY,
+                    else => sounds.STEP_VOICE_PRIORITY,
+                },
                 .position_x_q15 = snapshot.quantizePos(at.x()),
                 .position_y_q15 = snapshot.quantizePos(at.y()),
                 .position_z_q15 = snapshot.quantizePos(at.z()),
@@ -68,21 +74,26 @@ pub const Steps = struct {
 };
 
 /// The sound this player's feet made since the last look, if any.
-fn hear(feet: *Feet, player: *const snapshot.PlayerSnapshot, id: u8, own: bool) ?u8 {
+fn hear(feet: *Feet, player: *const snapshot.PlayerSnapshot, updrafts: []const math.AABB, who: struct { id: u8, own: bool }) ?u8 {
     const before = feet.*;
     const position = player.transform.position;
     const velocity = player.velocity.linear;
     assert(position.isFinite());
     assert(velocity.isFinite());
-    feet.id = id;
+    feet.id = who.id;
     feet.on_ground = player.flags & snapshot.PLAYER_FLAG_ON_GROUND != 0;
+    feet.riding = updraft.holds(updrafts, position);
     feet.position = position;
     feet.vertical_speed = velocity.z();
 
     const moved = position.sub(before.position);
-    if (before.id != id or player.health == 0 or moved.length() > RESPAWN_JUMP_M) {
+    if (before.id != who.id or player.health == 0 or moved.length() > RESPAWN_JUMP_M) {
         feet.walked_m = 0;
         return null;
+    }
+    if (feet.riding and !before.riding) {
+        feet.walked_m = 0;
+        return sounds.SOUND_ID_LIFT;
     }
     if (feet.on_ground and !before.on_ground) {
         feet.walked_m = 0;
@@ -96,7 +107,7 @@ fn hear(feet: *Feet, player: *const snapshot.PlayerSnapshot, id: u8, own: bool) 
     if (feet.walked_m < STEP_LENGTH_M) return null;
     // Keep the rest, so the rhythm does not depend on the frame rate.
     feet.walked_m = @mod(feet.walked_m, STEP_LENGTH_M);
-    return if (own) sounds.SOUND_ID_OWN_STEP else sounds.SOUND_ID_STEP;
+    return if (who.own) sounds.SOUND_ID_OWN_STEP else sounds.SOUND_ID_STEP;
 }
 
 // =============================================================================
@@ -146,7 +157,7 @@ const Scene = struct {
         player.velocity.linear = math.Vec3.init(6, 0, 0);
         for (0..frames) |_| {
             player.transform.position = player.transform.position.add(player.velocity.linear.scale(frame_s));
-            self.steps.listen(self.world, self.ring);
+            self.steps.listen(self.world, &.{}, self.ring);
         }
         player.velocity.linear = math.Vec3.zero;
     }
@@ -155,7 +166,7 @@ const Scene = struct {
 test "steps: running sounds the same at any frame rate, and own steps are told apart" {
     const scene = try Scene.init();
     defer scene.deinit();
-    scene.steps.listen(scene.world, scene.ring);
+    scene.steps.listen(scene.world, &.{}, scene.ring);
     // 3 seconds at 6 m/s is 18 m: 13 whole steps.
     scene.run(0, 180, 1.0 / 60.0);
     scene.run(1, 720, 1.0 / 240.0);
@@ -163,31 +174,51 @@ test "steps: running sounds the same at any frame rate, and own steps are told a
     try testing.expectEqual(13, counts[sounds.SOUND_ID_OWN_STEP]);
     try testing.expectEqual(13, counts[sounds.SOUND_ID_STEP]);
     // Standing still is silent.
-    for (0..100) |_| scene.steps.listen(scene.world, scene.ring);
+    for (0..100) |_| scene.steps.listen(scene.world, &.{}, scene.ring);
     try testing.expectEqual(0, event_ring.pendingCount(scene.ring));
 }
 
 test "steps: a jump and its landing sound once, a respawn and a corpse never" {
     const scene = try Scene.init();
     defer scene.deinit();
-    scene.steps.listen(scene.world, scene.ring);
+    scene.steps.listen(scene.world, &.{}, scene.ring);
     const player = &scene.world.players[1];
     player.flags = 0;
     for ([_]f32{ 5.7, 2, -2, -5.6 }) |speed| {
         player.velocity.linear = math.Vec3.init(0, 0, speed);
-        scene.steps.listen(scene.world, scene.ring);
+        scene.steps.listen(scene.world, &.{}, scene.ring);
     }
     player.flags = snapshot.PLAYER_FLAG_ON_GROUND;
     player.velocity.linear = math.Vec3.zero;
-    for (0..3) |_| scene.steps.listen(scene.world, scene.ring);
+    for (0..3) |_| scene.steps.listen(scene.world, &.{}, scene.ring);
     const counts = scene.heard();
     try testing.expectEqual(1, counts[sounds.SOUND_ID_JUMP]);
     try testing.expectEqual(1, counts[sounds.SOUND_ID_LAND]);
 
     player.velocity.linear = math.Vec3.init(6, 0, 0);
     player.transform.position = math.Vec3.init(20, 0, 0);
-    scene.steps.listen(scene.world, scene.ring);
+    scene.steps.listen(scene.world, &.{}, scene.ring);
     player.health = 0;
     scene.run(1, 60, 1.0 / 60.0);
     try testing.expectEqual(0, event_ring.pendingCount(scene.ring));
+}
+
+test "steps: a ride on a lift sounds once, when the rider steps in" {
+    // Walks in from the side, rises past the top of the column, and lands
+    // on a floor above it, at 60 frames a second.
+    const scene = try Scene.init();
+    defer scene.deinit();
+    const column = [_]math.AABB{.{ .min = math.Vec3.init(1, -1, 0), .max = math.Vec3.init(3, 1, 3) }};
+    const player = &scene.world.players[1];
+    player.transform.position = math.Vec3.init(0.5, 0, 0.9);
+    scene.steps.listen(scene.world, &column, scene.ring);
+    try testing.expectEqual(0, event_ring.pendingCount(scene.ring));
+    player.flags = 0;
+    for ([_]f32{ 0.9, 1.4, 2.4, 3.4, 4.4, 5.2 }) |height| {
+        player.transform.position = math.Vec3.init(1.5, 0, height);
+        scene.steps.listen(scene.world, &column, scene.ring);
+    }
+    const counts = scene.heard();
+    try testing.expectEqual(1, counts[sounds.SOUND_ID_LIFT]);
+    try testing.expectEqual(0, counts[sounds.SOUND_ID_JUMP]);
 }

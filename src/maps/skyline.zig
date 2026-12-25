@@ -488,6 +488,10 @@ fn compose(canvas: *surfaces.Canvas, carver: *carve.Carver, map: *const bake.Map
     assert(map.brushes.len > 0);
     for (map.brushes, 0..) |*brush, index| try draw(canvas, carver, brush, if (index == 0) .roof else null);
     if (map.look == .skyline and map.parts.len == 0) lamps(canvas, -7.2, 7.2);
+    for (map.updrafts) |*column| {
+        const pad = geom.updraftPad(column);
+        canvas.flat(.{ pad[0].position, pad[1].position, pad[2].position, pad[3].position }, pad[0].normal, @backingInt(bake.Material.runner));
+    }
     var count: u32 = 0;
     for (map.parts, 0..) |*part, part_index| for (part.pieces) |*piece| {
         const first_vertex = canvas.vertex_count;
@@ -658,8 +662,7 @@ test "Skyline: the visual mesh hides nothing solid and leaves the routes open" {
     defer testing.allocator.destroy(ambient);
 
     const map = try bake.bake(pool, &desc);
-    accel.initInPlace(tree);
-    accel.buildFromMesh(tree, map.vertices, map.indices);
+    geom.buildTree(tree, map);
     occlusion.initInPlace(ambient);
     const canvas = try testing.allocator.create(surfaces.Canvas);
     defer testing.allocator.destroy(canvas);

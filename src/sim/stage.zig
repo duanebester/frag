@@ -420,8 +420,7 @@ const Rig = struct {
         const self = try testing.allocator.create(Rig);
         errdefer testing.allocator.destroy(self);
         const map = try bake.bake(&self.pool, &yard);
-        accel.initInPlace(&self.bvh);
-        accel.buildFromMesh(&self.bvh, map.vertices, map.indices);
+        geom.buildTree(&self.bvh, map);
         self.stage.initInPlace(map, self.pool.vertices[0..map.vertices.len], &self.bvh);
         pawn.initInPlace(&self.host, v(-8, -8, 0), 0);
         decal.initInPlace(&self.decals);

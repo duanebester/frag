@@ -72,7 +72,8 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
      [--side blue|red] [--map NAME | --map SEED | --skyline] [--gun NAME | --gun FILE]
      [--director] [--adviser HOST:PORT] [--drill PLACES] [--windowed]
 
-  --map NAME           play another map (offline only): skyline_shifting, or a
+  --map NAME           play another map (offline only): skyline_shifting,
+                       lift_yard (a small roof with two lifts), or a
                        map from the scoring test, such as sniper_perch,
                        sky_perch or watched_door
   --map SEED           play the generated rooftop with that number (offline

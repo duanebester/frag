@@ -823,10 +823,9 @@ fn initCollision(self: *Engine, gpa: std.mem.Allocator) !void {
     // the startup banner can print them.
     self.bvh = try gpa.create(accel.Bvh);
     errdefer gpa.destroy(self.bvh);
-    accel.initInPlace(self.bvh);
 
     const t_bvh_start = clock.nowNanoseconds();
-    accel.buildFromMesh(self.bvh, maps.active.vertices, maps.active.indices);
+    geom.buildTree(self.bvh, maps.active);
     self.bvh_build_ns = clock.nowNanoseconds() - t_bvh_start;
 
     self.ao = try gpa.create(occlusion.AoPool);
@@ -858,7 +857,7 @@ fn lightMap(
     if (!description.look.outdoors()) {
         // Only that shader can draw a piece away from where it was baked.
         if (moves) return error.MovingMapNeedsSkylineLook;
-        const painted = try map_bake.paintRamps(self.map_pool, description);
+        const painted = try map_bake.paintWaysUp(self.map_pool, description);
         occlusion.bakeFromMesh(self.ao, self.bvh, painted.vertices);
         return .{ .vertices = painted.vertices, .indices = painted.indices, .light = self.ao.slice() };
     }

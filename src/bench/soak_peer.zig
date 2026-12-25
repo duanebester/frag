@@ -64,6 +64,7 @@ const assert = std.debug.assert;
 
 const archetype = @import("../ecs/archetype.zig");
 const audio_event = @import("../audio/event_ring.zig");
+const geom = @import("../geom/comptime.zig");
 const maps = @import("../maps/maps.zig");
 const accel = @import("../core/bvh.zig");
 const clock = @import("../platform/clock.zig");
@@ -612,8 +613,7 @@ const testing = std.testing;
 
 fn freshBvh(gpa: std.mem.Allocator) !*accel.Bvh {
     const b = try gpa.create(accel.Bvh);
-    accel.initInPlace(b);
-    accel.buildFromMesh(b, maps.active.vertices, maps.active.indices);
+    geom.buildTree(b, maps.active);
     return b;
 }
 

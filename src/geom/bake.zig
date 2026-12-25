@@ -137,6 +137,8 @@ pub const MapDesc = struct {
     /// Optional facing per spawn (radians); empty or one per spawn.
     spawn_yaws: []const f32 = &.{},
     look: Look = .plain,
+    /// Columns of air that carry people up (`core/updraft.zig`).
+    updrafts: []const math.AABB = &.{},
     /// What the director can change during play.
     parts: []const Part = &.{},
 };
@@ -208,6 +210,7 @@ pub const BakeError = error{
     TooManyCuts,
     TooManyPieces,
     TooManyParts,
+    TooManyUpdrafts,
     BadPart,
     NonFiniteCoordinate,
     OutOfExtent,
@@ -219,6 +222,7 @@ pub const BakeError = error{
     DuplicateZoneName,
     SpawnOutsideMap,
     ZoneOutsideMap,
+    UpdraftOutsideMap,
 };
 
 /// Fixed-capacity output of `bake`. ~25 MiB (16 MiB of vertices), so it
@@ -233,6 +237,7 @@ pub const MapPool = struct {
     zones: [limits.MAX_MAP_ZONES]geom.Zone,
     zone_names: [limits.MAX_MAP_ZONES][limits.MAX_ZONE_NAME_BYTES]u8,
     pieces: [limits.MAX_MAP_PIECES]geom.Piece,
+    updrafts: [limits.MAX_MAP_UPDRAFTS]math.AABB,
     carver: carve.Carver,
     map: geom.BakedMap,
 };
@@ -428,6 +433,8 @@ pub fn validate(desc: *const MapDesc) BakeError!void {
     }
     try validateZones(desc.zones);
     try validateParts(desc);
+    if (desc.updrafts.len > limits.MAX_MAP_UPDRAFTS) return error.TooManyUpdrafts;
+    for (desc.updrafts) |column| try validateCorners(column.min, column.max);
 
     assert(vertex_total <= limits.MAX_VERTICES_TOTAL);
     assert(index_total <= limits.MAX_INDICES_TOTAL);
@@ -437,9 +444,10 @@ pub fn validate(desc: *const MapDesc) BakeError!void {
 // Emission
 // =============================================================================
 
-/// The baked map with arrows painted up its ramps, for drawing only. The
-/// arrows go into the pool behind the map, so collision never sees them.
-pub fn paintRamps(pool: *MapPool, desc: *const MapDesc) BakeError!geom.Brush {
+/// The baked map with its ways up painted on: arrows on ramps, a square under
+/// each lift. For drawing only: the paint goes into the pool behind the map,
+/// so collision never sees it.
+pub fn paintWaysUp(pool: *MapPool, desc: *const MapDesc) BakeError!geom.Brush {
     var vertex_count: u32 = @intCast(pool.map.vertices.len);
     var index_count: u32 = @intCast(pool.map.indices.len);
     assert(vertex_count > 0);
@@ -448,17 +456,22 @@ pub fn paintRamps(pool: *MapPool, desc: *const MapDesc) BakeError!geom.Brush {
         const ramp = brush.wedge;
         for (0..limits.MAX_RAMP_ARROWS) |index| {
             const arms = geom.rampArrow(ramp.min, ramp.max, ramp.rising_axis, @intCast(index)) orelse break;
-            for (arms) |arm| {
-                if (vertex_count + arm.len > pool.vertices.len) return error.TooManyVertices;
-                if (index_count + 6 > pool.indices.len) return error.TooManyIndices;
-                var painted = arm;
-                for (&painted) |*vertex| vertex.normal.v[3] = @floatFromInt(@backingInt(Material.runner));
-                copyMesh(&pool.vertices, &pool.indices, &vertex_count, &index_count, &painted, &.{ 0, 1, 2, 0, 2, 3 });
-            }
+            for (&arms) |*arm| try paint(pool, &vertex_count, &index_count, arm);
         }
     }
+    for (desc.updrafts) |*column| try paint(pool, &vertex_count, &index_count, &geom.updraftPad(column));
     assert(index_count % 3 == 0);
     return .{ .vertices = pool.vertices[0..vertex_count], .indices = pool.indices[0..index_count] };
+}
+
+fn paint(pool: *MapPool, vertex_count: *u32, index_count: *u32, quad: *const [4]Vertex) BakeError!void {
+    assert(vertex_count.* >= pool.map.vertices.len);
+    assert(index_count.* >= pool.map.indices.len);
+    if (vertex_count.* + quad.len > pool.vertices.len) return error.TooManyVertices;
+    if (index_count.* + 6 > pool.indices.len) return error.TooManyIndices;
+    var painted = quad.*;
+    for (&painted) |*vertex| vertex.normal.v[3] = @floatFromInt(@backingInt(Material.runner));
+    copyMesh(&pool.vertices, &pool.indices, vertex_count, index_count, &painted, &.{ 0, 1, 2, 0, 2, 3 });
 }
 
 /// Append one brush at the running offsets. Indices are shifted by the
@@ -582,7 +595,7 @@ fn containsPoint(bounds: math.AABB, point: math.Vec3) bool {
     return true;
 }
 
-/// Copy spawns and zones (names included) into the pool so the baked
+/// Copy spawns, lifts and zones (names included) into the pool so the baked
 /// map owns everything it points at; the description may be transient.
 fn copyPlacement(pool: *MapPool, desc: *const MapDesc) void {
     assert(desc.spawns.len <= limits.MAX_MAP_SPAWNS);
@@ -590,6 +603,7 @@ fn copyPlacement(pool: *MapPool, desc: *const MapDesc) void {
 
     @memcpy(pool.spawns[0..desc.spawns.len], desc.spawns);
     @memcpy(pool.spawn_yaws[0..desc.spawn_yaws.len], desc.spawn_yaws);
+    @memcpy(pool.updrafts[0..desc.updrafts.len], desc.updrafts);
     for (desc.zones, 0..) |zone, i| {
         const name_buffer = &pool.zone_names[i];
         @memset(name_buffer, 0); // CLAUDE rule 21: no stale bytes after the name.
@@ -659,6 +673,10 @@ pub fn bake(pool: *MapPool, desc: *const MapDesc) BakeError!*const geom.BakedMap
         if (!containsPoint(bounds, zone.bounds_min)) return error.ZoneOutsideMap;
         if (!containsPoint(bounds, zone.bounds_max)) return error.ZoneOutsideMap;
     }
+    for (desc.updrafts) |column| {
+        if (!containsPoint(bounds, column.min)) return error.UpdraftOutsideMap;
+        if (!containsPoint(bounds, column.max)) return error.UpdraftOutsideMap;
+    }
 
     copyPlacement(pool, desc);
     pool.map = .{
@@ -671,6 +689,7 @@ pub fn bake(pool: *MapPool, desc: *const MapDesc) BakeError!*const geom.BakedMap
         .zones = pool.zones[0..desc.zones.len],
         .spawn_yaws = pool.spawn_yaws[0..desc.spawn_yaws.len],
         .pieces = pool.pieces[0..piece_count],
+        .updrafts = pool.updrafts[0..desc.updrafts.len],
     };
     assert(pool.map.vertices.len == vertex_offset);
     return &pool.map;
@@ -683,6 +702,7 @@ pub fn comptimeBake(comptime desc: MapDesc) geom.BakedMap {
     @setEvalBranchQuota(1_000_000);
     comptime validate(&desc) catch |err| @compileError("invalid map: " ++ @errorName(err));
     comptime if (desc.parts.len > 0) @compileError("moving pieces bake at startup only");
+    comptime if (desc.updrafts.len > 0) @compileError("lifts bake at startup only");
 
     comptime var brushes: [desc.brushes.len]geom.Brush = undefined;
     inline for (desc.brushes, 0..) |brush, i| {
@@ -838,6 +858,20 @@ test "bake: invalid descriptions are rejected with a specific error" {
         if (case.sun) |s| desc.sun_dir = s;
         try testing.expectError(case.expected, bake(pool, &desc));
     }
+    const Lift = struct { column: math.AABB, expected: BakeError };
+    for ([_]Lift{
+        .{ .column = .{ .min = math.Vec3.init(0, 0, 0), .max = math.Vec3.init(1, 1, 0) }, .expected = error.DegenerateBrush },
+        .{ .column = .{ .min = math.Vec3.init(0, 0, 0), .max = math.Vec3.init(1, nan, 1) }, .expected = error.NonFiniteCoordinate },
+        .{ .column = .{ .min = math.Vec3.init(0, 0, 0), .max = math.Vec3.init(1, 1, 9) }, .expected = error.UpdraftOutsideMap },
+    }) |case| {
+        var desc = test_desc;
+        desc.updrafts = &.{case.column};
+        try testing.expectError(case.expected, bake(pool, &desc));
+    }
+    var windy = test_desc;
+    windy.updrafts = &@as([limits.MAX_MAP_UPDRAFTS + 1]math.AABB, @splat(.{ .min = math.Vec3.zero, .max = math.Vec3.init(1, 1, 1) }));
+    try testing.expectError(error.TooManyUpdrafts, bake(pool, &windy));
+
     var empty = test_desc;
     empty.brushes = &.{};
     try testing.expectError(error.NoBrushes, bake(pool, &empty));

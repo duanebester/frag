@@ -75,8 +75,7 @@ pub const Ground = struct {
 
         const bvh = try gpa.create(accel.Bvh);
         errdefer gpa.destroy(bvh);
-        accel.initInPlace(bvh);
-        accel.buildFromMesh(bvh, map.vertices, map.indices);
+        geom.buildTree(bvh, map);
         assert(bvh.tri_count > 0);
         return .{ .pool = pool, .bvh = bvh, .known = try tactics.Ground.init(gpa, map, bvh) };
     }

@@ -21,6 +21,7 @@
 //!  11 — `SOUND_ID_CLINK`    (a grenade bounces).
 //!  12 — `SOUND_ID_BLAST`    (a grenade goes off).
 //!  18 — `SOUND_ID_SNIPER`   (one heavy shot).
+//!  19 — `SOUND_ID_LIFT`     (somebody steps into a lift).
 //!
 //! Enemy-hit confirm (hitsound) note
 //! ---------------------------------
@@ -254,6 +255,18 @@ const land_pcm: [synth.samplesFor(0.190)]i16 = synth.envelope(
     .{ .attack_ms = 1, .decay_ms = 180, .peak_gain = 0.8, .sustain_gain = 0.8 },
 );
 
+pub const SOUND_ID_LIFT: u8 = 19;
+
+/// A rush of air as long as a ride, with a hum under it that no other sound
+/// has. It gives a rider away to everyone near.
+const lift_pcm: [synth.samplesFor(0.900)]i16 = synth.envelope(
+    synth.mix(
+        synth.mix(synth.sine(164.0, 0.900, 0.20), synth.sine(247.0, 0.900, 0.14)),
+        synth.mix(synth.rumble(0x4C49_4654, 0.900), synth.noise(0x5752_5348, 0.900, 0.10)), // "LIFT", "WRSH"
+    ),
+    .{ .attack_ms = 110, .decay_ms = 700, .peak_gain = 0.9, .sustain_gain = 0.9 },
+);
+
 /// How far each playing may stray from the recorded pitch, as a share. The
 /// same recording twice in a row is what makes a burst sound like a machine.
 /// Tones that carry a meaning, such as a headshot, always sound the same.
@@ -341,6 +354,7 @@ const sounds: [limits.MAX_SOUND_IDS]Sound = .{
     .{ .pcm_ptr = &jump_pcm, .pcm_len = jump_pcm.len, .gain = 0.30 }, // 16 jump
     .{ .pcm_ptr = &land_pcm, .pcm_len = land_pcm.len, .gain = 0.60 }, // 17 landing
     .{ .pcm_ptr = &sniper_pcm, .pcm_len = sniper_pcm.len, .gain = 1.0 }, // 18 sniper
+    .{ .pcm_ptr = &lift_pcm, .pcm_len = lift_pcm.len, .gain = 0.7 }, // 19 lift
 };
 
 /// Look up a sound by `sound_id`. Returns the silence sentinel for
@@ -456,7 +470,8 @@ test "totalBytes: sums all PCM lengths" {
         @as(u32, step_pcm.len * 2 * @sizeOf(i16)) + // slots 14 and 15 share one
         @as(u32, jump_pcm.len * @sizeOf(i16)) + // slot 16
         @as(u32, land_pcm.len * @sizeOf(i16)) + // slot 17
-        @as(u32, sniper_pcm.len * @sizeOf(i16)); // slot 18
+        @as(u32, sniper_pcm.len * @sizeOf(i16)) + // slot 18
+        @as(u32, lift_pcm.len * @sizeOf(i16)); // slot 19
     try testing.expectEqual(expected, totalBytes());
 }
 

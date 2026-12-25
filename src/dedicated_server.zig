@@ -23,6 +23,7 @@ const assert = std.debug.assert;
 const accel = @import("core/bvh.zig");
 const arena = @import("core/arena.zig");
 const input_state = @import("game/input_state.zig");
+const geom = @import("geom/comptime.zig");
 const limits = @import("limits.zig");
 const map_bake = @import("geom/bake.zig");
 const maps = @import("maps/maps.zig");
@@ -56,8 +57,7 @@ pub fn main(init: std.process.Init) !void {
     maps.activate(try map_bake.bake(pool, maps.default_desc));
 
     const bvh = try gpa.create(accel.Bvh);
-    accel.initInPlace(bvh);
-    accel.buildFromMesh(bvh, maps.active.vertices, maps.active.indices);
+    geom.buildTree(bvh, maps.active);
 
     const server = try gpa.create(soak_peer.SoakPeer);
     try soak_peer.soakPeerInitInPlace(server, gpa, bvh, config, 0, 0x5E2_7E2);

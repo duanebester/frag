@@ -18,6 +18,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const input_state = @import("../game/input_state.zig");
+const geom = @import("../geom/comptime.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const pathing = @import("routes.zig");
@@ -586,8 +587,7 @@ const Drill = struct {
         const self = try testing.allocator.create(Drill);
         errdefer testing.allocator.destroy(self);
         const map = try map_bake.bake(&self.pool, desc);
-        accel.initInPlace(&self.bvh);
-        accel.buildFromMesh(&self.bvh, map.vertices, map.indices);
+        geom.buildTree(&self.bvh, map);
         self.ground = try tactics.Ground.init(testing.allocator, map, &self.bvh);
         peers.peerPlayersInitInPlace(&self.peer_players);
         vitals.healthInitInPlace(&self.health);

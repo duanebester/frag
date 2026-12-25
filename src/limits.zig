@@ -218,6 +218,9 @@ pub const MAX_RAMP_ARROWS: u32 = 8;
 /// Named zones (`mid`, `b_ramp`, …) are the vocabulary bot orders and
 /// the game master refer to; a handful per map, 64 is generous.
 pub const MAX_MAP_ZONES: u32 = 64;
+/// Lifts on one map (`core/updraft.zig`). Every tick checks each body
+/// against all of them, so there is no tree to search.
+pub const MAX_MAP_UPDRAFTS: u32 = 8;
 /// Zone names are short identifiers that also go into LLM prompts, so a
 /// tight cap keeps prompts small.
 pub const MAX_ZONE_NAME_BYTES: u32 = 16;
@@ -635,7 +638,7 @@ pub const MAX_SOUND_DURATION_SAMPLES: u32 = 96000;
 /// Index 0 is reserved for silence so a stray `sound_id = 0` event is a
 /// no-op rather than a buffer-OOB read; indices 1..N hold the palette
 /// (`SOUND_ID_FIRE`, `SOUND_ID_IMPACT`, …). Every slot is in use.
-pub const MAX_SOUND_IDS: u32 = 19;
+pub const MAX_SOUND_IDS: u32 = 20;
 
 // =============================================================================
 // Window / platform (Phase 1)

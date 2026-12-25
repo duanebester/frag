@@ -12,6 +12,7 @@ const assert = std.debug.assert;
 
 const accel = @import("../core/bvh.zig");
 const input_state = @import("../game/input_state.zig");
+const geom = @import("../geom/comptime.zig");
 const limits = @import("../limits.zig");
 const maps = @import("../maps/maps.zig");
 const math = @import("../core/math.zig");
@@ -701,8 +702,7 @@ test "BotDriver: movement axes change at most once per MOVE_CHANGE_PERIOD ticks"
 /// must respect real cover.
 fn activeMapBvhForTest() !*accel.Bvh {
     const bvh = try testing.allocator.create(accel.Bvh);
-    accel.initInPlace(bvh);
-    accel.buildFromMesh(bvh, maps.active.vertices, maps.active.indices);
+    geom.buildTree(bvh, maps.active);
     return bvh;
 }
 

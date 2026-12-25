@@ -555,8 +555,9 @@ pub const FxInstance = extern struct {
 /// A `puff` is fire that cools to smoke, and reads its color as heat in x,
 /// a random number in y, the height of its center above the ground in z and
 /// opacity in w. A `glow` lights the surfaces around its center. A `chunk`
-/// is a jagged lump, and reads a random number in x and opacity in w.
-pub const FxShape = enum(u8) { hole = 0, streak = 1, spark = 2, ball = 3, shell = 4, puff = 5, glow = 6, chunk = 7 };
+/// is a jagged lump, and reads a random number in x and opacity in w. A
+/// `wisp` is a soft stripe in its own color, which shows on white walls.
+pub const FxShape = enum(u8) { hole = 0, streak = 1, spark = 2, ball = 3, shell = 4, puff = 5, glow = 6, chunk = 7, wisp = 8 };
 
 comptime {
     assert(@sizeOf(FxInstance) == 64);
@@ -603,7 +604,7 @@ pub const fx_msl: [:0]const u8 =
     \\    float4 eye;
     \\};
     \\
-    \\constant uint HOLE = 0, STREAK = 1, BALL = 3, SHELL = 4, PUFF = 5, GLOW = 6, CHUNK = 7;
+    \\constant uint HOLE = 0, STREAK = 1, BALL = 3, SHELL = 4, PUFF = 5, GLOW = 6, CHUNK = 7, WISP = 8;
     \\
     \\struct VsFxOut {
     \\    float4 position [[position]];
@@ -761,6 +762,9 @@ pub const fx_msl: [:0]const u8 =
     \\        }
     \\        color = mix(float3(0.03), float3(0.16, 0.16, 0.18), step(0.0, p.x + 0.4 * p.y));
     \\        alpha *= saturate(0.5 - outside / max(fwidth(outside), 1e-4));
+    \\    } else if (in.shape == WISP) {
+    \\        float across = saturate(1.0 - abs(p.y));
+    \\        alpha *= smoothstep(0.0, 0.6, across) * saturate(1.0 - p.x * p.x);
     \\    } else {
     \\        // A white-hot point inside a round flash.
     \\        float flash = saturate(1.0 - r);

@@ -81,9 +81,11 @@ const teams = @import("../sim/teams.zig");
 ///   * up to `MAX_HIT_SPARKS` hit flashes, each with its spray
 ///   * up to one kill burst per other player
 ///   * up to `MAX_PROJECTILES` grenades or blasts
+///   * up to `MAX_MAP_UPDRAFTS` lifts
 pub const MAX_FX_INSTANCES: u32 =
     limits.MAX_DECALS + limits.MAX_TRACERS + limits.MAX_HIT_SPARKS * (1 + HIT_SPRAY_COUNT) +
-    (limits.MAX_PLAYERS - 1) * (1 + KILL_SPRAY_COUNT) + limits.MAX_PROJECTILES * BLAST_INSTANCES;
+    (limits.MAX_PLAYERS - 1) * (1 + KILL_SPRAY_COUNT) + limits.MAX_PROJECTILES * BLAST_INSTANCES +
+    limits.MAX_MAP_UPDRAFTS * UPDRAFT_STREAKS;
 
 /// Glowing streaks thrown off by one hit, and by a kill.
 const HIT_SPRAY_COUNT: u32 = 8;
@@ -118,6 +120,12 @@ const BLAST_CHUNK_COUNT: u32 = 12;
 const BLAST_CHUNK_SECONDS: f32 = 0.90;
 /// Everything above, with one flash, glow, shell and ring.
 const BLAST_INSTANCES: u32 = 4 + BLAST_SPRAY_COUNT + BLAST_PUFF_COUNT + BLAST_CHUNK_COUNT;
+/// Streaks that climb a lift, in the yellow that marks every way up. Slower
+/// than a rider, or they would flicker.
+const UPDRAFT_STREAKS: u32 = 18;
+const UPDRAFT_STREAK_M_S: f32 = 3.5;
+const UPDRAFT_STREAK_WIDTH_M: f32 = 0.07;
+const UPDRAFT_COLOR = [3]f32{ 1.0, 0.55, 0.03 };
 /// Larger than the ball that bounces, to be seen coming.
 const GRENADE_RADIUS_M: f32 = 0.13;
 const GRENADE_TRAIL_SECONDS: f32 = 0.13;
@@ -297,6 +305,8 @@ pub const ProduceInputs = struct {
     /// From the sim's muzzle to the barrel as drawn, for the viewer's own
     /// tracers. Not zero while aiming (`viewmodel.barrelShift`).
     barrel_shift: math.Vec3,
+    /// The map's lifts.
+    updrafts: []const math.AABB,
 };
 
 /// Build the per-frame instance list. Reads decals + tracers from
@@ -317,6 +327,7 @@ pub fn produce(frame: *FxFrame, inputs: ProduceInputs) void {
     frame.eye = inputs.eye;
 
     appendDecals(frame, inputs.snap, inputs.eye);
+    appendUpdrafts(frame, &inputs);
     appendTracers(frame, inputs.snap, inputs.eye, inputs.barrel_shift);
     // Hit sparks last so they draw on top of any overlapping decal
     // or tracer — the "I connected" flash should never be punched
@@ -366,6 +377,33 @@ fn appendDecals(frame: *FxFrame, snap: *const snapshot.WorldSnapshot, eye: math.
             .color = color,
         });
     }
+}
+
+/// Each streak is a formula of its number and the time, so nothing is
+/// stored between frames.
+fn appendUpdrafts(frame: *FxFrame, inputs: *const ProduceInputs) void {
+    assert(inputs.updrafts.len <= limits.MAX_MAP_UPDRAFTS);
+    // In doubles, or the streaks would stutter after an hour.
+    const now_s = (@as(f64, @floatFromInt(inputs.snap.tick)) + inputs.alpha) / limits.SIM_HZ;
+    for (inputs.updrafts, 0..) |*column, column_index| for (0..UPDRAFT_STREAKS) |index| {
+        const seed = @as(u32, @intCast(column_index)) *% 1543 +% @as(u32, @intCast(index)) *% 4;
+        const size = column.max.sub(column.min);
+        const length = 0.5 + 0.7 * unitHash(seed);
+        const climb = size.z() / (UPDRAFT_STREAK_M_S * (0.7 + 0.6 * unitHash(seed +% 1)));
+        const share: f32 = @floatCast(@mod(now_s / climb + unitHash(seed), 1));
+        const middle = column.min.add(math.Vec3.init(
+            size.x() * (0.08 + 0.84 * unitHash(seed +% 2)),
+            size.y() * (0.08 + 0.84 * unitHash(seed +% 3)),
+            length / 2 + share * size.z(),
+        ));
+        const side = math.Vec3.z_axis.cross(middle.sub(inputs.eye));
+        appendInstance(frame, .{
+            .center = math.Vec4.fromVec3(middle, @backingInt(shaders.FxShape.wisp)),
+            .axis_u = math.Vec4.fromVec3(math.Vec3.z_axis, length),
+            .axis_v = math.Vec4.fromVec3(if (side.length() > 1e-4) side.normalize() else math.Vec3.x_axis, UPDRAFT_STREAK_WIDTH_M),
+            .color = math.Vec4.init(UPDRAFT_COLOR[0], UPDRAFT_COLOR[1], UPDRAFT_COLOR[2], 0.85 * @sin(share * std.math.pi)),
+        });
+    };
 }
 
 // =============================================================================
@@ -839,6 +877,7 @@ fn neutralInputs(snap: *const snapshot.WorldSnapshot) ProduceInputs {
         .peers = &.{},
         .teams = null,
         .barrel_shift = math.Vec3.zero,
+        .updrafts = &.{},
     };
 }
 
@@ -1124,7 +1163,7 @@ test "unpackRgbaWithFade: fade=0 zeroes alpha but not rgb" {
     try testing.expect(c.x() > 0); // still has chroma
 }
 
-test "every hit, kill and grenade bursting at once stays inside the cap" {
+test "every hit, kill, lift and grenade bursting at once stays inside the cap" {
     // The appenders assert the cap, so an undersized buffer would crash
     // the game in the busiest fight. Streaks need some age to have length,
     // and must still be alive, so the kills are 20 ms old.
@@ -1155,6 +1194,7 @@ test "every hit, kill and grenade bursting at once stays inside the cap" {
     };
     var inputs = neutralInputs(&snap);
     inputs.peers = &peers;
+    inputs.updrafts = &@as([limits.MAX_MAP_UPDRAFTS]math.AABB, @splat(.{ .min = math.Vec3.zero, .max = math.Vec3.init(2, 2, 3) }));
     var frame: FxFrame = undefined;
     fxFrameInitInPlace(&frame);
     produce(&frame, inputs);

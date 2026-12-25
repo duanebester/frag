@@ -90,6 +90,8 @@ pub const Routes = struct {
     scratch: [limits.MAX_ROUTE_PLACES]u32,
     landings: [BATCH_PLACES][MOVES]Landing,
     origin: math.Vec3,
+    /// Whether the map has any, which decides what a bot in the air does.
+    has_updrafts: bool,
     report: Report,
 };
 
@@ -150,6 +152,8 @@ pub noinline fn explore(self: *Routes, map: *const geom.BakedMap, bvh: *const ac
     assert(options.workers <= limits.EXPLORE_WORKERS);
     self.count = 0;
     self.origin = map.bounds_min;
+    self.has_updrafts = map.updrafts.len > 0;
+    assert(bvh.updrafts.len == map.updrafts.len);
     @memset(&self.table, NONE);
     self.report = .{ .escapes = 0, .first_escape = null, .sealed_spawns = 0, .traps = 0, .first_trap = null, .zones_reached = 0 };
 
@@ -607,13 +611,26 @@ pub fn steer(walker: *Walker, planner: *Planner, self: *const Routes, player: *c
         }
     }
     if (walker.step_index >= walker.step_count) {
-        if (!player.on_ground) return HOLD;
+        if (!player.on_ground) return if (self.has_updrafts) seekFloor(self, player) else HOLD;
         if (near(player.position, self.positions[goal])) return .{ .x = 0, .y = 0, .jump = false, .arrived = true };
         plan(walker, planner, self, player.position, goal);
         if (walker.step_count == 0) return HOLD;
     }
     if (walker.straight and player.on_ground) straighten(walker, self, player.position);
     return follow(walker, self, player);
+}
+
+/// Push a bot in the air without a route toward the nearest place to stand.
+/// Holding still would leave one knocked about in a lift bobbing there.
+fn seekFloor(self: *const Routes, player: *const pawn.Player) Steer {
+    assert(self.has_updrafts);
+    assert(!player.on_ground);
+    const target = self.positions[nearestPlace(self, player.position)];
+    const x = target.x() - player.position.x();
+    const y = target.y() - player.position.y();
+    const distance = @sqrt(x * x + y * y);
+    if (distance < 0.05) return HOLD;
+    return .{ .x = x / distance, .y = y / distance, .jump = false, .arrived = false };
 }
 
 /// Turn a world-space push into the movement keys, for the way the player
@@ -875,8 +892,7 @@ const Rig = struct {
             .sun_dir = at(0, 0, -1),
             .zones = zones,
         });
-        accel.initInPlace(bvh);
-        accel.buildFromMesh(bvh, map.vertices, map.indices);
+        geom.buildTree(bvh, map);
         try explore(routes, map, bvh, .{});
         return .{ .pool = pool, .bvh = bvh, .routes = routes, .map = map };
     }
@@ -995,5 +1011,68 @@ test "walker: crosses open floor in a straight line, and still goes round a wall
         } else return error.NeverArrived;
         try testing.expect(walker.straight); // Nothing got in the way.
         if (rig == &open) try testing.expect(drift < 0.25) else try testing.expect(drift > 1);
+    }
+}
+
+/// The lift yard, explored. `updrafts` replaces its lifts.
+fn liftRig(updrafts: []const math.AABB) !Rig {
+    var desc = @import("../maps/lift_yard.zig").desc;
+    desc.updrafts = updrafts;
+    const pool = try testing.allocator.create(bake.MapPool);
+    errdefer testing.allocator.destroy(pool);
+    const bvh = try testing.allocator.create(accel.Bvh);
+    errdefer testing.allocator.destroy(bvh);
+    const routes = try testing.allocator.create(Routes);
+    errdefer testing.allocator.destroy(routes);
+    const map = try bake.bake(pool, &desc);
+    geom.buildTree(bvh, map);
+    try explore(routes, map, bvh, .{});
+    return .{ .pool = pool, .bvh = bvh, .routes = routes, .map = map };
+}
+
+test "lift: the only way up to a deck, and nobody rides out of the map" {
+    const rig = try liftRig(@import("../maps/lift_yard.zig").desc.updrafts);
+    defer rig.deinit();
+    try testing.expect(rig.routes.report.sound(rig.map));
+
+    const still = try liftRig(&.{});
+    defer still.deinit();
+    // Zone 2 is the deck, and all the others stay in reach.
+    try testing.expectEqualStrings("deck", still.map.zones[2].name);
+    try testing.expectEqual(allZones(still.map) & ~@as(u64, 1 << 2), still.routes.report.zones_reached);
+}
+
+test "lift: bots ride it to the deck, even when thrown into it without a route" {
+    const rig = try liftRig(@import("../maps/lift_yard.zig").desc.updrafts);
+    defer rig.deinit();
+    const planner = try testing.allocator.create(Planner);
+    defer testing.allocator.destroy(planner);
+    var rng = random.init(11);
+    for (0..40) |trial| {
+        var walker: Walker = undefined;
+        walker.initInPlace();
+        walker.setGoal(pickPlace(rig.routes, rig.map, 2, &rng).?, &rng);
+        var player: pawn.Player = undefined;
+        pawn.initInPlace(&player, rig.map.spawns[trial % 4], 0);
+        // Every other one starts in the air of a lift, tumbling.
+        if (trial % 2 == 1) {
+            const column = rig.map.updrafts[trial / 2 % 2];
+            player.position = column.min.add(column.max).scale(0.5);
+            player.velocity = at(random.next_range_f32(&rng, -3, 3), random.next_range_f32(&rng, -3, 3), -6);
+            // Or sinks slowly into its top.
+            if (trial % 8 >= 4) {
+                player.position.v[2] = column.max.z();
+                player.velocity.v[2] = -0.1;
+            }
+            player.on_ground = false;
+        }
+        for (0..limits.SIM_HZ * 15) |_| {
+            const push = steer(&walker, planner, rig.routes, &player);
+            if (push.arrived) break;
+            var command = input_state.zero_command;
+            steerCommand(&command, &player, push);
+            pawn.update(&player, &command, DT, rig.bvh);
+        } else return error.NeverArrived;
+        try testing.expect(zonesAt(rig.map, player.position) & (1 << 2) != 0);
     }
 }

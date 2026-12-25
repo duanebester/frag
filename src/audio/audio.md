@@ -238,8 +238,8 @@ module below is **CLEANED** (audited, with actions done or deliberately triaged)
 
 ## `audio/steps.zig` (rank 1)
 
-- **Does:** Works out footsteps, jumps and landings from the snapshots a machine draws, and pushes them to the mixer's ring. Nothing crosses the network, so clients hear everyone they see. Own steps have a separate, quieter sound.
-- **Interface:** `Steps` with `initInPlace` and `listen(world, ring)`, called once a frame on the simulation's thread.
+- **Does:** Works out footsteps, jumps, landings and lift rides from the snapshots a machine draws, and pushes them to the mixer's ring. Nothing crosses the network, so clients hear everyone they see. Own steps have a separate, quieter sound.
+- **Interface:** `Steps` with `initInPlace` and `listen(world, updrafts, ring)`, called once a frame on the simulation's thread.
 - **Used by:** `engine.zig` and `engine/frame_loop.zig`.
 
 The mixer varies the pitch of shots, impacts and steps a little on every playing (`sounds.pitchSpread`). Tones with a meaning, such as a headshot, never vary.

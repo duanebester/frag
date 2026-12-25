@@ -21,6 +21,7 @@ const assert = std.debug.assert;
 const geom = @import("../geom/comptime.zig");
 const map_bake = @import("../geom/bake.zig");
 const arena = @import("arena.zig");
+const lift_yard = @import("lift_yard.zig");
 const skyline = @import("skyline.zig");
 
 /// The shape every map producer feeds into. An alias today
@@ -43,6 +44,7 @@ pub const default_desc: *const map_bake.MapDesc = &skyline.desc;
 pub const named = [_]struct { name: []const u8, desc: *const map_bake.MapDesc }{
     .{ .name = "skyline", .desc = default_desc },
     .{ .name = "skyline_shifting", .desc = &skyline.shifting },
+    .{ .name = "lift_yard", .desc = &lift_yard.desc },
 };
 
 /// The built-in map called `name`.
