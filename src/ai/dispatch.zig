@@ -118,6 +118,8 @@ pub const Dispatch = struct {
         architect: ?*architects.Architect,
         /// Empty without a stage.
         parts: []const map_bake.Part,
+        /// For the director's choices. The same one gives the same changes.
+        seed: u64,
         adviser: ?*advisers.Adviser,
         /// A path to walk instead of fighting.
         drill: ?drills.Drill,
@@ -129,7 +131,7 @@ pub const Dispatch = struct {
         assert((options.stage == null) == (options.parts.len == 0));
         self.turn = .init(.game);
         self.orders = .{ .action = null, .made = 0 };
-        self.director.initInPlace(options.ground, options.parts);
+        self.director.initInPlace(options.ground, options.parts, options.seed);
         self.director.drill = options.drill;
         options.squad.peaceful = options.drill != null;
         self.adviser = options.adviser;

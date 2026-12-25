@@ -60,7 +60,6 @@ const MEMORY_TICKS: u32 = 8 * HZ;
 const ADVICE_TICKS: u32 = 20 * HZ;
 /// Two deaths on one side within this time change the fight.
 const TURN_TICKS: u32 = 4 * HZ;
-const IDEA_SEED: u64 = 0x5EED_1DEA;
 const NEVER: u32 = std.math.maxInt(u32);
 
 pub const State = plays.State;
@@ -139,7 +138,8 @@ pub const Director = struct {
     before: [2]u32,
     outcome: ?Outcome,
 
-    pub fn initInPlace(self: *Director, ground: *const tactics.Ground, parts: []const map_bake.Part) void {
+    /// `seed` decides which of several good changes to the map it picks.
+    pub fn initInPlace(self: *Director, ground: *const tactics.Ground, parts: []const map_bake.Part, seed: u64) void {
         assert(ground.lane_count > 0);
         assert(ground.map.zones.len <= limits.MAX_MAP_ZONES);
         self.ground = ground;
@@ -159,7 +159,7 @@ pub const Director = struct {
         self.tried = geom.AS_BUILT;
         self.refused = @splat(geom.AS_BUILT);
         self.refusals = 0;
-        self.random = rng.init(IDEA_SEED);
+        self.random = rng.init(seed);
         self.wounds = @splat(0);
         self.foe_deaths = 0;
         self.bot_deaths = 0;
@@ -719,6 +719,7 @@ fn rankShelter(self: *Director) void {
 // =============================================================================
 
 const testing = std.testing;
+const TEST_SEED: u64 = 0x5EED_1DEA;
 const accel = @import("../core/bvh.zig");
 const architects = @import("architect.zig");
 const decal = @import("../sim/decal_ring.zig");
@@ -770,6 +771,7 @@ const Rehearsal = struct {
             .stage = &self.stage,
             .architect = &self.architect,
             .parts = skyline.shifting.parts,
+            .seed = TEST_SEED,
             .adviser = null,
             .drill = null,
         });
@@ -882,7 +884,7 @@ fn expectIdeas(show: *Rehearsal) !void {
 
 /// A fresh director over the rehearsal's ground, with nobody in sight.
 fn quietMatch(show: *Rehearsal, director: *Director) State {
-    director.initInPlace(&show.ground, skyline.shifting.parts);
+    director.initInPlace(&show.ground, skyline.shifting.parts, TEST_SEED);
     var state = show.dispatch.state;
     assert(state.bot_count == 4);
     state.tick = 0;
@@ -952,7 +954,7 @@ fn expectOrderSurvivesMove(show: *Rehearsal) !void {
     const split = director.changeNamed("bridge=split").?;
     const low = director.changeNamed("plaza=low").?;
     for ([_]bool{ true, false }) |timely| {
-        director.initInPlace(&show.ground, skyline.shifting.parts);
+        director.initInPlace(&show.ground, skyline.shifting.parts, TEST_SEED);
         state.tick = 0;
         state.layout = geom.AS_BUILT;
         _ = director.think(&state);
@@ -1016,11 +1018,11 @@ fn expectDrillRun(show: *Rehearsal) !void {
     assert(show.squad.ground == ground);
     try testing.expectError(error.UnknownPlace, drills.Drill.parse("bridge,moon", ground));
     const names = [_][]const u8{ "bridge", "tunnel", "underpass" };
-    director.initInPlace(&show.ground, &.{});
+    director.initInPlace(&show.ground, &.{}, TEST_SEED);
     director.drill = try .parse("bridge, tunnel,underpass", ground);
     show.squad.peaceful = true;
     defer show.squad.peaceful = false;
-    defer director.initInPlace(&show.ground, skyline.shifting.parts);
+    defer director.initInPlace(&show.ground, skyline.shifting.parts, TEST_SEED);
     var legs: u32 = 0;
     for (0..90 * HZ) |_| {
         const action = show.step();

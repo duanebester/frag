@@ -1600,6 +1600,9 @@ fn initDirectorInPlace(self: *Engine, gpa: std.mem.Allocator, parts: []const map
         .stage = self.stage,
         .architect = self.architect,
         .parts = if (self.stage != null) parts else &.{},
+        // Unlike the bots' seed this one is new every time, or the map would
+        // change in much the same way in every match.
+        .seed = clock.nowNanoseconds(),
         .adviser = self.adviser,
         .drill = drill,
     });

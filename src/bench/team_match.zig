@@ -364,12 +364,10 @@ noinline fn matchInitInPlace(self: *Match, yard: *Yard, server: *soak_peer.SoakP
         .stage = yard.stage,
         .architect = yard.architect,
         .parts = yard.parts,
+        .seed = seed ^ 0xD1CE_D1CE,
         .adviser = null,
         .drill = null,
     });
-    // The director rolls the same dice in every game. Here that would move
-    // the same few parts in every match.
-    rng.initInPlace(&self.dispatch.director.random, seed ^ 0xD1CE_D1CE);
     self.book = .{
         .seen = 0,
         .frags = @splat(0),
