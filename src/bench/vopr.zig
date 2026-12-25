@@ -25,7 +25,7 @@
 //!
 //! After the last step comes a settle phase: the network heals, everyone
 //! who is missing comes back, and every bot stands still for
-//! `SETTLE_TICKS`, longer than a respawn. Then each
+//! `SETTLE_TICKS`, longer than a last grenade and a respawn. Then each
 //! client's prediction must match its own entry in the server's latest
 //! snapshot, tick for tick.
 
@@ -69,9 +69,10 @@ const MAX_CLIENTS = script.MAX_CLIENTS;
 /// theirs until the server gives up on them.
 pub const MAX_SEATS = limits.MAX_NET_PLAYERS + 1;
 
-/// Settle phase length: 6 s, longer than the 4 s respawn so a player who
-/// died at the bell is back on its feet and reconciled before the check.
-const SETTLE_TICKS: u32 = 6 * limits.SIM_HZ;
+/// Settle phase length: 9 s. A grenade thrown at the bell can kill someone
+/// 4 s later, who then takes 4 s to respawn and must be reconciled before the
+/// check.
+const SETTLE_TICKS: u32 = 9 * limits.SIM_HZ;
 /// After a messy match it also covers a cut line found out late (6 s) and
 /// waiting for a server still full of people who left (5 s).
 const MESSY_SETTLE_TICKS: u32 = 24 * limits.SIM_HZ;
@@ -95,7 +96,7 @@ const GO_TO_TICKS_MAX: u32 = 45 * limits.SIM_HZ;
 const WALL_CLEARANCE_M: f32 = 0.2;
 
 comptime {
-    assert(SETTLE_TICKS > limits.SIM_HZ * 5);
+    assert(SETTLE_TICKS > limits.SIM_HZ * 4 + vitals.RESPAWN_DELAY_TICKS);
     assert(MESSY_SETTLE_TICKS > SETTLE_TICKS);
     assert(CALM_TICKS < SETTLE_TICKS);
     assert(MAX_SEATS <= limits.SIM_NETWORK_MAX_ENDPOINTS);
