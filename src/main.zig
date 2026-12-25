@@ -485,6 +485,20 @@ comptime {
     _ = @import("net/hit_feed.zig");
     _ = @import("net/match_board.zig");
 
+    // Zig runs a file's tests only when a test block refers to it, and for
+    // these none did.
+    _ = @import("gfx/gpu_counters.zig");
+    _ = @import("gfx/gpu_timer.zig");
+    _ = @import("telemetry/gpu_stats.zig");
+    _ = @import("telemetry/hitch_counter.zig");
+    _ = @import("telemetry/pass_stats.zig");
+    // Unnamed test blocks elsewhere refer to these, but `-Dtest-filter` skips
+    // such blocks, and the tests with them.
+    _ = @import("net/reconcile.zig");
+    _ = @import("sim/hit_spark_ring.zig");
+    _ = @import("sim/input_history.zig");
+    _ = @import("sim/player_history.zig");
+
     // Phase 8 Pass 8.7.1 — client input packet flow. `net/input_packet.zig`
     // owns the 32-byte wire format for `FrameCommand`; `net/input_ring.zig`
     // owns the per-peer tick-keyed ring the server records into. The
