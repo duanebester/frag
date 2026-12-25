@@ -103,21 +103,22 @@ pub const Teams = struct {
         return total;
     }
 
-    /// The best player of the side that reached the limit, or null while
-    /// neither has.
+    /// The best player of the side that has reached the limit and leads, or
+    /// null while there is none. Both can get there in the same tick, by
+    /// trading kills, and then the round goes on until one is ahead.
     pub fn victorySlot(self: *const Teams, state: *const match.MatchState) ?u32 {
         assert(state.frag_limit > 0);
-        for ([_]Side{ .west, .east }) |side| {
-            if (self.score(state, side) < state.frag_limit) continue;
-            var best: ?u32 = null;
-            for (state.frags, self.sides, 0..) |frags, its_side, index| {
-                if (its_side != side) continue;
-                if (best == null or frags > state.frags[best.?]) best = @intCast(index);
-            }
-            assert(best != null);
-            return best;
+        const west = self.score(state, .west);
+        const east = self.score(state, .east);
+        if (west == east or @max(west, east) < state.frag_limit) return null;
+        const side: Side = if (west > east) .west else .east;
+        var best: ?u32 = null;
+        for (state.frags, self.sides, 0..) |frags, its_side, index| {
+            if (its_side != side) continue;
+            if (best == null or frags > state.frags[best.?]) best = @intCast(index);
         }
-        return null;
+        assert(best != null);
+        return best;
     }
 };
 
@@ -165,6 +166,16 @@ test "teams: a side wins together, and everyone keeps to their own end" {
     state.frags[0] = 9;
     try testing.expectEqual(null, teams.victorySlot(&state));
     state.frags[4] = 1;
+    try testing.expectEqual(5, teams.victorySlot(&state));
+
+    // Level at the limit, or past it, nobody has won. The next kill decides.
+    state.frags[0] = 10;
+    try testing.expectEqual(null, teams.victorySlot(&state));
+    state.frags[0] = 11;
+    try testing.expectEqual(0, teams.victorySlot(&state));
+    state.frags[4] = 2;
+    try testing.expectEqual(null, teams.victorySlot(&state));
+    state.frags[4] = 3;
     try testing.expectEqual(5, teams.victorySlot(&state));
 }
 

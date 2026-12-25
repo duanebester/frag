@@ -158,7 +158,7 @@ Next to try: a different arena each round, and prepared walls that break. Ranked
 ## 7. Let people describe and evaluate arenas
 
 - [ ] Accept structured specifications from people or an external model through the same compiler.
-- [x] Put two teams at opposite ends of the map, offline (`sim/teams.zig`). Each side respawns at home, cannot hurt its own and wins on its combined kills.
+- [x] Put two teams at opposite ends of the map, offline (`sim/teams.zig`). Each side respawns at home, cannot hurt its own and wins on its combined kills. A tie at the limit plays on until one side leads.
 - [x] Send the sides to clients, so a server can host teams.
 - [ ] Let people choose a side, and move someone when enough people leave to make the sides uneven.
 - [ ] Add a duel mode with sides, so a match can show whether one side of a map wins more.

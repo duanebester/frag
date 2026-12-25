@@ -532,7 +532,8 @@ fn checkBook(self: *Match, reset: bool) void {
     }
 }
 
-/// Whether the book has a winner: a side with teams, and one person without.
+/// Whether the book has a winner: a side with teams, which must also lead,
+/// and one person without.
 fn won(self: *const Match) bool {
     const limit = self.conditions.frag_limit;
     assert(limit > 0);
@@ -544,7 +545,7 @@ fn won(self: *const Match) bool {
         totals[@intFromBool(self.west(slot))] += frags;
     }
     if (self.conditions.teammates == 0) return false;
-    return totals[0] >= limit or totals[1] >= limit;
+    return totals[0] != totals[1] and @max(totals[0], totals[1]) >= limit;
 }
 
 /// Whether someone who just came to life stands by one of the map's spawns

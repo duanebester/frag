@@ -114,10 +114,11 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
   --teammates N        N bots on your side: offline 3 by default on Skyline,
                        0 elsewhere. With any, there are two teams: each
                        spawns at its own end, shots pass through teammates,
-                       and the first side to 30 kills wins. A server always
-                       has two teams: its own player is blue, --bots are red,
-                       --teammates blue, and whoever joins gets the smaller
-                       side
+                       and the first side to 30 kills wins. Level at 30 or
+                       more, they play on until one side leads. A server
+                       always has two teams: its own player is blue, --bots
+                       are red, --teammates blue, and whoever joins gets the
+                       smaller side
 ```
 
 Examples:
