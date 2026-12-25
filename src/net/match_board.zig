@@ -9,6 +9,7 @@
 //! Layout, between the snapshot delta and the hit feed, little-endian:
 //!
 //!   round start : u32      (tick)
+//!   time left   : u32      (ticks)
 //!   kill limit  : u16
 //!   best player : u8       (slot, and the top bit once the round is over)
 //!   sides       : u8, u32  (bit 0 says that there are sides, bit 1 is the
@@ -28,7 +29,7 @@ const teams = @import("../sim/teams.zig");
 const vitals = @import("../sim/health.zig");
 
 const SLOTS: u32 = vitals.HEALTH_TABLE_SIZE;
-const HEAD_BYTES: u32 = 16;
+const HEAD_BYTES: u32 = 20;
 const ROWS: u32 = 4;
 const ROW_BYTES: u32 = 4;
 pub const BOARD_BYTES: u32 = HEAD_BYTES + ROWS * ROW_BYTES;
@@ -38,7 +39,7 @@ const SIDES_BIT: u8 = 1 << 0;
 const HOST_EAST_BIT: u8 = 1 << 1;
 
 comptime {
-    assert(BOARD_BYTES == 32);
+    assert(BOARD_BYTES == 36);
     assert(SLOTS == 33);
     assert(SLOTS <= OVER_BIT);
     // Steps of `ROWS` reach every row whatever the slot count is, since the
@@ -58,20 +59,21 @@ pub fn write(board: *const teams.Board, tick: u32, out: *[BOARD_BYTES]u8) void {
     assert(board.state.frag_limit > 0);
     assert(board.state.leader_slot < SLOTS);
     std.mem.writeInt(u32, out[0..4], board.state.phase_started_tick, .little);
-    std.mem.writeInt(u16, out[4..6], board.state.frag_limit, .little);
-    out[6] = @as(u8, @intCast(board.state.leader_slot)) | if (board.state.phase == .over) OVER_BIT else 0;
-    out[7] = 0;
+    std.mem.writeInt(u32, out[4..8], board.state.time_left_ticks, .little);
+    std.mem.writeInt(u16, out[8..10], board.state.frag_limit, .little);
+    out[10] = @as(u8, @intCast(board.state.leader_slot)) | if (board.state.phase == .over) OVER_BIT else 0;
+    out[11] = 0;
     var east: u32 = 0;
     if (board.sides) |sides| {
-        out[7] = SIDES_BIT;
-        if (sides[vitals.HOST_INDEX] == .east) out[7] |= HOST_EAST_BIT;
+        out[11] = SIDES_BIT;
+        if (sides[vitals.HOST_INDEX] == .east) out[11] |= HOST_EAST_BIT;
         for (sides[0..vitals.HOST_INDEX], 0..) |side, slot| {
             if (side == .east) east |= @as(u32, 1) << @intCast(slot);
         }
     }
-    std.mem.writeInt(u32, out[8..12], east, .little);
-    std.mem.writeInt(u16, out[12..14], board.kills_left[0], .little);
-    std.mem.writeInt(u16, out[14..16], board.kills_left[1], .little);
+    std.mem.writeInt(u32, out[12..16], east, .little);
+    std.mem.writeInt(u16, out[16..18], board.kills_left[0], .little);
+    std.mem.writeInt(u16, out[18..20], board.kills_left[1], .little);
     for (0..ROWS) |index| {
         const slot = rowSlot(tick, @intCast(index));
         const row = out[HEAD_BYTES + index * ROW_BYTES ..][0..ROW_BYTES];
@@ -87,15 +89,15 @@ pub const ReadError = error{BadBoard};
 /// decides every byte, so nothing in it is asserted.
 pub fn read(wire: *const [BOARD_BYTES]u8, tick: u32, board: *teams.Board) ReadError!void {
     const started = std.mem.readInt(u32, wire[0..4], .little);
-    const frag_limit = std.mem.readInt(u16, wire[4..6], .little);
-    const leader = wire[6] & ~OVER_BIT;
-    const east = std.mem.readInt(u32, wire[8..12], .little);
+    const frag_limit = std.mem.readInt(u16, wire[8..10], .little);
+    const leader = wire[10] & ~OVER_BIT;
+    const east = std.mem.readInt(u32, wire[12..16], .little);
     if (frag_limit == 0) return ReadError.BadBoard;
     if (leader >= SLOTS) return ReadError.BadBoard;
-    if (wire[7] & ~(SIDES_BIT | HOST_EAST_BIT) != 0) return ReadError.BadBoard;
-    if (wire[7] & SIDES_BIT == 0 and (wire[7] != 0 or east != 0)) return ReadError.BadBoard;
+    if (wire[11] & ~(SIDES_BIT | HOST_EAST_BIT) != 0) return ReadError.BadBoard;
+    if (wire[11] & SIDES_BIT == 0 and (wire[11] != 0 or east != 0)) return ReadError.BadBoard;
 
-    const phase: match.MatchPhase = if (wire[6] & OVER_BIT != 0) .over else .live;
+    const phase: match.MatchPhase = if (wire[10] & OVER_BIT != 0) .over else .live;
     // The rows of the last round would linger until their turn comes.
     if (phase == .live and started != board.state.phase_started_tick) {
         @memset(&board.state.frags, 0);
@@ -103,18 +105,19 @@ pub fn read(wire: *const [BOARD_BYTES]u8, tick: u32, board: *teams.Board) ReadEr
     }
     board.state.phase = phase;
     board.state.phase_started_tick = started;
+    board.state.time_left_ticks = std.mem.readInt(u32, wire[4..8], .little);
     board.state.frag_limit = frag_limit;
     board.state.leader_slot = leader;
     board.sides = null;
-    if (wire[7] & SIDES_BIT != 0) {
+    if (wire[11] & SIDES_BIT != 0) {
         var sides: [SLOTS]teams.Side = undefined;
         for (sides[0..vitals.HOST_INDEX], 0..) |*side, slot| {
             side.* = if (east >> @intCast(slot) & 1 == 1) .east else .west;
         }
-        sides[vitals.HOST_INDEX] = if (wire[7] & HOST_EAST_BIT != 0) .east else .west;
+        sides[vitals.HOST_INDEX] = if (wire[11] & HOST_EAST_BIT != 0) .east else .west;
         board.sides = sides;
     }
-    board.kills_left = .{ std.mem.readInt(u16, wire[12..14], .little), std.mem.readInt(u16, wire[14..16], .little) };
+    board.kills_left = .{ std.mem.readInt(u16, wire[16..18], .little), std.mem.readInt(u16, wire[18..20], .little) };
     for (0..ROWS) |index| {
         const slot = rowSlot(tick, @intCast(index));
         const row = wire[HEAD_BYTES + index * ROW_BYTES ..][0..ROW_BYTES];
@@ -143,6 +146,7 @@ fn sampleBoard() teams.Board {
     clear(&board);
     board.state.phase_started_tick = 70_000;
     board.state.frag_limit = 25;
+    board.state.time_left_ticks = 70_123;
     board.kills_left = .{ 3, 700 };
     var sides: [SLOTS]teams.Side = @splat(.west);
     // The ends of the mask, and the host apart from it.

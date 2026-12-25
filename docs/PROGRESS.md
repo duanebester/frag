@@ -380,7 +380,7 @@ Non-obvious rules learned the hard way. Read before touching these areas.
   hit at the end of every snapshot until the client confirms one. The client
   must read those hits even from a snapshot it cannot decode, because the
   server takes the packet itself as proof. The largest snapshot, the board and
-  the feed leave 32 bytes of the packet.
+  the feed leave 28 bytes of the packet.
 - Grenades are not sent, throws are, in the same feed. A throw starts on a
   grid that fits in the packet, so client and server fly it alike to the last
   bit. Anything that changes `grenade.fly` or the map on one side only breaks

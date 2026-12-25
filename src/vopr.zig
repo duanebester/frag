@@ -396,6 +396,8 @@ fn runTeamSeed(gpa: std.mem.Allocator, yard: *team_match.Yard, seed: u64, option
     }
     const sum = &totals[@intFromBool(conditions.commander)];
     sum.rounds += first.rounds;
+    sum.timed_out += first.timed_out;
+    sum.overtimes += first.overtimes;
     for (&sum.calls, first.calls) |*total, calls| total.* += calls;
     sum.moves += first.moves;
     sum.refused += first.refused;
@@ -409,7 +411,7 @@ fn runTeamSeed(gpa: std.mem.Allocator, yard: *team_match.Yard, seed: u64, option
     return true;
 }
 
-/// Fails a large enough batch in which no round was won, part of the map
+/// Fails a large enough batch in which no round was won on kills or on time, part of the map
 /// never took one of its states, or a play was never called. The director
 /// has to call each on its own: a commander's order would hide that it no
 /// longer does. Only a commander ever calls for a hold.
@@ -418,8 +420,9 @@ fn reportTeamCoverage(yard: *const team_match.Yard, totals: *const [2]team_match
     const alone = &totals[0];
     const led = &totals[1];
     const rounds = alone.rounds + led.rounds;
-    var covered = rounds > 0;
-    std.debug.print("coverage: {d} rounds finished, map moved {d} times and refused {d} layouts\n", .{ rounds, alone.moves + led.moves, alone.refused + led.refused });
+    const timed_out = alone.timed_out + led.timed_out;
+    var covered = rounds > timed_out and timed_out > 0;
+    std.debug.print("coverage: {d} rounds finished, {d} on time, {d} went to overtime, map moved {d} times and refused {d} layouts\n", .{ rounds, timed_out, alone.overtimes + led.overtimes, alone.moves + led.moves, alone.refused + led.refused });
     for (yard.parts, alone.states[0..yard.parts.len], led.states[0..yard.parts.len]) |*part, own, ordered| {
         const every = (@as(u32, 1) << @intCast(part.states.len)) - 1;
         if ((own | ordered) & every == every) continue;

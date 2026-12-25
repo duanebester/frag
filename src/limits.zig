@@ -322,11 +322,11 @@ pub const MATCH_FRAG_LIMIT_DEFAULT: u16 = 30;
 /// 8 s @ SIM_HZ.
 pub const MATCH_OVER_TICKS: u32 = SIM_HZ * 8;
 
-/// Wall-clock round cap, in ticks. 0 disables it (v1 default): a round
-/// ends only on the frag limit. A non-zero value would end `.live` on
-/// the clock as well — a deliberate follow-up (the win-by-frags
-/// tiebreak lives with it), so the cap exists now but stays off.
-pub const MATCH_TIME_LIMIT_TICKS: u32 = 0;
+/// How long a round lasts at most: ten minutes, about as long as four
+/// against four need for 30 kills. Then whoever leads has won, and level
+/// sides play on until one is ahead. It counts only while there is somebody
+/// to fight (`sim/systems/match.zig`).
+pub const MATCH_TIME_LIMIT_TICKS: u32 = 10 * 60 * SIM_HZ;
 
 comptime {
     // A zero frag limit would make `victorySlot` fire on tick 0 before
@@ -336,8 +336,8 @@ comptime {
     // The over phase must have real duration; a zero-tick phase would
     // end as soon as it began and the player would never see the result.
     assert(MATCH_OVER_TICKS > 0);
-    // MATCH_TIME_LIMIT_TICKS is intentionally allowed to be 0 (disabled),
-    // so it gets no `> 0` assert — the negative space is the feature.
+    // At 0 the first kill would always win.
+    assert(MATCH_TIME_LIMIT_TICKS > 0);
 }
 
 // =============================================================================

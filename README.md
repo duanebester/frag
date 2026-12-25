@@ -114,8 +114,10 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
   --teammates N        N bots on your side: offline 3 by default on Skyline,
                        0 elsewhere. With any, there are two teams: each
                        spawns at its own end, shots pass through teammates,
-                       and the first side to 30 kills wins. Level at 30 or
-                       more, they play on until one side leads. A server
+                       and the first side to 30 kills wins, or whoever
+                       leads after ten minutes. If that is a tie, they play
+                       on until one side leads. The clock runs only while
+                       both sides have players. A server
                        always has two teams: its own player is blue, --bots
                        are red, --teammates blue, and whoever joins gets the
                        smaller side unless they choose one
@@ -150,7 +152,7 @@ A bad flag prints a usage hint and exits before touching Metal or AppKit.
 | `F`              | Melee, with a short lunge       |
 | `R`              | Reload; an empty rifle reloads by itself |
 | `T`              | Online: switch sides at your next respawn; again to stay |
-| `Tab` (hold)     | Score, players, kill feed and frame times |
+| `Tab` (hold)     | Score, time left, players, kill feed and frame times |
 | `Esc` / `Cmd+Q`  | Quit                            |
 
 Key codes are keyed to physical key position (`[NSEvent keyCode]`), so they

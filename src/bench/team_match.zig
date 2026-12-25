@@ -126,6 +126,8 @@ pub const Conditions = struct {
     /// Without any there are no teams, and the bots hunt the person.
     teammates: u32,
     frag_limit: u16,
+    /// Often shorter than the kills take, so that both ends are played.
+    time_limit_ticks: u32,
     person: Person,
     /// A zone for the camper.
     zone: u32,
@@ -144,6 +146,7 @@ pub fn conditionsFrom(yard: *const Yard, seed: u64) Conditions {
         .enemies = 1 + rng.next_u32_below(&random, ENEMIES_MAX),
         .teammates = rng.next_u32_below(&random, TEAMMATES_MAX + 1),
         .frag_limit = @intCast(FRAG_LIMIT_MIN + rng.next_u32_below(&random, FRAG_LIMIT_MAX - FRAG_LIMIT_MIN + 1)),
+        .time_limit_ticks = 0,
         .person = if (rng.next_u32_below(&random, 2) == 0) .roamer else .camper,
         .zone = ground.lanes[rng.next_u32_below(&random, ground.lane_count)],
         .commander = rng.next_u32_below(&random, 2) == 0,
@@ -154,6 +157,7 @@ pub fn conditionsFrom(yard: *const Yard, seed: u64) Conditions {
         conditions.enemies = ENEMIES_MAX;
         conditions.teammates = TEAMMATES_MAX;
     }
+    conditions.time_limit_ticks = (15 + rng.next_u32_below(&random, 60)) * HZ;
     assert(conditions.zone < ground.map.zones.len);
     return conditions;
 }
@@ -174,6 +178,9 @@ pub const Outcome = struct {
     wrong_starts: u32 = 0,
     /// Rounds played to the end and followed by a new one.
     rounds: u32 = 0,
+    /// Rounds that ended on time, and those that went on because of a tie.
+    timed_out: u32 = 0,
+    overtimes: u32 = 0,
     calls: [PLAY_KINDS]u32 = @splat(0),
     /// Times the map moved, and layouts the trial refused.
     moves: u32 = 0,
@@ -206,6 +213,8 @@ const Book = struct {
     deaths: [SLOTS]u16,
     alive: [SLOTS]bool,
     live: bool,
+    /// Ticks left in the round.
+    clock: u32,
     /// When the round now on the result screen ended.
     ended: u32,
     positions: [vopr.MAX_SEATS]?math.Vec3,
@@ -316,6 +325,8 @@ noinline fn matchInitInPlace(self: *Match, yard: *Yard, server: *soak_peer.SoakP
     self.hit_log.count = 0;
     tick.simAttachHitLog(sim, &self.hit_log);
     sim.match.initInPlace(conditions.frag_limit, 0);
+    sim.match.time_limit_ticks = conditions.time_limit_ticks;
+    sim.match.time_left_ticks = conditions.time_limit_ticks;
     sim.peer_respawn_delay_ticks = vitals.BOT_RESPAWN_DELAY_TICKS;
     sim.stage = yard.stage;
     if (conditions.teammates > 0) {
@@ -365,6 +376,7 @@ noinline fn matchInitInPlace(self: *Match, yard: *Yard, server: *soak_peer.SoakP
         .deaths = @splat(0),
         .alive = @splat(false),
         .live = true,
+        .clock = conditions.time_limit_ticks,
         .ended = 0,
         .positions = @splat(null),
         .anchors = @splat(math.Vec3.zero),
@@ -564,9 +576,16 @@ fn checkBook(self: *Match, reset: bool) void {
         book.frags = @splat(0);
         book.deaths = @splat(0);
         self.outcome.rounds += 1;
-    } else if (book.live and won(self)) {
-        book.live = false;
-        book.ended = t;
+        book.clock = self.conditions.time_limit_ticks;
+    } else if (book.live) {
+        // Nobody ever leaves, so there is always a fight.
+        const running = book.clock > 0;
+        book.clock -|= 1;
+        if (won(self)) |reason| {
+            book.live = false;
+            book.ended = t;
+            self.outcome.timed_out += @intFromBool(reason == .time);
+        } else if (running and book.clock == 0) self.outcome.overtimes += 1;
     }
     self.outcome.wrong_phases += @intFromBool((sim.match.phase == .live) != book.live);
     const scores_agree = std.mem.eql(u16, &book.frags, &sim.match.frags) and std.mem.eql(u16, &book.deaths, &sim.match.deaths);
@@ -583,20 +602,23 @@ fn checkBook(self: *Match, reset: bool) void {
     }
 }
 
-/// Whether the book has a winner: a side with teams, which must also lead,
-/// and one person without.
-fn won(self: *const Match) bool {
+/// Why the book has a winner, or null: a side with teams, one person without.
+/// Either has to lead. At the kill limit someone alone need not, because the
+/// first there wins.
+fn won(self: *const Match) ?enum { kills, time } {
     const limit = self.conditions.frag_limit;
     assert(limit > 0);
-    var totals: [2]u32 = .{ 0, 0 };
+    var scores: [SLOTS]u32 = @splat(0);
     for (self.book.frags, 0..) |frags, index| {
         const slot: u32 = @intCast(index);
         if (slot != HOST and slot >= self.bots()) continue;
-        if (self.conditions.teammates == 0 and frags >= limit) return true;
-        totals[@intFromBool(self.west(slot))] += frags;
+        const row = if (self.conditions.teammates == 0) slot else @intFromBool(self.west(slot));
+        scores[row] += frags;
     }
-    if (self.conditions.teammates == 0) return false;
-    return totals[0] != totals[1] and @max(totals[0], totals[1]) >= limit;
+    std.mem.sort(u32, &scores, {}, std.sort.desc(u32));
+    const ahead = scores[0] > scores[1];
+    if (scores[0] >= limit and (ahead or self.conditions.teammates == 0)) return .kills;
+    return if (ahead and self.book.clock == 0) .time else null;
 }
 
 /// Whether someone who just came to life stands by one of the map's spawns

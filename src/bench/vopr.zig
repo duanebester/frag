@@ -172,6 +172,8 @@ pub const Conditions = struct {
     vandal: bool,
     /// Kills that win a round. Few, so that most matches see one end.
     frag_limit: u16,
+    /// Short enough that some rounds end on the clock.
+    time_limit_ticks: u32,
 };
 
 pub const Outcome = struct {
@@ -285,6 +287,7 @@ pub fn conditionsFrom(scenario: *const script.Scenario, seed: u64) Conditions {
         .messy = messy,
         .vandal = messy and rng.next_u32_below(&random, 2) == 0,
         .frag_limit = @intCast(2 + rng.next_u32_below(&random, 6)),
+        .time_limit_ticks = (10 + rng.next_u32_below(&random, 50)) * limits.SIM_HZ,
     };
 }
 
@@ -308,6 +311,8 @@ pub fn run(gpa: std.mem.Allocator, course: *Course, scenario: *const script.Scen
     }, 0, seed, sim_net, 0);
     defer soak_peer.soakPeerDeinit(server);
     server.sim.match.frag_limit = conditions.frag_limit;
+    server.sim.match.time_limit_ticks = conditions.time_limit_ticks;
+    server.sim.match.time_left_ticks = conditions.time_limit_ticks;
 
     const crowd = try gpa.create(crowds.Crowd);
     defer gpa.destroy(crowd);
@@ -570,6 +575,7 @@ fn headOf(board: *const teams.Board) u64 {
     std.hash.autoHash(&hash, board.state.phase_started_tick);
     std.hash.autoHash(&hash, board.state.leader_slot);
     std.hash.autoHash(&hash, board.state.frag_limit);
+    std.hash.autoHash(&hash, board.state.time_left_ticks);
     return hash.final();
 }
 

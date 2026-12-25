@@ -151,16 +151,24 @@ pub const Teams = struct {
     /// trading kills, and then the round goes on until one is ahead.
     pub fn victorySlot(self: *const Teams, state: *const match.MatchState) ?u32 {
         assert(state.frag_limit > 0);
+        if (@max(self.score(state, .west), self.score(state, .east)) < state.frag_limit) return null;
+        return self.leaderSlot(state);
+    }
+
+    /// The best player of the side that leads, or null while they are level.
+    pub fn leaderSlot(self: *const Teams, state: *const match.MatchState) ?u32 {
         const west = self.score(state, .west);
         const east = self.score(state, .east);
-        if (west == east or @max(west, east) < state.frag_limit) return null;
+        if (west == east) return null;
         const side: Side = if (west > east) .west else .east;
         var best: ?u32 = null;
         for (state.frags, self.sides, 0..) |frags, its_side, index| {
             if (its_side != side) continue;
             if (best == null or frags > state.frags[best.?]) best = @intCast(index);
         }
-        assert(best != null);
+        // Every kill may be by someone who has left, and their slot may have
+        // been the side's last.
+        assert(best == null or self.sides[best.?] == side);
         return best;
     }
 };

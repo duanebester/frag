@@ -58,7 +58,7 @@ the flagged findings have been executed.
 
 ## `net/match_board.zig` (rank 4)
 
-- **Does:** Packs the match into 32 bytes of every snapshot: sides, phase, leader, kill limit, the kills of people who left, and four rows of the score table. The tick says which rows, so nothing is acknowledged or repeated.
+- **Does:** Packs the match into 36 bytes of every snapshot: sides, phase, leader, kill limit, time left, the kills of people who left, and four rows of the score table. The tick says which rows, so nothing is acknowledged or repeated.
 - **Interface:** `write`, `read`, `clear`, `BOARD_BYTES`. The match itself is a `teams.Board`.
 - **Used by:** `net/server.zig` (`serverNoteMatch`, publishing) and `net/client.zig` (decoding, `clientBoard`).
 

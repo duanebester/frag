@@ -36,6 +36,9 @@ const HURT_NS: u64 = 350 * std.time.ns_per_ms;
 const NOBODY: u8 = 0xFF;
 /// Three digits. The match ends long before.
 const SCORE_MAX: u32 = 999;
+/// The clock shows by itself in the last minute. Before that it comes with
+/// the stats.
+const LAST_CALL_TICKS: u32 = 60 * limits.SIM_HZ;
 
 const WHITE = [3]f32{ 0.92, 0.95, 1.0 };
 const DIM = [3]f32{ 0.55, 0.60, 0.66 };
@@ -269,7 +272,7 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
         if (view.world) |world| appendTable(state, &canvas, view.teams, world);
     }
     switch (state.phase) {
-        .live => {},
+        .live => if (!view.show_stats and state.time_left_ticks < LAST_CALL_TICKS) appendLastCall(state, &canvas),
         .over => appendResult(state, &canvas, view.teams),
     }
 }
@@ -538,7 +541,28 @@ fn appendScore(state: *const match.MatchState, canvas: *const Canvas, table: ?*c
     canvas.text(.score, theirs, middle + 48 * unit, digits_top, paint(score.their_rgb, 1));
     canvas.text(.small, score.their_name, middle + 196 * unit - canvas.letters.widthOf(.small, score.their_name), digits_top, paint(score.their_rgb, 1));
 
-    canvas.centred(.small, print(&buffer, "TO {d}", .{@min(state.frag_limit, SCORE_MAX)}), middle, digits_top + 11 * unit, paint(DIM, 1));
+    canvas.centred(.small, clockWords(state, &buffer), middle, top + 13 * unit, paint(WHITE, 1));
+    canvas.centred(.small, print(&buffer, "TO {d}", .{@min(state.frag_limit, SCORE_MAX)}), middle, top + 35 * unit, paint(DIM, 1));
+}
+
+/// Time left as minutes and seconds. It reads 0:00 only when time is up.
+fn clockWords(state: *const match.MatchState, buffer: *[48]u8) []const u8 {
+    comptime assert(limits.SIM_HZ > 0);
+    // A server decides this number, so it is bounded and not asserted.
+    const seconds = @min(std.math.divCeil(u32, state.time_left_ticks, limits.SIM_HZ) catch unreachable, 99 * 60 + 59);
+    return print(buffer, "{d}:{d:0>2}", .{ seconds / 60, seconds % 60 });
+}
+
+/// The last minute at the top of the screen, and then what a tie means.
+fn appendLastCall(state: *const match.MatchState, canvas: *const Canvas) void {
+    assert(state.phase == .live);
+    assert(state.time_left_ticks < LAST_CALL_TICKS);
+    const unit = canvas.unit;
+    var buffer: [48]u8 = undefined;
+    const words = if (state.time_left_ticks == 0) "TIED. THE NEXT KILL WINS" else clockWords(state, &buffer);
+    const width = canvas.letters.widthOf(.body, words) + 40 * unit;
+    hud.appendRect(canvas.frame, .{ .x = (canvas.width - width) * 0.5, .y = 14 * unit, .width = width, .height = 44 * unit }, paint(PLATE, 0.68));
+    canvas.centred(.body, words, canvas.width * 0.5, 14 * unit + 11 * unit, paint(if (state.time_left_ticks == 0) YELLOW else WHITE, 1));
 }
 
 /// Everyone's kills and deaths: a column per team, or one for all.

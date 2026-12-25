@@ -102,7 +102,7 @@ fn grantWishes(self: *SimState, table: *teams.Teams, tick_u32: u32) void {
 }
 
 /// Who is in the match, dead or alive.
-fn playing(self: *const SimState) teams.Playing {
+pub fn playing(self: *const SimState) teams.Playing {
     var here: teams.Playing = @splat(false);
     if (self.peer_players) |pp| {
         for (pp.state, here[0..limits.MAX_NET_PLAYERS]) |state, *one| one.* = state == .active;

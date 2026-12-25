@@ -44,23 +44,9 @@ pub fn advance(self: *SimState) void {
     // explicit u64→u32 narrowing.
     const now_tick: u32 = @intCast(self.tick_index & 0xFFFF_FFFF);
 
-    // First slot at the frag limit, or null. Computed every tick (a
-    // 33-entry scan — trivial) so the value is ready to stamp into
-    // `leader_slot` the moment `.live → .over` fires; `nextPhase`
-    // ignores it outside `.live`.
-    // With teams the limit counts a whole side's kills.
-    const winner = if (self.teams) |teams| teams.victorySlot(&self.match) else self.match.victorySlot();
-
-    const next = match.nextPhase(
-        self.match.phase,
-        self.match.phase_started_tick,
-        now_tick,
-        winner != null,
-        .{
-            .over_ticks = limits.MATCH_OVER_TICKS,
-            .time_limit_ticks = limits.MATCH_TIME_LIMIT_TICKS,
-        },
-    );
+    if (self.match.phase == .live and contested(self)) self.match.time_left_ticks -|= 1;
+    const winner = winnerSlot(self);
+    const next = match.nextPhase(self.match.phase, self.match.phase_started_tick, now_tick, winner != null, limits.MATCH_OVER_TICKS);
 
     // Common case: the phase held this tick. Nothing to stamp, no side
     // effect — the cheap data-plane path.
@@ -69,6 +55,29 @@ pub fn advance(self: *SimState) void {
     if (next == .live) assert(self.match.phase == .over);
     applyTransition(self, next, winner, now_tick);
     assert(self.match.phase == next);
+}
+
+/// Who has won: the first to the kill limit, or whoever leads once the time
+/// is up. With teams a side's kills count together, and this is its best
+/// player. Null while the round goes on.
+fn winnerSlot(self: *const SimState) ?u32 {
+    assert(self.match.time_left_ticks <= self.match.time_limit_ticks);
+    const time_is_up = self.match.time_left_ticks == 0;
+    if (self.teams) |table| {
+        return table.victorySlot(&self.match) orelse if (time_is_up) table.leaderSlot(&self.match) else null;
+    }
+    return self.match.victorySlot() orelse if (time_is_up) self.match.leaderSlot() else null;
+}
+
+/// Whether there is anybody to fight. A server waiting for its first two
+/// players would run out of time, and their first kill would win.
+fn contested(self: *const SimState) bool {
+    const here = respawn.playing(self);
+    comptime assert(here.len == match.FRAG_TABLE_SIZE);
+    if (self.teams == null) return std.mem.countScalar(bool, &here, true) > 1;
+    var counts: [2]u32 = .{ 0, 0 };
+    for (self.teams.?.sides, here) |side, present| counts[@backingInt(side)] += @intFromBool(present);
+    return counts[0] > 0 and counts[1] > 0;
 }
 
 /// Take over what the server says about the match, with this client's own
@@ -111,14 +120,9 @@ fn applyTransition(self: *SimState, next: match.MatchPhase, winner: ?u32, now_ti
             roundReset(self);
         },
         .over => {
-            // Reached only from `.live`. v1 disables the time limit
-            // (`MATCH_TIME_LIMIT_TICKS == 0`), so `.live → .over` fires
-            // solely on a frag-limit victory and `winner` is always
-            // present. The assert pins that: when the time-limit
-            // follow-up lands (doc §9) it must add a win-by-frags
-            // tiebreak here for the `winner == null` clock-expiry case.
+            // Reached only from `.live`, and only with a winner: when the
+            // time runs out level, the round goes on.
             assert(self.match.phase == .live);
-            assert(limits.MATCH_TIME_LIMIT_TICKS == 0);
             self.match.leader_slot = winner orelse unreachable;
             assert(self.match.leader_slot < match.FRAG_TABLE_SIZE);
         },
@@ -140,6 +144,7 @@ fn roundReset(self: *SimState) void {
     @memset(self.match.frags[0..], 0);
     @memset(self.match.deaths[0..], 0);
     self.match.leader_slot = 0;
+    self.match.time_left_ticks = self.match.time_limit_ticks;
     if (self.teams) |teams| teams.kills_left = .{ 0, 0 };
 
     // Post: no stale frag/death row survives into the new round
@@ -170,6 +175,7 @@ fn roundReset(self: *SimState) void {
 const testing = std.testing;
 const math = @import("../../core/math.zig");
 const pawn = @import("../../game/player.zig");
+const peers = @import("../peer_players.zig");
 const vitals = @import("../health.zig");
 const weapons = @import("../weapons.zig");
 
@@ -269,6 +275,47 @@ test "referee: round reset goes live again, zeroes the table, and restores HP" {
     // HP restored for the host (and a sampled peer slot) by the reset.
     try testing.expectEqual(vitals.MAX_HP, self.health.hp[vitals.HOST_INDEX]);
     try testing.expectEqual(vitals.MAX_HP, self.health.hp[0]);
+}
+
+test "referee: time runs only against somebody, and then the leader wins, but not on a tie" {
+    const self = try initRefereeRig(30);
+    defer testing.allocator.destroy(self);
+    self.match.time_limit_ticks = 50;
+    self.match.time_left_ticks = 50;
+    // Alone, nothing happens however long it takes.
+    for (0..200) |_| advance(self);
+    try testing.expectEqual(50, self.match.time_left_ticks);
+
+    const pp = try testing.allocator.create(peers.PeerPlayers);
+    defer testing.allocator.destroy(pp);
+    peers.peerPlayersInitInPlace(pp);
+    pp.state[4] = .active;
+    self.peer_players = pp;
+    self.match.recordFrag(vitals.HOST_INDEX, 4);
+    self.match.recordFrag(4, vitals.HOST_INDEX);
+    for (0..49) |_| advance(self);
+    try testing.expectEqual(1, self.match.time_left_ticks);
+    // Level: it goes on past the end, and the next kill decides.
+    for (0..80) |_| advance(self);
+    try testing.expectEqual(0, self.match.time_left_ticks);
+    try testing.expectEqual(.live, self.match.phase);
+    self.match.recordFrag(4, vitals.HOST_INDEX);
+    advance(self);
+    try testing.expectEqual(.over, self.match.phase);
+    try testing.expectEqual(4, self.match.leader_slot);
+
+    // The next round has all its time again.
+    self.tick_index += limits.MATCH_OVER_TICKS;
+    advance(self);
+    try testing.expectEqual(.live, self.match.phase);
+    try testing.expectEqual(50, self.match.time_left_ticks);
+
+    // Someone ahead when time runs out has won at that moment.
+    self.match.recordFrag(4, vitals.HOST_INDEX);
+    for (0..49) |_| advance(self);
+    try testing.expectEqual(.live, self.match.phase);
+    advance(self);
+    try testing.expectEqual(.over, self.match.phase);
 }
 
 test "referee: two runs of the same script produce identical match state" {
