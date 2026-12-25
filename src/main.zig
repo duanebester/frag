@@ -483,6 +483,7 @@ comptime {
     _ = @import("net/playback.zig");
     _ = @import("net/gunfire.zig");
     _ = @import("net/hit_feed.zig");
+    _ = @import("net/match_board.zig");
 
     // Phase 8 Pass 8.7.1 — client input packet flow. `net/input_packet.zig`
     // owns the 32-byte wire format for `FrameCommand`; `net/input_ring.zig`
