@@ -97,6 +97,7 @@ const gfx_pipelines = @import("gfx/pipelines.zig");
 const gfx_rg = @import("gfx/rg.zig");
 const input = @import("platform/input.zig");
 const commands = @import("game/input_state.zig");
+const settings = @import("game/settings.zig");
 const math = @import("core/math.zig");
 const metal = @import("platform/metal.zig");
 const metal_api = @import("platform/metal_api.zig");
@@ -527,6 +528,10 @@ pub const Engine = struct {
     teams: teams.Teams,
     /// When the player last asked for a side with the key, 0 for never.
     side_asked_ns: u64,
+    /// The mouse sensitivity last seen, and when it changed, to say so on
+    /// screen.
+    sensitivity_seen: f32,
+    sensitivity_changed_ns: u64,
     explore_ns: u64,
 
     /// `--director` only, on a map with parts that change. The stage moves
@@ -1156,6 +1161,8 @@ fn initHud(self: *Engine) !void {
     gfx_hud.initInPlace(&self.hud);
     self.combat_hud.initInPlace();
     self.side_asked_ns = 0;
+    self.sensitivity_seen = self.input_state.sensitivity;
+    self.sensitivity_changed_ns = 0;
     self.steps.initInPlace();
     try self.glyph_atlas.initInPlace(self.renderer.device, @floatCast(self.renderer.drawable_pixels.height));
     self.resize_count = 0;
@@ -1784,6 +1791,21 @@ fn rebuildDisplayLink(self: *Engine) void {
     self.display_link = vsync.createForView(self.ns_view, self.display_link_target);
     vsync.addToMainRunLoop(self.display_link);
     assert(self.display_link != null);
+}
+
+/// Apply what the player saved. Call between `initInPlace` and `run`.
+pub fn useSettings(self: *Engine, chosen: *const settings.Settings) void {
+    assert(self.running);
+    assert(chosen.sensitivity >= settings.SENSITIVITY_MIN);
+    self.input_state.sensitivity = chosen.sensitivity;
+    self.sensitivity_seen = chosen.sensitivity;
+}
+
+/// The settings as the player left them.
+pub fn currentSettings(self: *const Engine) settings.Settings {
+    assert(self.input_state.sensitivity >= settings.SENSITIVITY_MIN);
+    assert(self.input_state.sensitivity <= settings.SENSITIVITY_MAX);
+    return .{ .sensitivity = self.input_state.sensitivity };
 }
 
 /// Run the engine until the user quits. The quit path goes through our

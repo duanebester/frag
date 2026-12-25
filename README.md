@@ -152,8 +152,13 @@ A bad flag prints a usage hint and exits before touching Metal or AppKit.
 | `F`              | Melee, with a short lunge       |
 | `R`              | Reload; an empty rifle reloads by itself |
 | `T`              | Online: switch sides at your next respawn; again to stay |
+| `-` / `=`        | Mouse sensitivity down or up; hold to keep going |
 | `Tab` (hold)     | Score, time left, players, kill feed and frame times |
 | `Esc` / `Cmd+Q`  | Quit                            |
+
+Sensitivity is kept in `~/Library/Application Support/frag/settings.zon`,
+from 0.1 to 10 where 1 is the usual. You can edit the file while the game is
+closed.
 
 Key codes are keyed to physical key position (`[NSEvent keyCode]`), so they
 are layout-independent.

@@ -77,6 +77,7 @@ const Engine = engine_root.Engine;
 
 /// How long the answer to a press of the side key stays.
 const SIDE_NOTE_NS: u64 = 3 * std.time.ns_per_s;
+const SENSITIVITY_NOTE_NS: u64 = 1_500 * std.time.ns_per_ms;
 
 /// Run one frame. Returns false when the engine should stop (e.g. the
 /// user hit Cmd+Q and AppKit is unwinding).
@@ -500,6 +501,21 @@ fn sideNote(self: *const Engine, world: ?*const snapshot.WorldSnapshot, now_ns: 
         return if (wish == .west) "YOU JOIN BLUE AT YOUR NEXT RESPAWN" else "YOU JOIN RED AT YOUR NEXT RESPAWN";
     }
     return if (wish == .west) "BLUE IS FULL. YOU JOIN WHEN IT HAS ROOM" else "RED IS FULL. YOU JOIN WHEN IT HAS ROOM";
+}
+
+/// The mouse sensitivity, just after it changed and beside the stats.
+fn sensitivityNote(self: *Engine, buffer: *[48]u8, now_ns: u64) ?[]const u8 {
+    assert(now_ns > 0);
+    const sensitivity = self.input_state.sensitivity;
+    if (sensitivity != self.sensitivity_seen) {
+        self.sensitivity_seen = sensitivity;
+        self.sensitivity_changed_ns = now_ns;
+    }
+    assert(self.sensitivity_changed_ns <= now_ns);
+    const just_changed = self.sensitivity_changed_ns > 0 and now_ns - self.sensitivity_changed_ns < SENSITIVITY_NOTE_NS;
+    // Online the stats already have a note there, about sides.
+    if (!just_changed and !(self.input_state.held_stats and self.net == null)) return null;
+    return std.fmt.bufPrint(buffer, "- + MOUSE SENSITIVITY {d:.2}", .{sensitivity}) catch unreachable;
 }
 
 /// The client half of the network drive: send inputs, then correct the
@@ -1219,6 +1235,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
     }
     const world: ?*const snapshot.WorldSnapshot = if (self.sim.initialised) everyone(self, now_ns).latest else null;
     if (world) |latest| self.combat_hud.listen(latest, now_ns);
+    var note: [48]u8 = undefined;
     gfx_combat_hud.append(&self.combat_hud, &self.hud, &.{
         .now_ns = now_ns,
         .width_px = @floatCast(self.renderer.drawable_pixels.width),
@@ -1233,7 +1250,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
         .scope = gfx_viewmodel.scopeShare(&self.viewmodel),
         .world = world,
         .show_stats = self.input_state.held_stats,
-        .side_note = sideNote(self, world, now_ns),
+        .side_note = sensitivityNote(self, &note, now_ns) orelse sideNote(self, world, now_ns),
         .notice = if (client) |ns| switch (network.clientLink(ns)) {
             .joining => "CONNECTING TO THE SERVER",
             .playing => null,

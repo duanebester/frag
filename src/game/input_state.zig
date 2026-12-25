@@ -55,6 +55,7 @@ const builtin = @import("builtin");
 
 const input = @import("../platform/input.zig");
 const limits = @import("../limits.zig");
+const settings = @import("settings.zig");
 const snapshot = @import("../core/snapshot.zig");
 
 comptime {
@@ -79,6 +80,8 @@ const KEY_G: u16 = 0x05;
 const KEY_W: u16 = 0x0D;
 const KEY_R: u16 = 0x0F;
 const KEY_T: u16 = 0x11;
+const KEY_EQUAL: u16 = 0x18;
+const KEY_MINUS: u16 = 0x1B;
 const KEY_TAB: u16 = 0x30;
 const KEY_SPACE: u16 = 0x31;
 const KEY_ESC: u16 = 0x35;
@@ -142,6 +145,9 @@ pub const InputState = struct {
     /// Applied as motion arrives, so the server and the prediction both get
     /// the slowed motion and need not know about aiming.
     look_scale: f32,
+    /// The player's own setting on top of that, changed with `-` and `=`.
+    /// Applied in the same place, so nobody else ever hears of it.
+    sensitivity: f32,
 
     /// Set true by `applyEvent` when Escape is pressed with the mouse
     /// already released; engine reads it to flip `running = false`.
@@ -188,6 +194,7 @@ pub fn initInPlace(self: *InputState) void {
     self.mouse_delta_x = 0;
     self.mouse_delta_y = 0;
     self.look_scale = 1;
+    self.sensitivity = 1;
     self.quit_requested = false;
     self.look_captured = false;
     self.look_warp_ns = 0;
@@ -239,8 +246,10 @@ pub fn applyEvent(self: *InputState, ev: input.Event) void {
             if (self.look_captured) {
                 assert(self.look_scale > 0);
                 assert(self.look_scale <= 1);
-                self.mouse_delta_x += self.look_scale * @as(f32, @floatCast(ev.data.mouse_move.delta_x));
-                self.mouse_delta_y += self.look_scale * @as(f32, @floatCast(ev.data.mouse_move.delta_y));
+                assert(self.sensitivity >= settings.SENSITIVITY_MIN);
+                const scale = self.look_scale * self.sensitivity;
+                self.mouse_delta_x += scale * @as(f32, @floatCast(ev.data.mouse_move.delta_x));
+                self.mouse_delta_y += scale * @as(f32, @floatCast(ev.data.mouse_move.delta_y));
             }
         },
         .mouse_button_down => switch (ev.data.mouse_button.button) {
@@ -270,6 +279,9 @@ pub fn applyEvent(self: *InputState, ev: input.Event) void {
 /// Leaf of the `applyEvent` dispatch for `key_down` (split out to
 /// keep the parent a pure switch — CLAUDE rules 5 and 6).
 fn applyKeyDown(self: *InputState, ke: input.KeyEvent) void {
+    // These step on while held.
+    if (ke.key_code == KEY_MINUS) self.sensitivity = settings.nudged(self.sensitivity, .down);
+    if (ke.key_code == KEY_EQUAL) self.sensitivity = settings.nudged(self.sensitivity, .up);
     // Repeats don't change held-state (the key was already down).
     if (ke.is_repeat) return;
     // Past the guard every event is a fresh press edge, and the
@@ -620,6 +632,25 @@ test "the wheel toggles the zoom and the right button throws, never on a free mo
     try testing.expect(s.zoomed);
     applyEvent(&s, keyDown(KEY_ESC));
     try testing.expect(!s.zoomed);
+}
+
+test "sensitivity scales the mouse, with the zoom, and steps on while the key is held" {
+    var s: InputState = undefined;
+    initInPlace(&s);
+    s.look_captured = true;
+    var held = keyDown(KEY_EQUAL);
+    applyEvent(&s, held);
+    held.data.key.is_repeat = true;
+    for (0..19) |_| applyEvent(&s, held);
+    try testing.expectEqual(@as(f32, 2), s.sensitivity);
+    s.look_scale = 0.5;
+    applyEvent(&s, mouseMove(6, -3));
+    try testing.expectEqual(@as(f32, 6), takeFrame(&s).mouse_delta_x);
+    s.look_scale = 1;
+    applyEvent(&s, mouseMove(6, -3));
+    try testing.expectEqual(@as(f32, -6), takeFrame(&s).mouse_delta_y);
+    applyEvent(&s, keyDown(KEY_MINUS));
+    try testing.expectApproxEqAbs(@as(f32, 1.95), s.sensitivity, 1e-6);
 }
 
 test "zoom slows only motion that arrives during it, and only once" {

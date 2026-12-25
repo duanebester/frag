@@ -29,6 +29,7 @@ const map_bake = @import("geom/bake.zig");
 const maps = @import("maps/maps.zig");
 const net_cli = @import("net/cli.zig");
 const rifle = @import("geom/rifle.zig");
+const settings = @import("game/settings.zig");
 
 /// Default AI bot population for a plain offline launch (no `--bots`
 /// flag). Matches PLAN §7's Phase 7 done-when — "a player + 4 bots
@@ -64,6 +65,9 @@ pub fn main(init: std.process.Init) !void {
 
     try fillTeams(&net_config, map);
 
+    const home = init.environ_map.get("HOME") orelse "";
+    const saved: settings.Settings = if (home.len > 0) try settings.load(init.io, init.gpa, init.arena.allocator(), home) else .{};
+
     // Wrap `init.gpa` in a sentinel that traps post-init allocations.
     // We don't store the sentinel inside `Engine` because the engine
     // is itself heap-allocated *through* the sentinel's allocator —
@@ -81,6 +85,8 @@ pub fn main(init: std.process.Init) !void {
     // can't `defer` it ahead of `sentinel.armed = false` because
     // teardown frees memory and a still-armed sentinel would abort.
 
+    engine.useSettings(eng, &saved);
+
     // From here on, any alloc/free through `gpa` aborts the process.
     // The engine's frame loop touches no allocator — `runOneFrame`
     // only walks pre-allocated pools, the AppKit autorelease pool,
@@ -94,7 +100,11 @@ pub fn main(init: std.process.Init) !void {
     // Disarm before any teardown frees runs. Tearing the engine
     // down is the inverse of init: we *want* to free what we allocated.
     sentinel.armed = false;
+    const chosen = engine.currentSettings(eng);
     engine.deinit(eng);
+    if (home.len > 0 and !std.meta.eql(chosen, saved)) {
+        settings.save(init.io, home, &chosen) catch |err| std.debug.print("warning: cannot save the settings: {s}\n", .{@errorName(err)});
+    }
 }
 
 /// Fill in the bots the command line left open, and refuse teams that do
@@ -348,6 +358,7 @@ comptime {
     // tests added alongside it).
     _ = @import("game/input_state.zig");
     _ = @import("game/player.zig");
+    _ = @import("game/settings.zig");
 
     // Milestone 1 — frag-limit deathmatch. `game/match.zig` is a pure
     // rank-2 leaf (no `sim/` import): the frag/death table, phase enum,
