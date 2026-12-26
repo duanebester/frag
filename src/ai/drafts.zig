@@ -11,6 +11,7 @@ const assert = std.debug.assert;
 const accel = @import("../core/bvh.zig");
 const bake = @import("../geom/bake.zig");
 const clock = @import("../platform/clock.zig");
+const aerie = @import("../maps/aerie.zig");
 const generate = @import("../maps/generate.zig");
 const geom = @import("../geom/comptime.zig");
 const input_state = @import("../game/input_state.zig");
@@ -144,6 +145,18 @@ fn describe(plan: *const generate.Plan) void {
         @tagName(plan.lanes[2].kind), plan.half_x * 2,              plan.half_y * 2,
         plan.attempt + 1,
     });
+}
+
+test "aerie: the jumps over open air work from the last metre, but not from anywhere" {
+    const testing = std.testing;
+    const checker = try testing.allocator.create(Checker);
+    defer testing.allocator.destroy(checker);
+    try testing.expectEqual(null, checker.faultIn(&aerie.desc));
+    for (&aerie.leaps) |*leap| {
+        for (LEAP_EARLY_M) |early| try testing.expect(lands(&checker.bvh, leap, early));
+        // The ones that are wide for their height take timing.
+        if (leap.rise == 0) try testing.expect(!lands(&checker.bvh, leap, LEAP_TOO_EARLY_M));
+    }
 }
 
 test "drafts: seeds settle on sound maps, and faults are named" {

@@ -46,7 +46,7 @@ New maps avoid anything between 1.2 and 3 m, except the round pillars below. It 
 | 1 m higher | 3.75 m | 4.5 m |
 | 1.3 m higher | 3.05 m | 3.8 m |
 
-- A miss drops the player to the ground, never off the map or into a pit.
+- A miss drops the player to the ground, never off the map or into a pit. A map may instead be built over open air, like Aerie, where a miss is death (`death_below`). Then every place that matters also has a way over solid floor, and bots only take jumps with room to spare.
 - Pillars stay unmarked, because yellow is for the way that everyone can take.
 - Beside a plaza the climb carries on across it. On other maps a second line runs over the open strip between two lanes.
 
