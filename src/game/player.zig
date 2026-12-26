@@ -1017,6 +1017,52 @@ test "a runner keeps to a ramp on the way down, at running speed" {
     try testing.expectApproxEqAbs(PLAYER_HEIGHT * 0.5, p.position.z(), 1e-2);
 }
 
+test "someone in a gap narrower than themselves still stands, jumps and walks out" {
+    // A floor along y between two walls 5 cm too close, 1 m high and open
+    // at both ends. Skyline has such a gap between a crate and a ramp.
+    const Gap = struct {
+        fn at(x: f32, y: f32, z: f32) geom.Vertex {
+            return .{ .position = math.Vec3.init(x, y, z), .normal = math.Vec3.z_axis };
+        }
+        const side = PLAYER_RADIUS - 0.025;
+        const vertices = [_]geom.Vertex{
+            at(-5, -5, 0),    at(5, -5, 0),    at(5, 5, 0),     at(-5, 5, 0),
+            at(-side, -1, 0), at(-side, 1, 0), at(-side, 1, 1), at(-side, -1, 1),
+            at(side, -1, 0),  at(side, 1, 0),  at(side, 1, 1),  at(side, -1, 1),
+        };
+        const indices = [_]u32{ 0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11 };
+    };
+    const bvh = try testing.allocator.create(accel.Bvh);
+    defer testing.allocator.destroy(bvh);
+    accel.initInPlace(bvh);
+    accel.buildFromMesh(bvh, &Gap.vertices, &Gap.indices);
+
+    var p: Player = undefined;
+    initInPlace(&p, math.Vec3.zero, 0);
+    p.position = math.Vec3.init(0, 0, PLAYER_HEIGHT * 0.5 + 0.2);
+    p.on_ground = false;
+    var cmd = input_state.zero_command;
+    for (0..64) |_| update(&p, &cmd, 1.0 / 128.0, bvh);
+    for (0..128) |_| {
+        update(&p, &cmd, 1.0 / 128.0, bvh);
+        try testing.expect(p.on_ground);
+        try testing.expectApproxEqAbs(PLAYER_HEIGHT * 0.5, p.position.z(), 1e-2);
+    }
+    cmd.jump = 1;
+    update(&p, &cmd, 1.0 / 128.0, bvh);
+    cmd.jump = 0;
+    var top: f32 = 0;
+    for (0..128) |_| {
+        update(&p, &cmd, 1.0 / 128.0, bvh);
+        top = @max(top, p.position.z());
+    }
+    try testing.expect(top > PLAYER_HEIGHT * 0.5 + 1);
+    p.yaw = std.math.pi / 2.0;
+    cmd.move_forward = 1;
+    for (0..128) |_| update(&p, &cmd, 1.0 / 128.0, bvh);
+    try testing.expect(p.position.y() > 2);
+}
+
 test "standing on a ramp does not creep down it" {
     const bvh = try slopeBvh();
     defer testing.allocator.destroy(bvh);

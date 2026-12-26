@@ -335,7 +335,7 @@ pub fn moveAndSlide(
     var on_ground = false;
     var iterations: u32 = 0;
     while (iterations < MAX_PUSH_ITERATIONS) : (iterations += 1) {
-        const contact = findDeepestContact(new_pos, height, radius, bvh);
+        const contact = findDeepestContact(new_pos, height, radius, bvh, .any);
         if (!contact.found) break;
 
         // Push out by penetration depth + skin. `contact.normal` is
@@ -343,6 +343,17 @@ pub fn moveAndSlide(
         new_pos = new_pos.add(contact.normal.scale(contact.penetration + SKIN_M));
 
         if (contact.normal.z() > GROUND_NORMAL_Z) on_ground = true;
+    }
+
+    // In a gap narrower than the capsule both sides push in turn, always
+    // deeper than the floor, and use up every iteration. Without this
+    // someone there sank and could not walk or jump out.
+    if (iterations == MAX_PUSH_ITERATIONS and !on_ground) {
+        const floor = findDeepestContact(new_pos, height, radius, bvh, .ground);
+        if (floor.found) {
+            new_pos = new_pos.add(floor.normal.scale(floor.penetration + SKIN_M));
+            on_ground = true;
+        }
     }
 
     return .{ .position = new_pos, .on_ground = on_ground, .iterations_used = iterations };
@@ -363,8 +374,11 @@ pub fn snapToGround(pos: math.Vec3, drop_max: f32, height: f32, radius: f32, bvh
     assert(drop_max > 0);
     if (bvh.tri_count == 0) return null;
     const lowest = pos.sub(math.Vec3.init(0, 0, drop_max));
-    const contact = findDeepestContact(lowest, height, radius, bvh);
-    if (!contact.found or contact.normal.z() <= GROUND_NORMAL_Z) return null;
+    // Walls only count when someone is squeezed between them, and then the
+    // floor still holds them up.
+    const contact = findDeepestContact(lowest, height, radius, bvh, .ground);
+    if (!contact.found) return null;
+    assert(contact.normal.z() > GROUND_NORMAL_Z);
     // Raising by this much clears a plane exactly. Over an edge it is a
     // little too much, which the cap keeps from lifting anyone.
     const raise = @min(contact.penetration / contact.normal.z() + SKIN_M, drop_max);
@@ -385,6 +399,9 @@ const Contact = struct {
     penetration: f32,
 };
 
+/// Which contacts a query looks at: all, or only what one can stand on.
+const Surface = enum { any, ground };
+
 /// Walk the BVH and return the deepest penetration. Resolving the
 /// deepest first stabilises the iteration: a shallow contact often
 /// disappears once the deeper one is resolved, but resolving a
@@ -399,6 +416,7 @@ fn findDeepestContact(
     height: f32,
     radius: f32,
     bvh: *const accel.Bvh,
+    surface: Surface,
 ) Contact {
     // Pre-conditions (rule 3, split per assert): a non-degenerate
     // capsule at a finite position. `moveAndSlide` already checks
@@ -448,7 +466,7 @@ fn findDeepestContact(
         if (!aabbsOverlap(node.aabb_min, node.aabb_max, cap_min, cap_max)) continue;
 
         if (node.isLeaf()) {
-            testLeaf(bvh, node, seg_a, seg_b, radius, &deepest);
+            testLeaf(bvh, node, seg_a, seg_b, radius, surface, &deepest);
         } else {
             assert(depth + 2 <= accel.MAX_TRAVERSE_DEPTH);
             stack[depth] = node.data + 1;
@@ -469,6 +487,7 @@ fn testLeaf(
     seg_a: math.Vec3,
     seg_b: math.Vec3,
     radius: f32,
+    surface: Surface,
     out_deepest: *Contact,
 ) void {
     // Pre-conditions (rule 3): a real leaf and a non-degenerate
@@ -514,6 +533,7 @@ fn testLeaf(
         else
             triangleNormalToward(p0, p1, p2, cls.seg);
 
+        if (surface == .ground and normal.z() <= GROUND_NORMAL_Z) continue;
         if (!out_deepest.found or pen > out_deepest.penetration) {
             out_deepest.found = true;
             out_deepest.normal = normal;
