@@ -328,6 +328,7 @@ fn runAndCheck(gpa: std.mem.Allocator, course: *vopr.Course, scenario: *const sc
         printReplay(seed, options);
         return false;
     }
+    if (first.hits.falls > 0) std.debug.print("falls={d} alone={d}  ", .{ first.hits.falls, first.hits.falls_alone });
     std.debug.print(
         "ok  delivered={d} dropped={d} hits={d} swings={d} blasts={d} deaths={d} rounds={d} moves={d} refusals={d} prediction_error={d:.4}m\n",
         .{ first.delivered, first.dropped, first.hits.checked, first.hits.swings, first.hits.blasts, first.deaths_total, first.rounds_won, first.sides.moves, first.sides.refusals, first.prediction_error_m_max },
@@ -410,6 +411,7 @@ fn runTeamSeed(gpa: std.mem.Allocator, yard: *team_match.Yard, seed: u64, option
     sum.committed += first.committed;
     sum.standing_max = @max(sum.standing_max, first.standing_max);
     for (&sum.edits_refused, first.edits_refused) |*total, refused| total.* += refused;
+    if (first.hits.falls > 0) std.debug.print("falls={d} alone={d}  ", .{ first.hits.falls, first.hits.falls_alone });
     std.debug.print("ok  hits={d} swings={d} blasts={d} deaths={d} rounds={d} moves={d}/{d} orders={d}/{d} stuck={d:.1}s blocked={d:.1}s built={d}-{d}\n", .{
         first.hits.checked,                                         first.hits.swings,                                            first.hits.blasts,
         first.deaths,                                               first.rounds,                                                 first.moves,

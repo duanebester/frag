@@ -46,8 +46,9 @@ pub const MAX_FEED_BYTES: u32 = EVENTS_BYTES_MAX + FIRST_BYTES + 1;
 /// In the first byte, which otherwise is a slot.
 const THROW_BIT: u8 = 1 << 7;
 
-const KIND_MASK: u8 = 3;
-const KILLED_BIT: u8 = 1 << 2;
+const KIND_MASK: u8 = 7;
+const KILLED_BIT: u8 = 1 << 3;
+const KINDS: u8 = std.enums.values(combat_log.Kind).len;
 /// Finer than anyone can tell from an arc on the screen, and reaches 512 m.
 const STEPS_PER_M: f32 = 64;
 
@@ -55,7 +56,7 @@ comptime {
     assert(HIT_BYTES == 3 + 3 * @sizeOf(i16));
     assert(THROW_BYTES == 1 + @sizeOf(u16) + 6 * @sizeOf(i16));
     assert(THROW_BYTES > HIT_BYTES);
-    assert(std.enums.values(combat_log.Kind).len == KIND_MASK + 1);
+    assert(KINDS <= KIND_MASK + 1);
     assert(vitals.HEALTH_TABLE_SIZE <= THROW_BIT);
     assert(snapshot_delta.MAX_DELTA_BYTES + MAX_FEED_BYTES <= limits.MAX_PACKET_PAYLOAD_BYTES);
 }
@@ -218,9 +219,11 @@ fn unpack(wire: []const u8, snapshot_tick: u32) ReadError!Event {
     }
     if (wire[1] >= vitals.HEALTH_TABLE_SIZE) return ReadError.BadEvent;
     if (wire[2] & ~(KIND_MASK | KILLED_BIT) != 0) return ReadError.BadEvent;
+    if (wire[2] & KIND_MASK >= KINDS) return ReadError.BadEvent;
     const kind: combat_log.Kind = @fromBackingInt(wire[2] & KIND_MASK);
-    // Only a grenade hurts whoever used it.
-    if (slot == wire[1] and kind != .grenade) return ReadError.BadEvent;
+    // Only a grenade hurts whoever used it, and only a fall has nobody else
+    // to blame.
+    if (slot == wire[1] and kind != .grenade and kind != .fall) return ReadError.BadEvent;
     return .{ .hit = .{
         .from = snapshot.fromSteps(readSteps(wire[3..9]), STEPS_PER_M),
         .attacker = slot,
@@ -251,7 +254,7 @@ fn sampleHit(number: u32) Event {
         .from = math.Vec3.init(@floatFromInt(number), -20.5, 3.25),
         .attacker = @intCast(number % 32),
         .victim = vitals.HOST_INDEX,
-        .kind = @fromBackingInt(@intCast(number % 4)),
+        .kind = @fromBackingInt(@intCast(number % KINDS)),
         .killed = number % 3 == 0,
     } };
 }

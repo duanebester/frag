@@ -103,6 +103,8 @@ pub const CombatHud = struct {
     hurt_ns: u64,
     health: u16,
     killer: u8,
+    /// Whether that was by a fall.
+    fell: bool,
     noises: [vitals.HEALTH_TABLE_SIZE]Noise,
 
     pub fn initInPlace(self: *CombatHud) void {
@@ -113,6 +115,7 @@ pub const CombatHud = struct {
         self.hurt_ns = 0;
         self.health = 0;
         self.killer = NOBODY;
+        self.fell = false;
         self.noises = @splat(.{ .at_ns = 0, .shots = 0 });
         assert(self.feed_count == 0);
     }
@@ -141,7 +144,8 @@ pub const CombatHud = struct {
         assert(now_ns > 0);
         assert(health <= vitals.MAX_HP);
         while (log.next(&self.seen)) |hit| {
-            if (hit.victim == vitals.HOST_INDEX) self.pointAt(&hit, now_ns);
+            // A fall comes from nowhere.
+            if (hit.victim == vitals.HOST_INDEX and hit.kind != .fall) self.pointAt(&hit, now_ns);
             if (hit.killed) self.addKill(&hit, now_ns);
         }
         const hurt = health < self.health;
@@ -153,7 +157,10 @@ pub const CombatHud = struct {
     fn addKill(self: *CombatHud, hit: *const combat_log.Hit, now_ns: u64) void {
         assert(hit.killed);
         assert(self.feed_count <= FEED_ROWS);
-        if (hit.victim == vitals.HOST_INDEX) self.killer = hit.attacker;
+        if (hit.victim == vitals.HOST_INDEX) {
+            self.killer = hit.attacker;
+            self.fell = hit.kind == .fall;
+        }
         std.mem.copyBackwards(Kill, self.feed[1..], self.feed[0 .. FEED_ROWS - 1]);
         self.feed[0] = .{ .attacker = hit.attacker, .victim = hit.victim, .kind = hit.kind, .at_ns = now_ns };
         self.feed_count = @min(self.feed_count + 1, FEED_ROWS);
@@ -261,7 +268,10 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
         if (view.world) |world| appendRadar(self, &canvas, view, world);
     } else if (self.killer != NOBODY and !(view.match != null and view.match.?.phase == .over)) {
         // The result covers its place.
-        appendKiller(self.killer, &canvas, view.teams);
+        if (self.fell and self.killer == vitals.HOST_INDEX)
+            canvas.centred(.heading, "YOU FELL", canvas.width * 0.5, canvas.height * 0.53, paint(WHITE, 1))
+        else
+            appendKiller(self.killer, &canvas, view.teams);
     }
     if (view.show_stats) appendFeed(self, &canvas, view);
     if (view.notice) |words| appendNotice(words, &canvas);
@@ -421,7 +431,7 @@ fn appendRadar(self: *const CombatHud, canvas: *const Canvas, view: *const View,
 
 fn appendKiller(killer: u8, canvas: *const Canvas, table: ?*const teams.Teams) void {
     const words = "KILLED BY ";
-    // Only a grenade can do that.
+    // Only a grenade can do that, or a fall, which has words of its own.
     const name = if (killer == vitals.HOST_INDEX) "YOUR OWN GRENADE" else nameOf(killer);
     const lead = canvas.letters.widthOf(.heading, words);
     const left = (canvas.width - lead - canvas.letters.widthOf(.heading, name)) * 0.5;
@@ -455,6 +465,7 @@ fn appendKill(kill: *const Kill, canvas: *const Canvas, table: ?*const teams.Tea
         .head => &.{glyphs.HEADSHOT},
         .melee => &.{glyphs.FIST},
         .grenade => &.{glyphs.GRENADE},
+        .fall => "FELL",
     };
     const parts = [_]struct { words: []const u8, rgb: [3]f32 }{
         .{ .words = nameOf(kill.attacker), .rgb = fighterColor(kill.attacker, table) },

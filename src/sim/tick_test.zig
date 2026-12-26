@@ -2770,6 +2770,50 @@ test "teams: shots pass through a teammate into the enemy behind, and a kill sen
     try testing.expectApproxEqAbs(-9, rig.sim.player.position.x(), 0.1);
 }
 
+test "fall: it kills once, and counts for whoever hurt the victim just before" {
+    // Three people hang in the air below the height of death, one at a time:
+    // nobody hurt the first, the host hurt the second a moment ago, and the
+    // third long ago.
+    var rig = try TestRig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    const sim = &rig.sim;
+    const pp = try allocPeerPlayers(testing.allocator);
+    defer testing.allocator.destroy(pp);
+    for (0..3) |slot| peers.peerActivate(pp, @intCast(slot), math.Vec3.init(6, @floatFromInt(3 * slot), 1), 0);
+    simAttachPeerPlayers(sim, pp, null, null);
+    rig.bvh.death_below = -10;
+    for (0..3) |slot| sim.match.recordFrag(@intCast(slot), vitals.HOST_INDEX);
+
+    const step = struct {
+        fn run(state: *SimState, ticks: u32) void {
+            for (0..ticks) |_| tickOnce(state, TICK_PERIOD_S, &input_state.zero_command);
+        }
+    }.run;
+    step(sim, 2);
+    try testing.expect(vitals.isAlive(&sim.health, 0));
+    pp.players[0].position = math.Vec3.init(60, 0, -9.9);
+    step(sim, 20);
+    try testing.expect(!vitals.isAlive(&sim.health, 0));
+    try testing.expectEqual(0, sim.match.frags[0]);
+    try testing.expectEqual(1, sim.match.deaths[0]);
+
+    for ([_]struct { slot: u8, wait: u32, kills: u16, own: u16 }{
+        .{ .slot = 1, .wait = limits.SIM_HZ, .kills = 1, .own = 1 },
+        .{ .slot = 2, .wait = 4 * limits.SIM_HZ, .kills = 1, .own = 0 },
+    }) |case| {
+        _ = damage.strike(sim, .{ .attacker = snapshot.PLAYER_ID_HOST, .target = case.slot, .damage = 5, .kind = .grenade, .from = math.Vec3.zero });
+        step(sim, case.wait);
+        pp.players[case.slot].position = math.Vec3.init(60, 0, -11);
+        step(sim, 2);
+        try testing.expect(!vitals.isAlive(&sim.health, case.slot));
+        try testing.expectEqual(case.kills, sim.match.frags[vitals.HOST_INDEX]);
+        try testing.expectEqual(case.own, sim.match.frags[case.slot]);
+    }
+    // The first one came back at a spawn meanwhile, and fell no further.
+    try testing.expect(vitals.isAlive(&sim.health, 0));
+    try testing.expectEqual(1, sim.match.deaths[0]);
+}
+
 test "teams: a slot changes hands without its score, and the side keeps the kills" {
     // One enemy bot in slot 5. People join, score, leave and are replaced,
     // on a server whose own player sits out.
@@ -2826,6 +2870,17 @@ test "teams: a slot changes hands without its score, and the side keeps the kill
     const latest = snapshot.renderClaim(rig.snapshots).latest;
     try testing.expectEqual(snapshot.PLAYER_ID_NONE, latest.player_ids[0]);
     try testing.expectEqual(4, latest.player_count);
+
+    // Someone hurts the bot and leaves. When it falls, whoever has the slot
+    // by then is not to blame: they may even be on the bot's side.
+    _ = damage.strike(sim, .{ .attacker = 0, .target = 5, .damage = 5, .kind = .body, .from = math.Vec3.zero });
+    respawn.retirePeer(sim, 0);
+    respawn.admitPeer(sim, 0);
+    rig.bvh.death_below = -10;
+    pp.players[5].position = math.Vec3.init(60, 0, -11);
+    tickOnce(sim, TICK_PERIOD_S, &input_state.zero_command);
+    try testing.expectEqual(1, sim.match.deaths[5]);
+    try testing.expectEqual(0, sim.match.frags[0]);
 }
 
 test "teams: a player changes sides on coming back to life, not in mid-life" {

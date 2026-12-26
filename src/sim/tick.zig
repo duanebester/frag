@@ -742,6 +742,9 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
 
     melee.resolve(self);
     grenade.step(self, dt_seconds);
+    // After everything that can hurt, so that a push over the edge and the
+    // fall it causes never settle in the wrong order.
+    if (damage.mayHurt(self)) damage.killFallen(self);
 
     // Milestone 1 — advance the match phase clock now that *every*
     // kill this tick has been attributed (peer/bot fire resolved in

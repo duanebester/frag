@@ -187,6 +187,9 @@ pub const Bvh = struct {
     /// The map's lifts, borrowed like the mesh. They are here because
     /// whoever moves a body has this tree at hand. Shots ignore them.
     updrafts: []const math.AABB,
+    /// Whoever sinks below this height dies, or null on a map that nobody
+    /// can fall off. Here for the same reason.
+    death_below: ?f32,
 };
 
 comptime {
@@ -208,6 +211,7 @@ pub noinline fn initInPlace(self: *Bvh) void {
     self.src_vertices = &.{};
     self.src_indices = &.{};
     self.updrafts = &.{};
+    self.death_below = null;
     // Post-conditions (rule 3): an empty BVH owns no nodes, no tris,
     // and no borrowed source slices until `buildFromMesh` runs.
     assert(self.node_count == 0);
@@ -239,6 +243,7 @@ pub noinline fn buildFromMesh(
     self.src_indices = indices;
     // A bare mesh has none. `geom.buildTree` adds a map's.
     self.updrafts = &.{};
+    self.death_below = null;
 
     const tri_count: u32 = @intCast(@divExact(indices.len, 3));
     self.tri_count = tri_count;

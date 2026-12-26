@@ -126,11 +126,13 @@ pub const Strike = struct {
 pub fn strike(self: *SimState, hit: Strike) vitals.DamageOutcome {
     const attacker_slot = vitals.healthIndexForId(hit.attacker);
     const target_slot = vitals.healthIndexForId(hit.target);
-    // Only a grenade can hurt the one who used it.
-    if (attacker_slot == target_slot) assert(hit.kind == .grenade);
+    // Only a grenade can hurt the one who used it, and whoever falls by
+    // themselves has nobody else to blame.
+    if (attacker_slot == target_slot) assert(hit.kind == .grenade or hit.kind == .fall);
     assert(!teams.allied(self.teams, attacker_slot, target_slot));
     const outcome = vitals.applyDamage(&self.health, hit.target, hit.damage, @truncate(self.tick_index));
     if (outcome == .already_dead) return outcome;
+    self.health.last_attacker[target_slot] = @intCast(attacker_slot);
     self.combat.push(.{
         .from = hit.from,
         .attacker = @intCast(attacker_slot),
@@ -140,6 +142,25 @@ pub fn strike(self: *SimState, hit: Strike) vitals.DamageOutcome {
     });
     if (outcome == .killed and self.match.phase == .live) self.match.recordFrag(attacker_slot, target_slot);
     return outcome;
+}
+
+/// Kill everyone who has fallen off the map. Falling by oneself costs a
+/// kill, like dying by one's own grenade.
+pub fn killFallen(self: *SimState) void {
+    assert(mayHurt(self));
+    const height = self.bvh.death_below orelse return;
+    assert(std.math.isFinite(height));
+    for (0..vitals.HEALTH_TABLE_SIZE) |index| {
+        const slot: u32 = @intCast(index);
+        const id = fighterId(self, slot) orelse continue;
+        const position = playerOf(self, id).position;
+        if (position.z() >= height) continue;
+        const blamed: u8 = @intCast(vitals.blameForFall(&self.health, slot, @truncate(self.tick_index)));
+        const attacker = if (blamed == vitals.HOST_INDEX) snapshot.PLAYER_ID_HOST else blamed;
+        const outcome = strike(self, .{ .attacker = attacker, .target = id, .damage = vitals.MAX_HP, .kind = .fall, .from = position });
+        assert(outcome == .killed);
+        if (blamed == vitals.HOST_INDEX and slot != vitals.HOST_INDEX) confirmHostHit(self, true);
+    }
 }
 
 /// Tell the player at this machine that a swing or a blast of theirs
@@ -169,7 +190,7 @@ pub fn hearOfHit(self: *SimState, hit: *const combat_log.Hit) void {
     switch (hit.kind) {
         .body => play(self, weapons.SOUND_ID_HIT_BODY, weapons.HIT_CONFIRM_VOICE_PRIORITY, self.player.position),
         .head => play(self, weapons.SOUND_ID_HIT_HEAD, weapons.HIT_CONFIRM_VOICE_PRIORITY, self.player.position),
-        .melee, .grenade => {},
+        .melee, .grenade, .fall => {},
     }
 }
 

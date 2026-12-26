@@ -25,6 +25,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const additions = @import("addition.zig");
+const figure = @import("figure.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const geom = @import("comptime.zig");
@@ -142,6 +143,10 @@ pub const MapDesc = struct {
     look: Look = .plain,
     /// Columns of air that carry people up (`core/updraft.zig`).
     updrafts: []const math.AABB = &.{},
+    /// Whoever's centre sinks below this height dies, on a map that people
+    /// can fall off. Null for one that they cannot, where a way off is a
+    /// mistake in the map.
+    death_below: ?f32 = null,
     /// What the director can change during play.
     parts: []const Part = &.{},
     /// Slots for things added during play (`geom/addition.zig`). The first
@@ -229,6 +234,8 @@ pub const BakeError = error{
     SpawnOutsideMap,
     ZoneOutsideMap,
     UpdraftOutsideMap,
+    /// Deaths start at a height where people stand when they come to life.
+    DeadlySpawn,
 };
 
 /// Fixed-capacity output of `bake`. ~25 MiB (16 MiB of vertices), so it
@@ -440,6 +447,13 @@ pub fn validate(desc: *const MapDesc) BakeError!void {
     if (index_total > limits.MAX_INDICES_TOTAL) return error.TooManyIndices;
 
     for (desc.spawns) |spawn| try validatePoint(spawn);
+    if (desc.death_below) |height| {
+        if (!std.math.isFinite(height)) return error.NonFiniteCoordinate;
+        if (@abs(height) > limits.MAX_MAP_EXTENT_M) return error.OutOfExtent;
+        for (desc.spawns) |spawn| {
+            if (figure.standingAt(spawn).z() > height) {} else return error.DeadlySpawn;
+        }
+    }
     if (desc.spawn_yaws.len != 0 and desc.spawn_yaws.len != desc.spawns.len) return error.BadSpawnYaws;
     for (desc.spawn_yaws) |yaw| {
         if (!std.math.isFinite(yaw)) return error.BadSpawnYaws;
@@ -729,6 +743,7 @@ pub fn bake(pool: *MapPool, desc: *const MapDesc) BakeError!*const geom.BakedMap
         .spawn_yaws = pool.spawn_yaws[0..desc.spawn_yaws.len],
         .pieces = pool.pieces[0..piece_count],
         .updrafts = pool.updrafts[0..desc.updrafts.len],
+        .death_below = desc.death_below,
     };
     assert(pool.map.vertices.len == vertex_offset);
     return &pool.map;
@@ -742,6 +757,7 @@ pub fn comptimeBake(comptime desc: MapDesc) geom.BakedMap {
     comptime validate(&desc) catch |err| @compileError("invalid map: " ++ @errorName(err));
     comptime if (desc.parts.len > 0) @compileError("moving pieces bake at startup only");
     comptime if (desc.updrafts.len > 0) @compileError("lifts bake at startup only");
+    comptime if (desc.death_below != null) @compileError("maps to fall off bake at startup only");
 
     comptime var brushes: [desc.brushes.len]geom.Brush = undefined;
     inline for (desc.brushes, 0..) |brush, i| {

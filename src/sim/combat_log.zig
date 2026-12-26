@@ -12,14 +12,16 @@ const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const vitals = @import("health.zig");
 
-pub const Kind = enum(u8) { body, head, melee, grenade };
+/// `fall` is a death by falling off the map. The attacker is whoever hurt the
+/// victim just before, or else the victim.
+pub const Kind = enum(u8) { body, head, melee, grenade, fall };
 
 pub const Hit = struct {
     /// Where the attacker stood when it landed, or where the grenade went
     /// off. The attacker may be elsewhere, or dead, once it is drawn.
     from: math.Vec3,
     /// Health table slots, like `teams.Teams`. Both are the same when a
-    /// grenade hurts whoever threw it.
+    /// grenade hurts whoever threw it, or when someone falls by themselves.
     attacker: u8,
     victim: u8,
     kind: Kind,
@@ -48,7 +50,7 @@ pub const CombatLog = struct {
     pub fn push(self: *CombatLog, hit: Hit) void {
         assert(hit.attacker < vitals.HEALTH_TABLE_SIZE);
         assert(hit.victim < vitals.HEALTH_TABLE_SIZE);
-        if (hit.attacker == hit.victim) assert(hit.kind == .grenade);
+        if (hit.attacker == hit.victim) assert(hit.kind == .grenade or hit.kind == .fall);
         assert(hit.from.isFinite());
         self.hits[@intCast(self.total % CAPACITY)] = hit;
         self.total += 1;

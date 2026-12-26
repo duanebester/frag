@@ -210,12 +210,21 @@ fn viewFrom(map: *const geom.BakedMap, bvh: *const accel.Bvh, position: math.Vec
             const x = (@as(f32, @floatFromInt(column)) + 0.5) / VIEW_COLUMNS;
             const y = (@as(f32, @floatFromInt(row)) + 0.5) / VIEW_ROWS;
             const point = math.Vec3.init(map.bounds_min.x() + x * size.x(), map.bounds_min.y() + y * size.y(), chest_m);
+            // Nobody stands in the open air beside a raised floor.
+            if (map.death_below != null and !hasFloor(bvh, point)) continue;
             seen += @intFromBool(clearBetween(bvh, position.add(eye), point));
             exposed += @intFromBool(clearBetween(bvh, point.add(eye), position.add(chest)));
         };
     }
     assert(floors > 0);
     return (@as(f32, @floatFromInt(seen)) - 0.5 * @as(f32, @floatFromInt(exposed))) / @as(f32, @floatFromInt(VIEW_COLUMNS * VIEW_ROWS * floors));
+}
+
+/// Whether there is a floor under a chest at `point`.
+fn hasFloor(bvh: *const accel.Bvh, point: math.Vec3) bool {
+    assert(point.isFinite());
+    assert(bvh.tri_count > 0);
+    return accel.traceRay(bvh, math.Ray.init(point, math.Vec3.z_axis.neg()), pawn.PLAYER_HEIGHT).hit;
 }
 
 pub fn clearBetween(bvh: *const accel.Bvh, from: math.Vec3, to: math.Vec3) bool {
@@ -510,10 +519,34 @@ fn sidestep(self: *const Mind, scene: *const Scene) ?pathing.Steer {
     const flat = @sqrt(way.x() * way.x() + way.y() * way.y());
     assert(std.math.isFinite(flat));
     if (flat >= STRAFE_DISTANCE_M or flat <= 0.5) return null;
+    // Turning in the middle of a jump over open air ends in it.
+    if (scene.ground.map.death_below != null and !scene.me.on_ground) return null;
     const charging = self.style == .rusher and flat < CHARGE_DISTANCE_M and !self.head_only and @abs(way.z()) < 0.6;
-    if (charging) return .{ .x = way.x() / flat, .y = way.y() / flat, .jump = false, .arrived = false };
+    const ahead = math.Vec3.init(way.x() / flat, way.y() / flat, 0);
+    if (charging and !leadsOver(scene, ahead)) return .{ .x = ahead.x(), .y = ahead.y(), .jump = false, .arrived = false };
     const turn: f32 = if ((scene.t / (HZ / 2)) % 2 == 0) self.handed else -self.handed;
-    return .{ .x = -way.y() / flat * turn, .y = way.x() / flat * turn, .jump = false, .arrived = false };
+    const aside = math.Vec3.init(-ahead.y() * turn, ahead.x() * turn, 0);
+    // Beside an edge it keeps to the other side, and on a ledge with one on
+    // both it goes on along its route.
+    for ([_]math.Vec3{ aside, aside.neg() }) |push| {
+        if (!leadsOver(scene, push)) return .{ .x = push.x(), .y = push.y(), .jump = false, .arrived = false };
+    }
+    return null;
+}
+
+/// Longer than it takes to stop or turn round at full speed.
+const EDGE_LOOK_M: f32 = 1.2;
+
+/// Whether a few steps along `push` end over a fall to death. Routes never
+/// lead there, so only a push that follows none has to ask.
+fn leadsOver(scene: *const Scene, push: math.Vec3) bool {
+    assert(@abs(push.length() - 1) < 1e-3);
+    const height = scene.ground.map.death_below orelse return false;
+    const spot = scene.me.position.add(push.scale(EDGE_LOOK_M));
+    const drop = spot.z() - height;
+    if (drop <= 0) return true;
+    assert(std.math.isFinite(drop));
+    return !accel.traceRay(scene.ground.bvh, math.Ray.init(spot, math.Vec3.z_axis.neg()), drop).hit;
 }
 
 /// Where to go. Styles differ mostly here.

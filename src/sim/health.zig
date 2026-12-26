@@ -143,6 +143,9 @@ pub const HEALTH_TABLE_SIZE: u32 = limits.MAX_NET_PLAYERS + 1;
 /// explicit at the call site (this is the "index" form).
 pub const HOST_INDEX: u32 = limits.MAX_NET_PLAYERS;
 
+/// In `HealthState.last_attacker`.
+const NOBODY: u8 = HEALTH_TABLE_SIZE;
+
 comptime {
     // The host index must lie strictly past every legal peer
     // slot — a peer with index `HOST_INDEX` would shadow the
@@ -197,7 +200,7 @@ pub const DamageOutcome = enum(u8) {
 
 /// Per-player HP + death-tick + respawn-counter table, plus
 /// monotonic damage / death / respawn counters. Inlined into
-/// `SimState`; total size under 512 B.
+/// `SimState`; total size under 544 B.
 ///
 /// Field ordering (CLAUDE rule 9): the four parallel arrays
 /// first (touched together in the damage path), then the three
@@ -220,6 +223,10 @@ pub const HealthState = struct {
     /// The sim tick of the last damage that left `hp[slot]` alive.
     /// `regenerate` waits `REGEN_DELAY_TICKS` past it before refilling.
     last_damage_tick: [HEALTH_TABLE_SIZE]u32,
+
+    /// Who did that damage, by slot. Nobody (`HEALTH_TABLE_SIZE`) before any,
+    /// and once they have left the match or changed sides.
+    last_attacker: [HEALTH_TABLE_SIZE]u8,
 
     /// Per-slot count of completed respawns since init. Among
     /// equally safe spots, `systems/respawn.zig` takes turns by
@@ -245,12 +252,12 @@ pub const HealthState = struct {
 };
 
 comptime {
-    // Algebraic minimum: 33 * 2 + 33 * 4 * 3 + 24 = 486.
+    // Algebraic minimum: 33 * 2 + 33 * 4 * 3 + 33 + 24 = 519.
     // Zig field reordering can inflate by a few bytes; bound the
-    // size between the minimum and 512 B so a future field add
+    // size between the minimum and 544 B so a future field add
     // lights up here, not somewhere downstream.
-    assert(@sizeOf(HealthState) >= 486);
-    assert(@sizeOf(HealthState) < 512);
+    assert(@sizeOf(HealthState) >= 519);
+    assert(@sizeOf(HealthState) < 544);
 }
 
 // =============================================================================
@@ -269,6 +276,7 @@ pub fn healthInitInPlace(self: *HealthState) void {
         self.hp[i] = MAX_HP;
         self.death_tick[i] = 0;
         self.last_damage_tick[i] = 0;
+        self.last_attacker[i] = NOBODY;
         self.respawn_count[i] = 0;
     }
     self.damage_applied_total = 0;
@@ -357,6 +365,31 @@ pub fn applyDamage(
     self.last_damage_tick[idx] = tick;
     assert(self.hp[idx] > 0);
     return DamageOutcome.alive;
+}
+
+/// A fall counts for whoever hurt the victim at most this long before. It
+/// covers being thrown over an edge and the way down, and no more.
+const FALL_BLAME_TICKS: u32 = 3 * limits.SIM_HZ;
+
+/// Whose doing it is that `slot_index` falls to death at `tick`: whoever hurt
+/// them just before, or else their own.
+pub fn blameForFall(self: *const HealthState, slot_index: u32, tick: u32) u32 {
+    assert(slot_index < HEALTH_TABLE_SIZE);
+    assert(isAlive(self, slot_index));
+    const attacker = self.last_attacker[slot_index];
+    if (attacker == NOBODY) return slot_index;
+    if (tick -% self.last_damage_tick[slot_index] > FALL_BLAME_TICKS) return slot_index;
+    return attacker;
+}
+
+/// `slot_index` is somebody else from now on, or on the other side. What they
+/// did before is not held against the new one.
+pub fn forgetAttacker(self: *HealthState, slot_index: u32) void {
+    assert(slot_index < HEALTH_TABLE_SIZE);
+    for (&self.last_attacker) |*attacker| {
+        if (attacker.* == slot_index) attacker.* = NOBODY;
+    }
+    assert(self.last_attacker[slot_index] != slot_index);
 }
 
 /// Damage for a headshot on `target_id`: Halo's rule. While the shield
@@ -476,6 +509,7 @@ pub fn completeRespawn(self: *HealthState, slot_index: u32) void {
     self.hp[slot_index] = MAX_HP;
     self.death_tick[slot_index] = 0;
     self.last_damage_tick[slot_index] = 0;
+    self.last_attacker[slot_index] = NOBODY;
     self.respawn_count[slot_index] += 1;
     self.respawns_total += 1;
 
@@ -501,6 +535,7 @@ pub fn healthResetSlot(self: *HealthState, slot_index: u32) void {
     self.hp[slot_index] = MAX_HP;
     self.death_tick[slot_index] = 0;
     self.last_damage_tick[slot_index] = 0;
+    self.last_attacker[slot_index] = NOBODY;
     // respawn_count[slot] is intentionally NOT reset — keeping
     // the per-slot counter monotonic across connect/disconnect
     // cycles ensures the spawn-picker keeps rotating even after
@@ -725,14 +760,6 @@ test "healthResetSlot: resets HP/death_tick but preserves respawn_count" {
     // the documented behaviour (keeps the spawn picker rotating
     // across slot reuse).
     try testing.expectEqual(@as(u32, 1), h.respawn_count[0]);
-}
-
-test "HealthState size pin: in the 354..512 B range" {
-    // Algebraic minimum reproduced here for the reader; the
-    // actual size will be slightly higher due to alignment but
-    // bounded by the comptime block above.
-    try testing.expect(@sizeOf(HealthState) >= 354);
-    try testing.expect(@sizeOf(HealthState) < 512);
 }
 
 test "damage on every slot is independent" {

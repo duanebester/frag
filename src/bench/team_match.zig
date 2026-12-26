@@ -707,6 +707,11 @@ fn readHits(self: *Match, reset: bool) void {
                 outcome.hits.blasts += 1;
                 if (!reset) outcome.hits.invalid += @intFromBool(!hit_check.blastCouldLand(sim, &hit));
             },
+            .fall => {
+                outcome.hits.falls += 1;
+                outcome.hits.falls_alone += @intFromBool(hit.attacker == hit.victim);
+                if (!reset) outcome.hits.invalid += @intFromBool(!hit_check.fallCouldKill(sim, &hit));
+            },
         }
         const same_side = self.west(hit.attacker) == self.west(hit.victim);
         const teamed = self.conditions.teammates > 0;
@@ -880,7 +885,7 @@ fn notePhantom(self: *Match, block: *const map_bake.BrushDesc) void {
 /// The first invariant `outcome` breaks, or null when it holds them all.
 pub fn violation(outcome: *const Outcome) ?[]const u8 {
     assert(outcome.orders_refused <= outcome.orders);
-    assert(outcome.hits.invalid <= 3 * (outcome.hits.checked + outcome.hits.swings + outcome.hits.blasts));
+    assert(outcome.hits.invalid <= 3 * (outcome.hits.checked + outcome.hits.swings + outcome.hits.blasts + outcome.hits.falls));
     if (outcome.places.off_map != 0) return "a player left the map";
     if (outcome.places.in_wall != 0) return "a player was inside something solid";
     if (outcome.hits.invalid != 0) return "a hit landed that could not have";

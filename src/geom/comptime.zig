@@ -185,6 +185,8 @@ pub const BakedMap = struct {
     pieces: []const Piece = &.{},
     /// Its lifts (`core/updraft.zig`).
     updrafts: []const math.AABB = &.{},
+    /// See `bake.MapDesc.death_below`.
+    death_below: ?f32 = null,
 
     /// Whether anyone comes to life in `zone`.
     pub fn isBase(self: *const BakedMap, zone: *const Zone) bool {
@@ -216,6 +218,7 @@ pub fn buildTree(tree: *accel.Bvh, map: *const BakedMap) void {
     accel.initInPlace(tree);
     accel.buildFromMesh(tree, map.vertices, map.indices);
     tree.updrafts = map.updrafts;
+    tree.death_below = map.death_below;
     assert(tree.tri_count * 3 == map.indices.len);
 }
 

@@ -84,6 +84,17 @@ pub fn swingCouldLand(sim: *const tick.SimState, hit: *const combat_log.Hit) boo
     return !accel.traceRay(sim.bvh, math.Ray.init(hit.from, way.scale(1 / distance)), distance).hit;
 }
 
+/// Whether the victim of a fall really is below the height of death.
+pub fn fallCouldKill(sim: *const tick.SimState, hit: *const combat_log.Hit) bool {
+    assert(hit.kind == .fall);
+    if (!hit.killed) return false;
+    const height = sim.bvh.death_below orelse return false;
+    assert(std.math.isFinite(height));
+    const seat = if (hit.victim == limits.MAX_NET_PLAYERS) 0 else hit.victim + 1;
+    const victim = seatPlayer(sim, seat) orelse return false;
+    return victim.position.z() < height;
+}
+
 /// Whether a blast from the tick just run was near enough, with the
 /// victim's head or chest in the open.
 pub fn blastCouldLand(sim: *const tick.SimState, hit: *const combat_log.Hit) bool {

@@ -230,6 +230,7 @@ fn clearScore(self: *SimState, slot: u32) void {
     if (self.teams) |table| table.kills_left[@backingInt(table.sides[slot])] +|= self.match.frags[slot];
     self.match.frags[slot] = 0;
     self.match.deaths[slot] = 0;
+    vitals.forgetAttacker(&self.health, slot);
     assert(self.match.frags[slot] == 0);
 }
 

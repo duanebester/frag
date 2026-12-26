@@ -56,6 +56,7 @@ const Text = struct {
     sun_dir: Point,
     zones: []const Area = &.{},
     updrafts: []const Column = &.{},
+    death_below: ?f32 = null,
 };
 
 /// Read a map. Everything in the result lives in `arena`. On
@@ -91,6 +92,7 @@ pub fn parse(
         .sun_dir = vector(text.sun_dir),
         .zones = zones,
         .updrafts = updrafts,
+        .death_below = text.death_below,
     };
 }
 

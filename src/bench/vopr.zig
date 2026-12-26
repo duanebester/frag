@@ -230,7 +230,15 @@ pub const Outcome = struct {
     step_unfinished: ?u32,
 };
 
-pub const HitTally = struct { checked: u64, invalid: u64, swings: u64, blasts: u64 };
+pub const HitTally = struct {
+    checked: u64,
+    invalid: u64,
+    swings: u64,
+    blasts: u64,
+    /// Deaths by falling off the map, and those nobody else was to blame for.
+    falls: u64 = 0,
+    falls_alone: u64 = 0,
+};
 /// `unseen` counts ticks with more players than a snapshot can show.
 pub const PlaceTally = struct { off_map: u64, in_wall: u64, unseen: u64 = 0, first: ?math.Vec3 };
 
@@ -555,6 +563,11 @@ const Judge = struct {
                     self.tally.blasts += 1;
                     self.tally.invalid += @intFromBool(!hit_check.blastCouldLand(sim, &hit));
                 },
+                .fall => {
+                    self.tally.falls += 1;
+                    self.tally.falls_alone += @intFromBool(hit.attacker == hit.victim);
+                    self.tally.invalid += @intFromBool(!hit_check.fallCouldKill(sim, &hit));
+                },
             }
         }
     }
@@ -650,6 +663,13 @@ pub fn checkPlaces(course: *Course, positions: *[MAX_SEATS]?math.Vec3, sim: *con
         present += 1;
         const position = player.position;
         const off_map = !pathing.insideMap(course.map, position);
+        // Falling to death is part of such a map, and so is the body that
+        // falls on. Somebody down there alive is a mistake.
+        const dead = !vitals.isAlive(&sim.health, if (seat == 0) vitals.HOST_INDEX else @intCast(seat - 1));
+        if (off_map and dead and course.map.death_below != null) {
+            positions[seat] = null;
+            continue;
+        }
         const in_wall = !off_map and insideSolid(course.bvh, positions[seat], position);
         positions[seat] = position;
         tally.off_map += @intFromBool(off_map);

@@ -6,8 +6,9 @@
 //! rest. The result is a graph of places and moves. It answers three
 //! questions about a map nobody has annotated:
 //!
-//!   * Is it sound? `Report` counts ways off the map, spawns cut off from
-//!     each other, places with no way back, and zones nobody can enter.
+//!   * Is it sound? `Report` counts ways off the map (unless the map is
+//!     meant to be fallen off, `death_below`), spawns cut off from each
+//!     other, places with no way back, and zones nobody can enter.
 //!   * How does a bot get from here to there? `Walker` follows the graph.
 //!   * How much of it did a match cover? Places are stable indices, so a
 //!     caller can mark the ones players stood on.
@@ -71,7 +72,7 @@ pub const Report = struct {
     }
 };
 
-const Landing = struct { position: math.Vec3, ticks: u16, end: enum { nowhere, landed, escaped } };
+const Landing = struct { position: math.Vec3, ticks: u16, end: enum { nowhere, landed, fell, escaped } };
 /// Places explored between two merges.
 const BATCH_PLACES: u32 = 512;
 
@@ -90,8 +91,11 @@ pub const Routes = struct {
     scratch: [limits.MAX_ROUTE_PLACES]u32,
     landings: [BATCH_PLACES][MOVES]Landing,
     origin: math.Vec3,
-    /// Whether the map has any, which decides what a bot in the air does.
-    has_updrafts: bool,
+    /// Whether a bot in the air without a route steers for a floor: on a map
+    /// with lifts or with an edge to fall off.
+    seeks_floor: bool,
+    /// Whether a fall kills here (`bake.MapDesc.death_below`).
+    deadly: bool,
     report: Report,
 };
 
@@ -113,10 +117,13 @@ pub fn zonesAt(map: *const geom.BakedMap, position: math.Vec3) u64 {
     return mask;
 }
 
-/// Whether a player's centre is over the map and above its lowest floor.
+/// Whether a player's centre is over the map and above its lowest floor. On
+/// a map that people can fall off, the open air beside it counts as well,
+/// down to where they die.
 pub fn insideMap(map: *const geom.BakedMap, position: math.Vec3) bool {
     assert(position.isFinite());
     assert(map.bounds_min.z() <= map.bounds_max.z());
+    if (map.death_below) |height| return position.z() >= height;
     if (position.x() < map.bounds_min.x() or position.x() > map.bounds_max.x()) return false;
     if (position.y() < map.bounds_min.y() or position.y() > map.bounds_max.y()) return false;
     return position.z() >= map.bounds_min.z();
@@ -152,7 +159,8 @@ pub noinline fn explore(self: *Routes, map: *const geom.BakedMap, bvh: *const ac
     assert(options.workers <= limits.EXPLORE_WORKERS);
     self.count = 0;
     self.origin = map.bounds_min;
-    self.has_updrafts = map.updrafts.len > 0;
+    self.deadly = map.death_below != null;
+    self.seeks_floor = map.updrafts.len > 0 or map.death_below != null;
     assert(bvh.updrafts.len == map.updrafts.len);
     @memset(&self.table, NONE);
     self.report = .{ .escapes = 0, .first_escape = null, .sealed_spawns = 0, .traps = 0, .first_trap = null, .zones_reached = 0 };
@@ -211,6 +219,7 @@ fn admit(self: *Routes, map: *const geom.BakedMap, bvh: *const accel.Bvh, positi
         const pushed = player.position.sub(before);
         if (@abs(pushed.x()) > 0.05 or @abs(pushed.y()) > 0.05 or @abs(pushed.z()) > 0.2) return;
         if (!insideMap(map, player.position)) {
+            if (map.death_below != null) return;
             if (self.report.first_escape == null) self.report.first_escape = .{ .from = position, .out = player.position };
             self.report.escapes += 1;
             return;
@@ -248,7 +257,16 @@ const Scouts = struct {
             const index = self.next.fetchAdd(1, .monotonic);
             if (index >= self.count) return;
             for (&self.routes.landings[index], 0..) |*landing, move| {
-                landing.* = tryMove(self.map, self.bvh, self.routes.origin, self.routes.positions[self.first + index], @intCast(move));
+                const start = self.routes.positions[self.first + index];
+                landing.* = tryMove(self.map, self.bvh, self.routes.origin, start, .{ .move = @intCast(move) });
+                if (self.map.death_below == null or landing.end != .landed or move < HEADINGS) continue;
+                // Bots do not always get their run-up, and take off anywhere
+                // within reach of the spot. Where a jump that falls short
+                // kills, only one with room to spare will do.
+                const yaw = headingYaw(@intCast(move % HEADINGS));
+                const early = start.sub(math.Vec3.init(@cos(yaw), @sin(yaw), 0).scale(ARRIVE_RADIUS_M));
+                const slow = tryMove(self.map, self.bvh, self.routes.origin, early, .{ .move = @intCast(move), .speed_m_s = TURNING_SPEED_M_S });
+                if (slow.end == .fell) landing.end = .nowhere;
             }
         }
     }
@@ -277,7 +295,8 @@ fn exploreBatch(self: *Routes, map: *const geom.BakedMap, bvh: *const accel.Bvh,
         self.targets[from][move] = NONE;
         self.ticks[from][move] = 0;
         switch (landing.end) {
-            .nowhere => {},
+            // Nobody goes that way, so it is no move at all.
+            .nowhere, .fell => {},
             .escaped => {
                 if (self.report.first_escape == null) self.report.first_escape = .{ .from = self.positions[from], .out = landing.position };
                 self.report.escapes += 1;
@@ -291,8 +310,17 @@ fn exploreBatch(self: *Routes, map: *const geom.BakedMap, bvh: *const accel.Bvh,
     assert(self.count >= first + count);
 }
 
+/// A move, and how fast a jump sets out.
+const Attempt = struct { move: u32, speed_m_s: f32 = RUN_SPEED_M_S };
+
+/// How fast somebody may be who has just turned toward the jump.
+const TURNING_SPEED_M_S: f32 = RUN_SPEED_M_S * 0.5;
+/// Steering in the air makes up for this much.
+const SIDEWAYS_MAX_M_S: f32 = 1;
+
 /// Run one move from `start` and say where it ends.
-fn tryMove(map: *const geom.BakedMap, bvh: *const accel.Bvh, origin: math.Vec3, start: math.Vec3, move: u32) Landing {
+fn tryMove(map: *const geom.BakedMap, bvh: *const accel.Bvh, origin: math.Vec3, start: math.Vec3, attempt: Attempt) Landing {
+    const move = attempt.move;
     assert(start.isFinite());
     assert(move < MOVES);
     const nowhere: Landing = .{ .position = start, .ticks = 0, .end = .nowhere };
@@ -301,7 +329,7 @@ fn tryMove(map: *const geom.BakedMap, bvh: *const accel.Bvh, origin: math.Vec3, 
     pawn.initInPlace(&player, start, headingYaw(move % HEADINGS));
     player.position = start;
     // Jumps start at a run, which takes only 0.3 m to reach.
-    if (jumping) player.velocity = pawn.lookDirection(&player).scale(RUN_SPEED_M_S);
+    if (jumping) player.velocity = pawn.lookDirection(&player).scale(attempt.speed_m_s);
     var command = input_state.zero_command;
     command.move_forward = 1;
     command.jump = if (jumping) 1 else 0;
@@ -310,14 +338,28 @@ fn tryMove(map: *const geom.BakedMap, bvh: *const accel.Bvh, origin: math.Vec3, 
     while (tick <= MOVE_TICKS_MAX) : (tick += 1) {
         pawn.update(&player, &command, DT, bvh);
         command.jump = 0;
-        if (!insideMap(map, player.position)) return .{ .position = player.position, .ticks = 0, .end = .escaped };
+        if (!insideMap(map, player.position)) return .{ .position = player.position, .ticks = 0, .end = if (map.death_below == null) .escaped else .fell };
         if (!player.on_ground) continue;
-        if (cellKey(origin, player.position) != cellKey(origin, start)) return .{ .position = player.position, .ticks = @intCast(tick), .end = .landed };
+        if (cellKey(origin, player.position) != cellKey(origin, start)) {
+            if (map.death_below != null and !overFloor(bvh, player.position)) return nowhere;
+            return .{ .position = player.position, .ticks = @intCast(tick), .end = .landed };
+        }
         if (jumping or tick >= WALK_TICKS_MAX) return nowhere;
     }
     // Never landed: wedged against geometry, not lost, since every tick
     // was inside the map.
     return nowhere;
+}
+
+/// Whether there is a floor right under the middle of someone who stands at
+/// `position`. A body can balance on an edge by the last of its radius. Where
+/// a slip kills, that is no place to send a bot along.
+fn overFloor(bvh: *const accel.Bvh, position: math.Vec3) bool {
+    assert(position.isFinite());
+    // On the steepest ramp the floor is a little below the feet.
+    const reach = pawn.PLAYER_HEIGHT * 0.5 + pawn.PLAYER_RADIUS;
+    comptime assert(reach < pawn.PLAYER_HEIGHT);
+    return accel.traceRay(bvh, math.Ray.init(position, math.Vec3.z_axis.neg()), reach).hit;
 }
 
 /// The place for `position`'s cell, added if this is the first visit.
@@ -664,7 +706,7 @@ pub fn steer(walker: *Walker, planner: ?*Planner, self: *const Routes, player: *
             // Routes start on the floor. Someone squeezed against a wall may
             // touch it only now and then, so a turn it cannot use is kept.
             if (planner != null) walker.waiting = true;
-            return if (self.has_updrafts) seekFloor(self, player) else HOLD;
+            return if (self.seeks_floor) seekFloor(self, player) else HOLD;
         }
         if (near(player.position, self.positions[goal])) return .{ .x = 0, .y = 0, .jump = false, .arrived = true };
         const memory = planner orelse {
@@ -679,9 +721,10 @@ pub fn steer(walker: *Walker, planner: ?*Planner, self: *const Routes, player: *
 }
 
 /// Push a bot in the air without a route toward the nearest place to stand.
-/// Holding still would leave one knocked about in a lift bobbing there.
+/// Holding still would leave one knocked about in a lift bobbing there, and
+/// one knocked over an edge falling to its death.
 fn seekFloor(self: *const Routes, player: *const pawn.Player) Steer {
-    assert(self.has_updrafts);
+    assert(self.seeks_floor);
     assert(!player.on_ground);
     const target = self.positions[nearestPlace(self, player.position)];
     const x = target.x() - player.position.x();
@@ -801,11 +844,25 @@ fn follow(walker: *Walker, self: *const Routes, player: *const pawn.Player) Stee
     const x = target.x() - player.position.x();
     const y = target.y() - player.position.y();
     const distance = @sqrt(x * x + y * y);
-    const jump = step.move >= HEADINGS and player.on_ground and !walker.jumped;
+    const due = step.move >= HEADINGS and player.on_ground and !walker.jumped;
+    // Whoever takes off still running sideways misses the landing. That costs
+    // a second try where there is a floor below, and a life where there is not.
+    const jump = due and (!self.deadly or heads(player, x, y));
     if (jump) walker.jumped = true;
     // On target horizontally but still falling: stop pushing.
     if (distance < 0.05) return .{ .x = 0, .y = 0, .jump = jump, .arrived = false };
     return .{ .x = x / distance, .y = y / distance, .jump = jump, .arrived = false };
+}
+
+/// Whether `player` has turned to run along (x, y).
+fn heads(player: *const pawn.Player, x: f32, y: f32) bool {
+    const distance = @sqrt(x * x + y * y);
+    if (distance < 0.05) return true;
+    const ahead = (player.velocity.x() * x + player.velocity.y() * y) / distance;
+    const aside = (player.velocity.x() * y - player.velocity.y() * x) / distance;
+    assert(std.math.isFinite(ahead));
+    assert(std.math.isFinite(aside));
+    return ahead >= TURNING_SPEED_M_S and @abs(aside) <= SIDEWAYS_MAX_M_S;
 }
 
 fn near(a: math.Vec3, b: math.Vec3) bool {
@@ -1007,18 +1064,22 @@ const Rig = struct {
     map: *const geom.BakedMap,
 
     fn init(brushes: []const bake.BrushDesc, zones: []const geom.Zone) !Rig {
+        return initFrom(&.{
+            .brushes = brushes,
+            .spawns = &.{ at(-3, 0, 1), at(3, 0, 1) },
+            .sun_dir = at(0, 0, -1),
+            .zones = zones,
+        });
+    }
+
+    fn initFrom(desc: *const bake.MapDesc) !Rig {
         const pool = try testing.allocator.create(bake.MapPool);
         errdefer testing.allocator.destroy(pool);
         const bvh = try testing.allocator.create(accel.Bvh);
         errdefer testing.allocator.destroy(bvh);
         const routes = try testing.allocator.create(Routes);
         errdefer testing.allocator.destroy(routes);
-        const map = try bake.bake(pool, &.{
-            .brushes = brushes,
-            .spawns = &.{ at(-3, 0, 1), at(3, 0, 1) },
-            .sun_dir = at(0, 0, -1),
-            .zones = zones,
-        });
+        const map = try bake.bake(pool, desc);
         geom.buildTree(bvh, map);
         try explore(routes, map, bvh, .{});
         return .{ .pool = pool, .bvh = bvh, .routes = routes, .map = map };
@@ -1040,6 +1101,26 @@ test "explore: a wall holds only when it is higher than a player can climb" {
     defer low.deinit();
     try testing.expect(low.routes.report.escapes > 0);
     try testing.expect(!low.routes.report.sound(low.map));
+}
+
+test "explore: an open edge is a way off, unless the fall is meant to kill" {
+    // A plate with a post on it. The edge must cost bots nothing but the way
+    // over it.
+    const plate = [_]bake.BrushDesc{ block(at(-4, -3, -0.5), at(4, 3, 0)), block(at(-0.2, -0.2, 0), at(0.2, 0.2, 3)) };
+    var desc: bake.MapDesc = .{ .brushes = &plate, .spawns = &.{ at(-3, 0, 1), at(3, 0, 1) }, .sun_dir = at(0, 0, -1) };
+    const leaky = try Rig.initFrom(&desc);
+    defer leaky.deinit();
+    try testing.expect(leaky.routes.report.escapes > 0);
+
+    desc.death_below = -6;
+    const open = try Rig.initFrom(&desc);
+    defer open.deinit();
+    try testing.expect(open.routes.report.sound(open.map));
+    try testing.expectEqual(leaky.routes.count, open.routes.count);
+    for (open.routes.positions[0..open.routes.count]) |position| try testing.expect(position.z() > 0);
+    // A fall that lands is no death.
+    try testing.expect(insideMap(open.map, at(40, 0, -5)));
+    try testing.expect(!insideMap(open.map, at(0, 0, -7)));
 }
 
 test "explore: reports spawns that cannot reach each other" {
