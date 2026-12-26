@@ -130,7 +130,8 @@ pub const Node = extern struct {
     /// `data = left_child_index` (internal) or `first_tri_index` (leaf).
     data: u32,
     tri_count: u32,
-    _pad0: u32 = 0,
+    /// Not 0 when `refitWatched` has to look at this node.
+    watched: u32 = 0,
     _pad1: u32 = 0,
 
     pub fn isLeaf(self: Node) bool {
@@ -265,7 +266,7 @@ pub noinline fn buildFromMesh(
             .aabb_max = math.Vec3.init(0, 0, 0),
             .data = 0,
             .tri_count = 0,
-            ._pad0 = 0,
+            .watched = 0,
             ._pad1 = 0,
         };
         self.node_count = 1;
@@ -292,34 +293,79 @@ pub noinline fn buildFromMesh(
 pub fn refit(self: *Bvh, first_tri: u32, tri_count: u32) void {
     assert(tri_count > 0);
     assert(first_tri + tri_count <= self.tri_count);
-    for (first_tri..first_tri + tri_count) |tri| {
-        const corner = self.src_indices[tri * 3 ..][0..3];
-        self.tri_aabbs[tri] = computeTriAabb(
-            self.src_vertices[corner[0]].position,
-            self.src_vertices[corner[1]].position,
-            self.src_vertices[corner[2]].position,
-        );
-    }
+    for (first_tri..first_tri + tri_count) |tri| refitTri(self, @intCast(tri));
     // The builder adds children after their parent, so going backwards
     // finishes both children of a node before the node itself.
     var index = self.node_count;
     while (index > 0) {
         index -= 1;
-        const node = &self.nodes[index];
-        var bounds: math.AABB = undefined;
-        if (node.isLeaf()) {
-            const tris = self.tri_indices[node.data..][0..node.tri_count];
-            bounds = self.tri_aabbs[tris[0]];
-            for (tris[1..]) |tri| bounds = math.AABB.merge(bounds, self.tri_aabbs[tri]);
-        } else {
-            assert(node.data > index);
-            const left = &self.nodes[node.data];
-            const right = &self.nodes[node.data + 1];
-            bounds = .{ .min = left.aabb_min.min(right.aabb_min), .max = left.aabb_max.max(right.aabb_max) };
-        }
-        node.aabb_min = bounds.min;
-        node.aabb_max = bounds.max;
+        refitNode(self, index);
     }
+}
+
+fn refitNode(self: *Bvh, index: u32) void {
+    assert(index < self.node_count);
+    const node = &self.nodes[index];
+    var bounds: math.AABB = undefined;
+    if (node.isLeaf()) {
+        const tris = self.tri_indices[node.data..][0..node.tri_count];
+        bounds = self.tri_aabbs[tris[0]];
+        for (tris[1..]) |tri| bounds = math.AABB.merge(bounds, self.tri_aabbs[tri]);
+    } else {
+        assert(node.data > index);
+        const left = &self.nodes[node.data];
+        const right = &self.nodes[node.data + 1];
+        bounds = .{ .min = left.aabb_min.min(right.aabb_min), .max = left.aabb_max.max(right.aabb_max) };
+    }
+    node.aabb_min = bounds.min;
+    node.aabb_max = bounds.max;
+}
+
+pub const TriRange = struct { first: u32, count: u32 };
+
+/// Name the triangles that `refitWatched` keeps up with, until the next
+/// call or the next tree.
+pub fn watch(self: *Bvh, ranges: []const TriRange) void {
+    assert(self.node_count > 0);
+    for (ranges) |range| assert(range.first + range.count <= self.tri_count);
+    var index = self.node_count;
+    while (index > 0) {
+        index -= 1;
+        const node = &self.nodes[index];
+        const watched = if (node.isLeaf()) for (self.tri_indices[node.data..][0..node.tri_count]) |tri| {
+            const inside = for (ranges) |range| {
+                if (tri >= range.first and tri < range.first + range.count) break true;
+            } else false;
+            if (inside) break true;
+        } else false else self.nodes[node.data].watched + self.nodes[node.data + 1].watched > 0;
+        node.watched = @intFromBool(watched);
+    }
+}
+
+/// The same as `refit` when only the watched triangles moved. A piece of a
+/// map is a few hundred triangles out of thousands, and this runs every
+/// tick while it slides.
+pub fn refitWatched(self: *Bvh) void {
+    assert(self.node_count > 0);
+    assert(self.node_count <= limits.MAX_BVH_NODES);
+    var index = self.node_count;
+    while (index > 0) {
+        index -= 1;
+        const node = &self.nodes[index];
+        if (node.watched == 0) continue;
+        if (node.isLeaf()) for (self.tri_indices[node.data..][0..node.tri_count]) |tri| refitTri(self, tri);
+        refitNode(self, index);
+    }
+}
+
+fn refitTri(self: *Bvh, tri: u32) void {
+    assert(tri < self.tri_count);
+    const corner = self.src_indices[tri * 3 ..][0..3];
+    self.tri_aabbs[tri] = computeTriAabb(
+        self.src_vertices[corner[0]].position,
+        self.src_vertices[corner[1]].position,
+        self.src_vertices[corner[2]].position,
+    );
 }
 
 /// Take over how `source` groups its triangles. Both must be trees over the
@@ -402,7 +448,7 @@ fn buildNode(
         .aabb_max = aabb.max,
         .data = left_idx,
         .tri_count = 0, // 0 → internal node.
-        ._pad0 = 0,
+        .watched = 0,
         ._pad1 = 0,
     };
 
@@ -460,7 +506,7 @@ fn emitLeaf(bvh: *Bvh, range: Range, aabb: math.AABB) void {
         .aabb_max = aabb.max,
         .data = range.start,
         .tri_count = range.count,
-        ._pad0 = 0,
+        .watched = 0,
         ._pad1 = 0,
     };
 }

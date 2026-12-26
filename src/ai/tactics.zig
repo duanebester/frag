@@ -55,6 +55,8 @@ const COVER_REACH_TICKS: u32 = 3 * HZ;
 const COVER_RETRY_TICKS: u32 = HZ / 2;
 /// Candidate spots a holder compares before settling on the best view.
 const HOLD_CHOICES: u32 = 12;
+/// Random places tried to find them. A lane is a tenth of the map or more.
+const HOLD_GUESSES: u32 = 128;
 /// Grid of points on the floor that a place is tested against.
 const VIEW_COLUMNS: u32 = 12;
 const VIEW_ROWS: u32 = 8;
@@ -216,7 +218,8 @@ pub fn clearBetween(bvh: *const accel.Bvh, from: math.Vec3, to: math.Vec3) bool 
 /// What one bot has to go on this tick.
 pub const Scene = struct {
     ground: *const Ground,
-    planner: *pathing.Planner,
+    /// Null while it is another bot's turn to plan.
+    planner: ?*pathing.Planner,
     me: *const pawn.Player,
     hp: u16,
     foe: *const pawn.Player,
@@ -427,34 +430,54 @@ fn retreat(self: *Mind, scene: *const Scene) ?pathing.Steer {
         self.hiding = false;
         return null;
     }
+    const routes = scene.ground.routes;
     if ((engaged or !self.hiding) and scene.t >= self.cover_after) {
+        const outcome: pathing.Search = if (scene.planner) |planner| findCover(self, scene, planner) else .unfinished;
+        if (outcome == .unfinished) {
+            self.walker.waiting = true;
+            // Keep dodging, or going where it was going, until it knows.
+            if (engaged) if (sidestep(self, scene)) |push| return push;
+            return pathing.steer(&self.walker, null, routes, scene.me);
+        }
         self.cover_after = scene.t + COVER_RETRY_TICKS;
-        const place = findCover(self, scene);
-        self.hiding = place != null;
-        if (place) |goal| self.walker.setGoal(goal, &self.random);
+        self.hiding = outcome == .found;
+        // One search is enough for this tick. The way there comes next.
+        if (outcome == .found) {
+            self.walker.setGoal(outcome.found, &self.random);
+            self.walker.waiting = true;
+            return .{ .x = 0, .y = 0, .jump = false, .arrived = false };
+        }
     }
     if (!self.hiding) return null;
     assert(self.walker.goal != null);
-    var push = pathing.steer(&self.walker, scene.planner, scene.ground.routes, scene.me);
+    var push = pathing.steer(&self.walker, scene.planner, routes, scene.me);
     push.arrived = false; // Arriving at cover is not arriving at the lane.
     return push;
 }
 
 /// The place out of the threat's sight that takes least time to reach.
-fn findCover(self: *const Mind, scene: *const Scene) ?u32 {
+fn findCover(self: *Mind, scene: *const Scene, planner: *pathing.Planner) pathing.Search {
     assert(self.threat.isFinite());
-    const ticks = pathing.reach(&self.walker, scene.planner, scene.ground.routes, scene.me.position, COVER_REACH_TICKS);
-    assert(ticks.len == scene.ground.routes.count);
-    var best: ?u32 = null;
-    var nearest: u32 = COVER_REACH_TICKS;
-    for (ticks, 0..) |cost, place| {
-        if (cost >= nearest) continue;
-        if (!hiddenFrom(scene.ground.bvh, self.threat, scene.ground.routes.positions[place])) continue;
-        nearest = cost;
-        best = @intCast(place);
-    }
-    return best;
+    const routes = scene.ground.routes;
+    const aim: Cover = .{ .bvh = scene.ground.bvh, .routes = routes, .threat = self.threat };
+    return pathing.nearestWhere(&self.walker, planner, routes, scene.me.position, COVER_REACH_TICKS, aim);
 }
+
+/// What `findCover` looks for.
+const Cover = struct {
+    bvh: *const accel.Bvh,
+    routes: *const pathing.Routes,
+    threat: math.Vec3,
+
+    pub fn reached(self: *const Cover, place: u32) bool {
+        return hiddenFrom(self.bvh, self.threat, self.routes.positions[place]);
+    }
+
+    /// It could be anywhere.
+    pub fn ticksLeft(_: *const Cover, _: u32) u32 {
+        return 0;
+    }
+};
 
 /// Whether head and both shoulders of a player at `position` are covered.
 fn hiddenFrom(bvh: *const accel.Bvh, eye: math.Vec3, position: math.Vec3) bool {
@@ -500,7 +523,13 @@ fn travel(self: *Mind, scene: *const Scene) pathing.Steer {
         // Driven off its spot, it picks another once it has healed.
         .holder => if (self.in_lane and !self.hurt and self.walker.goal == null and scene.t < self.hold_until) return still,
     }
-    if (self.walker.goal == null) pickGoal(self, scene.ground);
+    if (self.walker.goal == null) {
+        if (scene.planner == null) {
+            self.walker.waiting = true;
+            return still;
+        }
+        pickGoal(self, scene.ground);
+    }
     const push = pathing.steer(&self.walker, scene.planner, scene.ground.routes, scene.me);
     if (push.arrived) {
         self.walker.goal = null;
@@ -522,15 +551,30 @@ fn pickGoal(self: *Mind, ground: *const Ground) void {
     if (self.spot != null and (self.in_lane or self.style == .holder)) {
         goal = self.spot;
     } else if (self.style == .holder) {
-        for (0..HOLD_CHOICES) |_| {
-            const place = pathing.pickPlace(ground.routes, ground.map, lane, &self.random) orelse break;
-            if (goal == null or ground.views[place] > ground.views[goal.?]) goal = place;
-        }
+        goal = pickPost(self, ground, lane);
     } else if (self.in_lane) {
         const pick = rng.next_u32_below(&self.random, @intCast(ground.map.spawns.len / 2));
         goal = ground.routes.spawn_places[pick * 2 + 1 - self.side];
     } else goal = pathing.pickPlace(ground.routes, ground.map, lane, &self.random);
     self.walker.setGoal(goal.?, &self.random); // `sound` proved every zone reachable.
+}
+
+/// The place with the best view among a few random ones in a zone.
+fn pickPost(self: *Mind, ground: *const Ground, zone: u32) ?u32 {
+    assert(zone < ground.map.zones.len);
+    assert(ground.routes.count > 0);
+    const area = &ground.map.zones[zone];
+    var best: ?u32 = null;
+    var choices: u32 = 0;
+    // Guessing costs less than one look at every place on the map.
+    for (0..HOLD_GUESSES) |_| {
+        const place = rng.next_u32_below(&self.random, ground.routes.count);
+        if (!pathing.contains(area.bounds_min, area.bounds_max, ground.routes.positions[place])) continue;
+        if (best == null or ground.views[place] > ground.views[best.?]) best = place;
+        choices += 1;
+        if (choices == HOLD_CHOICES) break;
+    }
+    return best orelse pathing.pickPlace(ground.routes, ground.map, zone, &self.random);
 }
 
 fn anotherLane(self: *Mind, ground: *const Ground) ?u32 {

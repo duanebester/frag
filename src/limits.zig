@@ -255,6 +255,11 @@ pub const EXPLORE_WORKERS: u32 = 8;
 /// Must be a power of two: the cell table masks with twice this.
 pub const MAX_ROUTE_PLACES: u32 = 1 << 16;
 
+/// Places one tick may look at while planning a bot's route. A long search
+/// goes on in the next tick. With cold caches this many take about half a
+/// millisecond, and the longest search on Skyline about ten ticks.
+pub const MAX_PLAN_PLACES_PER_TICK: u32 = 800;
+
 /// 2 × (triangle count) is a safe upper bound for a binary BVH; with
 /// 512k indices that's at most ~170k tris, so ~340k nodes. Round up.
 pub const MAX_BVH_NODES: u32 = 1 << 19;

@@ -332,6 +332,7 @@ pub fn run(gpa: std.mem.Allocator, course: *Course, scenario: *const script.Scen
 noinline fn castInitInPlace(self: *Cast, seed: u64) void {
     // Its own stream, so routes do not shift the network's rolls.
     var state = seed ^ 0x2007_E5_2007_E5;
+    self.planner.initInPlace(limits.MAX_ROUTE_PLACES);
     for (&self.walkers, &self.randoms) |*walker, *random| {
         walker.initInPlace();
         rng.initInPlace(random, rng.splitMix64(&state));

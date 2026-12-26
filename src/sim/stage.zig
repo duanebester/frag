@@ -2,8 +2,8 @@
 //!
 //! A layout says which state every part is in, so any of them can change at
 //! once and the rest stay put. There is one collision mesh and one tree over
-//! it. A move rewrites the pieces' vertices and refits the tree in place each
-//! tick, so shots, players and bots always meet the map as it is now.
+//! it. A move rewrites the vertices of the pieces that travel and refits the
+//! tree around them each tick, so shots, players and bots always meet the map as it is now.
 //! Everything that holds the map or its tree keeps the same pointer.
 //!
 //! It also fills the slots a map keeps for additions (`geom/addition.zig`).
@@ -48,6 +48,8 @@ const SHED_M_S: f32 = 3;
 /// A piece this close to someone may touch them. More than any piece moves
 /// in a tick.
 const REACH_MARGIN_M: f32 = 0.2;
+/// The same for a bullet hole, which looks 0.1 m around for its wall.
+const MARK_MARGIN_M: f32 = 0.2;
 
 /// Everyone and everything that moves with the map.
 pub const Riders = struct {
@@ -203,6 +205,14 @@ pub const Stage = struct {
         self.progress_before = 0;
         self.elapsed = 0;
         self.waited = 0;
+        var ranges: [limits.MAX_MAP_PIECES]accel.TriRange = undefined;
+        var count: u32 = 0;
+        for (self.map.pieces) |*piece| {
+            if (self.source[piece.part] == self.target[piece.part]) continue;
+            ranges[count] = .{ .first = @divExact(piece.first_index, 3), .count = @divExact(piece.index_count, 3) };
+            count += 1;
+        }
+        accel.watch(self.bvh, ranges[0..count]);
     }
 
     /// Put the map in `layout` at once, with nobody around.
@@ -247,15 +257,33 @@ pub const Stage = struct {
     pub fn place(self: *Stage, progress: f32) void {
         assert(progress >= 0);
         assert(progress <= 1);
-        for (self.map.pieces) |*piece| {
-            const first = piece.first_vertex - self.map.pieces[0].first_vertex;
-            const at = self.offset(piece, progress);
-            for (self.vertices[first..][0..piece.vertex_count], self.built[first..][0..piece.vertex_count]) |*vertex, built| {
-                vertex.position = built.add(at);
-            }
-        }
+        for (self.map.pieces) |*piece| self.placePiece(piece, progress);
         const first_index = self.map.pieces[0].first_index;
         accel.refit(self.bvh, @divExact(first_index, 3), @intCast(@divExact(self.map.indices.len - first_index, 3)));
+        self.progress = progress;
+    }
+
+    fn placePiece(self: *Stage, piece: *const geom.Piece, progress: f32) void {
+        assert(piece.vertex_count > 0);
+        const first = piece.first_vertex - self.map.pieces[0].first_vertex;
+        const at = self.offset(piece, progress);
+        assert(at.isFinite());
+        for (self.vertices[first..][0..piece.vertex_count], self.built[first..][0..piece.vertex_count]) |*vertex, built| {
+            vertex.position = built.add(at);
+        }
+    }
+
+    /// The same as `place` during a move, when all that stays put is in
+    /// place already.
+    fn slide(self: *Stage, progress: f32) void {
+        assert(self.moving());
+        assert(progress <= 1);
+        // The pieces wait between the crack and the slide.
+        if (progress == self.progress) return;
+        for (self.map.pieces) |*piece| {
+            if (self.source[piece.part] != self.target[piece.part]) self.placePiece(piece, progress);
+        }
+        accel.refitWatched(self.bvh);
         self.progress = progress;
     }
 
@@ -276,13 +304,16 @@ pub const Stage = struct {
         const marks = riders.decals.decals[0..riders.decals.count];
         var carried: [limits.MAX_DECALS]math.Vec3 = undefined;
         for (marks, carried[0..marks.len]) |*mark, *motion| {
+            motion.* = math.Vec3.zero;
+            // Late in a fight there are hundreds, nearly all far away.
+            if (!self.nearMover(mark.position, math.Vec3.init(MARK_MARGIN_M, MARK_MARGIN_M, MARK_MARGIN_M))) continue;
             const carrier = self.pieceUnder(mark.position.add(mark.normal.scale(0.05)), mark.normal.neg(), 0.1);
-            motion.* = if (carrier) |piece| self.travel(piece).scale(next - before) else math.Vec3.zero;
+            if (carrier) |piece| motion.* = self.travel(piece).scale(next - before);
         }
 
-        self.place(next);
+        self.slide(next);
         if (!crew.settle(self, next - before)) {
-            self.place(before);
+            self.slide(before);
             crew.restore();
             self.waited += 1;
             return null;
@@ -294,10 +325,16 @@ pub const Stage = struct {
 
     /// Whether a moving piece is near enough to touch someone at `position`.
     fn reaches(self: *const Stage, position: math.Vec3) bool {
-        assert(position.isFinite());
-        assert(self.map.pieces.len > 0);
         const wide = pawn.PLAYER_RADIUS + REACH_MARGIN_M;
-        const size = math.Vec3.init(wide, wide, pawn.PLAYER_HEIGHT * 0.5 + REACH_MARGIN_M);
+        assert(position.isFinite());
+        return self.nearMover(position, math.Vec3.init(wide, wide, pawn.PLAYER_HEIGHT * 0.5 + REACH_MARGIN_M));
+    }
+
+    /// Whether a box of `size` to each side of `position` meets the box
+    /// around a moving piece.
+    fn nearMover(self: *const Stage, position: math.Vec3, size: math.Vec3) bool {
+        assert(size.isFinite());
+        assert(self.map.pieces.len > 0);
         for (self.map.pieces, self.corners[0..self.map.pieces.len]) |*piece, corners| {
             // One that stays put cannot squeeze anyone.
             if (self.source[piece.part] == self.target[piece.part]) continue;
@@ -605,6 +642,8 @@ test "stage: someone wedged far from every piece does not hold it up" {
 test "stage: one part changes while the rest stay, straight from any state to any other" {
     const rig = try Rig.init();
     defer testing.allocator.destroy(rig);
+    const exact = try testing.allocator.create(accel.Bvh);
+    defer testing.allocator.destroy(exact);
     // Height of whatever lies under a spot.
     const Probe = struct {
         fn height(bvh: *const accel.Bvh, x: f32, y: f32) f32 {
@@ -616,6 +655,12 @@ test "stage: one part changes while the rest stay, straight from any state to an
         rig.stage.send(&layout);
         for (0..MOVE_TICKS) |_| {
             rig.step();
+            // Following only what moves must leave the tree a full refit
+            // would, or shots go through a piece that has moved on.
+            @memcpy(std.mem.asBytes(exact), std.mem.asBytes(&rig.bvh));
+            const first = @divExact(rig.stage.map.pieces[0].first_index, 3);
+            accel.refit(exact, first, exact.tri_count - first);
+            for (exact.nodes[0..exact.node_count], rig.bvh.nodes[0..exact.node_count]) |want, got| try testing.expectEqual(want, got);
             const block = Probe.height(&rig.bvh, -5, 5);
             if (layout[1] == before[1]) try testing.expectApproxEqAbs(@as(f32, if (layout[1] == 1) 1.5 else 0), block, 1e-3);
         }

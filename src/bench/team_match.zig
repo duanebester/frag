@@ -353,6 +353,7 @@ noinline fn matchInitInPlace(self: *Match, yard: *Yard, server: *soak_peer.SoakP
     self.outcome = .{ .fingerprint = seed };
     self.ground = yard.known();
     self.walker.initInPlace();
+    self.planner.initInPlace(limits.MAX_ROUTE_PLACES);
     self.additions = @splat(null);
     self.last_tool = null;
     self.removing = null;

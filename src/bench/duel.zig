@@ -136,6 +136,7 @@ pub fn run(space: *Workspace, ground: *const Ground, mixes: *const [2]Mix, seed:
     space.outcome = .{};
     var state = seed;
     space.mixes = mixes.*;
+    space.planner.initInPlace(limits.MAX_ROUTE_PLACES);
     for (&space.fighters, mixes, 0..) |*fighter, *mix, side| {
         rng.initInPlace(&fighter.mind.random, rng.splitMix64(&state));
         enter(fighter, &ground.known, mix, @intCast(side), 1, null);

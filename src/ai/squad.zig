@@ -107,6 +107,9 @@ pub const Squad = struct {
     enemy_count: u32,
     members: [MAX_MEMBERS]Member,
     planner: pathing.Planner,
+    /// The bot that may use it this tick. One a tick, so that an order to a
+    /// whole team costs no more in any one frame than an order to one bot.
+    planning: ?u32,
     /// Where each fighter was over the last few ticks.
     trails: [MAX_FIGHTERS][tactics.AIM_LAG_TICKS]math.Vec3,
     here: [MAX_FIGHTERS]bool,
@@ -146,6 +149,8 @@ pub const Squad = struct {
         self.trails = @splat(@splat(math.Vec3.zero));
         self.here = @splat(false);
         self.tick = 0;
+        self.planning = null;
+        self.planner.initInPlace(limits.MAX_PLAN_PLACES_PER_TICK);
         self.sightings = @splat(.{ .at = math.Vec3.zero, .tick = null });
         self.next_grenade = @splat(GRENADE_PAUSE_TICKS);
         self.peaceful = false;
@@ -370,9 +375,11 @@ pub fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.Fram
 
     // Someone who just left stays in view of nobody.
     const foe = self.fighter(member.foe) orelse self.host;
+    const planning = self.planning == index;
+    if (planning) member.mind.walker.waiting = false;
     var command = member.mind.think(&.{
         .ground = self.ground,
-        .planner = &self.planner,
+        .planner = if (planning) &self.planner else null,
         .me = me,
         .hp = hp,
         .foe = foe,
@@ -541,6 +548,22 @@ fn beginTick(self: *Squad, t: u32) void {
         }
         assert(turns.* <= SHOOTERS_MAX);
     }
+    self.planning = nextToPlan(self);
+}
+
+/// The bot whose search is unfinished, or else the next one after it that
+/// waits to plan, so that everyone gets a turn.
+fn nextToPlan(self: *const Squad) ?u32 {
+    assert(self.count <= MAX_MEMBERS);
+    const last = self.planning orelse 0;
+    assert(last < MAX_MEMBERS);
+    const unfinished = self.members[last].mind.walker.searching and self.planner.owner == &self.members[last].mind.walker;
+    const first: u32 = if (unfinished) 0 else 1;
+    for (first..self.count + 1) |step| {
+        const index: u32 = @intCast((last + step) % self.count);
+        if (self.members[index].alive and self.members[index].mind.walker.waiting) return index;
+    }
+    return null;
 }
 
 /// The bot that has gone longest without a turn among those who can see

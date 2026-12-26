@@ -510,31 +510,71 @@ const SAMPLE_RISE_MAX_M: f32 = 0.32;
 /// Working memory for one route search. Shared by every walker in a
 /// match; too large for the stack.
 pub const Planner = struct {
-    cost: [limits.MAX_ROUTE_PLACES]u32,
-    parent: [limits.MAX_ROUTE_PLACES]u32,
-    parent_move: [limits.MAX_ROUTE_PLACES]u8,
-    /// Waiting places in lists by cost, so the cheapest is always at hand.
-    /// Waiting costs span less than `COST_SPAN`, which lets the lists wrap.
+    visits: [limits.MAX_ROUTE_PLACES]Visit,
+    /// Waiting places in lists by rank, so the best is always at hand.
+    /// Waiting ranks span less than `COST_SPAN`, which lets the lists wrap.
     first: [COST_SPAN]u32,
-    after: [limits.MAX_ROUTE_PLACES]u32,
-    before: [limits.MAX_ROUTE_PLACES]u32,
+    /// How many places one call may settle before it has to be continued.
+    places_max: u32,
+    /// Whose search is unfinished, for what, and on which map.
+    owner: ?*const Walker,
+    goal: ?u32,
+    routes: *const Routes,
+    start: u32,
+    /// How far it is: the rank being settled, and how many places wait.
+    rank: u32,
+    waiting: u32,
+
+    /// What a search knows of one place. Kept together, since a search
+    /// jumps around the map and every place it looks at is a cache miss.
+    const Visit = struct {
+        /// Ticks to get here, or `NONE` before anything leads here.
+        cost: u32 = NONE,
+        /// `cost` and what is left to the goal at best.
+        rank: u32 = 0,
+        parent: u32 = NONE,
+        after: u32 = NONE,
+        before: u32 = NONE,
+        parent_move: u8 = 0,
+        settled: bool = false,
+    };
+
+    /// Walkers that take turns between ticks may only share a planner whose
+    /// searches finish at once: `places_max` of `limits.MAX_ROUTE_PLACES`.
+    pub fn initInPlace(self: *Planner, places_max: u32) void {
+        assert(places_max > 0);
+        assert(places_max <= limits.MAX_ROUTE_PLACES);
+        self.places_max = places_max;
+        self.owner = null;
+    }
+
+    /// Whether `walker` left off in the middle of just this search.
+    fn resumes(self: *const Planner, walker: *const Walker, routes: *const Routes, goal: ?u32) bool {
+        assert(self.places_max > 0);
+        if (self.owner != walker or !walker.searching) return false;
+        assert(self.start < self.routes.count);
+        return self.routes == routes and std.meta.eql(self.goal, goal);
+    }
 
     fn insert(self: *Planner, index: u32) void {
-        assert(self.cost[index] != NONE);
-        const list = &self.first[self.cost[index] % COST_SPAN];
+        const visit = &self.visits[index];
+        assert(visit.cost != NONE);
+        assert(!visit.settled);
+        const list = &self.first[visit.rank % COST_SPAN];
         assert(list.* != index);
-        self.after[index] = list.*;
-        self.before[index] = NONE;
-        if (list.* != NONE) self.before[list.*] = index;
+        visit.after = list.*;
+        visit.before = NONE;
+        if (list.* != NONE) self.visits[list.*].before = index;
         list.* = index;
     }
 
     fn remove(self: *Planner, index: u32) void {
-        const list = &self.first[self.cost[index] % COST_SPAN];
+        const visit = &self.visits[index];
+        const list = &self.first[visit.rank % COST_SPAN];
         assert(list.* != NONE);
-        assert(self.before[index] != NONE or list.* == index);
-        if (self.before[index] == NONE) list.* = self.after[index] else self.after[self.before[index]] = self.after[index];
-        if (self.after[index] != NONE) self.before[self.after[index]] = self.before[index];
+        assert(visit.before != NONE or list.* == index);
+        if (visit.before == NONE) list.* = visit.after else self.visits[visit.before].after = visit.after;
+        if (visit.after != NONE) self.visits[visit.after].before = visit.before;
     }
 };
 
@@ -555,6 +595,10 @@ pub const Walker = struct {
     jump_cost: u32,
     failed: [FAILED_MOVES_MAX]Step,
     failed_count: u32,
+    /// Had to plan and got no planner, or not for long enough.
+    waiting: bool,
+    /// A planner may still hold a search that is of use.
+    searching: bool,
 
     pub fn initInPlace(self: *Walker) void {
         self.goal = null;
@@ -566,6 +610,8 @@ pub const Walker = struct {
         self.jumped = false;
         self.jump_cost = 0;
         self.failed_count = 0;
+        self.waiting = false;
+        self.searching = false;
         assert(self.goal == null);
     }
 
@@ -576,6 +622,7 @@ pub const Walker = struct {
         self.step_index = 0;
         self.failed_count = 0;
         self.straight = true;
+        self.searching = false;
         self.jump_cost = JUMP_COST_TICKS[random.next_u32_below(rng, JUMP_COST_TICKS.len)];
         assert(self.step_index == self.step_count);
     }
@@ -586,8 +633,10 @@ pub const Walker = struct {
 pub const Steer = struct { x: f32, y: f32, jump: bool, arrived: bool };
 const HOLD: Steer = .{ .x = 0, .y = 0, .jump = false, .arrived = false };
 
-/// Follow the route to `walker.goal`, planning one when there is none.
-pub fn steer(walker: *Walker, planner: *Planner, self: *const Routes, player: *const pawn.Player) Steer {
+/// Follow the route to `walker.goal`, planning one when there is none. A
+/// search is the most work a bot ever does in a tick, so a caller with many
+/// walkers passes a planner to one at a time. The others wait.
+pub fn steer(walker: *Walker, planner: ?*Planner, self: *const Routes, player: *const pawn.Player) Steer {
     assert(player.position.isFinite());
     const goal = walker.goal orelse return HOLD;
     assert(goal < self.count);
@@ -611,9 +660,18 @@ pub fn steer(walker: *Walker, planner: *Planner, self: *const Routes, player: *c
         }
     }
     if (walker.step_index >= walker.step_count) {
-        if (!player.on_ground) return if (self.has_updrafts) seekFloor(self, player) else HOLD;
+        if (!player.on_ground) {
+            // Routes start on the floor. Someone squeezed against a wall may
+            // touch it only now and then, so a turn it cannot use is kept.
+            if (planner != null) walker.waiting = true;
+            return if (self.has_updrafts) seekFloor(self, player) else HOLD;
+        }
         if (near(player.position, self.positions[goal])) return .{ .x = 0, .y = 0, .jump = false, .arrived = true };
-        plan(walker, planner, self, player.position, goal);
+        const memory = planner orelse {
+            walker.waiting = true;
+            return HOLD;
+        };
+        plan(walker, memory, self, player.position, goal);
         if (walker.step_count == 0) return HOLD;
     }
     if (walker.straight and player.on_ground) straighten(walker, self, player.position);
@@ -758,80 +816,149 @@ fn near(a: math.Vec3, b: math.Vec3) bool {
     return offset.x() * offset.x() + offset.y() * offset.y() < ARRIVE_RADIUS_M * ARRIVE_RADIUS_M;
 }
 
-/// Cheapest route by travel time from `position` to `goal`, written into
-/// the walker's steps. Leaves no steps when the goal is out of reach.
+/// A quick route from `position` to `goal`, written into the walker's steps. Leaves no steps when the goal is out of reach.
 fn plan(walker: *Walker, planner: *Planner, self: *const Routes, position: math.Vec3, goal: u32) void {
     assert(goal < self.count);
-    const start = placeAt(self, position) orelse nearestPlace(self, position);
     walker.step_count = 0;
     walker.step_index = 0;
     walker.step_ticks = 0;
     walker.jumped = false;
-    search(walker, planner, self, start, .{ .goal = goal, .ticks_max = NONE });
-    if (planner.cost[goal] == NONE or goal == start) return;
+    switch (search(walker, planner, self, .{ .position = position, .goal = goal }, Arrival{ .routes = self, .goal = goal, .from = position })) {
+        .none, .unfinished => return,
+        .found => |found| assert(found == goal),
+    }
+    const start = planner.start;
+    if (goal == start) return;
 
     var length: u32 = 0;
     var cursor = goal;
-    while (cursor != start) : (cursor = planner.parent[cursor]) length += 1;
+    while (cursor != start) : (cursor = planner.visits[cursor].parent) length += 1;
     // A route longer than the cap keeps its first steps; the walker plans
     // the rest when it gets there.
     walker.step_count = @min(length, ROUTE_STEPS_MAX);
     cursor = goal;
-    while (cursor != start) : (cursor = planner.parent[cursor]) {
+    while (cursor != start) : (cursor = planner.visits[cursor].parent) {
         length -= 1;
         if (length >= ROUTE_STEPS_MAX) continue;
-        walker.steps[length] = .{ .place = cursor, .from = planner.parent[cursor], .move = planner.parent_move[cursor] };
+        walker.steps[length] = .{ .place = cursor, .from = planner.visits[cursor].parent, .move = planner.visits[cursor].parent_move };
     }
     assert(length == 0);
     beginStep(walker, self, 0);
 }
 
-/// Ticks to every place within `ticks_max` of `position`. Places beyond
-/// that hold a larger number. Valid until the planner is used again.
-pub fn reach(walker: *const Walker, planner: *Planner, self: *const Routes, position: math.Vec3, ticks_max: u32) []const u32 {
+/// The place that takes least time to reach among those `aim.reached` says
+/// yes to, within `ticks_max`. When unfinished, ask again next tick.
+pub fn nearestWhere(walker: *Walker, planner: *Planner, self: *const Routes, position: math.Vec3, ticks_max: u32, aim: anytype) Search {
     assert(position.isFinite());
     assert(ticks_max < NONE);
-    const start = placeAt(self, position) orelse nearestPlace(self, position);
-    search(walker, planner, self, start, .{ .goal = null, .ticks_max = ticks_max });
-    return planner.cost[0..self.count];
+    return search(walker, planner, self, .{ .position = position, .ticks_max = ticks_max }, aim);
 }
 
-/// Dijkstra's search: settle places in order of cost until the goal is next
-/// or the rest are too far. Every move takes at least a tick, so a settled
-/// place never improves.
-fn search(walker: *const Walker, planner: *Planner, self: *const Routes, start: u32, until: struct { goal: ?u32, ticks_max: u32 }) void {
-    assert(start < self.count);
-    if (until.goal) |goal| assert(goal < self.count);
-    @memset(planner.cost[0..self.count], NONE);
-    @memset(&planner.first, NONE);
-    planner.cost[start] = 0;
-    planner.insert(start);
-    var waiting: u32 = 1;
-    var cost: u32 = 0;
-    while (waiting > 0) {
-        const from = planner.first[cost % COST_SPAN];
+pub const Search = union(enum) { found: u32, none, unfinished };
+/// `goal` is null for a search that takes the first place that will do.
+const Errand = struct { position: math.Vec3, goal: ?u32 = null, ticks_max: u32 = NONE };
+
+/// Small beside the 21 ticks it takes to run a metre.
+const ASIDE_TICKS_PER_M: f32 = 2;
+
+/// The aim of a search for one place. Knowing how far that is keeps the
+/// search from flooding the other half of the map.
+const Arrival = struct {
+    routes: *const Routes,
+    goal: u32,
+    /// Where the walker sets out.
+    from: math.Vec3,
+
+    fn reached(self: *const Arrival, index: u32) bool {
+        return index == self.goal;
+    }
+
+    /// Part of the time a straight run there takes. All of it makes routes
+    /// 6% longer than the best on Skyline, since snapping to cells makes
+    /// some moves faster than running; this much makes them under 1%, and
+    /// still looks at a third of the places.
+    fn ticksLeft(self: *const Arrival, index: u32) u32 {
+        const way = self.routes.positions[self.goal].sub(self.routes.positions[index]);
+        const flat = @sqrt(way.x() * way.x() + way.y() * way.y());
+        assert(std.math.isFinite(flat));
+        // Of many routes that take the same time, prefer one that keeps to
+        // the straight line, or a walker sets out at an angle.
+        const whole = self.routes.positions[self.goal].sub(self.from);
+        const length = @max(@sqrt(whole.x() * whole.x() + whole.y() * whole.y()), CELL_M);
+        const aside = @abs(whole.x() * way.y() - whole.y() * way.x()) / length;
+        return @intFromFloat(flat * (0.75 * @as(f32, limits.SIM_HZ) / RUN_SPEED_M_S) + aside * ASIDE_TICKS_PER_M);
+    }
+};
+
+/// Start a search, or go on with the one `walker` left off.
+fn search(walker: *Walker, planner: *Planner, self: *const Routes, errand: Errand, aim: anytype) Search {
+    assert(self.count > 0);
+    if (!planner.resumes(walker, self, errand.goal)) {
+        const start = placeAt(self, errand.position) orelse nearestPlace(self, errand.position);
+        @memset(planner.visits[0..self.count], .{});
+        @memset(&planner.first, NONE);
+        planner.owner = walker;
+        planner.goal = errand.goal;
+        planner.routes = self;
+        planner.start = start;
+        planner.rank = aim.ticksLeft(start);
+        planner.visits[start].cost = 0;
+        planner.visits[start].rank = planner.rank;
+        planner.insert(start);
+        planner.waiting = 1;
+    }
+    const outcome = settle(walker, planner, self, errand.ticks_max, aim);
+    const unfinished = outcome == .unfinished;
+    if (!unfinished) planner.owner = null;
+    walker.searching = unfinished;
+    if (unfinished) walker.waiting = true;
+    return outcome;
+}
+
+/// Settle places in order of rank until the aim is reached, the rest are
+/// too far, or this was enough for one call. It is A*, or Dijkstra's search
+/// when `aim.ticksLeft` is always 0.
+fn settle(walker: *const Walker, planner: *Planner, self: *const Routes, ticks_max: u32, aim: anytype) Search {
+    assert(planner.owner == walker);
+    var settled: u32 = 0;
+    while (planner.waiting > 0) {
+        const from = planner.first[planner.rank % COST_SPAN];
         if (from == NONE) {
-            cost += 1;
-            if (cost > until.ticks_max) return;
+            planner.rank += 1;
+            if (planner.rank > ticks_max) return .none;
             continue;
         }
-        assert(planner.cost[from] == cost);
-        if (from == until.goal) return;
+        if (settled == planner.places_max) return .unfinished;
+        settled += 1;
         planner.remove(from);
-        waiting -= 1;
-        for (self.targets[from], self.ticks[from], 0..) |target, ticks, move| {
-            if (target == NONE) continue;
-            assert(ticks > 0);
-            const total = cost + ticks + extraCost(walker, from, @intCast(move));
-            if (total >= planner.cost[target]) continue;
-            if (planner.cost[target] == NONE) waiting += 1 else planner.remove(target);
-            planner.cost[target] = total;
-            planner.parent[target] = from;
-            planner.parent_move[target] = @intCast(move);
-            planner.insert(target);
-        }
+        planner.waiting -= 1;
+        assert(planner.visits[from].rank == planner.rank);
+        planner.visits[from].settled = true;
+        if (aim.reached(from)) return .{ .found = from };
+        spread(walker, planner, self, from, aim);
     }
-    if (until.goal) |goal| assert(planner.cost[goal] == NONE);
+    return .none;
+}
+
+/// Note every place one move from `from` that this is the quickest way to.
+fn spread(walker: *const Walker, planner: *Planner, self: *const Routes, from: u32, aim: anytype) void {
+    const cost = planner.visits[from].cost;
+    assert(cost != NONE);
+    for (self.targets[from], self.ticks[from], 0..) |target, ticks, move| {
+        if (target == NONE) continue;
+        const visit = &planner.visits[target];
+        const total = cost + ticks + extraCost(walker, from, @intCast(move));
+        if (visit.settled or total >= visit.cost) continue;
+        assert(ticks > 0);
+        if (visit.cost == NONE) planner.waiting += 1 else planner.remove(target);
+        visit.cost = total;
+        // Never behind the one being settled, or the lists would lose it.
+        visit.rank = @max(planner.rank, total + aim.ticksLeft(target));
+        assert(visit.rank - planner.rank < COST_SPAN);
+        visit.parent = from;
+        visit.parent_move = @intCast(move);
+        planner.insert(target);
+    }
 }
 
 fn extraCost(walker: *const Walker, from: u32, move: u32) u32 {
@@ -960,6 +1087,7 @@ test "walker: reaches a ledge by its ramp, which nobody can reach without one" {
 
     const planner = try testing.allocator.create(Planner);
     defer testing.allocator.destroy(planner);
+    planner.initInPlace(limits.MAX_ROUTE_PLACES);
     var rng = random.init(7);
     var walker: Walker = undefined;
     walker.initInPlace();
@@ -986,6 +1114,7 @@ test "walker: crosses open floor in a straight line, and still goes round a wall
     defer walled.deinit();
     const planner = try testing.allocator.create(Planner);
     defer testing.allocator.destroy(planner);
+    planner.initInPlace(limits.MAX_ROUTE_PLACES);
     var rng = random.init(7);
     for ([_]*const Rig{ &open, &walled }) |rig| {
         // Halfway between two of the eight directions, where zigzags are
@@ -1012,6 +1141,28 @@ test "walker: crosses open floor in a straight line, and still goes round a wall
         try testing.expect(walker.straight); // Nothing got in the way.
         if (rig == &open) try testing.expect(drift < 0.25) else try testing.expect(drift > 1);
     }
+}
+
+test "walker: a turn to plan that comes while it is off the floor is not lost" {
+    const rig = try Rig.init(&yard(4), &.{});
+    defer rig.deinit();
+    const planner = try testing.allocator.create(Planner);
+    defer testing.allocator.destroy(planner);
+    planner.initInPlace(limits.MAX_PLAN_PLACES_PER_TICK);
+    var rng = random.init(7);
+    var walker: Walker = undefined;
+    walker.initInPlace();
+    walker.setGoal(nearestPlace(rig.routes, at(2.5, 1, 0.9)), &rng);
+    var player: pawn.Player = undefined;
+    pawn.initInPlace(&player, at(-3, 0, 0.9), 0);
+    // Asks on the floor, gets its turn in the air, and the next one after.
+    for ([_]bool{ true, false, true }, [_]?*Planner{ null, planner, planner }, 0..) |on_ground, turn, tick| {
+        walker.waiting = false;
+        player.on_ground = on_ground;
+        _ = steer(&walker, turn, rig.routes, &player);
+        try testing.expectEqual(tick < 2, walker.waiting);
+    }
+    try testing.expect(walker.step_count > 0);
 }
 
 /// The lift yard, explored. `updrafts` replaces its lifts.
@@ -1047,6 +1198,7 @@ test "lift: bots ride it to the deck, even when thrown into it without a route" 
     defer rig.deinit();
     const planner = try testing.allocator.create(Planner);
     defer testing.allocator.destroy(planner);
+    planner.initInPlace(limits.MAX_ROUTE_PLACES);
     var rng = random.init(11);
     for (0..40) |trial| {
         var walker: Walker = undefined;
