@@ -85,7 +85,7 @@ pub fn press(self: *engine_root.Engine, now_ns: u64) void {
 /// Tell the player how the trial they asked for ended. A piece that moves
 /// speaks for itself.
 pub fn hear(self: *Builder, beat: *const dispatches.Beat, now_ns: u64) void {
-    if (!beat.by_hand) return;
+    if (beat.asker != .person) return;
     assert(beat.trial != .none);
     assert(beat.plan != null);
     self.waiting = false;

@@ -16,6 +16,10 @@
 //! the same trial, one at a time with the director's, and move at the first
 //! beat after it.
 //!
+//! A language model may build too (`mason.zig`). Its trials wait for its
+//! word before anything moves, and are dropped as soon as a person wants to
+//! build, or when that word does not come.
+//!
 //! Orders always land on a beat, never the moment they are ready. The same
 //! match therefore gets them on the same ticks every time, as long as both
 //! keep up and no language model is involved.
@@ -31,6 +35,7 @@ const drills = @import("drill.zig");
 const geom = @import("../geom/comptime.zig");
 const map_bake = @import("../geom/bake.zig");
 const limits = @import("../limits.zig");
+const masons = @import("mason.zig");
 const math = @import("../core/math.zig");
 const match = @import("../game/match.zig");
 const plays = @import("plays.zig");
@@ -51,16 +56,26 @@ const URGENT_TICKS: u32 = 6 * limits.SIM_HZ;
 /// From asking for a layout to moving there. Trying one out takes about
 /// five seconds beside a running game; if it ever takes longer the map waits.
 pub const TRIAL_TICKS: u32 = 6 * limits.SIM_HZ;
+/// How long a trial that passed waits for the model to commit it. Until
+/// then the map can do nothing else.
+const HOLD_TICKS: u32 = 15 * limits.SIM_HZ;
 const CHOICES_MAX: u32 = limits.MAX_MAP_PARTS * limits.MAX_PART_STATES;
 
-/// Who may touch `state` and `orders`.
+/// Who may touch `state`, `site` and `orders`.
 const Turn = enum(u8) { game, director };
 
 const Orders = struct {
     action: ?directors.Action,
     /// Tick of the state they answer.
     made: u32,
+    /// What the mason wants done, repeated until it is.
+    job: ?masons.Job,
+    /// Whether the mason still wants the trial that waits for it.
+    keep: bool,
 };
+
+/// Whose change of the map it is.
+pub const Asker = enum { director, person, mason };
 
 /// What one beat did.
 pub const Beat = struct {
@@ -70,8 +85,7 @@ pub const Beat = struct {
     trial: enum { none, moves, refused } = .none,
     /// What that trial was about.
     plan: ?architects.Plan = null,
-    /// Whether a person asked for it.
-    by_hand: bool = false,
+    asker: Asker = .director,
 };
 
 /// What a commander may ask of the map, in words such as `bridge=split`.
@@ -95,10 +109,12 @@ const Choices = struct {
 pub const Dispatch = struct {
     turn: std.atomic.Value(Turn),
     state: directors.State,
+    site: masons.Site,
     orders: Orders,
 
     // The thread's.
     director: directors.Director,
+    mason: masons.Mason,
     adviser: ?*advisers.Adviser,
     /// Tick of the last question, or null before the first.
     asked: ?u32,
@@ -114,7 +130,13 @@ pub const Dispatch = struct {
     architect: ?*architects.Architect,
     /// When the architect was last asked, and the plans it had to refuse.
     trial_began: u32,
-    by_hand: bool,
+    asker: Asker,
+    /// The mason's job under way, or the last one.
+    serial: u32,
+    /// Since when a trial that passed waits for the mason.
+    held: ?u32,
+    /// What the mason hears of at the next beat.
+    yard: masons.Site,
     refusals: u32,
     /// Beats that found the director still thinking.
     late: u32,
@@ -131,6 +153,8 @@ pub const Dispatch = struct {
         /// For the director's choices. The same one gives the same changes.
         seed: u64,
         adviser: ?*advisers.Adviser,
+        /// Whether to let something build on the map with tools.
+        mason: bool,
         /// A path to walk instead of fighting.
         drill: ?drills.Drill,
     };
@@ -140,10 +164,12 @@ pub const Dispatch = struct {
         assert((options.stage == null) == (options.architect == null));
         assert((options.stage == null) == (options.parts.len == 0));
         self.turn = .init(.game);
-        self.orders = .{ .action = null, .made = 0 };
+        self.orders = .{ .action = null, .made = 0, .job = null, .keep = false };
         self.director.initInPlace(options.ground, options.parts, options.seed);
         self.director.drill = options.drill;
         options.squad.peaceful = options.drill != null;
+        const slots = if (options.stage) |stage| stage.slot_count else 0;
+        self.mason.initInPlace(&self.director, .{ .enabled = options.mason and slots > 0 and options.drill == null, .loud = options.adviser != null });
         self.adviser = options.adviser;
         self.asked = null;
         self.choices.initInPlace(options.parts);
@@ -154,7 +180,11 @@ pub const Dispatch = struct {
         self.stage = options.stage;
         self.architect = options.architect;
         self.trial_began = 0;
-        self.by_hand = false;
+        self.asker = .director;
+        self.serial = 0;
+        self.held = null;
+        self.yard = .{};
+        self.site = .{};
         self.refusals = 0;
         self.late = 0;
         self.state = self.observe(0);
@@ -187,8 +217,11 @@ pub const Dispatch = struct {
         }
         const orders = self.orders;
         assert(orders.made <= t);
+        if (self.held != null and !orders.keep) self.letGo();
+        if (orders.job) |*job| self.undertake(job, t, &beat);
         beat.action = if (t - orders.made <= STALE_TICKS) self.carryOut(orders.action, t) else null;
         self.state = self.observe(t);
+        self.site = self.yard;
         self.turn.store(.director, .release);
         return beat;
     }
@@ -196,7 +229,7 @@ pub const Dispatch = struct {
     /// Whether an edit could be tried out now.
     pub fn free(self: *const Dispatch) bool {
         const architect = self.architect orelse return false;
-        return architect.idle() and !self.stage.?.moving();
+        return (architect.idle() or self.held != null) and !self.stage.?.moving();
     }
 
     /// Try out an edit and make it if it works. Only when `free`. Called by
@@ -204,10 +237,75 @@ pub const Dispatch = struct {
     pub fn request(self: *Dispatch, edit: *const architects.Edit, t: u32) ?additions.Refusal {
         assert(self.free());
         assert(t >= self.trial_began);
+        // A person goes before the model.
+        if (self.held != null) self.letGo();
         if (self.architect.?.askEdit(edit)) |why| return why;
         self.trial_began = t;
-        self.by_hand = true;
+        self.asker = .person;
         return null;
+    }
+
+    /// Drop the trial that waits for the mason.
+    fn letGo(self: *Dispatch) void {
+        assert(self.held != null);
+        assert(self.asker == .mason);
+        self.held = null;
+        self.architect.?.settle(false);
+    }
+
+    /// Begin what the mason asked for, unless it is under way already. What
+    /// cannot begin yet is asked for again at the next beat.
+    fn undertake(self: *Dispatch, job: *const masons.Job, t: u32, beat: *Beat) void {
+        const architect = self.architect.?;
+        assert(job.serial > 0);
+        if (job.serial == self.serial) return;
+        assert(job.serial > self.serial);
+        if (job.errand == .build) {
+            self.serial = job.serial;
+            if (self.held == null) return self.report(.lost);
+            self.held = null;
+            self.moveOn(beat);
+            return self.report(.built);
+        }
+        // A new proposal takes the place of the one that waits.
+        if (self.held != null) self.letGo();
+        if (!architect.idle() or self.stage.?.moving()) return;
+        self.serial = job.serial;
+        self.asker = .mason;
+        self.trial_began = t;
+        switch (job.errand) {
+            .find => |*wish| architect.askRoom(wish),
+            .try_out => |*edit| if (architect.askEdit(edit)) |why| self.report(.{ .refused = why }),
+            .build => unreachable, // Done above.
+        }
+    }
+
+    fn report(self: *Dispatch, ending: @FieldType(masons.Report, "ending")) void {
+        assert(self.serial > 0);
+        assert(ending != .none);
+        self.yard.report = .{ .serial = self.serial, .ending = ending };
+    }
+
+    /// Hear how the mason's search or trial ended.
+    fn finishJob(self: *Dispatch, plan: *const architects.Plan, t: u32, beat: *Beat) void {
+        const architect = self.architect.?;
+        assert(self.asker == .mason);
+        if (self.held) |since| {
+            if (t - since > HOLD_TICKS) self.letGo();
+            return;
+        }
+        if (architect.found) |found| {
+            architect.settle(false);
+            return self.report(.{ .found = found });
+        }
+        if (plan.refusal) |why| {
+            if (architect.errand == .trial) beat.* = .{ .trial = .refused, .plan = plan.*, .asker = .mason };
+            architect.settle(false);
+            return self.report(.{ .refused = why });
+        }
+        assert(architect.errand == .trial);
+        self.held = t;
+        self.report(.sound);
     }
 
     /// Move to the layout that was tried out, or drop it.
@@ -215,24 +313,37 @@ pub const Dispatch = struct {
         const architect = self.architect orelse return;
         const plan = architect.answer() orelse return;
         assert(t >= self.trial_began);
+        if (self.asker == .mason) return self.finishJob(plan, t, beat);
         // Nobody replays what a person did, so that need not wait.
-        if (!self.by_hand and t - self.trial_began < TRIAL_TICKS) return;
-        beat.plan = plan.*;
-        beat.by_hand = self.by_hand;
+        if (self.asker == .director and t - self.trial_began < TRIAL_TICKS) return;
         if (plan.refusal != null) {
+            beat.* = .{ .trial = .refused, .plan = plan.*, .asker = self.asker };
             architect.settle(false);
             // The director takes every refusal it hears of for its own.
-            if (!self.by_hand) self.refusals += 1;
-            beat.trial = .refused;
+            if (self.asker == .director) self.refusals += 1;
             return;
         }
-        if (plan.added) |*new| self.stage.?.adopt(&architect.stage, new.slot);
+        self.moveOn(beat);
+    }
+
+    /// Send the map to the layout that passed its trial.
+    fn moveOn(self: *Dispatch, beat: *Beat) void {
+        const architect = self.architect.?;
+        const plan = architect.answer().?;
+        assert(plan.refusal == null);
+        beat.* = .{ .trial = .moves, .plan = plan.*, .asker = self.asker };
+        if (plan.added) |*new| {
+            self.stage.?.adopt(&architect.stage, new.slot);
+            self.yard.standing[new.slot] = .{ .shape = new.what.shape, .middle = new.what.middle() };
+        }
+        for (&self.yard.standing, plan.layout[limits.MAX_MAP_PARTS..][0..limits.MAX_ADDITIONS]) |*standing, up| {
+            if (up == 0) standing.* = null;
+        }
         self.stage.?.send(&plan.layout);
         architect.settle(true);
         // From now on the bots plan for the map as it will be. What rises is
         // in their way already, and what sinks still is for a moment.
         self.squad.moveTo(architect.ground());
-        beat.trial = .moves;
         assert(self.stage.?.moving());
     }
 
@@ -246,7 +357,7 @@ pub const Dispatch = struct {
                 if (self.stage.?.moving() or !architect.idle() or same) return null;
                 architect.ask(layout);
                 self.trial_began = t;
-                self.by_hand = false;
+                self.asker = .director;
             },
             .play => |*orders| self.assignAll(orders, t),
             .march => |march| for (0..squad.enemy_count) |index| {
@@ -306,23 +417,60 @@ pub const Dispatch = struct {
     pub fn work(self: *Dispatch) void {
         assert(self.turn.load(.acquire) == .director);
         assert(self.state.bot_count > 0);
+        const t = self.state.tick;
+        self.mason.follow(&self.site.report, t);
         self.consultAdviser();
-        self.orders = .{ .action = self.director.think(&self.state), .made = self.state.tick };
+        const job = self.mason.work(&self.director, &self.state);
+        // The architect tries one thing at a time. The director must not ask
+        // for another now, or its own idea would be lost.
+        if (job) |*wanted| if (wanted.errand == .try_out) {
+            self.state.busy = true;
+        };
+        self.orders = .{ .action = self.director.think(&self.state), .made = t, .job = job, .keep = self.mason.open };
         self.turn.store(.game, .release);
     }
 
-    /// Pass a finished order to the director and ask for the next one. It
-    /// never waits for an answer.
+    /// Take in what the model answered and ask the next question. A
+    /// conversation about the map keeps the model until something is being
+    /// tried out. That takes seconds, enough for an order to the team, which
+    /// takes the model longer than all the tool calls together. It never
+    /// waits for an answer.
     fn consultAdviser(self: *Dispatch) void {
         const adviser = self.adviser orelse return;
         const t = self.state.tick;
         assert(self.stopping.raw or self.thread != null);
         if (adviser.take()) |finished| {
-            if (finished) |*answer| logAdvice(answer, self.pass(answer, t), t);
-        } else |_| std.debug.print("[commander] no answer; the director carries on alone\n", .{});
+            if (finished) |*what| switch (what.*) {
+                .order => |*answer| logAdvice(answer, self.pass(answer, t), t),
+                .map => |*reply| self.passOn(reply),
+            };
+        } else |_| {
+            std.debug.print("[commander] no answer; the director carries on alone\n", .{});
+            if (adviser.subject == .map) self.mason.close(t);
+        }
+        if (!adviser.ready()) return;
+        if (self.mason.listening(&self.director, &self.state, &self.site)) {
+            return adviser.converse(self.mason.messages(), self.mason.names[0..self.mason.place_count]);
+        }
+        // Room is found within a beat or two, too soon to start on an order.
+        if (self.mason.job) |*job| if (job.errand == .find) return;
         const pause = if (self.director.turned) URGENT_TICKS else QUESTION_TICKS;
         if (self.asked) |last| if (t - last < pause) return;
-        if (!adviser.ready()) return;
+        self.askOrder(adviser, t);
+    }
+
+    /// Give the model's tool call to the mason, or what it said instead.
+    fn passOn(self: *Dispatch, reply: *const advisers.Reply) void {
+        assert(self.adviser != null);
+        assert(self.mason.open);
+        if (reply.word_count > 0) std.debug.print("[mason] \"{s}\"\n", .{reply.said()});
+        const call = if (reply.call) |*call| call else return self.mason.hearWords(reply.said(), self.state.tick);
+        self.mason.hear(call, &self.director, &self.state, &self.site);
+    }
+
+    fn askOrder(self: *Dispatch, adviser: *advisers.Adviser, t: u32) void {
+        assert(adviser.ready());
+        assert(t == self.state.tick);
         var text: [limits.MAX_ADVISER_QUESTION_BYTES]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&text);
         // A question too long to fit is one not worth asking.
@@ -332,7 +480,6 @@ pub const Dispatch = struct {
         for (names[0..lanes], 0..) |*name, lane| name.* = self.director.laneName(@intCast(lane));
         adviser.ask(writer.buffered(), names[0..lanes], self.choices.names[0..self.choices.count], t);
         self.asked = t;
-        assert(!adviser.ready());
     }
 
     /// Whether the director took the order. Unknown names are refused.

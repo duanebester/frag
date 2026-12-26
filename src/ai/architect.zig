@@ -61,6 +61,14 @@ pub const Edit = union(enum) {
     remove: u32,
 };
 
+/// What the threads are asked for.
+const Errand = union(enum) {
+    /// Try out the plan.
+    trial,
+    /// Only find room for something, which takes milliseconds.
+    search: additions.Wish,
+};
+
 const NO_PLAN: Plan = .{ .layout = geom.AS_BUILT, .added = null, .refusal = null };
 
 /// About 1 MiB, and 60 more behind its pointers. Heap-allocate it.
@@ -87,6 +95,9 @@ pub const Architect = struct {
     /// The ground of the layout being played.
     current: u32,
     plan: Plan,
+    errand: Errand,
+    /// What a search found.
+    found: ?additions.Addition,
     /// The layout being played, and heading for during a move.
     played: geom.Layout,
     /// Everywhere someone could be once the pieces have moved.
@@ -110,6 +121,8 @@ pub const Architect = struct {
         self.current = 0;
         self.lifted_count = 0;
         self.plan = NO_PLAN;
+        self.errand = .trial;
+        self.found = null;
         self.played = geom.AS_BUILT;
 
         self.vertices = try gpa.dupe(geom.Vertex, map.vertices);
@@ -195,7 +208,20 @@ pub const Architect = struct {
         assert(self.idle());
         assert(!std.meta.eql(plan.layout, self.played));
         self.plan = plan.*;
+        self.errand = .trial;
+        self.found = null;
         // From here on the plan is the threads'.
+        self.turn.store(.asked, .release);
+    }
+
+    /// Look for room for `wish` on the map being played. Only when `idle`.
+    /// The answer is a refusal, or a plan that changes nothing with the
+    /// addition in `found`.
+    pub fn askRoom(self: *Architect, wish: *const additions.Wish) void {
+        assert(self.idle());
+        assert(self.stage.slot_count > 0);
+        self.plan = .{ .layout = self.played, .added = null, .refusal = null };
+        self.errand = .{ .search = wish.* };
         self.turn.store(.asked, .release);
     }
 
@@ -234,6 +260,7 @@ pub const Architect = struct {
         assert(self.turn.load(.acquire) == .ready);
         if (moved) {
             assert(self.plan.refusal == null);
+            assert(self.errand == .trial);
             self.current = 1 - self.current;
             self.played = self.plan.layout;
         }
@@ -245,9 +272,19 @@ pub const Architect = struct {
     pub fn work(self: *Architect) void {
         assert(self.turn.load(.acquire) == .asked);
         assert(!self.dark.load(.acquire));
-        self.plan.refusal = self.examine();
+        self.plan.refusal = switch (self.errand) {
+            .trial => self.examine(),
+            .search => |*wish| self.search(wish),
+        };
         while (self.dark.load(.acquire) and !self.stopping.load(.acquire)) advisers.nap(POLL_MS);
         self.turn.store(.ready, .release);
+    }
+
+    fn search(self: *Architect, wish: *const additions.Wish) ?additions.Refusal {
+        self.stage.jump(&self.played);
+        assert(!self.stage.moving());
+        self.found = wish.nearest(&self.map, self.stage.corners[0..self.map.pieces.len], &self.played);
+        return if (self.found == null) .blocked else null;
     }
 
     fn examine(self: *Architect) ?additions.Refusal {

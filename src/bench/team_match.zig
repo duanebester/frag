@@ -35,6 +35,7 @@ const hit_check = @import("hit_check.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const map_bake = @import("../geom/bake.zig");
+const masons = @import("../ai/mason.zig");
 const maps = @import("../maps/maps.zig");
 const math = @import("../core/math.zig");
 const pathing = @import("../ai/routes.zig");
@@ -145,6 +146,8 @@ pub const Conditions = struct {
     late_percent: u32,
     /// Whether someone adds pieces to the map and takes them away.
     builder: bool,
+    /// Whether something uses the mason's tools, as a language model would.
+    mason: bool,
 };
 
 pub fn conditionsFrom(yard: *const Yard, seed: u64) Conditions {
@@ -162,6 +165,7 @@ pub fn conditionsFrom(yard: *const Yard, seed: u64) Conditions {
         .commander = rng.next_u32_below(&random, 2) == 0,
         .late_percent = if (rng.next_u32_below(&random, 3) == 0) 60 else 5,
         .builder = false,
+        .mason = false,
     };
     // Half of all matches are the ones people play: four against four.
     if (rng.next_u32_below(&random, 2) == 0) {
@@ -170,6 +174,7 @@ pub fn conditionsFrom(yard: *const Yard, seed: u64) Conditions {
     }
     conditions.time_limit_ticks = (15 + rng.next_u32_below(&random, 60)) * HZ;
     conditions.builder = ground.map.slots().len > 0 and rng.next_u32_below(&random, 2) == 0;
+    conditions.mason = ground.map.slots().len > 0 and rng.next_u32_below(&random, 2) == 0;
     assert(conditions.zone < ground.map.zones.len);
     return conditions;
 }
@@ -205,6 +210,9 @@ pub const Outcome = struct {
     added: u32 = 0,
     removed: u32 = 0,
     edits_refused: [REFUSALS]u32 = @splat(0),
+    /// Changes the mason made, and those nobody had told it to commit.
+    committed: u32 = 0,
+    uncommitted: u32 = 0,
     /// Most additions that stood at once.
     standing_max: u32 = 0,
     /// Times a shot did not meet an addition that stands, or met one that
@@ -259,8 +267,11 @@ const Match = struct {
     planner: pathing.Planner,
     /// What the person walks on: the squad's ground, whichever that is.
     ground: *const tactics.Ground,
-    /// The person's choices, the commander's and the builder's.
-    randoms: [3]rng.Rng,
+    /// The person's choices, the commander's, the builder's and the
+    /// mason's.
+    randoms: [4]rng.Rng,
+    /// The last tool used.
+    last_tool: ?masons.Tool,
     /// What the builder has standing in each slot.
     additions: [limits.MAX_ADDITIONS]?additions.Addition,
     /// What they are taking away.
@@ -343,6 +354,7 @@ noinline fn matchInitInPlace(self: *Match, yard: *Yard, server: *soak_peer.SoakP
     self.ground = yard.known();
     self.walker.initInPlace();
     self.additions = @splat(null);
+    self.last_tool = null;
     self.removing = null;
     var state = seed ^ 0x3A57_3A57;
     for (&self.randoms) |*random| rng.initInPlace(random, rng.splitMix64(&state));
@@ -394,6 +406,7 @@ noinline fn matchInitInPlace(self: *Match, yard: *Yard, server: *soak_peer.SoakP
         .parts = yard.parts,
         .seed = seed ^ 0xD1CE_D1CE,
         .adviser = null,
+        .mason = conditions.mason,
         .drill = null,
     });
     self.book = emptyBook(&conditions);
@@ -451,6 +464,7 @@ fn direct(self: *Match, t: u32) void {
     const late = rng.next_u32_below(random, 100) < self.conditions.late_percent;
     if (dispatch.turn.load(.acquire) == .director and !late) {
         if (self.conditions.commander and rng.next_u32_below(random, 8) == 0) commandDirector(self);
+        if (self.conditions.mason) useTools(self);
         dispatch.work();
     }
     // The trial ends when it ends: now and then after the map was due.
@@ -460,13 +474,13 @@ fn direct(self: *Match, t: u32) void {
     }
     if (self.conditions.builder) build(self, t);
     const beat = dispatch.exchange(t);
-    if (beat.by_hand) noteEdit(self, &beat);
+    if (beat.trial != .none and beat.asker != .director) noteEdit(self, &beat);
     switch (beat.trial) {
         .none => {},
-        .refused => if (!beat.by_hand) {
+        .refused => if (beat.asker == .director) {
             self.outcome.refused += 1;
         },
-        .moves => if (!beat.by_hand) {
+        .moves => if (beat.asker == .director) {
             const stage = self.yard.stage.?;
             self.outcome.moves += 1;
             for (&self.outcome.states, stage.target) |*seen, state| seen.* |= @as(u8, 1) << @intCast(state);
@@ -512,6 +526,38 @@ fn build(self: *Match, t: u32) void {
     }
 }
 
+/// One tool call from a model that mostly follows the steps, and sometimes
+/// does not.
+fn useTools(self: *Match) void {
+    const dispatch = &self.dispatch;
+    const mason = &dispatch.mason;
+    const random = &self.randoms[3];
+    assert(self.conditions.mason);
+    // It hears of the last job first, as in `Dispatch.work`.
+    mason.follow(&dispatch.site.report, dispatch.state.tick);
+    if (!mason.listening(&dispatch.director, &dispatch.state, &dispatch.site)) return;
+    // A model takes a while, and now and then has seen enough.
+    if (rng.next_u32_below(random, 3) == 0) return;
+    if (rng.next_u32_below(random, 32) == 0) return mason.close(dispatch.state.tick);
+    var tool: masons.Tool = if (mason.proposal == null) .propose else if (mason.sound) .commit else .check;
+    if (rng.next_u32_below(random, 6) == 0) tool = @fromBackingInt(@intCast(rng.next_u32_below(random, std.meta.tags(masons.Tool).len)));
+    const place = rng.next_u32_below(random, mason.place_count);
+    const call: masons.Call = switch (tool) {
+        .look => .{ .look = place },
+        .propose => .{ .propose = .{
+            .what = @fromBackingInt(@intCast(rng.next_u32_below(random, std.meta.tags(masons.What).len))),
+            .place = place,
+            .side = @fromBackingInt(@intCast(rng.next_u32_below(random, std.meta.tags(masons.Side).len))),
+            .facing = @fromBackingInt(@intCast(rng.next_u32_below(random, std.meta.tags(masons.Way).len))),
+        } },
+        .check => .check,
+        .commit => .commit,
+    };
+    self.last_tool = tool;
+    mason.hear(&call, &dispatch.director, &dispatch.state, &dispatch.site);
+    assert(mason.place_count > 0);
+}
+
 fn anyShape(self: *Match) additions.Addition {
     const map = self.yard.course.map;
     const random = &self.randoms[2];
@@ -525,14 +571,18 @@ fn anyShape(self: *Match) additions.Addition {
     return shape.at(math.Vec3.init(x, y, 0), facing);
 }
 
-/// Enter the end of a trial the builder asked for.
+/// Enter the end of a trial the builder or the mason asked for.
 fn noteEdit(self: *Match, beat: *const dispatches.Beat) void {
     const plan = &beat.plan.?;
     const outcome = &self.outcome;
-    assert(self.conditions.builder);
+    assert(self.conditions.builder or self.conditions.mason);
     if (plan.refusal) |why| {
         outcome.edits_refused[@backingInt(why)] += 1;
         return;
+    }
+    if (beat.asker == .mason) {
+        outcome.committed += 1;
+        outcome.uncommitted += @intFromBool(self.last_tool != .commit);
     }
     if (plan.added) |*new| {
         assert(self.additions[new.slot] == null);
@@ -838,6 +888,7 @@ pub fn violation(outcome: *const Outcome) ?[]const u8 {
     if (outcome.questions_cut != 0) return "the match did not fit in the commander's question";
     if (outcome.stuck_ticks > STUCK_TICKS) return "a bot got stuck on its way somewhere";
     if (outcome.stranded != 0) return "someone stood where the map has no way back";
+    if (outcome.uncommitted != 0) return "a piece was built that nobody committed";
     if (outcome.phantoms != 0) return "an added piece was missing, or one taken away was still there";
     if (outcome.edits_refused[@backingInt(additions.Refusal.shape)] != 0) return "a ready-made shape could not be built";
     if (outcome.changes_max > limits.MAX_PART_CHANGES) return "too much of the map changed at once";

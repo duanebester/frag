@@ -1,5 +1,6 @@
 //! Asks a language model to command the bots: which team play comes next,
-//! where, and what changes on the map.
+//! where, and what changes on the map. In between, the model may build on the
+//! map itself with the tools of `mason.zig`, one call per question.
 //!
 //! The model runs in another program that speaks the common chat protocol
 //! over HTTP, such as `llama-server`. A thread of its own does the waiting,
@@ -11,6 +12,7 @@ const assert = std.debug.assert;
 
 const limits = @import("../limits.zig");
 
+const masons = @import("mason.zig");
 const plays = @import("plays.zig");
 const tactics = @import("tactics.zig");
 const socket = @import("../platform/socket.zig");
@@ -58,6 +60,25 @@ pub const Answer = struct {
     }
 };
 
+/// What a model with tools did.
+pub const Reply = struct {
+    /// Null when it is content with the map.
+    call: ?masons.Call,
+    /// What it said about it. Only printed.
+    words: [limits.MAX_ADVISER_REASON_BYTES]u8,
+    word_count: u32,
+
+    pub fn said(self: *const Reply) []const u8 {
+        assert(self.word_count <= self.words.len);
+        return self.words[0..self.word_count];
+    }
+};
+
+/// What a question is about.
+pub const Subject = enum { order, map };
+
+pub const Finished = union(Subject) { order: Answer, map: Reply };
+
 const Name = struct {
     bytes: [limits.MAX_ADVISER_NAME_BYTES]u8,
     len: u32,
@@ -80,13 +101,16 @@ const Name = struct {
 /// thread in `asked`.
 const State = enum(u8) { idle, asked, answered, failed };
 
-/// ~46 KiB. Heap-allocate it.
+/// ~92 KiB. Heap-allocate it.
 pub const Adviser = struct {
     endpoint: socket.Endpoint,
     state: std.atomic.Value(State),
     stopping: std.atomic.Value(bool),
     thread: std.Thread,
-    question: [limits.MAX_ADVISER_QUESTION_BYTES]u8,
+    /// What the last question was about.
+    subject: Subject,
+    /// The question, or the messages of a conversation as JSON.
+    question: [limits.MAX_ADVISER_TALK_BYTES]u8,
     question_len: u32,
     /// The lanes the answer may name. The map owns the names.
     places: [limits.MAX_LANES][]const u8,
@@ -95,6 +119,7 @@ pub const Adviser = struct {
     choices: [limits.MAX_MAP_PARTS * limits.MAX_PART_STATES][]const u8,
     choice_count: u32,
     answer: Answer,
+    reply_to_map: Reply,
     request: [limits.MAX_ADVISER_REQUEST_BYTES]u8,
     reply: [limits.MAX_ADVISER_REPLY_BYTES]u8,
     scratch: [limits.MAX_ADVISER_REPLY_BYTES]u8,
@@ -104,6 +129,7 @@ pub const Adviser = struct {
         self.endpoint = endpoint;
         self.state = .init(.idle);
         self.stopping = .init(false);
+        self.subject = .order;
         self.question_len = 0;
         self.place_count = 0;
         self.choice_count = 0;
@@ -134,24 +160,43 @@ pub const Adviser = struct {
         self.place_count = @intCast(places.len);
         @memcpy(self.choices[0..choices.len], choices);
         self.choice_count = @intCast(choices.len);
+        self.answer.asked = t;
+        self.send(.order, question);
+    }
+
+    /// Let the model use the next tool. `messages` is the inside of a JSON
+    /// list. Only when `ready`. The names must outlive the adviser.
+    pub fn converse(self: *Adviser, messages: []const u8, places: []const []const u8) void {
+        assert(self.ready());
+        assert(places.len > 0);
+        @memcpy(self.places[0..places.len], places);
+        self.place_count = @intCast(places.len);
+        self.send(.map, messages);
+    }
+
+    fn send(self: *Adviser, subject: Subject, question: []const u8) void {
+        assert(question.len > 0);
         assert(question.len <= self.question.len);
+        self.subject = subject;
         @memcpy(self.question[0..question.len], question);
         self.question_len = @intCast(question.len);
-        self.answer.asked = t;
         self.state.store(.asked, .release);
     }
 
     /// The answer, once. An error means the model could not be reached or
-    /// made no sense.
-    pub fn take(self: *Adviser) error{NoAnswer}!?Answer {
+    /// made no sense; `subject` still says what it was asked about.
+    pub fn take(self: *Adviser) error{NoAnswer}!?Finished {
         const state = self.state.load(.acquire);
         assert(!self.stopping.raw);
         switch (state) {
             .idle, .asked => return null,
             .answered => {
-                const answer = self.answer;
+                const finished: Finished = switch (self.subject) {
+                    .order => .{ .order = self.answer },
+                    .map => .{ .map = self.reply_to_map },
+                };
                 self.state.store(.idle, .release);
-                return answer;
+                return finished;
             },
             .failed => {
                 self.state.store(.idle, .release);
@@ -187,14 +232,31 @@ pub fn nap(milliseconds: u32) void {
 fn consult(self: *Adviser) !void {
     assert(self.state.raw == .asked);
     assert(self.question_len > 0);
+    var body: [limits.MAX_ADVISER_REQUEST_BYTES - 512]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&body);
+    switch (self.subject) {
+        .order => try writeOrder(self, &writer),
+        .map => try writeTools(self, &writer),
+    }
+    const text = writer.buffered();
+    const request = try std.fmt.bufPrint(&self.request, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n" ++
+        "Content-Type: application/json\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n{s}", .{ text.len, text });
+    const reply = try stream.exchange(self.endpoint, request, &self.reply, PATIENCE_S, &self.stopping);
+    switch (self.subject) {
+        .order => try read(reply, &self.scratch, &self.answer),
+        .map => try readCall(reply, &self.scratch, self.places[0..self.place_count], &self.reply_to_map),
+    }
+}
+
+fn writeOrder(self: *const Adviser, writer: *std.Io.Writer) !void {
+    assert(self.subject == .order);
+    assert(self.place_count > 0);
     const places: []const []const u8 = self.places[0..self.place_count];
     // A list of nothing is no valid schema, so a still map offers one name
     // and room for none of it.
     const still = [_][]const u8{"nothing"};
     const choices: []const []const u8 = if (self.choice_count > 0) self.choices[0..self.choice_count] else &still;
     const changes_max: u32 = if (self.choice_count > 0) limits.MAX_PART_CHANGES else 0;
-    var body: [limits.MAX_ADVISER_REQUEST_BYTES - 512]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&body);
     try std.json.Stringify.value(.{
         .messages = .{
             .{ .role = "system", .content = @as([]const u8, RULES) },
@@ -215,33 +277,132 @@ fn consult(self: *Adviser) !void {
             },
             .required = .{ "play", "place", "by", "changes", "why" },
         } } },
-    }, .{}, &writer);
-    const text = writer.buffered();
-    const request = try std.fmt.bufPrint(&self.request, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n" ++
-        "Content-Type: application/json\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n{s}", .{ text.len, text });
-    const reply = try stream.exchange(self.endpoint, request, &self.reply, PATIENCE_S, &self.stopping);
-    try read(reply, &self.scratch, &self.answer);
+    }, .{}, writer);
+}
+
+/// Ask for the next tool call. Without thinking: with it Qwen4 took twice as
+/// long for the same calls.
+fn writeTools(self: *const Adviser, writer: *std.Io.Writer) !void {
+    assert(self.subject == .map);
+    assert(self.place_count > 0);
+    const place = .{ .type = "string", .@"enum" = @as([]const []const u8, self.places[0..self.place_count]) };
+    const nothing = .{ .type = "object", .properties = struct {}{} };
+    var json: std.json.Stringify = .{ .writer = writer };
+    try json.beginObject();
+    try json.objectField("messages");
+    try json.beginWriteRaw();
+    try writer.print("[{s}]", .{self.question[0..self.question_len]});
+    json.endWriteRaw();
+    try json.objectField("tools");
+    try json.write(.{
+        tool("look", "See one place: its size, who is there, and what stands there.", .{ .type = "object", .properties = .{ .place = place }, .required = .{"place"} }),
+        tool("propose", "Pick one piece to add, or an added piece to remove. Finds the free spot nearest to the middle of that side and answers at once. Replaces your last proposal.", .{
+            .type = "object",
+            .properties = .{
+                .what = .{ .type = "string", .@"enum" = std.meta.fieldNames(masons.What) },
+                .place = place,
+                .side = .{ .type = "string", .@"enum" = std.meta.fieldNames(masons.Side) },
+                .facing = .{ .type = "string", .@"enum" = std.meta.fieldNames(masons.Way), .description = "Cover and walls shield against shots from there. Steps, ramps and bridges lead up that way." },
+            },
+            .required = .{ "what", "place", "side", "facing" },
+        }),
+        tool("check", "Try the proposal out on a copy of the map. Takes about five seconds. Refused when someone could leave the map or get stuck.", nothing),
+        tool("commit", "Build the proposal that passed the check. An alarm warns everyone first.", nothing),
+    });
+    try json.objectField("tool_choice");
+    try json.write("auto");
+    try json.objectField("parallel_tool_calls");
+    try json.write(false);
+    try json.objectField("max_tokens");
+    try json.write(limits.MAX_ADVISER_CALL_TOKENS);
+    try json.objectField("temperature");
+    try json.write(0.7);
+    try json.objectField("chat_template_kwargs");
+    try json.write(.{ .enable_thinking = false });
+    try json.endObject();
+}
+
+fn Declared(comptime Parameters: type) type {
+    return struct { type: []const u8 = "function", function: struct { name: []const u8, description: []const u8, parameters: Parameters } };
+}
+
+fn tool(name: []const u8, description: []const u8, parameters: anytype) Declared(@TypeOf(parameters)) {
+    assert(std.meta.stringToEnum(masons.Tool, name) != null);
+    assert(description.len > 0);
+    return .{ .function = .{ .name = name, .description = description, .parameters = parameters } };
+}
+
+/// The JSON of a whole HTTP reply.
+fn bodyOf(reply: []const u8) error{Refused}![]const u8 {
+    if (!std.mem.startsWith(u8, reply, "HTTP/1.1 200")) return error.Refused;
+    const split = std.mem.indexOf(u8, reply, "\r\n\r\n") orelse return error.Refused;
+    assert(split + 4 <= reply.len);
+    return reply[split + 4 ..];
+}
+
+/// Copy what fits of a text that is only printed. Anything but plain
+/// letters could garble the terminal.
+fn plain(text: []const u8, out: *[limits.MAX_ADVISER_REASON_BYTES]u8) u32 {
+    const length = @min(text.len, out.len);
+    for (out[0..length], text[0..length]) |*to, char| to.* = if (std.ascii.isPrint(char)) char else ' ';
+    assert(length <= out.len);
+    return @intCast(length);
+}
+
+/// Take the tool call out of a whole HTTP reply. An answer without one means
+/// that the map may stay as it is.
+fn readCall(reply: []const u8, scratch: []u8, places: []const []const u8, out: *Reply) !void {
+    assert(scratch.len > 0);
+    assert(places.len > 0);
+    var memory: std.heap.FixedBufferAllocator = .init(scratch);
+    const Use = struct { function: struct { name: masons.Tool, arguments: []const u8 } };
+    const Chat = struct { choices: []const struct { message: struct { content: ?[]const u8 = null, tool_calls: []const Use = &.{} } } };
+    const lenient: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const chat = try std.json.parseFromSliceLeaky(Chat, memory.allocator(), try bodyOf(reply), lenient);
+    if (chat.choices.len == 0) return error.Refused;
+    const message = &chat.choices[0].message;
+    out.word_count = plain(message.content orelse "", &out.words);
+    out.call = null;
+    if (message.tool_calls.len == 0) return;
+    const use = &message.tool_calls[0].function;
+    const arguments = use.arguments;
+    out.call = switch (use.name) {
+        .check => .check,
+        .commit => .commit,
+        .look => look: {
+            const Look = struct { place: []const u8 };
+            const wanted = try std.json.parseFromSliceLeaky(Look, memory.allocator(), arguments, lenient);
+            break :look .{ .look = try placeNamed(places, wanted.place) };
+        },
+        .propose => propose: {
+            const Proposal = struct { what: masons.What, place: []const u8, side: masons.Side, facing: masons.Way };
+            const wanted = try std.json.parseFromSliceLeaky(Proposal, memory.allocator(), arguments, lenient);
+            break :propose .{ .propose = .{ .what = wanted.what, .place = try placeNamed(places, wanted.place), .side = wanted.side, .facing = wanted.facing } };
+        },
+    };
+}
+
+fn placeNamed(places: []const []const u8, name: []const u8) error{Refused}!u32 {
+    assert(places.len > 0);
+    assert(places.len <= limits.MAX_LANES);
+    for (places, 0..) |place, index| if (std.mem.eql(u8, place, name)) return @intCast(index);
+    return error.Refused;
 }
 
 /// Take the order out of a whole HTTP reply.
 fn read(reply: []const u8, scratch: []u8, answer: *Answer) !void {
     assert(scratch.len > 0);
-    if (!std.mem.startsWith(u8, reply, "HTTP/1.1 200")) return error.Refused;
-    const split = std.mem.indexOf(u8, reply, "\r\n\r\n") orelse return error.Refused;
     var memory: std.heap.FixedBufferAllocator = .init(scratch);
     const Chat = struct { choices: []const struct { message: struct { content: []const u8 } } };
     const Order = struct { play: plays.Kind, place: []const u8, by: []const u8, changes: []const []const u8, why: []const u8 };
     const lenient: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-    const chat = try std.json.parseFromSliceLeaky(Chat, memory.allocator(), reply[split + 4 ..], lenient);
+    const chat = try std.json.parseFromSliceLeaky(Chat, memory.allocator(), try bodyOf(reply), lenient);
     if (chat.choices.len == 0) return error.Refused;
     const order = try std.json.parseFromSliceLeaky(Order, memory.allocator(), chat.choices[0].message.content, lenient);
     answer.kind = order.play;
     answer.place = try .init(order.place);
     answer.by = try .init(order.by);
-    // The reason is only printed. Anything but plain text could garble it.
-    const length = @min(order.why.len, limits.MAX_ADVISER_REASON_BYTES);
-    for (answer.reason[0..length], order.why[0..length]) |*out, char| out.* = if (std.ascii.isPrint(char)) char else ' ';
-    answer.reason_len = @intCast(length);
+    answer.reason_len = plain(order.why, &answer.reason);
     if (order.changes.len > answer.changes.len) return error.Refused;
     for (order.changes, answer.changes[0..order.changes.len]) |change, *out| out.* = try .init(change);
     answer.change_count = @intCast(order.changes.len);
@@ -279,6 +440,37 @@ test "adviser: reads an order out of a chat reply and refuses nonsense" {
     };
     for (nonsense) |reply| {
         if (read(reply, &scratch, &answer)) |_| return error.TestUnexpectedResult else |_| {}
+    }
+}
+
+test "adviser: reads a tool call out of a chat reply and refuses unknown words" {
+    var scratch: [4096]u8 = undefined;
+    var reply: Reply = undefined;
+    const places = [_][]const u8{ "plaza", "north" };
+    const head = "HTTP/1.1 200 OK\r\n\r\n{\"choices\":[{\"message\":{\"content\":";
+    const use = ",\"tool_calls\":[{\"id\":\"x\",\"function\":{\"name\":";
+    try readCall(head ++ "\"Block\\nit.\"" ++ use ++
+        \\"propose","arguments":"{\"what\":\"wall\",\"place\":\"north\",\"side\":\"east\",\"facing\":\"south\"}"}}]}}]}
+    , &scratch, &places, &reply);
+    const wish = reply.call.?.propose;
+    try testing.expectEqual(.wall, wish.what);
+    try testing.expectEqual(1, wish.place);
+    try testing.expectEqual(.east, wish.side);
+    try testing.expectEqual(.south, wish.facing);
+    try testing.expectEqualStrings("Block it.", reply.said());
+    try readCall(head ++ "null" ++ use ++ "\"check\",\"arguments\":\"{}\"}}]}}]}", &scratch, &places, &reply);
+    try testing.expectEqual(masons.Call.check, reply.call.?);
+    try readCall(head ++ "\"leave it\"}}]}", &scratch, &places, &reply);
+    try testing.expectEqual(null, reply.call);
+
+    const nonsense = [_][]const u8{
+        "\"explode\",\"arguments\":\"{}\"}}]}}]}",
+        "\"look\",\"arguments\":\"{}\"}}]}}]}",
+        "\"look\",\"arguments\":\"{\\\"place\\\":\\\"moon\\\"}\"}}]}}]}",
+        "\"propose\",\"arguments\":\"{\\\"what\\\":\\\"wall\\\",\\\"place\\\":\\\"plaza\\\"}\"}}]}}]}",
+    };
+    inline for (nonsense) |tail| {
+        if (readCall(head ++ "null" ++ use ++ tail, &scratch, &places, &reply)) |_| return error.TestUnexpectedResult else |_| {}
     }
 }
 

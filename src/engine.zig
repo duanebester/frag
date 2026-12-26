@@ -1612,6 +1612,7 @@ fn initDirectorInPlace(self: *Engine, gpa: std.mem.Allocator, parts: []const map
         // change in much the same way in every match.
         .seed = clock.nowNanoseconds(),
         .adviser = self.adviser,
+        .mason = self.adviser != null,
         .drill = drill,
     });
     try dispatch.start();

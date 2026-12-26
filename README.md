@@ -102,9 +102,13 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
   --adviser HOST:PORT  let a local language model command the red team, over
                        the chat protocol llama-server speaks. It thinks
                        briefly, then picks the next team play and may change
-                       up to three parts of the map. Turns the director on, which checks and runs
-                       each play, and picks its own when the model is slow
-                       or missing
+                       up to three parts of the map. Offline on
+                       skyline_shifting it can also add and remove pieces:
+                       it looks at a place, proposes a piece, has it checked
+                       and commits it. The terminal prints each step.
+                       Turns the director on, which checks and runs each
+                       play, and picks its own when the model is slow or
+                       missing
   --drill PLACES       the bots walk this path together, over and over, and
                        shoot nobody: --drill bridge,tunnel,plaza. The
                        terminal prints when each one arrived. Offline only

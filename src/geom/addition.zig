@@ -33,6 +33,10 @@ const SKIRT_M: f32 = 0.3;
 const TOUCH_M: f32 = 0.02;
 /// Thinner blocks would let a fast body through.
 const THIN_M: f32 = 0.1;
+/// How closely a search for room looks.
+const WISH_STEP_M: f32 = 0.5;
+/// Where a piece lets someone off the map, so does one a step away.
+const AVOID_M: f32 = 1.4;
 /// Folded blocks are cubes this big. It fits inside the thinnest block.
 const FOLDED_M: f32 = 0.05;
 
@@ -66,6 +70,21 @@ pub const Addition = struct {
     count: u32,
     /// As in `bake.Piece`.
     sheds: Vec3 = Vec3.zero,
+    /// What to call it, if it is a ready-made one.
+    shape: ?Shape = null,
+
+    /// The middle of the floor it covers.
+    pub fn middle(self: *const Addition) Vec3 {
+        assert(self.count > 0);
+        assert(self.count <= self.blocks.len);
+        var bounds = boundsOf(&self.blocks[0]);
+        for (self.blocks[1..self.count]) |*block| {
+            const other = boundsOf(block);
+            bounds = bounds.expand(other.min).expand(other.max);
+        }
+        const centre = bounds.min.add(bounds.max).scale(0.5);
+        return v(centre.x(), centre.y(), 0);
+    }
 
     pub fn top(self: *const Addition) f32 {
         assert(self.count > 0);
@@ -137,6 +156,52 @@ pub const Addition = struct {
             drawn += canvases.boxVerticesMax(size);
         }
         return drawn <= limits.MAX_ADDITION_VERTICES;
+    }
+};
+
+/// A shape somewhere on a stretch of floor, for those who know what they
+/// want but not where it fits.
+pub const Wish = struct {
+    shape: Shape,
+    facing: geom.RisingAxis,
+    /// Its middle has to lie between these.
+    low: Vec3,
+    high: Vec3,
+    /// Middles too close to where the shape has failed before.
+    avoid: [limits.MAX_WISH_AVOIDED]Vec3 = undefined,
+    avoid_count: u32 = 0,
+
+    /// The one nearest to the middle of that floor for which there is room,
+    /// or null. The arguments are those of `misfit`. It may look at hundreds
+    /// of spots, which takes milliseconds.
+    pub fn nearest(self: *const Wish, map: *const geom.BakedMap, corners: []const [2]Vec3, layout: *const geom.Layout) ?Addition {
+        assert(self.low.x() <= self.high.x());
+        assert(self.low.y() <= self.high.y());
+        const goal = self.low.add(self.high).scale(0.5);
+        const lean = self.shape.at(Vec3.zero, self.facing).middle();
+        const columns: u32 = @intFromFloat((self.high.x() - self.low.x()) / WISH_STEP_M);
+        const rows: u32 = @intFromFloat((self.high.y() - self.low.y()) / WISH_STEP_M);
+        assert(columns < limits.MAX_WISH_SPOTS);
+        assert(rows < limits.MAX_WISH_SPOTS);
+        var best: ?Addition = null;
+        var best_distance = std.math.inf(f32);
+        for (0..rows + 1) |row| for (0..columns + 1) |column| {
+            const at = v(self.low.x() + @as(f32, @floatFromInt(column)) * WISH_STEP_M, self.low.y() + @as(f32, @floatFromInt(row)) * WISH_STEP_M, 0);
+            const distance = v(at.x() - goal.x(), at.y() - goal.y(), 0).length();
+            if (distance >= best_distance or self.avoided(at)) continue;
+            const what = self.shape.at(at.sub(lean), self.facing);
+            if (what.misfit(map, corners, layout) != null) continue;
+            best = what;
+            best_distance = distance;
+        };
+        return best;
+    }
+
+    fn avoided(self: *const Wish, at: Vec3) bool {
+        assert(self.avoid_count <= self.avoid.len);
+        assert(at.z() == 0);
+        for (self.avoid[0..self.avoid_count]) |spot| if (spot.sub(at).length() < AVOID_M) return true;
+        return false;
     }
 };
 
@@ -325,7 +390,7 @@ pub const Shape = enum {
     pub fn at(self: Shape, spot: Vec3, facing: geom.RisingAxis) Addition {
         assert(spot.isFinite());
         const to: Site = .{ .spot = v(spot.x(), spot.y(), 0), .facing = facing };
-        return switch (self) {
+        var what: Addition = switch (self) {
             .cover => made(&.{to.box(.{ -0.3, 0.3 }, 1.3, .{ 0, 1.1 }, .plain)}),
             .wall => wall: {
                 // Its slanted top sheds people toward whoever put it there.
@@ -345,6 +410,8 @@ pub const Shape = enum {
                 to.box(.{ 3.8, 4.2 }, 0.8, .{ 0, 3.2 }, .plain),
             }),
         };
+        what.shape = self;
+        return what;
     }
 };
 

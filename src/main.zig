@@ -551,6 +551,7 @@ comptime {
     // its peers off the same `BotDriver`.
     _ = @import("ai/bot.zig");
     _ = @import("ai/adviser.zig");
+    _ = @import("ai/mason.zig");
     _ = @import("ai/director.zig");
     _ = @import("ai/architect.zig");
     _ = @import("ai/dispatch.zig");

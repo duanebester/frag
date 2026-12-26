@@ -596,9 +596,19 @@ pub const Director = struct {
     /// Describe the match to a commander. False while there is nothing to
     /// command: every bot is dead, or the result is on screen.
     pub fn describe(self: *Director, state: *const State, writer: *std.Io.Writer) error{WriteFailed}!bool {
+        if (!state.live or state.living() == 0) return false;
+        try self.describeFight(state, writer);
+        if (self.parts.len > 0) try self.describeMap(state, writer);
+        self.losses = @splat(0);
+        self.turned = false;
+        return true;
+    }
+
+    /// The score, who is where, where red dies and how its last play went.
+    pub fn describeFight(self: *const Director, state: *const State, writer: *std.Io.Writer) error{WriteFailed}!void {
         const zones = self.ground.map.zones;
         assert(zones.len > 0);
-        if (!state.live or state.living() == 0) return false;
+        assert(state.bot_count > 0);
         try writer.print("Score: red {d}, blue {d}, first to {d} wins.\nRed bots:", .{ state.score[0], state.score[1], state.score_limit });
         for (state.bots[0..state.bot_count], 0..) |*bot, slot| {
             if (bot.hp == 0) try writer.print(" {d} dead;", .{slot}) else try writer.print(" {d} in {s} at {d}%;", .{ slot, self.placeName(bot.position), percent(bot.hp) });
@@ -610,10 +620,28 @@ pub const Director = struct {
         if (self.outcome) |last| try writer.print("\nThe last play was {s} at {s} by {s}: {d} kills, {d} losses.", .{
             @tagName(last.plan.kind), self.laneName(last.plan.place), self.laneName(last.plan.by_lane), last.kills, last.losses,
         });
-        if (self.parts.len > 0) try self.describeMap(state, writer);
-        self.losses = @splat(0);
-        self.turned = false;
-        return true;
+    }
+
+    /// One lane from close by: its size, who is in it, and the parts of the
+    /// map that matter there.
+    pub fn describePlace(self: *const Director, state: *const State, lane: u32, writer: *std.Io.Writer) error{WriteFailed}!void {
+        assert(lane < self.ground.lane_count);
+        const zone_index = self.ground.lanes[lane];
+        const zone = &self.ground.map.zones[zone_index];
+        const size = zone.bounds_max.sub(zone.bounds_min);
+        assert(size.x() > 0);
+        try writer.print("{s} is {d:.0} m from west to east and {d:.0} m from south to north.", .{ zone.name, size.x(), size.y() });
+        const bit = @as(u64, 1) << @intCast(zone_index);
+        var bots: u32 = 0;
+        for (state.bots[0..state.bot_count]) |*bot| bots += @intFromBool(bot.hp > 0 and pathing.zonesAt(self.ground.map, bot.position) & bit != 0);
+        var foes: u32 = 0;
+        for (self.known) |known| if (known) |sighting| {
+            foes += @intFromBool(pathing.zonesAt(self.ground.map, sighting.at) & bit != 0);
+        };
+        try writer.print(" {d} red bots there, {d} blue seen there lately, {d} red deaths there lately.", .{ bots, foes, self.losses[zone_index] });
+        for (self.parts, state.layout[0..self.parts.len]) |*part, now| {
+            if (concerns(part, zone.name)) try writer.print("\n{s} is {s} ({s}).", .{ part.name, part.states[now].name, part.states[now].note });
+        }
     }
 
     /// Every part as it is now, and what else it could be.
@@ -662,6 +690,17 @@ pub const Director = struct {
         return if (here == 0) "the open" else zones[@ctz(here)].name;
     }
 };
+
+/// Whether a part of the map changes how the zone `name` plays.
+fn concerns(part: *const map_bake.Part, name: []const u8) bool {
+    assert(name.len > 0);
+    assert(part.states.len > 0);
+    if (std.mem.eql(u8, part.name, name)) return true;
+    for (part.states) |*state| for ([_]?[]const u8{ state.breaks, state.helps }) |about| {
+        if (about) |zone| if (std.mem.eql(u8, zone, name)) return true;
+    };
+    return false;
+}
 
 /// Whether a play can be run by whoever is alive. Attacking with half a
 /// team is how to lose the other half.
@@ -725,6 +764,7 @@ const architects = @import("architect.zig");
 const decal = @import("../sim/decal_ring.zig");
 const input_state = @import("../game/input_state.zig");
 const dispatches = @import("dispatch.zig");
+const masons = @import("mason.zig");
 const match = @import("../game/match.zig");
 const peers = @import("../sim/peer_players.zig");
 const skyline = @import("../maps/skyline.zig");
@@ -772,6 +812,7 @@ const Rehearsal = struct {
             .parts = skyline.shifting.parts,
             .seed = TEST_SEED,
             .adviser = null,
+            .mason = true,
             .drill = null,
         });
         self.tick = 0;
@@ -842,6 +883,7 @@ test "director: a camper on the bridge gets a pincer, then the bridge splits; or
     try expectOrderSurvivesMove(show);
     try expectLossesAnswered(show);
     try expectDrillRun(show);
+    try expectTools(show);
     try expectThreadAnswers(show);
 }
 
@@ -1039,6 +1081,111 @@ fn expectDrillRun(show: *Rehearsal) !void {
     try testing.expectEqual(5, legs);
     // The next check hands over a state, which happens only on a beat.
     while (show.tick % THINK_TICKS != 0) _ = show.step();
+}
+
+/// Use one tool and play on until the game has answered.
+fn useTool(show: *Rehearsal, call: masons.Call) !void {
+    const dispatch = &show.dispatch;
+    const mason = &dispatch.mason;
+    for (0..60 * HZ) |_| {
+        if (mason.listening(&dispatch.director, &dispatch.state, &dispatch.site)) break;
+        _ = show.step();
+    } else return error.TestUnexpectedResult;
+    mason.hear(&call, &dispatch.director, &dispatch.state, &dispatch.site);
+    for (0..60 * HZ) |_| {
+        if (mason.job == null) return;
+        _ = show.step();
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn expectAnswer(show: *Rehearsal, words: []const u8) !void {
+    const messages = show.dispatch.mason.messages();
+    const last = std.mem.lastIndexOf(u8, messages, "\"role\":\"tool\"").?;
+    try testing.expect(std.mem.indexOf(u8, messages[last..], words) != null);
+}
+
+/// A model can neither skip the check nor build what it no longer holds,
+/// and a person's wish goes before its own. What it commits stands.
+fn expectTools(show: *Rehearsal) !void {
+    const dispatch = &show.dispatch;
+    const mason = &dispatch.mason;
+    // A map that only the mason changes.
+    dispatch.director.initInPlace(&show.ground, &.{}, TEST_SEED);
+    defer dispatch.director.initInPlace(&show.ground, skyline.shifting.parts, TEST_SEED);
+    const before = show.stage.target;
+
+    try useTool(show, .commit);
+    try expectAnswer(show, "only a proposal that passed");
+    // Talk instead of a tool is forgiven once.
+    mason.hearWords("I will build a wall.", show.tick);
+    try testing.expect(mason.open);
+    try testing.expect(std.mem.endsWith(u8, mason.messages(), "'leave it'.\"}"));
+    try useTool(show, .check);
+    try expectAnswer(show, "propose something first");
+    const plaza: u32 = for (mason.names[0..mason.place_count], 0..) |name, index| {
+        if (std.mem.eql(u8, name, "plaza")) break @intCast(index);
+    } else return error.TestUnexpectedResult;
+    for (mason.names[0..mason.place_count]) |name| try testing.expect(!std.mem.eql(u8, name, "bridge"));
+    try useTool(show, .{ .look = plaza });
+    try expectAnswer(show, "Added pieces here: none.");
+    for (0..4) |_| {
+        try useTool(show, .{ .propose = .{ .what = .cover, .place = plaza, .side = .west, .facing = .east } });
+        try expectAnswer(show, "There is room");
+        try useTool(show, .commit);
+        try expectAnswer(show, "only a proposal that passed");
+        try useTool(show, .check);
+        if (mason.sound) break;
+    }
+    try testing.expect(mason.sound);
+    try testing.expectEqual(before, show.stage.target);
+
+    // Someone else gets the architect, so the trial is worth nothing now.
+    try testing.expect(dispatch.free());
+    try testing.expectEqual(.slots, dispatch.request(&.{ .remove = 0 }, show.tick));
+    try useTool(show, .commit);
+    try expectAnswer(show, "check it again");
+    try testing.expectEqual(before, show.stage.target);
+    try useTool(show, .check);
+    try testing.expect(mason.sound);
+    try useTool(show, .commit);
+    try testing.expect(!mason.open);
+    try testing.expectEqual(1, show.stage.target[limits.MAX_MAP_PARTS]);
+    const piece = dispatch.yard.standing[0].?;
+    try testing.expect(piece.middle.x() < -3 and piece.middle.x() > -10.1);
+    while (show.stage.moving()) _ = show.step();
+    const top = 6 - accel.traceRay(&show.bvh, math.Ray.init(piece.middle.add(math.Vec3.init(0, 0, 6)), math.Vec3.z_axis.neg()), 9).t;
+    try testing.expectApproxEqAbs(@as(f32, 1.1), top, 1e-3);
+    try expectRemoval(show, plaza);
+}
+
+/// A piece goes the same way it came, but not once the model has dawdled.
+fn expectRemoval(show: *Rehearsal, plaza: u32) !void {
+    const dispatch = &show.dispatch;
+    const mason = &dispatch.mason;
+    assert(dispatch.yard.standing[0] != null);
+    assert(!mason.open);
+    try useTool(show, .{ .propose = .{ .what = .remove, .place = plaza, .side = .east, .facing = .east } });
+    try expectAnswer(show, "no added piece");
+    try useTool(show, .{ .propose = .{ .what = .remove, .place = plaza, .side = .west, .facing = .east } });
+    try useTool(show, .check);
+    try testing.expect(mason.sound);
+    for (0..16 * HZ) |_| _ = show.step();
+    try testing.expect(show.architect.idle());
+    try useTool(show, .commit);
+    try expectAnswer(show, "check it again");
+    try useTool(show, .check);
+    try useTool(show, .commit);
+    try testing.expectEqual(0, show.stage.target[limits.MAX_MAP_PARTS]);
+    try testing.expectEqual(null, dispatch.yard.standing[0]);
+    try useTool(show, .check);
+    mason.hearWords("Leave it.", show.tick);
+    try testing.expect(!mason.open);
+    try useTool(show, .check);
+    mason.hearWords("I will build a wall.", show.tick);
+    mason.hearWords("I will build a wall.", show.tick);
+    try testing.expect(!mason.open);
+    while (show.stage.moving() or show.tick % THINK_TICKS != 0) _ = show.step();
 }
 
 /// A thread takes the state and hands the turn back. Until it does, the

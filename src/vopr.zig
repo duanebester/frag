@@ -372,7 +372,7 @@ fn runTeamSeed(gpa: std.mem.Allocator, yard: *team_match.Yard, seed: u64, option
     const conditions = team_match.conditionsFrom(yard, seed);
     const ticks = options.ticks orelse DEFAULT_TEAM_TICKS;
     assert(ticks > 0);
-    std.debug.print("seed 0x{X:0>16}  {d}v{d} to {d}  {s}{s}{s}{s}  ", .{
+    std.debug.print("seed 0x{X:0>16}  {d}v{d} to {d}  {s}{s}{s}{s}{s}  ", .{
         seed,
         conditions.teammates + 1,
         conditions.enemies,
@@ -381,6 +381,7 @@ fn runTeamSeed(gpa: std.mem.Allocator, yard: *team_match.Yard, seed: u64, option
         if (conditions.commander) ", commander" else "",
         if (conditions.late_percent > 50) ", slow director" else "",
         if (conditions.builder) ", builder" else "",
+        if (conditions.mason) ", mason" else "",
     });
     const first = try team_match.run(gpa, yard, seed, ticks);
     const second = try team_match.run(gpa, yard, seed, ticks);
@@ -406,6 +407,7 @@ fn runTeamSeed(gpa: std.mem.Allocator, yard: *team_match.Yard, seed: u64, option
     for (&sum.states, first.states) |*seen, states| seen.* |= states;
     sum.added += first.added;
     sum.removed += first.removed;
+    sum.committed += first.committed;
     sum.standing_max = @max(sum.standing_max, first.standing_max);
     for (&sum.edits_refused, first.edits_refused) |*total, refused| total.* += refused;
     std.debug.print("ok  hits={d} swings={d} blasts={d} deaths={d} rounds={d} moves={d}/{d} orders={d}/{d} stuck={d:.1}s blocked={d:.1}s built={d}-{d}\n", .{
@@ -449,17 +451,18 @@ fn reportTeamCoverage(yard: *const team_match.Yard, totals: *const [2]team_match
     return false;
 }
 
-/// What builders did. False when they never added or took away anything on a
-/// map that allows it.
+/// What builders and masons did. False when nothing was added, taken away or
+/// built with tools on a map that allows it.
 fn reportBuilding(yard: *const team_match.Yard, totals: *const [2]team_match.Outcome) bool {
     if (yard.course.map.slots().len == 0) return true;
     const added = totals[0].added + totals[1].added;
     const removed = totals[0].removed + totals[1].removed;
     assert(removed <= added);
-    std.debug.print("pieces: {d} added, {d} taken away, up to {d} at once; refused:", .{ added, removed, @max(totals[0].standing_max, totals[1].standing_max) });
+    const committed = totals[0].committed + totals[1].committed;
+    std.debug.print("pieces: {d} added, {d} taken away, {d} of these with tools, up to {d} at once; refused:", .{ added, removed, committed, @max(totals[0].standing_max, totals[1].standing_max) });
     for (std.enums.values(additions.Refusal), totals[0].edits_refused, totals[1].edits_refused) |why, own, ordered| std.debug.print(" {s} {d}", .{ @tagName(why), own + ordered });
     std.debug.print("\n", .{});
-    return added > 0 and removed > 0;
+    return added > 0 and removed > 0 and committed > 0;
 }
 
 /// A seed only replays with the map, scenario and length it failed on.

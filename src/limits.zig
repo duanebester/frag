@@ -205,6 +205,10 @@ pub const MAX_ADDITION_VERTICES: u32 = 4096;
 /// Six per cell of a grid, which has fewer cells than vertices.
 pub const MAX_ADDITION_INDICES: u32 = 6 * MAX_ADDITION_VERTICES;
 pub const MAX_ADDITION_PATCHES: u32 = 128;
+/// Spots along each side of the floor that a search for room looks at.
+pub const MAX_WISH_SPOTS: u32 = 128;
+/// Spots where a trial failed, remembered for one conversation.
+pub const MAX_WISH_AVOIDED: u32 = 16;
 /// The pieces all parts of one map are made of, and the collision vertices
 /// they may have between them. Every one is rewritten each tick of a move,
 /// and each is a draw call of its own in the scene and in the sun shadows.
@@ -775,6 +779,9 @@ pub const MAX_TEAM_LEAD: u32 = 2;
 /// What goes to the language model and comes back. A question too long to
 /// fit is not asked, and a reply too long to fit is refused.
 pub const MAX_ADVISER_QUESTION_BYTES: u32 = 4096;
+/// A whole conversation about one change to the map, and its most turns.
+pub const MAX_ADVISER_TALK_BYTES: u32 = 10 * 1024;
+pub const MAX_ADVISER_TURNS: u32 = 12;
 pub const MAX_ADVISER_REQUEST_BYTES: u32 = 16 * 1024;
 pub const MAX_ADVISER_REPLY_BYTES: u32 = 32 * 1024;
 /// A lane, or a part of the map and its state joined by a sign.
@@ -782,8 +789,11 @@ pub const MAX_ADVISER_NAME_BYTES: u32 = 2 * MAX_ZONE_NAME_BYTES + 1;
 pub const MAX_ADVISER_REASON_BYTES: u32 = 160;
 /// The thoughts, and then an order of about 60 tokens.
 pub const MAX_ADVISER_TOKENS: u32 = 600;
+/// One tool call, and a sentence or two before it.
+pub const MAX_ADVISER_CALL_TOKENS: u32 = 400;
 
 comptime {
     // The question travels inside the request, next to the instructions.
-    assert(MAX_ADVISER_QUESTION_BYTES < MAX_ADVISER_REQUEST_BYTES);
+    assert(MAX_ADVISER_QUESTION_BYTES < MAX_ADVISER_TALK_BYTES);
+    assert(MAX_ADVISER_TALK_BYTES < MAX_ADVISER_REQUEST_BYTES);
 }
