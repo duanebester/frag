@@ -185,7 +185,7 @@ const weapons = @import("../weapons.zig");
 /// offline host-only shape.
 fn initRefereeRig(frag_limit: u16) !*SimState {
     const self = try testing.allocator.create(SimState);
-    pawn.initInPlace(&self.player, math.Vec3.zero, 0);
+    pawn.initInPlace(&self.player, math.Vec3.z_axis, 0);
     weapons.initInPlace(&self.weapon);
     vitals.healthInitInPlace(&self.health);
     self.match.initInPlace(frag_limit, 0);

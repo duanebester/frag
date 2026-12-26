@@ -548,7 +548,7 @@ const Rig = struct {
         const map = try bake.bake(&self.pool, &yard);
         geom.buildTree(&self.bvh, map);
         self.stage.initInPlace(map, self.pool.vertices[0..map.vertices.len], self.pool.pieces[0..map.pieces.len], &self.bvh);
-        pawn.initInPlace(&self.host, v(-8, -8, 0), 0);
+        pawn.initInPlace(&self.host, v(-8, -8, 1), 0);
         decal.initInPlace(&self.decals);
         return self;
     }

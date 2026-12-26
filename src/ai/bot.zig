@@ -252,8 +252,7 @@ comptime {
 /// scatters bots across the arena and guarantees a standoff so the
 /// host isn't deleted before it can move. Seeded from `(global_seed, slot)` so
 /// the opening layout replays from CLI args alone. The z component
-/// is ignored downstream — `peerActivate` lifts the capsule to
-/// `PLAYER_HEIGHT/2`.
+/// is that of a spawn on the ground floor, the only one it picks from.
 ///
 /// CLAUDE rule 5: under 70 lines.
 pub fn botSpawnPose(
@@ -261,7 +260,7 @@ pub fn botSpawnPose(
     slot: u32,
     host_xy: math.Vec3,
     bvh: *const accel.Bvh,
-) struct { xy: math.Vec3, yaw: f32 } {
+) teams.Spot {
     // Two preconditions per CLAUDE rule 3.
     assert(slot < MAX_BOTS);
     assert(std.math.isFinite(host_xy.x()));
@@ -298,7 +297,7 @@ pub fn botSpawnPose(
     while (attempt < BOT_SPAWN_MAX_ATTEMPTS) : (attempt += 1) {
         const x = random.next_range_f32(&rng, min_x, max_x);
         const y = random.next_range_f32(&rng, min_y, max_y);
-        if (!hasStandingRoom(bvh, x, y)) continue;
+        if (!hasStandingRoom(bvh, math.Vec3.init(x, y, figure.SPAWN_ABOVE_FLOOR_M))) continue;
         const dx = x - host_xy.x();
         const dy = y - host_xy.y();
         const dist_sq = dx * dx + dy * dy;
@@ -320,7 +319,7 @@ pub fn botSpawnPose(
     assert(best_x <= maps.active.bounds_max.x());
     assert(best_y >= maps.active.bounds_min.y());
     assert(best_y <= maps.active.bounds_max.y());
-    return .{ .xy = math.Vec3.init(best_x, best_y, 0), .yaw = yaw };
+    return .{ .position = math.Vec3.init(best_x, best_y, figure.SPAWN_ABOVE_FLOOR_M), .yaw = yaw };
 }
 
 fn spawnRng(global_seed: u64, slot: u32) random.Rng {
@@ -337,9 +336,10 @@ fn spawnRng(global_seed: u64, slot: u32) random.Rng {
     return rng;
 }
 
-/// True when a player could stand on the ground floor at `(x, y)`:
-/// nothing solid above the floor within a player's height (an upward
-/// ray from just above z = 0), and nothing within capsule radius plus
+/// True when a player could stand at `spawn`, on the floor
+/// `figure.SPAWN_ABOVE_FLOOR_M` below it: that floor is there, nothing
+/// solid above it within a player's height (an upward ray from just
+/// above the floor), and nothing within capsule radius plus
 /// clearance at waist height (four horizontal rays). Rays are
 /// two-sided, so a point inside a brush hits that brush from inside
 /// and is rejected. Points on raised surfaces (the catwalk) also fail,
@@ -347,16 +347,20 @@ fn spawnRng(global_seed: u64, slot: u32) random.Rng {
 ///
 /// Control plane, called a handful of times per waypoint pick — five
 /// short BVH rays, a few microseconds.
-pub fn hasStandingRoom(bvh: *const accel.Bvh, x: f32, y: f32) bool {
-    assert(std.math.isFinite(x));
-    assert(std.math.isFinite(y));
+pub fn hasStandingRoom(bvh: *const accel.Bvh, spawn: math.Vec3) bool {
+    assert(spawn.isFinite());
+    assert(bvh.tri_count > 0);
+    const waist = figure.standingAt(spawn);
+    // Beside a raised spawn there may be nothing to stand on.
+    const floor_below = accel.traceRay(bvh, math.Ray.init(waist, math.Vec3.z_axis.neg()), figure.PLAYER_HEIGHT * 0.5 + 0.1);
+    if (!floor_below.hit) return false;
 
     // One long upward ray answers two questions. Its first hit must be
     // above head height, and must face *down* (toward the ray). A hit
     // facing up means the ray started inside a solid and is leaving
     // through its top: a point inside a pillar or block wider than the
     // side rays below. Brush normals all point outward, so this is exact.
-    const floor_point = math.Vec3.init(x, y, 0.05);
+    const floor_point = spawn.add(math.Vec3.init(0, 0, 0.05 - figure.SPAWN_ABOVE_FLOOR_M));
     const up_length = maps.active.bounds_max.z() + 1.0;
     const up_hit = accel.traceRay(bvh, math.Ray.init(floor_point, math.Vec3.z_axis), up_length);
     if (up_hit.hit) {
@@ -371,7 +375,6 @@ pub fn hasStandingRoom(bvh: *const accel.Bvh, x: f32, y: f32) bool {
     // ceiling (floor-to-ceiling pillars), so both are needed.
     const side_length = figure.PLAYER_RADIUS + STANDING_CLEARANCE_M;
     const map_span = maps.active.bounds_max.sub(maps.active.bounds_min).length();
-    const waist = math.Vec3.init(x, y, figure.PLAYER_HEIGHT * 0.5);
     const directions = [_]math.Vec3{
         math.Vec3.init(1, 0, 0), math.Vec3.init(-1, 0, 0),
         math.Vec3.init(0, 1, 0), math.Vec3.init(0, -1, 0),
@@ -402,12 +405,12 @@ pub fn findTeamSpots(table: *teams.Teams, bvh: *const accel.Bvh) void {
         for (0..count) |index| {
             const spawn = peers.peerSpawnForSlot(@intCast(index));
             const beside = math.Vec3.init(-@sin(spawn.yaw), @cos(spawn.yaw), 0).scale(offset);
-            const position = spawn.xy.add(beside);
+            const position = spawn.position.add(beside);
             if (ring > 0) {
-                if (!hasStandingRoom(bvh, position.x(), position.y())) continue;
+                if (!hasStandingRoom(bvh, position)) continue;
                 // Not on the far side of a wall.
                 const way = beside.normalize();
-                const waist = math.Vec3.init(spawn.xy.x(), spawn.xy.y(), figure.PLAYER_HEIGHT * 0.5);
+                const waist = figure.standingAt(spawn.position);
                 if (accel.traceRay(bvh, math.Ray.init(waist, way), @abs(offset)).hit) continue;
             }
             table.addSpot(if (index % 2 == 0) .west else .east, .{ .position = position, .yaw = spawn.yaw });
@@ -761,10 +764,10 @@ test "botSpawnPose: every spawn lands inside the playable rectangle" {
     var slot: u32 = 0;
     while (slot < MAX_BOTS) : (slot += 1) {
         const s = botSpawnPose(0xABCDEF, slot, host, bvh);
-        try testing.expect(s.xy.x() >= min_x - 1e-3);
-        try testing.expect(s.xy.x() <= max_x + 1e-3);
-        try testing.expect(s.xy.y() >= min_y - 1e-3);
-        try testing.expect(s.xy.y() <= max_y + 1e-3);
+        try testing.expect(s.position.x() >= min_x - 1e-3);
+        try testing.expect(s.position.x() <= max_x + 1e-3);
+        try testing.expect(s.position.y() >= min_y - 1e-3);
+        try testing.expect(s.position.y() <= max_y + 1e-3);
         try testing.expect(std.math.isFinite(s.yaw));
     }
 }
@@ -784,8 +787,8 @@ test "botSpawnPose: keeps the standoff distance from the host" {
     var slot: u32 = 0;
     while (slot < 8) : (slot += 1) {
         const s = botSpawnPose(0x13579B, slot, host, bvh);
-        const dx = s.xy.x() - host.x();
-        const dy = s.xy.y() - host.y();
+        const dx = s.position.x() - host.x();
+        const dy = s.position.y() - host.y();
         try testing.expect(dx * dx + dy * dy >= min_sq);
     }
 }
@@ -796,13 +799,13 @@ test "botSpawnPose: deterministic in (seed, slot); distinct slots diverge" {
     const host = math.Vec3.init(-10, 0, 1);
     const a = botSpawnPose(0x1234, 2, host, bvh);
     const b = botSpawnPose(0x1234, 2, host, bvh);
-    try testing.expectEqual(a.xy.x(), b.xy.x());
-    try testing.expectEqual(a.xy.y(), b.xy.y());
+    try testing.expectEqual(a.position.x(), b.position.x());
+    try testing.expectEqual(a.position.y(), b.position.y());
     try testing.expectEqual(a.yaw, b.yaw);
 
     // A different slot draws an independent stream.
     const c = botSpawnPose(0x1234, 3, host, bvh);
-    try testing.expect(a.xy.x() != c.xy.x() or a.xy.y() != c.xy.y());
+    try testing.expect(a.position.x() != c.position.x() or a.position.y() != c.position.y());
 }
 
 test "hasStandingRoom: rejects points inside or against arena geometry" {
@@ -811,13 +814,13 @@ test "hasStandingRoom: rejects points inside or against arena geometry" {
     // top is coplanar with the ceiling.
     const bvh = try activeMapBvhForTest();
     defer testing.allocator.destroy(bvh);
-    try testing.expect(!hasStandingRoom(bvh, 0, 0)); // inside the mid pillar
-    try testing.expect(!hasStandingRoom(bvh, -7, 4)); // inside a mid cover box
-    try testing.expect(!hasStandingRoom(bvh, 0, 18)); // inside the catwalk block
-    try testing.expect(!hasStandingRoom(bvh, -31.8, 0)); // touching the west wall
-    try testing.expect(hasStandingRoom(bvh, 15, 0)); // open floor
-    try testing.expect(hasStandingRoom(bvh, 0, 10)); // between the ramps
-    for (maps.active.spawns) |spawn| try testing.expect(hasStandingRoom(bvh, spawn.x(), spawn.y()));
+    try testing.expect(!hasStandingRoom(bvh, math.Vec3.init(0, 0, 1))); // inside the mid pillar
+    try testing.expect(!hasStandingRoom(bvh, math.Vec3.init(-7, 4, 1))); // inside a mid cover box
+    try testing.expect(!hasStandingRoom(bvh, math.Vec3.init(0, 18, 1))); // inside the catwalk block
+    try testing.expect(!hasStandingRoom(bvh, math.Vec3.init(-31.8, 0, 1))); // touching the west wall
+    try testing.expect(hasStandingRoom(bvh, math.Vec3.init(15, 0, 1))); // open floor
+    try testing.expect(hasStandingRoom(bvh, math.Vec3.init(0, 10, 1))); // between the ramps
+    for (maps.active.spawns) |spawn| try testing.expect(hasStandingRoom(bvh, spawn));
 }
 
 test "findTeamSpots: a full team starts at its own end with room between" {
@@ -830,7 +833,7 @@ test "findTeamSpots: a full team starts at its own end with room between" {
         const spot = table.spotFor(@intCast(index), 0);
         const west = table.sides[index] == .west;
         try testing.expect(if (west) spot.position.x() < 0 else spot.position.x() > 0);
-        try testing.expect(hasStandingRoom(bvh, spot.position.x(), spot.position.y()));
+        try testing.expect(hasStandingRoom(bvh, spot.position));
     }
     for (0..4) |a| for (0..a) |b| {
         const gap = table.spotFor(@intCast(a), 0).position.sub(table.spotFor(@intCast(b), 0).position);

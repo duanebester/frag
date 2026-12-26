@@ -254,7 +254,7 @@ noinline fn soakPeerInitInPlaceOn(
         self.decal_ring,
         self.tracer_ring,
         self.audio_event_ring,
-        spawn.xy,
+        spawn.position,
         spawn.yaw,
     );
     self.sim.tick_index = start_tick;

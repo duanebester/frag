@@ -71,7 +71,7 @@ Online match state (stage 2) can proceed alongside these. Avatars (stage 9) can 
 - [x] Run VOPR on Skyline. All 200 seeds passed.
 - [x] Load maps from ZON files, the data format Zig already parses, and select them by name. VOPR does this today (`--map`); the game and server still use built-in maps.
 - [ ] Feed the game, dedicated server and VOPR the same versioned `MapDesc`. Verify map identity before play and keep the result immutable during the match. Allow Skyline online once this works.
-- [ ] Honour each spawn's height. Spawning ignores it today and always places players on the floor at z = 0, which rules out raised spawns.
+- [x] Honour each spawn's height. A map gives a spawn one metre above the floor it belongs to, on any storey.
 
 ### The map explorer
 

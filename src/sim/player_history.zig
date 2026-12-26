@@ -322,7 +322,7 @@ pub noinline fn playerHistoryInitInPlace(self: *PlayerHistory) void {
         // is non-identity would silently regress. CLAUDE rule 21.
         var pi: u32 = 0;
         while (pi < limits.MAX_PLAYERS) : (pi += 1) {
-            pawn.initInPlace(&self.slots[i].players[pi], math.Vec3.zero, 0);
+            pawn.initInPlace(&self.slots[i].players[pi], math.Vec3.z_axis, 0);
             self.slots[i].player_ids[pi] = snapshot.PLAYER_ID_NONE;
         }
     }

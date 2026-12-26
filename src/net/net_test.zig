@@ -1509,7 +1509,7 @@ test "netReconcileLocal: server mode is a no-op (returns slot_absent)" {
     input_log.inputHistoryInitInPlace(history);
 
     var player: pawn.Player = undefined;
-    pawn.initInPlace(&player, math.Vec3.init(0, 0, 0), 0);
+    pawn.initInPlace(&player, math.Vec3.init(0, 0, 1), 0);
 
     const outcome = netReconcileLocal(server, history, &player, 1, bvh);
     try testing.expectEqual(reconcile.Outcome.slot_absent, outcome);
@@ -1531,7 +1531,7 @@ test "netReconcileLocal: pre-handshake client returns slot_absent (sentinel)" {
     input_log.inputHistoryInitInPlace(history);
 
     var player: pawn.Player = undefined;
-    pawn.initInPlace(&player, math.Vec3.init(0, 0, 0), 0);
+    pawn.initInPlace(&player, math.Vec3.init(0, 0, 1), 0);
 
     // Pre-handshake: my_slot is still MAX_PLAYERS sentinel; the
     // function returns slot_absent without touching the snapshot
@@ -1559,7 +1559,7 @@ test "netReconcileLocal: post-handshake without snapshot returns no_history" {
     input_log.inputHistoryInitInPlace(history);
 
     var player: pawn.Player = undefined;
-    pawn.initInPlace(&player, math.Vec3.init(0, 0, 0), 0);
+    pawn.initInPlace(&player, math.Vec3.init(0, 0, 1), 0);
 
     // Pretend the handshake completed but no snapshot has landed.
     client.client_handshake.response_received = true;
@@ -1589,7 +1589,7 @@ test "netReconcileLocal: same snapshot reconciled twice — second call is in_sy
 
     // Predict the player at (5, 0, 0.9) for tick 10.
     var predicted: pawn.Player = undefined;
-    pawn.initInPlace(&predicted, math.Vec3.init(5, 0, 0), 0);
+    pawn.initInPlace(&predicted, math.Vec3.init(5, 0, 1), 0);
     predicted.position = math.Vec3.init(5, 0, 0.9);
     _ = input_log.inputHistoryRecord(history, 10, input_state.zero_command, &predicted);
 
@@ -1643,7 +1643,7 @@ test "netReconcileLocal: fresh snapshot triggers snap+replay end-to-end" {
 
     // Predict the player at (2, 2, 0.9) for tick 10.
     var predicted: pawn.Player = undefined;
-    pawn.initInPlace(&predicted, math.Vec3.init(2, 2, 0), 0);
+    pawn.initInPlace(&predicted, math.Vec3.init(2, 2, 1), 0);
     _ = input_log.inputHistoryRecord(history, 10, input_state.zero_command, &predicted);
 
     // Authoritative says (0, 0, 0.9) — 2.83 m off. Set up the
@@ -1713,7 +1713,7 @@ test "netReconcileLocal: peer at non-1 slot is located by id" {
     input_log.inputHistoryInitInPlace(history);
 
     var predicted: pawn.Player = undefined;
-    pawn.initInPlace(&predicted, math.Vec3.init(4, 4, 0), 0);
+    pawn.initInPlace(&predicted, math.Vec3.init(4, 4, 1), 0);
     predicted.position = math.Vec3.init(4, 4, 0.9);
     _ = input_log.inputHistoryRecord(history, 20, input_state.zero_command, &predicted);
 
@@ -1769,7 +1769,7 @@ test "netReconcileLocal: peer composition shift follows identity, not slot" {
     input_log.inputHistoryInitInPlace(history);
 
     var predicted: pawn.Player = undefined;
-    pawn.initInPlace(&predicted, math.Vec3.init(3, 3, 0), 0);
+    pawn.initInPlace(&predicted, math.Vec3.init(3, 3, 1), 0);
     predicted.position = math.Vec3.init(3, 3, 0.9);
     _ = input_log.inputHistoryRecord(history, 30, input_state.zero_command, &predicted);
     _ = input_log.inputHistoryRecord(history, 31, input_state.zero_command, &predicted);
@@ -1840,7 +1840,7 @@ test "netReconcileLocal: client id missing from snapshot returns slot_absent" {
     input_log.inputHistoryInitInPlace(history);
 
     var player: pawn.Player = undefined;
-    pawn.initInPlace(&player, math.Vec3.init(0, 0, 0), 0);
+    pawn.initInPlace(&player, math.Vec3.init(0, 0, 1), 0);
 
     client.client_handshake.response_received = true;
     client.client_handshake.response.client_id = 4;

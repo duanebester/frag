@@ -414,7 +414,7 @@ pub const PeerInputLookupFn = *const fn (
 /// — sim does not take ownership, only borrows the pointers for its
 /// lifetime.
 ///
-/// `spawn_xy` is the floor-level (x, y) at which to place the
+/// `spawn` is a map's spawn point at which to place the
 /// player capsule (the engine reads this from the box map's
 /// spawn 0). `spawn_yaw` is the initial yaw — a positive value
 /// rotates the player's facing direction CCW around +Z (looking
@@ -435,7 +435,7 @@ pub fn simInitInPlace(
     decal_ring: *decal.DecalRing,
     tracer_ring: *tracer.TracerRing,
     audio_events: *audio_event_ring.AudioEventRing,
-    spawn_xy: math.Vec3,
+    spawn: math.Vec3,
     spawn_yaw: f32,
 ) void {
     self.world = world;
@@ -445,7 +445,7 @@ pub fn simInitInPlace(
     self.decal_ring = decal_ring;
     self.tracer_ring = tracer_ring;
     self.audio_events = audio_events;
-    pawn.initInPlace(&self.player, spawn_xy, spawn_yaw);
+    pawn.initInPlace(&self.player, spawn, spawn_yaw);
     weapons.initInPlace(&self.weapon);
     vitals.healthInitInPlace(&self.health);
     // Milestone 1 — start the match in `.live` at tick 0 so

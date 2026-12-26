@@ -65,6 +65,8 @@ const updraft = @import("../core/updraft.zig");
 // they are player *dynamics*, not figure geometry.
 pub const PLAYER_HEIGHT = figure.PLAYER_HEIGHT;
 pub const PLAYER_RADIUS = figure.PLAYER_RADIUS;
+pub const SPAWN_ABOVE_FLOOR_M = figure.SPAWN_ABOVE_FLOOR_M;
+pub const standingAt = figure.standingAt;
 pub const HEAD_RADIUS_M = figure.HEAD_RADIUS_M;
 pub const HEAD_HEIGHT_M = figure.HEAD_HEIGHT_M;
 pub const BODY_RADIUS_M = figure.BODY_RADIUS_M;
@@ -230,17 +232,12 @@ comptime {
 /// Initialise a player at the given spawn point, facing the given
 /// yaw. Out-pointer per CLAUDE rule 13.
 ///
-/// The spawn point is treated as "floor-level standing position";
-/// we lift the capsule centre to PLAYER_HEIGHT/2 above the floor
-/// (z = 0) regardless of the spawn's z, because the box map's
-/// spawns sit at z = 1 m for *eye* clearance, not foot position.
-/// Putting the capsule centre at z = 0.9 places the feet exactly
-/// on the floor and the eye at z = 1.6 — the canonical pose.
-pub fn initInPlace(self: *Player, spawn_xy: math.Vec3, yaw: f32) void {
-    assert(std.math.isFinite(spawn_xy.x()));
-    assert(std.math.isFinite(spawn_xy.y()));
+/// `spawn` is `SPAWN_ABOVE_FLOOR_M` above the floor to stand on. The feet
+/// go exactly onto that floor (see `standingAt`).
+pub fn initInPlace(self: *Player, spawn: math.Vec3, yaw: f32) void {
+    assert(spawn.isFinite());
     assert(std.math.isFinite(yaw));
-    self.position = math.Vec3.init(spawn_xy.x(), spawn_xy.y(), PLAYER_HEIGHT * 0.5);
+    self.position = standingAt(spawn);
     self.velocity = math.Vec3.zero;
     self.yaw = yaw;
     self.pitch = 0;
@@ -628,25 +625,27 @@ fn testArenaBvh() !*accel.Bvh {
     return b;
 }
 
-test "initInPlace places the capsule centre at HEIGHT/2 regardless of spawn z" {
+test "initInPlace: feet on the spawn's own floor, exactly so at zero" {
     var p: Player = undefined;
     initInPlace(&p, math.Vec3.init(-10, 0, 1), 0);
     try testing.expectEqual(@as(f32, -10), p.position.x());
     try testing.expectEqual(@as(f32, 0), p.position.y());
     try testing.expectEqual(@as(f32, PLAYER_HEIGHT * 0.5), p.position.z());
     try testing.expect(p.on_ground);
+    initInPlace(&p, math.Vec3.init(0, 0, 5.5), 0);
+    try testing.expectApproxEqAbs(@as(f32, 4.5), p.position.z() - PLAYER_HEIGHT * 0.5, 1e-5);
 }
 
 test "eyePosition lifts capsule centre by EYE_HEIGHT_FROM_CENTER" {
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.init(0, 0, 0), 0);
+    initInPlace(&p, math.Vec3.init(0, 0, 1), 0);
     const eye = eyePosition(&p);
     try testing.expectEqual(@as(f32, PLAYER_HEIGHT * 0.5 + EYE_HEIGHT_FROM_CENTER), eye.z());
 }
 
 test "lookDirection at yaw=0, pitch=0 points along +X" {
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.zero, 0);
+    initInPlace(&p, math.Vec3.z_axis, 0);
     const dir = lookDirection(&p);
     try testing.expectApproxEqAbs(@as(f32, 1), dir.x(), 1e-6);
     try testing.expectApproxEqAbs(@as(f32, 0), dir.y(), 1e-6);
@@ -664,7 +663,7 @@ test "update with no input doesn't move the player horizontally" {
     defer testing.allocator.destroy(bvh);
 
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.zero, 0);
+    initInPlace(&p, math.Vec3.z_axis, 0);
     update(&p, &input_state.zero_command, 1.0 / 128.0, bvh);
     try testing.expectEqual(@as(f32, 0), p.position.x());
     try testing.expectEqual(@as(f32, 0), p.position.y());
@@ -675,7 +674,7 @@ test "update with W (move_forward=1) advances along forward axis" {
     defer testing.allocator.destroy(bvh);
 
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.zero, 0); // Facing +X
+    initInPlace(&p, math.Vec3.z_axis, 0); // Facing +X
     var cmd = input_state.zero_command;
     cmd.move_forward = 1;
     // Run for 0.5 s; expect ~3 m of motion (WALK_SPEED * 0.5).
@@ -690,7 +689,7 @@ test "update with W+D normalises diagonal speed (no √2 boost)" {
     defer testing.allocator.destroy(bvh);
 
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.zero, 0); // Facing +X
+    initInPlace(&p, math.Vec3.z_axis, 0); // Facing +X
     var cmd = input_state.zero_command;
     cmd.move_forward = 1;
     cmd.move_right = 1;
@@ -718,7 +717,7 @@ test "update ramps to walk speed on the ground and coasts in the air" {
     const dt: f32 = 1.0 / 128.0;
 
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.zero, 0); // Facing +X
+    initInPlace(&p, math.Vec3.z_axis, 0); // Facing +X
     var cmd = input_state.zero_command;
     cmd.move_forward = 1;
     update(&p, &cmd, dt, bvh);
@@ -743,7 +742,7 @@ test "update with mouse_delta_x rotates yaw" {
     defer testing.allocator.destroy(bvh);
 
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.zero, 0);
+    initInPlace(&p, math.Vec3.z_axis, 0);
     var cmd = input_state.zero_command;
     cmd.mouse_delta_x = 100; // 100 points right ≈ 0.25 rad left turn
     update(&p, &cmd, 1.0 / 128.0, bvh);
@@ -756,7 +755,7 @@ test "update with mouse_delta_y clamps pitch at MAX_PITCH" {
     defer testing.allocator.destroy(bvh);
 
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.zero, 0);
+    initInPlace(&p, math.Vec3.z_axis, 0);
     var cmd = input_state.zero_command;
     cmd.mouse_delta_y = -100000; // Way over the clamp threshold
     update(&p, &cmd, 1.0 / 128.0, bvh);
@@ -771,7 +770,7 @@ test "update with jump on ground gives upward velocity and flips on_ground" {
     defer testing.allocator.destroy(bvh);
 
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.zero, 0);
+    initInPlace(&p, math.Vec3.z_axis, 0);
     try testing.expect(p.on_ground);
     var cmd = input_state.zero_command;
     cmd.jump = 1;
@@ -788,7 +787,7 @@ test "update with no jump while airborne accumulates gravity" {
     defer testing.allocator.destroy(bvh);
 
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.zero, 0);
+    initInPlace(&p, math.Vec3.z_axis, 0);
     p.position = math.Vec3.init(0, 0, PLAYER_HEIGHT * 0.5 + 4); // 4 m above floor
     p.on_ground = false;
 
@@ -807,7 +806,7 @@ test "capsule sweep keeps the player inside the arena (Pass 7.2 replacement for 
     defer testing.allocator.destroy(bvh);
 
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.init(test_arena.ARENA_HALF - 1.0, 0, 0), 0);
+    initInPlace(&p, math.Vec3.init(test_arena.ARENA_HALF - 1.0, 0, 1), 0);
     // Walk into the +X wall hard — should be stopped by push-out.
     var cmd = input_state.zero_command;
     cmd.move_forward = 1;
@@ -829,7 +828,7 @@ test "capsule sweep blocks horizontal motion at a wall" {
     defer testing.allocator.destroy(bvh);
 
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.init(test_arena.ARENA_HALF - 1.0, 0, 0), 0);
+    initInPlace(&p, math.Vec3.init(test_arena.ARENA_HALF - 1.0, 0, 1), 0);
     var cmd = input_state.zero_command;
     cmd.move_forward = 1;
     // Multi-tick walk so the capsule definitely reaches the wall.
@@ -849,7 +848,7 @@ test "capsule sweep stays grounded on a flat floor across many ticks" {
     defer testing.allocator.destroy(bvh);
 
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.zero, 0);
+    initInPlace(&p, math.Vec3.z_axis, 0);
     var i: u32 = 0;
     while (i < 64) : (i += 1) {
         update(&p, &input_state.zero_command, 1.0 / 128.0, bvh);
@@ -913,7 +912,7 @@ test "integrateLook agrees with update step 1 for the same delta" {
     defer testing.allocator.destroy(bvh);
 
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.zero, 0.3);
+    initInPlace(&p, math.Vec3.z_axis, 0.3);
     var cmd = input_state.zero_command;
     cmd.mouse_delta_x = 73;
     cmd.mouse_delta_y = -21;
@@ -929,7 +928,7 @@ test "integrateLook agrees with update step 1 for the same delta" {
 /// Metres covered in `seconds` of holding W, with or without melee held.
 fn runDistance(bvh: *const accel.Bvh, seconds: u32, melee: u8) f32 {
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.init(-14, 0, 0), 0);
+    initInPlace(&p, math.Vec3.init(-14, 0, 1), 0);
     var cmd = input_state.zero_command;
     cmd.move_forward = 1;
     cmd.melee = melee;
@@ -941,7 +940,7 @@ test "a melee dashes at once, and swinging never outruns running" {
     const bvh = try emptyBvh();
     defer testing.allocator.destroy(bvh);
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.zero, std.math.pi / 2.0);
+    initInPlace(&p, math.Vec3.z_axis, std.math.pi / 2.0);
     var cmd = input_state.zero_command;
     cmd.melee = 1;
     for (0..LUNGE_TICKS) |_| update(&p, &cmd, 1.0 / 128.0, bvh);
@@ -959,7 +958,7 @@ test "a held melee button swings again only when the swing is over" {
     const bvh = try emptyBvh();
     defer testing.allocator.destroy(bvh);
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.zero, 0);
+    initInPlace(&p, math.Vec3.z_axis, 0);
     var cmd = input_state.zero_command;
     cmd.melee = 1;
     var starts: u32 = 0;
@@ -993,7 +992,7 @@ fn slopeBvh() !*accel.Bvh {
 
 fn standOnSlope(x: f32, floor: f32) Player {
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.init(x, 0, 0), 0);
+    initInPlace(&p, math.Vec3.init(x, 0, 1), 0);
     p.position = math.Vec3.init(x, 0, floor + PLAYER_HEIGHT * 0.5);
     return p;
 }
@@ -1038,7 +1037,7 @@ test "someone in a gap narrower than themselves still stands, jumps and walks ou
     accel.buildFromMesh(bvh, &Gap.vertices, &Gap.indices);
 
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.zero, 0);
+    initInPlace(&p, math.Vec3.z_axis, 0);
     p.position = math.Vec3.init(0, 0, PLAYER_HEIGHT * 0.5 + 0.2);
     p.on_ground = false;
     var cmd = input_state.zero_command;
@@ -1089,7 +1088,7 @@ test "a lift carries feet a metre above a floor 1.5 m over its top" {
         .{ .height = 3, .speed = -0.1, .jump = 0 },
     }) |entry| {
         var p: Player = undefined;
-        initInPlace(&p, math.Vec3.zero, 0);
+        initInPlace(&p, math.Vec3.z_axis, 0);
         p.position = math.Vec3.init(0, 0, entry.height);
         p.velocity = math.Vec3.init(0, 0, entry.speed);
         p.on_ground = entry.speed == 0;
@@ -1108,7 +1107,7 @@ test "a lift carries feet a metre above a floor 1.5 m over its top" {
 /// the height after each tick.
 fn ledgeArc(bvh: *const accel.Bvh, press: u32, out: *[128]f32) void {
     var p: Player = undefined;
-    initInPlace(&p, math.Vec3.zero, 0);
+    initInPlace(&p, math.Vec3.z_axis, 0);
     for (out, 0..) |*height, tick| {
         var cmd = input_state.zero_command;
         cmd.jump = if (tick == press) 1 else 0;

@@ -271,9 +271,9 @@ fn spotInTurn(self: *const SimState, who: u32, turn: u32) teams.Spot {
     assert(who < vitals.HEALTH_TABLE_SIZE);
     if (self.teams) |table| return table.spotFor(who, turn);
     // Without sides the host counts as slot 0.
-    const spawn = peers.peerSpawnForSlot((if (who == vitals.HOST_INDEX) 0 else who) +% turn);
-    assert(spawn.xy.isFinite());
-    return .{ .position = spawn.xy, .yaw = spawn.yaw };
+    const spot = peers.peerSpawnForSlot((if (who == vitals.HOST_INDEX) 0 else who) +% turn);
+    assert(spot.position.isFinite());
+    return spot;
 }
 
 /// An enemy at least this far away is no worse than one at the other end.
@@ -306,14 +306,16 @@ fn spotScore(self: *const SimState, who: u32, spawn: math.Vec3) f32 {
     var nearest = SAFE_DISTANCE_M;
     var seen = false;
     var taken = false;
-    const eye = math.Vec3.init(spawn.x(), spawn.y(), pawn.PLAYER_HEIGHT * 0.5 + pawn.EYE_HEIGHT_FROM_CENTER);
+    const centre = pawn.standingAt(spawn);
+    const eye = centre.add(math.Vec3.init(0, 0, pawn.EYE_HEIGHT_FROM_CENTER));
     for (playing(self), 0..) |here, index| {
         const other: u32 = @intCast(index);
         if (!here or other == who or !vitals.isAlive(&self.health, other)) continue;
         const them = if (other == vitals.HOST_INDEX) &self.player else &self.peer_players.?.players[other];
-        const aside_x = them.position.x() - spawn.x();
-        const aside_y = them.position.y() - spawn.y();
-        if (aside_x * aside_x + aside_y * aside_y < 4 * pawn.PLAYER_RADIUS * pawn.PLAYER_RADIUS) taken = true;
+        const aside = them.position.sub(centre);
+        const near = aside.x() * aside.x() + aside.y() * aside.y() < 4 * pawn.PLAYER_RADIUS * pawn.PLAYER_RADIUS;
+        // Someone on the floor above or below is not in the way.
+        if (near and @abs(aside.z()) < pawn.PLAYER_HEIGHT) taken = true;
         if (teams.allied(self.teams, who, other)) continue;
         const way = eye.sub(pawn.eyePosition(them));
         const distance = way.length();

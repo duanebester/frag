@@ -132,6 +132,8 @@ pub const Arch = struct {
 /// place of pre-built brushes.
 pub const MapDesc = struct {
     brushes: []const BrushDesc,
+    /// Each one metre above the floor it belongs to, whatever the height of
+    /// that floor (`figure.SPAWN_ABOVE_FLOOR_M`).
     spawns: []const math.Vec3,
     sun_dir: math.Vec3,
     zones: []const geom.Zone = &.{},

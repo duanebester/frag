@@ -334,7 +334,7 @@ fn formRing(sim: *tick.SimState, n_clients: u32) void {
     assert(n_clients >= 1);
     assert(n_clients < limits.MAX_NET_PLAYERS);
     // Open floor on the arena, between the west spawn wall and the middle.
-    const center = math.Vec3.init(-15, 0, 0);
+    const center = math.Vec3.init(-15, 0, 1);
     const radius_m: f32 = 3;
     const step = 2 * std.math.pi / @as(f32, @floatFromInt(n_clients + 1));
     for (0..n_clients + 1) |index| {

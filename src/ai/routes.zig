@@ -1015,7 +1015,7 @@ const Rig = struct {
         errdefer testing.allocator.destroy(routes);
         const map = try bake.bake(pool, &.{
             .brushes = brushes,
-            .spawns = &.{ at(-3, 0, 0.5), at(3, 0, 0.5) },
+            .spawns = &.{ at(-3, 0, 1), at(3, 0, 1) },
             .sun_dir = at(0, 0, -1),
             .zones = zones,
         });
@@ -1154,7 +1154,7 @@ test "walker: a turn to plan that comes while it is off the floor is not lost" {
     walker.initInPlace();
     walker.setGoal(nearestPlace(rig.routes, at(2.5, 1, 0.9)), &rng);
     var player: pawn.Player = undefined;
-    pawn.initInPlace(&player, at(-3, 0, 0.9), 0);
+    pawn.initInPlace(&player, at(-3, 0, 1), 0);
     // Asks on the floor, gets its turn in the air, and the next one after.
     for ([_]bool{ true, false, true }, [_]?*Planner{ null, planner, planner }, 0..) |on_ground, turn, tick| {
         walker.waiting = false;

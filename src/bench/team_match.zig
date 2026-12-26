@@ -39,6 +39,7 @@ const masons = @import("../ai/mason.zig");
 const maps = @import("../maps/maps.zig");
 const math = @import("../core/math.zig");
 const pathing = @import("../ai/routes.zig");
+const pawn = @import("../game/player.zig");
 const peers = @import("../sim/peer_players.zig");
 const plays = @import("../ai/plays.zig");
 const rng = @import("../core/rng.zig");
@@ -382,7 +383,7 @@ noinline fn matchInitInPlace(self: *Match, yard: *Yard, server: *soak_peer.SoakP
             peers.peerActivate(server.peer_players, slot, spot.position, spot.yaw);
         } else {
             const spawn = ai_bot.botSpawnPose(seed, slot, maps.active.spawns[0], yard.course.bvh);
-            peers.peerActivate(server.peer_players, slot, spawn.xy, spawn.yaw);
+            peers.peerActivate(server.peer_players, slot, spawn.position, spawn.yaw);
         }
         vitals.healthResetSlot(&sim.health, slot);
     }
@@ -788,7 +789,9 @@ fn atOwnEnd(self: *const Match, slot: u32) bool {
     for (map.spawns, 0..) |spawn, index| {
         // Spawns alternate, west first.
         if (teamed and (index % 2 == 0) != self.west(slot)) continue;
-        const way = position.sub(spawn);
+        const way = position.sub(pawn.standingAt(spawn));
+        // On another floor, or put there without one.
+        if (@abs(way.z()) > SPOT_TOLERANCE_M) continue;
         const reach = if (teamed) 8 * ai_bot.TEAM_GAP_M + SPOT_TOLERANCE_M else SPOT_TOLERANCE_M;
         if (@sqrt(way.x() * way.x() + way.y() * way.y()) <= reach) return true;
     }

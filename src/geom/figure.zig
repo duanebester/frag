@@ -34,6 +34,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const math = @import("../core/math.zig");
+
 // =============================================================================
 // Capsule base dimensions
 // =============================================================================
@@ -46,6 +48,21 @@ pub const PLAYER_HEIGHT: f32 = 1.8;
 /// Capsule radius in metres. 0.4 m is the CS-class "shoulders" radius.
 /// Affects clamp distance from walls and the capsule sweep.
 pub const PLAYER_RADIUS: f32 = 0.4;
+
+/// Maps give spawns this far above the floor they belong to, so that a spawn
+/// is a point in the open and not one on a surface, which a ray from it would
+/// hit or miss by rounding.
+pub const SPAWN_ABOVE_FLOOR_M: f32 = 1;
+
+/// The centre of someone standing at `spawn`.
+pub fn standingAt(spawn: math.Vec3) math.Vec3 {
+    assert(spawn.isFinite());
+    comptime assert(PLAYER_HEIGHT * 0.5 < SPAWN_ABOVE_FLOOR_M);
+    // The floor's height comes first, so that a floor at zero adds nothing,
+    // not even a rounding error.
+    const floor = spawn.z() - SPAWN_ABOVE_FLOOR_M;
+    return math.Vec3.init(spawn.x(), spawn.y(), floor + PLAYER_HEIGHT * 0.5);
+}
 
 // =============================================================================
 // Two-cylinder hit model — body + head

@@ -882,7 +882,7 @@ test "traceShotWithCapsules: cylinder centre-mass shot still connects with a rad
 
 fn freshPlayer() pawn.Player {
     var p: pawn.Player = undefined;
-    pawn.initInPlace(&p, math.Vec3.init(0, 0, 0), 0);
+    pawn.initInPlace(&p, math.Vec3.init(0, 0, 1), 0);
     return p;
 }
 

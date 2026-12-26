@@ -193,7 +193,9 @@ pub const BakedMap = struct {
             assert(spawn.isFinite());
             const inside_x = spawn.x() >= zone.bounds_min.x() and spawn.x() <= zone.bounds_max.x();
             const inside_y = spawn.y() >= zone.bounds_min.y() and spawn.y() <= zone.bounds_max.y();
-            if (inside_x and inside_y) return true;
+            // Another floor above or below may well be a lane.
+            const inside_z = spawn.z() >= zone.bounds_min.z() and spawn.z() <= zone.bounds_max.z();
+            if (inside_x and inside_y and inside_z) return true;
         }
         return false;
     }

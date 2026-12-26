@@ -125,7 +125,7 @@ const TestRig = struct {
             rings.decal_ring,
             rings.tracer_ring,
             rings.audio_events,
-            math.Vec3.zero,
+            math.Vec3.z_axis,
             0,
         );
         // Attach the hit-spark ring just as the engine does, so the
@@ -565,7 +565,7 @@ test "peer apply: active slot with fresh input advances the peer player" {
     defer testing.allocator.destroy(pp);
 
     const spawn = peers.peerSpawnForSlot(3); // slot 3 → spawn 1, yaw π
-    peers.peerActivate(pp, 3, spawn.xy, spawn.yaw);
+    peers.peerActivate(pp, 3, spawn.position, spawn.yaw);
     const start_x = pp.players[3].position.x();
 
     var w_cmd = input_state.zero_command;
@@ -609,7 +609,7 @@ test "peer apply: null lookup result carries forward last_input_cmd" {
     defer testing.allocator.destroy(pp);
 
     const spawn = peers.peerSpawnForSlot(0); // slot 0 → spawn 0, yaw 0
-    peers.peerActivate(pp, 0, spawn.xy, spawn.yaw);
+    peers.peerActivate(pp, 0, spawn.position, spawn.yaw);
     const start_x = pp.players[0].position.x();
 
     var w_cmd = input_state.zero_command;
@@ -1391,7 +1391,7 @@ test "view_tick: fresh peer input refreshes pp.last_input_view_tick" {
     defer testing.allocator.destroy(pp);
 
     const spawn = peers.peerSpawnForSlot(4);
-    peers.peerActivate(pp, 4, spawn.xy, spawn.yaw);
+    peers.peerActivate(pp, 4, spawn.position, spawn.yaw);
 
     var fresh = input_state.zero_command;
     fresh.view_tick = 7;
@@ -1427,7 +1427,7 @@ test "view_tick: carry-forward tick does NOT overwrite stored view_tick" {
     defer testing.allocator.destroy(pp);
 
     const spawn = peers.peerSpawnForSlot(1);
-    peers.peerActivate(pp, 1, spawn.xy, spawn.yaw);
+    peers.peerActivate(pp, 1, spawn.position, spawn.yaw);
 
     var fresh = input_state.zero_command;
     fresh.view_tick = 42;
@@ -1466,7 +1466,7 @@ test "view_tick: starts at 0 and stays at 0 with no fresh input" {
     defer testing.allocator.destroy(pp);
 
     const spawn = peers.peerSpawnForSlot(0);
-    peers.peerActivate(pp, 0, spawn.xy, spawn.yaw);
+    peers.peerActivate(pp, 0, spawn.position, spawn.yaw);
 
     // Stub returns null for every tick (target_slot mismatched).
     var stub: StubLookup = .{
@@ -1498,7 +1498,7 @@ test "view_tick: peer respawn (re-activate) zeroes the stored view_tick" {
     defer testing.allocator.destroy(pp);
 
     const spawn = peers.peerSpawnForSlot(2);
-    peers.peerActivate(pp, 2, spawn.xy, spawn.yaw);
+    peers.peerActivate(pp, 2, spawn.position, spawn.yaw);
 
     var fresh = input_state.zero_command;
     fresh.view_tick = 100;
@@ -1516,7 +1516,7 @@ test "view_tick: peer respawn (re-activate) zeroes the stored view_tick" {
 
     // Re-activate: zeroes view_tick along with last_input_cmd /
     // last_input_tick / weapon state.
-    peers.peerActivate(pp, 2, spawn.xy, spawn.yaw);
+    peers.peerActivate(pp, 2, spawn.position, spawn.yaw);
     try testing.expectEqual(@as(u32, 0), pp.last_input_view_tick[2]);
 }
 
@@ -1532,9 +1532,9 @@ test "view_tick: multiple peers carry independent view_tick values" {
     defer testing.allocator.destroy(pp);
 
     const sa = peers.peerSpawnForSlot(0);
-    peers.peerActivate(pp, 0, sa.xy, sa.yaw);
+    peers.peerActivate(pp, 0, sa.position, sa.yaw);
     const sb = peers.peerSpawnForSlot(5);
-    peers.peerActivate(pp, 5, sb.xy, sb.yaw);
+    peers.peerActivate(pp, 5, sb.position, sb.yaw);
 
     // Stub that returns slot-dependent view_ticks. Re-implement
     // the dispatch inline because `StubLookup` only carries one
@@ -2924,7 +2924,7 @@ test "respawn: out of sight first, then away from enemies, and never on top of s
     const far = math.Vec3.init(13, 0, 1);
     for ([_]math.Vec3{ open, near, far }) |position| table.addSpot(.east, .{ .position = position, .yaw = 0 });
     sim.teams = &table;
-    pawn.initInPlace(&sim.player, math.Vec3.zero, 0);
+    pawn.initInPlace(&sim.player, math.Vec3.z_axis, 0);
 
     // Each one who joins takes the best spot that is left. The one after
     // them finds all three taken, and still comes back.
@@ -3012,7 +3012,7 @@ test "melee: strips a shield, then kills, and both sides of a trade land" {
 
     pp.last_input_cmd[3] = input_state.zero_command;
     // Put them back: the dash carried each past the other.
-    pawn.initInPlace(&rig.sim.player, math.Vec3.zero, 0);
+    pawn.initInPlace(&rig.sim.player, math.Vec3.z_axis, 0);
     pp.players[3].position = math.Vec3.init(1.2, 0, pawn.PLAYER_HEIGHT * 0.5);
     var cmd = input_state.zero_command;
     cmd.melee = 1;

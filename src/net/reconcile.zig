@@ -399,7 +399,7 @@ fn populateSnapshotPlayer(
 
 fn makePlayerAt(x: f32) pawn.Player {
     var p: pawn.Player = undefined;
-    pawn.initInPlace(&p, math.Vec3.init(x, 0, 0), 0);
+    pawn.initInPlace(&p, math.Vec3.init(x, 0, 1), 0);
     return p;
 }
 
@@ -526,7 +526,7 @@ test "snapped_and_replayed: replay walks predicted commands forward" {
     // inputs so the replay's only motion source is gravity
     // (countered by the floor sweep).
     var p_pred: pawn.Player = undefined;
-    pawn.initInPlace(&p_pred, math.Vec3.init(2, 2, 0), 0);
+    pawn.initInPlace(&p_pred, math.Vec3.init(2, 2, 1), 0);
     _ = input_history.inputHistoryRecord(h, 10, zeroCmd(), &p_pred);
     _ = input_history.inputHistoryRecord(h, 11, zeroCmd(), &p_pred);
     _ = input_history.inputHistoryRecord(h, 12, zeroCmd(), &p_pred);
@@ -567,7 +567,7 @@ test "replay_too_long: snapshot older than MAX_REPLAY_TICKS is skipped" {
     defer gpa.destroy(snap);
 
     var p_pred: pawn.Player = undefined;
-    pawn.initInPlace(&p_pred, math.Vec3.init(5, 0, 0.9), 0);
+    pawn.initInPlace(&p_pred, math.Vec3.init(5, 0, 1), 0);
     _ = input_history.inputHistoryRecord(h, 1, zeroCmd(), &p_pred);
 
     // Authoritative diverges, but the snapshot is for tick 1 and

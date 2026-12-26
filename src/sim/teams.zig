@@ -36,6 +36,8 @@ pub const Side = enum(u1) {
 /// Who is in the match, by slot.
 pub const Playing = [vitals.HEALTH_TABLE_SIZE]bool;
 
+/// Where to start a life. The position is like a map's spawn:
+/// `pawn.SPAWN_ABOVE_FLOOR_M` above the floor.
 pub const Spot = struct { position: math.Vec3, yaw: f32 };
 
 pub const Teams = struct {

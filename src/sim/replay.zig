@@ -195,7 +195,7 @@ pub fn runReplay(
         decal_ring,
         tracer_ring,
         audio_events,
-        math.Vec3.zero,
+        math.Vec3.z_axis,
         0,
     );
 

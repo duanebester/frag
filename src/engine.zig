@@ -1038,7 +1038,7 @@ fn initSim(self: *Engine) void {
         self.decal_ring,
         self.tracer_ring,
         self.audio_event_ring,
-        spawn.xy,
+        spawn.position,
         spawn.yaw,
     );
 
@@ -1671,7 +1671,7 @@ fn activateBotPeerSlots(self: *Engine, first_slot: u32) void {
             peers.peerActivate(self.peer_players, slot, spot.position, spot.yaw);
         } else {
             const spawn = ai_bot.botSpawnPose(BOT_SEED_V1, index, host_xy, self.bvh);
-            peers.peerActivate(self.peer_players, slot, spawn.xy, spawn.yaw);
+            peers.peerActivate(self.peer_players, slot, spawn.position, spawn.yaw);
         }
         // Mirror the per-slot HP reset the network path does
         // in `reconcilePeerPlayers` so a fresh bot spawn

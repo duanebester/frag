@@ -151,7 +151,8 @@ pub const Ground = struct {
     }
 };
 
-/// Look from every place at an even grid of points at chest height. The
+/// Look from every place at an even grid of points at chest height, on each
+/// floor that somebody starts on. The
 /// explored places would not do as targets: they are not mirrored, so one
 /// end of a mirrored tower looked better and the nearer side got it first.
 fn measureViews(views: []f32, map: *const geom.BakedMap, routes: *const pathing.Routes, bvh: *const accel.Bvh, workers: u32) void {
@@ -196,14 +197,25 @@ fn viewFrom(map: *const geom.BakedMap, bvh: *const accel.Bvh, position: math.Vec
     assert(size.x() > 0);
     var seen: u32 = 0;
     var exposed: u32 = 0;
-    for (0..VIEW_COLUMNS) |column| for (0..VIEW_ROWS) |row| {
-        const x = (@as(f32, @floatFromInt(column)) + 0.5) / VIEW_COLUMNS;
-        const y = (@as(f32, @floatFromInt(row)) + 0.5) / VIEW_ROWS;
-        const point = math.Vec3.init(map.bounds_min.x() + x * size.x(), map.bounds_min.y() + y * size.y(), pawn.PLAYER_HEIGHT * 0.5);
-        seen += @intFromBool(clearBetween(bvh, position.add(eye), point));
-        exposed += @intFromBool(clearBetween(bvh, point.add(eye), position.add(chest)));
-    };
-    return (@as(f32, @floatFromInt(seen)) - 0.5 * @as(f32, @floatFromInt(exposed))) / (VIEW_COLUMNS * VIEW_ROWS);
+    var floors: u32 = 0;
+    for (map.spawns, 0..) |spawn, index| {
+        // Each height that people start at counts once.
+        const known = for (map.spawns[0..index]) |earlier| {
+            if (earlier.z() == spawn.z()) break true;
+        } else false;
+        if (known) continue;
+        floors += 1;
+        const chest_m = pawn.standingAt(spawn).z();
+        for (0..VIEW_COLUMNS) |column| for (0..VIEW_ROWS) |row| {
+            const x = (@as(f32, @floatFromInt(column)) + 0.5) / VIEW_COLUMNS;
+            const y = (@as(f32, @floatFromInt(row)) + 0.5) / VIEW_ROWS;
+            const point = math.Vec3.init(map.bounds_min.x() + x * size.x(), map.bounds_min.y() + y * size.y(), chest_m);
+            seen += @intFromBool(clearBetween(bvh, position.add(eye), point));
+            exposed += @intFromBool(clearBetween(bvh, point.add(eye), position.add(chest)));
+        };
+    }
+    assert(floors > 0);
+    return (@as(f32, @floatFromInt(seen)) - 0.5 * @as(f32, @floatFromInt(exposed))) / @as(f32, @floatFromInt(VIEW_COLUMNS * VIEW_ROWS * floors));
 }
 
 pub fn clearBetween(bvh: *const accel.Bvh, from: math.Vec3, to: math.Vec3) bool {

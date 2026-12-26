@@ -153,8 +153,7 @@ fn enter(self: *Fighter, ground: *const tactics.Ground, mix: *const Mix, side: u
     var index = rng.next_u32_below(&self.mind.random, per_side);
     // Prefer a spawn the other player is not looking at from close by.
     if (foe) |other| for (0..per_side) |_| {
-        const at = ground.map.spawns[index * 2 + side];
-        const chest = math.Vec3.init(at.x(), at.y(), pawn.PLAYER_HEIGHT * 0.5);
+        const chest = pawn.standingAt(ground.map.spawns[index * 2 + side]);
         if (!tactics.clearBetween(ground.bvh, pawn.eyePosition(&other.player), chest)) break;
         index = (index + 1) % per_side;
     };

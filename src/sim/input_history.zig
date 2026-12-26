@@ -206,8 +206,8 @@ pub fn inputHistoryInitInPlace(self: *InputHistory) void {
         // body pose at the origin and clears the on_ground bit
         // explicitly. Passing a zero spawn here keeps the empty-
         // slot data well-defined (CLAUDE rule 21 — buffer bleeds).
-        const zero_xy = @import("../core/math.zig").Vec3.zero;
-        pawn.initInPlace(&self.slots[i].player, zero_xy, 0);
+        const origin = @import("../core/math.zig").Vec3.z_axis;
+        pawn.initInPlace(&self.slots[i].player, origin, 0);
         self.slots[i].cmd = input_state.zero_command;
     }
     self.latest_tick = 0;
@@ -351,7 +351,7 @@ fn makeCommand(forward: f32, fire: f32) input_state.FrameCommand {
 
 fn makePlayer(x: f32) pawn.Player {
     var p: pawn.Player = undefined;
-    pawn.initInPlace(&p, math.Vec3.init(x, 0, 0), 0);
+    pawn.initInPlace(&p, math.Vec3.init(x, 0, 1), 0);
     return p;
 }
 

@@ -559,7 +559,7 @@ test "blast: falls off with distance, and a wall covers unless the head shows" {
     accel.initInPlace(bvh);
     accel.buildFromMesh(bvh, cover.vertices, cover.indices);
     var player: pawn.Player = undefined;
-    pawn.initInPlace(&player, math.Vec3.zero, 0);
+    pawn.initInPlace(&player, math.Vec3.z_axis, 0);
 
     const low: f32 = RADIUS_M;
     try testing.expectEqual(vitals.MAX_HP, harmTo(&player, math.Vec3.init(-2.5, 0, low), bvh));
@@ -586,7 +586,7 @@ test "throw: goes where the crosshair points, however the thrower moves" {
     };
     for ([_]f32{ -1.2, -0.35, 0, 0.35, 1.2 }) |pitch| {
         var player: pawn.Player = undefined;
-        pawn.initInPlace(&player, math.Vec3.zero, 0);
+        pawn.initInPlace(&player, math.Vec3.z_axis, 0);
         player.pitch = pitch;
         const standing = throwVelocity(&player);
         for (motions) |motion| {
@@ -624,7 +624,7 @@ test "throw: never starts on the far side of a wall" {
     const bvh = try testMap();
     defer testing.allocator.destroy(bvh);
     var player: pawn.Player = undefined;
-    pawn.initInPlace(&player, math.Vec3.zero, 0);
+    pawn.initInPlace(&player, math.Vec3.z_axis, 0);
     // Walk into the map's outer wall, then turn all the way round there.
     var cmd = input_state.zero_command;
     cmd.move_forward = 1;

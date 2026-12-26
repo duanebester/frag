@@ -90,6 +90,7 @@ const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const pawn = @import("../game/player.zig");
+const teams = @import("teams.zig");
 const guns = @import("weapons.zig");
 
 // =============================================================================
@@ -217,7 +218,7 @@ pub fn peerPlayersInitInPlace(self: *PeerPlayers) void {
         // rotation — without it a freshly-init `Player` would have
         // an unset on_ground bit and non-unit pads that downstream
         // assertions would trip on activation.
-        pawn.initInPlace(&self.players[i], math.Vec3.zero, 0);
+        pawn.initInPlace(&self.players[i], math.Vec3.z_axis, 0);
         self.state[i] = .inactive;
         self.last_input_cmd[i] = input_state.zero_command;
         self.last_input_tick[i] = 0;
@@ -254,22 +255,21 @@ pub fn peerPlayersInitInPlace(self: *PeerPlayers) void {
 /// blindly activates every connected peer's slot every frame, and
 /// only the first call per (re)connect cycle does real work.
 ///
-/// `spawn_xy.z` is ignored — `Player.initInPlace` lifts the capsule
-/// centre to `PLAYER_HEIGHT/2` above z=0 regardless. Callers should
-/// pass `maps.active.spawns[i]` directly.
+/// `spawn` is a map's spawn point: `pawn.SPAWN_ABOVE_FLOOR_M` above the
+/// floor to stand on.
 ///
 /// CLAUDE rule 5: 16 lines.
 pub fn peerActivate(
     self: *PeerPlayers,
     slot: u32,
-    spawn_xy: math.Vec3,
+    spawn: math.Vec3,
     spawn_yaw: f32,
 ) void {
     // Two preconditions per CLAUDE rule 3.
     assert(slot < limits.MAX_NET_PLAYERS);
     assert(std.math.isFinite(spawn_yaw));
 
-    pawn.initInPlace(&self.players[slot], spawn_xy, spawn_yaw);
+    pawn.initInPlace(&self.players[slot], spawn, spawn_yaw);
     self.state[slot] = .active;
     self.last_input_cmd[slot] = input_state.zero_command;
     self.last_input_tick[slot] = 0;
@@ -338,7 +338,7 @@ pub inline fn peerSlotActive(self: *const PeerPlayers, slot: u32) bool {
 /// map centre, so every spawn looks into the arena.
 ///
 /// CLAUDE rule 5: 14 lines.
-pub fn peerSpawnForSlot(slot: u32) struct { xy: math.Vec3, yaw: f32 } {
+pub fn peerSpawnForSlot(slot: u32) teams.Spot {
     const spawns = maps.active.spawns;
     // `spawns.len` is comptime-known (2 in the box map); the modulo
     // collapses to an AND at compile time for power-of-two len, or
@@ -356,7 +356,7 @@ pub fn peerSpawnForSlot(slot: u32) struct { xy: math.Vec3, yaw: f32 } {
     else
         std.math.atan2(center.y() - spawns[idx].y(), center.x() - spawns[idx].x());
     assert(std.math.isFinite(yaw));
-    return .{ .xy = spawns[idx], .yaw = yaw };
+    return .{ .position = spawns[idx], .yaw = yaw };
 }
 
 // =============================================================================
@@ -468,11 +468,11 @@ test "peerCount: tracks active slots as they flip" {
     peerPlayersInitInPlace(&pp);
     try testing.expectEqual(@as(u32, 0), peerCount(&pp));
 
-    peerActivate(&pp, 0, math.Vec3.zero, 0);
+    peerActivate(&pp, 0, math.Vec3.z_axis, 0);
     try testing.expectEqual(@as(u32, 1), peerCount(&pp));
 
-    peerActivate(&pp, 7, math.Vec3.zero, 0);
-    peerActivate(&pp, 30, math.Vec3.zero, 0);
+    peerActivate(&pp, 7, math.Vec3.z_axis, 0);
+    peerActivate(&pp, 30, math.Vec3.z_axis, 0);
     try testing.expectEqual(@as(u32, 3), peerCount(&pp));
 
     peerDeactivate(&pp, 7);
@@ -487,7 +487,7 @@ test "peerSlotActive: matches state[slot]" {
     var pp: PeerPlayers = undefined;
     peerPlayersInitInPlace(&pp);
     try testing.expect(!peerSlotActive(&pp, 4));
-    peerActivate(&pp, 4, math.Vec3.zero, 0);
+    peerActivate(&pp, 4, math.Vec3.z_axis, 0);
     try testing.expect(peerSlotActive(&pp, 4));
     peerDeactivate(&pp, 4);
     try testing.expect(!peerSlotActive(&pp, 4));
@@ -503,11 +503,11 @@ test "peerSpawnForSlot: wraps over the map spawns and faces the centre" {
     while (slot < count) : (slot += 1) {
         const a = peerSpawnForSlot(slot);
         const wrapped = peerSpawnForSlot(slot + count);
-        try testing.expectEqual(a.xy.x(), wrapped.xy.x());
+        try testing.expectEqual(a.position.x(), wrapped.position.x());
         try testing.expectEqual(a.yaw, wrapped.yaw);
         const next = peerSpawnForSlot(slot + 1);
-        try testing.expect((a.xy.x() < 0) != (next.xy.x() < 0));
-        try testing.expect(std.math.cos(a.yaw) * a.xy.x() < 0);
+        try testing.expect((a.position.x() < 0) != (next.position.x() < 0));
+        try testing.expect(std.math.cos(a.yaw) * a.position.x() < 0);
     }
 }
 
@@ -516,9 +516,9 @@ test "peerSpawnForSlot: yaw is always finite" {
     while (slot < limits.MAX_NET_PLAYERS) : (slot += 1) {
         const s = peerSpawnForSlot(slot);
         try testing.expect(std.math.isFinite(s.yaw));
-        try testing.expect(std.math.isFinite(s.xy.x()));
-        try testing.expect(std.math.isFinite(s.xy.y()));
-        try testing.expect(std.math.isFinite(s.xy.z()));
+        try testing.expect(std.math.isFinite(s.position.x()));
+        try testing.expect(std.math.isFinite(s.position.y()));
+        try testing.expect(std.math.isFinite(s.position.z()));
     }
 }
 
