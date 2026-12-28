@@ -1,0 +1,25 @@
+//! What a game decides about a fight. The sim asks here and never knows which
+//! game it runs.
+//!
+//! The defaults are a match between people: shields, healing, and a return to
+//! the safest spot. Everyone who takes part in one match needs the same rules,
+//! so they are set once, before the first tick.
+
+const limits = @import("../limits.zig");
+const pawn = @import("../game/player.zig");
+const teams = @import("teams.zig");
+const weapons = @import("weapons.zig");
+
+pub const Rules = struct {
+    /// Whether any gun kills with one hit to the head, shield or not.
+    head_kills: bool = false,
+    /// What a hit to the body does at least, whatever the gun says.
+    body_damage_min: u16 = 0,
+    /// Whether peers recover from wounds. The host always does.
+    peers_heal: bool = true,
+    /// Where `who` starts their life number `turn`. Null picks the safest of
+    /// the map's spots, or of their team's.
+    spotFor: ?*const fn (who: u32, turn: u32) teams.Spot = null,
+    /// Adds what can be hit of a living peer. Null is a person's body and head.
+    appendVolumes: ?*const fn (out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u32, peer: *const pawn.Player, id: u32) void = null,
+};

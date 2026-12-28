@@ -881,7 +881,7 @@ fn uploadPeers(self: *Engine, uniforms: *const gfx_shaders.PeerUniforms) gfx_fra
         .index_buffer = self.peer_buffers.index_buffer,
         // Null when `caster_count == 0`, and then nothing binds it.
         .instance_buffer = peer_buffer orelse null,
-        .figure = if (self.sim.hunt) gfx_peers.HOG else gfx_peers.RUNNER,
+        .figure = if (self.herd != null) gfx_peers.HOG else gfx_peers.RUNNER,
         .instance_count = self.peer_frame.instance_count,
         .caster_count = self.peer_frame.caster_count,
         .uniforms = uniforms,
@@ -1229,7 +1229,7 @@ fn producePeerFrame(self: *Engine, now_ns: u64) void {
         .eye = gfx_camera.fromPlayerSnapshots(&view.prev.players[0], &view.latest.players[0], alpha).eye,
         .body_hp = vitals.BODY_HP,
         .teams = self.sim.teams,
-        .hunt = self.sim.hunt,
+        .hunt = self.herd != null,
     });
 }
 

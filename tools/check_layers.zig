@@ -124,6 +124,8 @@ fn rankForDir(dir: []const u8) ?u8 {
         // the extracted frame_loop / diagnostics land at the right rank. It
         // wires `net`/`ai` (rank 4), so it tops the DAG at rank 5.
         .{ .name = "engine", .rank = 5 },
+        // One game: what it alone knows, so nothing shared may import it.
+        .{ .name = "hunt", .rank = 5 },
         .{ .name = "bench", .rank = 5 },
     };
     for (table) |row| {

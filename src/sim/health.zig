@@ -88,11 +88,6 @@ pub const MAX_HP: u16 = SHIELD_HP + BODY_HP;
 /// finishes; a body-only kill needs 15 rounds.
 pub const DAMAGE_PER_HIT: u16 = 8;
 
-/// The same for a rifle on a hunt. Two bursts into a boar's body kill it, with
-/// one round to spare. With a player's numbers it would take five, and it bolts
-/// at the first.
-pub const HUNT_DAMAGE_PER_HIT: u16 = 24;
-
 /// Ticks after the last damage before vitals start regenerating.
 /// 4 s: long enough that breaking line of sight is a commitment, short
 /// enough that a won fight leaves you full for the next one.
@@ -174,8 +169,6 @@ comptime {
     assert(8 * @as(u32, DAMAGE_PER_HIT) < SHIELD_HP);
     assert(14 * @as(u32, DAMAGE_PER_HIT) < MAX_HP);
     assert(15 * @as(u32, DAMAGE_PER_HIT) >= MAX_HP);
-    assert(4 * @as(u32, HUNT_DAMAGE_PER_HIT) < MAX_HP);
-    assert(5 * @as(u32, HUNT_DAMAGE_PER_HIT) >= MAX_HP);
     // Regeneration must wait at least one tick and must advance.
     assert(REGEN_DELAY_TICKS >= 1);
     assert(REGEN_INTERVAL_TICKS >= 1);
@@ -416,7 +409,7 @@ pub fn headshotDamage(self: *const HealthState, target_id: u8) u16 {
 /// and stays deterministic. Wrapping subtraction keeps the elapsed
 /// count right across a u32 tick wrap.
 ///
-/// Slots before `first_slot` keep their wounds, as boars do.
+/// Slots before `first_slot` keep their wounds.
 pub fn regenerate(self: *HealthState, tick: u32, first_slot: u32) void {
     assert(self.hp.len == HEALTH_TABLE_SIZE);
     assert(first_slot <= HOST_INDEX);

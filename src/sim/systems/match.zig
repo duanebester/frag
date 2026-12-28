@@ -192,7 +192,7 @@ fn initRefereeRig(frag_limit: u16) !*SimState {
     self.peer_players = null;
     self.teams = null;
     self.host_plays = true;
-    self.hunt = false;
+    self.rules = &.{};
     self.tick_index = 0;
     return self;
 }

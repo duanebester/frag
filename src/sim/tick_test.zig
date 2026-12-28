@@ -64,7 +64,7 @@ const hostCommandForLiveness = driver.hostCommandForLiveness;
 const TICK_PERIOD_S = driver.TICK_PERIOD_S;
 const TICK_PERIOD_NS = driver.TICK_PERIOD_NS;
 
-const TestRig = struct {
+pub const TestRig = struct {
     world: *archetype.World,
     snapshots: *snapshot.Snapshots,
     bvh: *accel.Bvh,
@@ -75,7 +75,7 @@ const TestRig = struct {
     ids: components.Ids,
     sim: SimState,
 
-    fn init(allocator: std.mem.Allocator) !TestRig {
+    pub fn init(allocator: std.mem.Allocator) !TestRig {
         const w = try allocator.create(archetype.World);
         errdefer allocator.destroy(w);
         archetype.worldInitInPlace(w);
@@ -135,7 +135,7 @@ const TestRig = struct {
         return rig;
     }
 
-    fn deinit(self: *TestRig, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *TestRig, allocator: std.mem.Allocator) void {
         allocator.destroy(self.audio_events);
         allocator.destroy(self.hit_spark_ring);
         allocator.destroy(self.tracer_ring);
@@ -507,7 +507,7 @@ fn stubLookupFn(
     return stub.cmd;
 }
 
-fn allocPeerPlayers(allocator: std.mem.Allocator) !*peers.PeerPlayers {
+pub fn allocPeerPlayers(allocator: std.mem.Allocator) !*peers.PeerPlayers {
     const pp = try allocator.create(peers.PeerPlayers);
     peers.peerPlayersInitInPlace(pp);
     return pp;
@@ -1596,7 +1596,7 @@ test "view_tick: multiple peers carry independent view_tick values" {
 /// Stub that returns a fire-held command for one slot with a
 /// configurable `view_tick`. Lets each test pin one specific
 /// view-tick scenario without a parallel state machine.
-const FireWithViewTickStub = struct {
+pub const FireWithViewTickStub = struct {
     target_slot: u32,
     view_tick: u32,
     fire_value: f32,
@@ -1604,7 +1604,7 @@ const FireWithViewTickStub = struct {
     weapon: snapshot.WeaponKind = .rifle,
 };
 
-fn fireWithViewTickLookupFn(
+pub fn fireWithViewTickLookupFn(
     ctx: *anyopaque,
     slot: u32,
     _: u64,
@@ -1638,7 +1638,7 @@ fn bodyCentreWorld(spawn_x: f32, spawn_y: f32) math.Vec3 {
 /// `target_world` from its eye. Test helper used by the body-damage
 /// tests to aim down into the torso; with zero mouse delta in the
 /// stub command, `player.update` preserves the angles set here.
-fn aimLookAt(firer: *pawn.Player, target_world: math.Vec3) void {
+pub fn aimLookAt(firer: *pawn.Player, target_world: math.Vec3) void {
     const eye = pawn.eyePosition(firer);
     const dx = target_world.x() - eye.x();
     const dy = target_world.y() - eye.y();
@@ -2585,80 +2585,6 @@ test "sniper: a peer kills with one headshot or two body shots" {
             tickOnce(&rig.sim, TICK_PERIOD_S, &input_state.zero_command);
         }
         try testing.expectEqual(0, rig.sim.health.hp[2]);
-    }
-}
-
-test "hunt: the host hits a boar along its whole length, whichever way it faces, and nothing beside it" {
-    // Eight metres ahead, broadside or end on. Both sides of each end count:
-    // a volume that did not turn with the boar would pass half of these.
-    const Region = @TypeOf(@as(SimState, undefined).host_last_hit_region);
-    const right = std.math.pi / 2.0;
-    const Case = struct { yaw: f32, aside: f32, height: f32, wanted: ?Region };
-    for ([_]Case{
-        .{ .yaw = right, .aside = 0.80, .height = 0.60, .wanted = .head },
-        .{ .yaw = right, .aside = -0.80, .height = 0.60, .wanted = .body },
-        .{ .yaw = -right, .aside = -0.80, .height = 0.60, .wanted = .head },
-        .{ .yaw = -right, .aside = 0.80, .height = 0.60, .wanted = .body },
-        .{ .yaw = right, .aside = 1.15, .height = 0.60, .wanted = null },
-        .{ .yaw = right, .aside = -1.15, .height = 0.60, .wanted = null },
-        .{ .yaw = right, .aside = 0, .height = 1.30, .wanted = null },
-        .{ .yaw = std.math.pi, .aside = 0, .height = 0.60, .wanted = .head },
-        .{ .yaw = std.math.pi, .aside = 0.5, .height = 0.60, .wanted = null },
-        .{ .yaw = 0, .aside = 0, .height = 0.60, .wanted = .body },
-    }) |case| {
-        var rig = try TestRig.init(testing.allocator);
-        defer rig.deinit(testing.allocator);
-        const pp = try allocPeerPlayers(testing.allocator);
-        defer testing.allocator.destroy(pp);
-        var stub: FireWithViewTickStub = .{ .target_slot = 999, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
-        simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), fireWithViewTickLookupFn);
-        rig.sim.hunt = true;
-        peers.peerActivate(pp, 0, math.Vec3.init(8, 0, 1), case.yaw);
-        var cmd = input_state.zero_command;
-        cmd.weapon = .sniper;
-        for (0..32) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
-
-        aimLookAt(&rig.sim.player, math.Vec3.init(8, case.aside, case.height));
-        cmd.fire = 1;
-        tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
-        try testing.expectEqual(1, rig.sim.weapon.shots_fired);
-        try testing.expectEqual(@intFromBool(case.wanted != null), rig.sim.host_capsule_hits_landed);
-        if (case.wanted) |region| try testing.expectEqual(region, rig.sim.host_last_hit_region);
-        const left: u16 = if (case.wanted) |region| (if (region == .head) 0 else 35) else vitals.MAX_HP;
-        try testing.expectEqual(left, rig.sim.health.hp[0]);
-        if (left != 35) continue;
-        // Its wound stays, long after a player's would have healed.
-        cmd.fire = 0;
-        for (0..2 * vitals.REGEN_DELAY_TICKS) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
-        try testing.expectEqual(35, rig.sim.health.hp[0]);
-    }
-}
-
-test "hunt: a rifle kills a boar with one round to the head or five to the body" {
-    // Broadside, eight metres ahead, so the head is on one side of the middle
-    // and the rump on the other. Against a player the head shot would not kill
-    // and the body would take fifteen.
-    const Case = struct { aside: f32, rounds: u32 };
-    for ([_]Case{ .{ .aside = 0.80, .rounds = 1 }, .{ .aside = -0.80, .rounds = 5 } }) |case| {
-        var rig = try TestRig.init(testing.allocator);
-        defer rig.deinit(testing.allocator);
-        const pp = try allocPeerPlayers(testing.allocator);
-        defer testing.allocator.destroy(pp);
-        var stub: FireWithViewTickStub = .{ .target_slot = 999, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
-        simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), fireWithViewTickLookupFn);
-        rig.sim.hunt = true;
-        peers.peerActivate(pp, 0, math.Vec3.init(8, 0, 1), std.math.pi / 2.0);
-        var cmd = input_state.zero_command;
-        for (0..32) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
-
-        cmd.fire = 1;
-        for (0..2 * limits.SIM_HZ) |_| {
-            if (rig.sim.health.hp[0] == 0) break;
-            aimLookAt(&rig.sim.player, math.Vec3.init(8, case.aside, 0.60));
-            tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
-        }
-        try testing.expectEqual(0, rig.sim.health.hp[0]);
-        try testing.expectEqual(case.rounds, rig.sim.host_capsule_hits_landed);
     }
 }
 

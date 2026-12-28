@@ -1,0 +1,148 @@
+//! How a boar hunt differs from a fight between people (`sim/rules.zig`).
+//! Every peer is a boar, and the host hunts them.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const hog = @import("../geom/hog.zig");
+const limits = @import("../limits.zig");
+const maps = @import("../maps/maps.zig");
+const math = @import("../core/math.zig");
+const pawn = @import("../game/player.zig");
+const peers = @import("../sim/peer_players.zig");
+const rulebook = @import("../sim/rules.zig");
+const snapshot = @import("../core/snapshot.zig");
+const teams = @import("../sim/teams.zig");
+const vitals = @import("../sim/health.zig");
+const weapons = @import("../sim/weapons.zig");
+
+/// Two bursts into a boar's body kill it, with one round to spare. With a
+/// player's numbers it would take five, and it bolts at the first.
+const DAMAGE_PER_HIT: u16 = 24;
+
+comptime {
+    assert(4 * @as(u32, DAMAGE_PER_HIT) < vitals.MAX_HP);
+    assert(5 * @as(u32, DAMAGE_PER_HIT) >= vitals.MAX_HP);
+    assert(limits.MAX_HOGS * hog.VOLUME_COUNT <= limits.MAX_HIT_CAPSULES);
+}
+
+pub const rules: rulebook.Rules = .{
+    // Boars wear no shield.
+    .head_kills = true,
+    .body_damage_min = DAMAGE_PER_HIT,
+    .peers_heal = false,
+    .spotFor = spotFor,
+    .appendVolumes = appendVolumes,
+};
+
+/// The hunter always returns to the stand, the map's first spawn. Boars take
+/// turns at the others, however near the hunter is: a hunt is no duel.
+pub fn spotFor(who: u32, turn: u32) teams.Spot {
+    assert(who < vitals.HEALTH_TABLE_SIZE);
+    const herd: u32 = @intCast(maps.active.spawns.len - 1);
+    assert(herd > 0);
+    return peers.peerSpawnForSlot(if (who == vitals.HOST_INDEX) 0 else 1 + (who +% turn) % herd);
+}
+
+/// A boar's volumes lie in a row along its body, so unlike a person's they
+/// turn with it.
+fn appendVolumes(out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u32, boar: *const pawn.Player, id: u32) void {
+    assert(count.* + hog.VOLUME_COUNT <= out.len);
+    assert(id < snapshot.PLAYER_ID_HOST);
+    const ground = boar.position.z() + hog.GROUND_Z;
+    for (hog.volumes(hog.dipOf(boar.pitch))) |volume| {
+        out[count.*] = .{
+            .centre = math.Vec3.init(
+                boar.position.x() + volume.x * @cos(boar.yaw),
+                boar.position.y() + volume.x * @sin(boar.yaw),
+                ground + (volume.low + volume.high) * 0.5,
+            ),
+            .height = volume.high - volume.low,
+            .radius = volume.radius,
+            .id = id,
+            .region = if (volume.head) .head else .body,
+            .shape = .cylinder,
+        };
+        count.* += 1;
+    }
+}
+
+// The hunt runs on the shared simulation, so its tests borrow that suite's rig.
+const testing = std.testing;
+const driver = @import("../sim/tick.zig");
+const input_state = @import("../game/input_state.zig");
+const stand = @import("../sim/tick_test.zig");
+
+test "hunt: the host hits a boar along its whole length, whichever way it faces, and nothing beside it" {
+    // Eight metres ahead, broadside or end on. Both sides of each end count:
+    // a volume that did not turn with the boar would pass half of these.
+    const Region = @TypeOf(@as(driver.SimState, undefined).host_last_hit_region);
+    const right = std.math.pi / 2.0;
+    const Case = struct { yaw: f32, aside: f32, height: f32, wanted: ?Region };
+    for ([_]Case{
+        .{ .yaw = right, .aside = 0.80, .height = 0.60, .wanted = .head },
+        .{ .yaw = right, .aside = -0.80, .height = 0.60, .wanted = .body },
+        .{ .yaw = -right, .aside = -0.80, .height = 0.60, .wanted = .head },
+        .{ .yaw = -right, .aside = 0.80, .height = 0.60, .wanted = .body },
+        .{ .yaw = right, .aside = 1.15, .height = 0.60, .wanted = null },
+        .{ .yaw = right, .aside = -1.15, .height = 0.60, .wanted = null },
+        .{ .yaw = right, .aside = 0, .height = 1.30, .wanted = null },
+        .{ .yaw = std.math.pi, .aside = 0, .height = 0.60, .wanted = .head },
+        .{ .yaw = std.math.pi, .aside = 0.5, .height = 0.60, .wanted = null },
+        .{ .yaw = 0, .aside = 0, .height = 0.60, .wanted = .body },
+    }) |case| {
+        var rig = try stand.TestRig.init(testing.allocator);
+        defer rig.deinit(testing.allocator);
+        const pp = try stand.allocPeerPlayers(testing.allocator);
+        defer testing.allocator.destroy(pp);
+        var stub: stand.FireWithViewTickStub = .{ .target_slot = 999, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
+        driver.simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), stand.fireWithViewTickLookupFn);
+        rig.sim.rules = &rules;
+        peers.peerActivate(pp, 0, math.Vec3.init(8, 0, 1), case.yaw);
+        var cmd = input_state.zero_command;
+        cmd.weapon = .sniper;
+        for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+
+        stand.aimLookAt(&rig.sim.player, math.Vec3.init(8, case.aside, case.height));
+        cmd.fire = 1;
+        driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+        try testing.expectEqual(1, rig.sim.weapon.shots_fired);
+        try testing.expectEqual(@intFromBool(case.wanted != null), rig.sim.host_capsule_hits_landed);
+        if (case.wanted) |region| try testing.expectEqual(region, rig.sim.host_last_hit_region);
+        const left: u16 = if (case.wanted) |region| (if (region == .head) 0 else 35) else vitals.MAX_HP;
+        try testing.expectEqual(left, rig.sim.health.hp[0]);
+        if (left != 35) continue;
+        // Its wound stays, long after a player's would have healed.
+        cmd.fire = 0;
+        for (0..2 * vitals.REGEN_DELAY_TICKS) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+        try testing.expectEqual(35, rig.sim.health.hp[0]);
+    }
+}
+
+test "hunt: a rifle kills a boar with one round to the head or five to the body" {
+    // Broadside, eight metres ahead, so the head is on one side of the middle
+    // and the rump on the other. Against a player the head shot would not kill
+    // and the body would take fifteen.
+    const Case = struct { aside: f32, rounds: u32 };
+    for ([_]Case{ .{ .aside = 0.80, .rounds = 1 }, .{ .aside = -0.80, .rounds = 5 } }) |case| {
+        var rig = try stand.TestRig.init(testing.allocator);
+        defer rig.deinit(testing.allocator);
+        const pp = try stand.allocPeerPlayers(testing.allocator);
+        defer testing.allocator.destroy(pp);
+        var stub: stand.FireWithViewTickStub = .{ .target_slot = 999, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
+        driver.simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), stand.fireWithViewTickLookupFn);
+        rig.sim.rules = &rules;
+        peers.peerActivate(pp, 0, math.Vec3.init(8, 0, 1), std.math.pi / 2.0);
+        var cmd = input_state.zero_command;
+        for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+
+        cmd.fire = 1;
+        for (0..2 * limits.SIM_HZ) |_| {
+            if (rig.sim.health.hp[0] == 0) break;
+            stand.aimLookAt(&rig.sim.player, math.Vec3.init(8, case.aside, 0.60));
+            driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+        }
+        try testing.expectEqual(0, rig.sim.health.hp[0]);
+        try testing.expectEqual(case.rounds, rig.sim.host_capsule_hits_landed);
+    }
+}

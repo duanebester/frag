@@ -20,7 +20,6 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const hog = @import("../../geom/hog.zig");
 const limits = @import("../../limits.zig");
 const math = @import("../../core/math.zig");
 const peers = @import("../peer_players.zig");
@@ -242,30 +241,6 @@ fn packLiveCapsulesForPeerFirer(
     return count;
 }
 
-/// Append the volumes of a boar in a player's slot. They lie in a row along
-/// its body, so unlike a player's they turn with it.
-fn appendHogHitboxes(out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u32, boar: *const pawn.Player, id: u32) void {
-    comptime assert(limits.MAX_HOGS * hog.VOLUME_COUNT <= limits.MAX_HIT_CAPSULES);
-    assert(count.* + hog.VOLUME_COUNT <= out.len);
-    assert(id < snapshot.PLAYER_ID_HOST);
-    const ground = boar.position.z() + hog.GROUND_Z;
-    for (hog.volumes(hog.dipOf(boar.pitch))) |volume| {
-        out[count.*] = .{
-            .centre = math.Vec3.init(
-                boar.position.x() + volume.x * @cos(boar.yaw),
-                boar.position.y() + volume.x * @sin(boar.yaw),
-                ground + (volume.low + volume.high) * 0.5,
-            ),
-            .height = volume.high - volume.low,
-            .radius = volume.radius,
-            .id = id,
-            .region = if (volume.head) .head else .body,
-            .shape = .cylinder,
-        };
-        count.* += 1;
-    }
-}
-
 /// Walk the matched history slot and emit a body + head
 /// `CapsuleTarget` pair per active player whose stable id is *not*
 /// the firer's. Pure function; primitive args (CLAUDE rule 20).
@@ -357,7 +332,7 @@ pub fn packLivePeerCapsules(
         // `appendPlayerHitboxes` asserts the output cap internally;
         // each active peer contributes a body + head pair.
         assert(slot < snapshot.PLAYER_ID_HOST);
-        if (self.hunt) appendHogHitboxes(out, &count, &pp.players[slot], slot) else appendPlayerHitboxes(out, &count, pp.players[slot].position, @as(u32, slot));
+        if (self.rules.appendVolumes) |append| append(out, &count, &pp.players[slot], slot) else appendPlayerHitboxes(out, &count, pp.players[slot].position, @as(u32, slot));
     }
     return count;
 }

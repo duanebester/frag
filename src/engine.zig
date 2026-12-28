@@ -45,7 +45,6 @@ const dispatches = @import("ai/dispatch.zig");
 const drills = @import("ai/drill.zig");
 const squads = @import("ai/squad.zig");
 const boars = @import("ai/boar.zig");
-const respawn = @import("sim/systems/respawn.zig");
 const teams = @import("sim/teams.zig");
 const tactics = @import("ai/tactics.zig");
 const occlusion = @import("geom/ao.zig");
@@ -67,6 +66,7 @@ const gfx_sun_map = @import("gfx/sun_map.zig");
 const gfx_crop = @import("gfx/crop.zig");
 const gfx_vision = @import("gfx/vision.zig");
 const hog_field = @import("maps/hog_field.zig");
+const hunt_rules = @import("hunt/rules.zig");
 const map_bake = @import("geom/bake.zig");
 const accel = @import("core/bvh.zig");
 const geom = @import("geom/comptime.zig");
@@ -1648,7 +1648,7 @@ fn initBots(
 fn initHerd(self: *Engine, gpa: std.mem.Allocator) !void {
     assert(self.net == null);
     assert(self.bot_count <= limits.MAX_HOGS);
-    self.sim.hunt = true;
+    self.sim.rules = &hunt_rules.rules;
     // Night has to fall however good the hunter is, so kills end no round.
     self.sim.match.frag_limit = match.NO_FRAG_LIMIT;
     self.sim.match.time_limit_ticks = limits.HUNT_TIME_LIMIT_TICKS;
@@ -1656,7 +1656,7 @@ fn initHerd(self: *Engine, gpa: std.mem.Allocator) !void {
     self.sim.peer_respawn_delay_ticks = vitals.BOT_RESPAWN_DELAY_TICKS;
     for (0..self.bot_count) |index| {
         const slot: u32 = @intCast(index);
-        const spot = respawn.huntSpot(slot, 0);
+        const spot = hunt_rules.spotFor(slot, 0);
         peers.peerActivate(self.peer_players, slot, spot.position, spot.yaw);
         vitals.healthResetSlot(&self.sim.health, slot);
     }

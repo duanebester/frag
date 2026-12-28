@@ -635,6 +635,7 @@ comptime {
     _ = @import("ai/plays.zig");
     _ = @import("ai/squad.zig");
     _ = @import("ai/boar.zig");
+    _ = @import("hunt/rules.zig");
     _ = @import("sim/teams.zig");
     _ = @import("sim/combat_log.zig");
     _ = @import("sim/systems/bodies.zig");

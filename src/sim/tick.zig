@@ -102,6 +102,7 @@ const damage = @import("systems/damage.zig");
 const melee = @import("systems/melee.zig");
 const grenade = @import("systems/grenade.zig");
 const respawn = @import("systems/respawn.zig");
+const rulebook = @import("rules.zig");
 // Milestone 1 — the match "referee": the `SimState`-aware driver that
 // advances the phase clock, stamps the winner, and runs the round
 // reset. Named for what it does (a synonym for the bare `match`
@@ -238,9 +239,8 @@ pub const SimState = struct {
     /// Whether anyone plays as the host. Nobody does on a dedicated server
     /// (`respawn.benchHost`).
     host_plays: bool,
-    /// Whether every peer is a boar and the host hunts them. Only offline,
-    /// on a map for it (`maps.isHunt`).
-    hunt: bool,
+    /// What the game decides about a fight.
+    rules: *const rulebook.Rules,
 
     /// Lock-free SPSC ring of audio events (Pass 7.5.1). Borrowed
     /// pointer; the engine heap-allocates the 12 KiB ring once at
@@ -486,7 +486,7 @@ pub fn simInitInPlace(
     self.stage = null;
     self.teams = null;
     self.host_plays = true;
-    self.hunt = false;
+    self.rules = &.{};
     // Hit-feedback #1 — local-player connect counter starts at 0 so
     // the render watcher's first observation is a clean baseline,
     // and stays 0 across every headless run (no `.capsule` hit ever
@@ -791,7 +791,7 @@ fn prepareTick(self: *SimState) void {
         vitals.regenerate(
             &self.health,
             @intCast(self.tick_index & 0xFFFF_FFFF),
-            if (self.hunt) vitals.HOST_INDEX else 0,
+            if (self.rules.peers_heal) 0 else vitals.HOST_INDEX,
         );
     }
 
