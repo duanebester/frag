@@ -25,12 +25,15 @@ pub const Vision = enum(u32) {
 
     pub fn note(self: Vision) []const u8 {
         return switch (self) {
-            .eyes => "N: GOGGLES OFF",
-            .night => "N: NIGHT VISION",
-            .thermal => "N: THERMAL",
+            .eyes => KEY_HINT ++ "GOGGLES OFF",
+            .night => KEY_HINT ++ "NIGHT VISION",
+            .thermal => KEY_HINT ++ "THERMAL",
         };
     }
 };
+
+/// A phone has a button for it instead of a key.
+const KEY_HINT = if (@import("builtin").target.os.tag == .ios) "" else "N: ";
 
 /// Mirrored in `vision.metal`.
 pub const Uniforms = extern struct {

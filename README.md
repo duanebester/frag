@@ -134,6 +134,16 @@ under Settings → General → VPN & Device Management.
 The left thumb walks: a stick appears where it lands. Any other finger aims,
 also while it holds a button, so the thumb that fires can follow a target.
 
+`zig build ios-hunt` takes the same flags and installs the boar hunt as an app
+of its own beside frag. Its bundle ID ends in `.fraghunt`, so it needs a
+profile of its own. In the hunt, turning or tilting the phone aims as well:
+
+- Drag on the open part of the right side to turn further than your arms do.
+  The phone does not aim while that thumb is down, so swing it back to where it
+  is comfortable and then lift the thumb.
+- A thumb on FIRE does not stop the phone from aiming.
+- EYES switches between bare eyes, night vision and thermal.
+
 ### Command-line flags
 
 The binary accepts a small set of flags (everything after `--` is forwarded

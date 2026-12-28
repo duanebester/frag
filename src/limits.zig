@@ -781,6 +781,15 @@ comptime {
 /// ten; two thumbs and a stray palm fit easily.
 pub const MAX_TOUCHES: u32 = 10;
 
+/// Samples of an iPhone's motion sensors that wait for the next frame. They
+/// come 100 times a second, so this is more than half a second of them.
+pub const MAX_MOTION_SAMPLES: u32 = 64;
+
+comptime {
+    // The counts wrap around, which only works out for a power of two.
+    assert(@popCount(MAX_MOTION_SAMPLES) == 1);
+}
+
 /// How much larger the HUD is than its share of a desktop screen. An iPhone
 /// is about as many pixels high, but only 6 cm.
 pub const HUD_SCALE: f32 = if (@import("builtin").target.os.tag == .ios) 1.5 else 1;

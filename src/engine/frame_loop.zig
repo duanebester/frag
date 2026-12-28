@@ -281,6 +281,7 @@ fn runInputPhase(self: *Engine) u64 {
     // the frame. The drain also reports the newest fresh fire/look
     // timestamp this frame for click-to-photon (perf tier 2),
     // returned at the end of the phase.
+    if (engine_root.on_phone) engine_root.feelPhone(self);
     const drain = drainInputRingIntoState(&self.input_ring, &self.input_state);
     if (self.input_state.quit_requested) self.running = false;
     builder.press(self, clock.nowNanoseconds());
@@ -1371,7 +1372,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
         .yaw = self.view_yaw,
         .match = if (client != null and client.?.board_tick == 0) null else &self.sim.match,
         .teams = self.sim.teams,
-        .grenades = self.sim.weapon.grenades,
+        .grenades = if (engine_root.on_phone and !self.touch.has(.grenade)) null else self.sim.weapon.grenades,
         .rounds = self.sim.weapon.rounds,
         .weapon = self.sim.weapon.kind,
         .scope = gfx_viewmodel.scopeShare(&self.viewmodel),

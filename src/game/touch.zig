@@ -2,7 +2,8 @@
 //!
 //! The left thumb walks: a stick appears wherever it lands. Every other
 //! finger turns the view as it drags, also one that is on a button, so the
-//! thumb that fires can keep aiming.
+//! thumb that fires can keep aiming. A game may choose other buttons, and
+//! have the phone itself aim as well (`Kit`).
 //!
 //! Fingers become the events a keyboard and mouse send (`platform/input.zig`),
 //! so nothing after the input ring knows that this is a phone. All lengths
@@ -17,7 +18,7 @@ const limits = @import("../limits.zig");
 
 pub const Point = struct { x: f32, y: f32 };
 
-pub const Button = enum { fire, zoom, jump, reload, grenade, melee, stats };
+pub const Button = enum { fire, zoom, jump, reload, grenade, melee, stats, goggles };
 pub const BUTTONS: u32 = @typeInfo(Button).@"enum".field_names.len;
 
 pub const Disc = struct { center: Point, radius: f32 };
@@ -32,6 +33,19 @@ const STICK_SHARE: f32 = 0.42;
 const LOOK_GAIN: f32 = 2.6;
 /// A thumb that misses a button by this much still presses it.
 const BUTTON_SLACK: f32 = 6;
+
+/// What a game wants from the phone beyond the thumbs.
+pub const Kit = struct {
+    /// Turning the phone aims too (`motion.zig`).
+    motion: bool = false,
+    buttons: std.EnumSet(Button) = .initMany(&.{ .fire, .zoom, .jump, .reload, .grenade, .melee, .stats }),
+};
+
+/// Boars are not worth a grenade and too quick to hit.
+pub const HUNT: Kit = .{
+    .motion = true,
+    .buttons = .initMany(&.{ .fire, .zoom, .jump, .reload, .stats, .goggles }),
+};
 
 /// The usable part of the screen.
 pub const Area = struct {
@@ -48,15 +62,17 @@ const Finger = struct { id: usize, role: Role, at: Point };
 
 pub const Controls = struct {
     area: Area,
+    kit: Kit,
     fingers: [limits.MAX_TOUCHES]Finger,
     finger_count: u32,
     /// Where the walking thumb landed.
     stick_origin: Point,
 
-    pub fn initInPlace(self: *Controls, area: Area) void {
+    pub fn initInPlace(self: *Controls, area: Area, kit: Kit) void {
         assert(area.width > 0);
         assert(area.height > 0);
         self.area = area;
+        self.kit = kit;
         self.finger_count = 0;
         self.stick_origin = .{ .x = 0, .y = 0 };
     }
@@ -137,6 +153,20 @@ pub const Controls = struct {
         return false;
     }
 
+    /// Whether turning the phone aims right now. A thumb on the open screen
+    /// takes over, so that the player can swing the phone back meanwhile. One
+    /// on a button does not: whoever fires still follows the boar.
+    /// For motion only in the scope, also ask for `zoomed` here.
+    pub fn motionAims(self: *const Controls) bool {
+        for (self.fingers[0..self.finger_count]) |*finger| if (finger.role == .look) return false;
+        return self.kit.motion;
+    }
+
+    /// Whether this game has the button at all.
+    pub fn has(self: *const Controls, button: Button) bool {
+        return self.kit.buttons.contains(button);
+    }
+
     /// Where a button is. They fan out around the right thumb's resting
     /// place, with the ones pressed in a fight closest to it.
     pub fn place(self: *const Controls, button: Button) Disc {
@@ -147,6 +177,7 @@ pub const Controls = struct {
             .fire => .{ .center = .{ .x = right - 92, .y = bottom - 92 }, .radius = 40 },
             .jump => .{ .center = .{ .x = right - 28, .y = bottom - 32 }, .radius = 28 },
             .zoom => .{ .center = .{ .x = right - 28, .y = bottom - 148 }, .radius = 28 },
+            .goggles => .{ .center = .{ .x = right - 28, .y = bottom - 212 }, .radius = 24 },
             .reload => .{ .center = .{ .x = right - 104, .y = bottom - 176 }, .radius = 24 },
             .melee => .{ .center = .{ .x = right - 176, .y = bottom - 112 }, .radius = 24 },
             .grenade => .{ .center = .{ .x = right - 164, .y = bottom - 40 }, .radius = 24 },
@@ -156,6 +187,7 @@ pub const Controls = struct {
 
     fn roleAt(self: *const Controls, at: Point) Role {
         for (std.enums.values(Button)) |button| {
+            if (!self.has(button)) continue;
             const disc = self.place(button);
             const x = at.x - disc.center.x;
             const y = at.y - disc.center.y;
@@ -188,6 +220,7 @@ fn sendButton(ring: *input.EventRing, button: Button, down: bool, now_ns: u64) v
         .grenade => sendKey(ring, keys.KEY_G, down, now_ns),
         .melee => sendKey(ring, keys.KEY_F, down, now_ns),
         .stats => sendKey(ring, keys.KEY_TAB, down, now_ns),
+        .goggles => sendKey(ring, keys.KEY_N, down, now_ns),
     }
 }
 
@@ -220,7 +253,7 @@ const Phone = struct {
     state: keys.InputState,
 
     fn initInPlace(self: *Phone) void {
-        self.controls.initInPlace(.{ .width = 874, .height = 402, .left = 62, .right = 62, .bottom = 20 });
+        self.controls.initInPlace(.{ .width = 874, .height = 402, .left = 62, .right = 62, .bottom = 20 }, .{});
         self.ring = .{};
         keys.initInPlace(&self.state);
         self.state.look_captured = true;
@@ -295,19 +328,56 @@ test "touch: leaving the app lets go of everything" {
     try testing.expect(phone.ring.pop() == null);
 }
 
+test "touch: the goggles switch once per press" {
+    var phone: Phone = undefined;
+    phone.initInPlace();
+    phone.controls.kit = HUNT;
+    phone.controls.press(&phone.ring, 1, phone.controls.place(.goggles).center, 1);
+    _ = phone.take();
+    try testing.expect(phone.state.vision_tapped);
+    phone.state.vision_tapped = false;
+    phone.controls.lift(&phone.ring, 1, 2);
+    _ = phone.take();
+    try testing.expect(!phone.state.vision_tapped);
+}
+
+test "touch: only a thumb that turns the view stops the phone from aiming" {
+    var phone: Phone = undefined;
+    phone.initInPlace();
+    try testing.expect(!phone.controls.motionAims());
+    phone.controls.kit = HUNT;
+    try testing.expect(phone.controls.motionAims());
+    // Walking and firing go on while the phone aims.
+    phone.controls.press(&phone.ring, 1, .{ .x = 150, .y = 250 }, 1);
+    phone.controls.press(&phone.ring, 2, phone.controls.place(.fire).center, 1);
+    try testing.expect(phone.controls.motionAims());
+    phone.controls.press(&phone.ring, 3, .{ .x = 500, .y = 60 }, 2);
+    try testing.expect(!phone.controls.motionAims());
+    phone.controls.move(&phone.ring, 3, .{ .x = 510, .y = 55 }, 3);
+    const command = phone.take();
+    try testing.expectApproxEqAbs(10 * LOOK_GAIN, command.mouse_delta_x, 1e-4);
+    try testing.expectApproxEqAbs(-5 * LOOK_GAIN, command.mouse_delta_y, 1e-4);
+    phone.controls.lift(&phone.ring, 3, 4);
+    try testing.expect(phone.controls.motionAims());
+}
+
 test "touch: no two buttons overlap, and all are on the smallest phone" {
-    var controls: Controls = undefined;
-    controls.initInPlace(.{ .width = 667, .height = 375 });
-    for (std.enums.values(Button), 0..) |button, index| {
-        const disc = controls.place(button);
-        try testing.expect(disc.center.x - disc.radius > controls.area.width * STICK_SHARE);
-        try testing.expect(disc.center.x + disc.radius <= controls.area.width);
-        try testing.expect(disc.center.y - disc.radius >= 0);
-        try testing.expect(disc.center.y + disc.radius <= controls.area.height);
-        for (std.enums.values(Button)[index + 1 ..]) |other| {
-            const next = controls.place(other);
-            const gap = std.math.hypot(disc.center.x - next.center.x, disc.center.y - next.center.y);
-            try testing.expect(gap >= disc.radius + next.radius);
+    for ([_]Kit{ .{}, HUNT }) |kit| {
+        var controls: Controls = undefined;
+        controls.initInPlace(.{ .width = 667, .height = 375 }, kit);
+        for (std.enums.values(Button), 0..) |button, index| {
+            if (!controls.has(button)) continue;
+            const disc = controls.place(button);
+            try testing.expect(disc.center.x - disc.radius > controls.area.width * STICK_SHARE);
+            try testing.expect(disc.center.x + disc.radius <= controls.area.width);
+            try testing.expect(disc.center.y - disc.radius >= 0);
+            try testing.expect(disc.center.y + disc.radius <= controls.area.height);
+            for (std.enums.values(Button)[index + 1 ..]) |other| {
+                if (!controls.has(other)) continue;
+                const next = controls.place(other);
+                const gap = std.math.hypot(disc.center.x - next.center.x, disc.center.y - next.center.y);
+                try testing.expect(gap >= disc.radius + next.radius);
+            }
         }
     }
 }

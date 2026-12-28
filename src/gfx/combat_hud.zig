@@ -194,7 +194,8 @@ pub const View = struct {
     match: ?*const match.MatchState,
     teams: ?*const teams.Teams,
     /// Left to throw.
-    grenades: u8,
+    /// Null where nobody can throw one.
+    grenades: ?u8,
     /// Left in the rifle. Shown only with the scope, which hides the
     /// rifle's own display.
     rounds: u8,
@@ -267,7 +268,7 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
     appendHurt(self, &canvas, view);
     if (self.health > 0) {
         appendHealth(self.health, &canvas);
-        appendGrenades(view.grenades, &canvas);
+        if (view.grenades) |count| appendGrenades(count, &canvas);
         if (view.world) |world| appendRadar(self, &canvas, view, world);
     } else if (self.killer != NOBODY and !(view.match != null and view.match.?.phase == .over)) {
         // The result covers its place.

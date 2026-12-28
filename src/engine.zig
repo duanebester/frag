@@ -106,6 +106,7 @@ const input = @import("platform/input.zig");
 const commands = @import("game/input_state.zig");
 const settings = @import("game/settings.zig");
 const touches = @import("game/touch.zig");
+const motions = @import("game/motion.zig");
 const math = @import("core/math.zig");
 const metal = @import("platform/metal.zig");
 const metal_api = @import("platform/metal_api.zig");
@@ -141,6 +142,7 @@ comptime {
 /// who sends the input and who runs the main loop.
 pub const on_phone = builtin.target.os.tag == .ios;
 const uikit = if (on_phone) @import("platform/uikit.zig") else struct {};
+const sensors = if (on_phone) @import("platform/motion.zig") else struct {};
 
 pub const Engine = struct {
     // Platform handles. `objc.Id` is `?*anyopaque`; non-null after init.
@@ -153,6 +155,9 @@ pub const Engine = struct {
     input_owner: input.Owner,
     /// Fingers on the glass, which feed the same ring. Unused on a Mac.
     touch: if (on_phone) touches.Controls else void,
+    /// The phone itself, as it turns. Hears nothing unless the game
+    /// asks for it (`touches.Kit`).
+    motion: if (on_phone) motions.Motion else void,
 
     /// Held-state derived from the input ring. Engine drains the
     /// ring each frame, applies events to `input_state`, then
@@ -667,7 +672,7 @@ pub noinline fn initInPlace(
     clock.init();
 
     if (on_phone) {
-        initPhone(self);
+        initPhone(self, net_config.phone);
     } else {
         initWindow(self, net_config.screen);
         initView(self, &net_config);
@@ -821,14 +826,15 @@ fn initView(self: *Engine, net_config: *const net_cli.Config) void {
 
 /// `initWindow` and `initView` on an iPhone. UIKit is running by now, and
 /// there is nothing to quit, resize or capture.
-fn initPhone(self: *Engine) void {
+fn initPhone(self: *Engine, kit: touches.Kit) void {
     const screen = uikit.openScreen();
     self.ns_app = objc.msg0(objc.Id, objc.cls("UIApplication"), objc.sel("sharedApplication"));
     self.window = .{ .ns_window = screen.window, .scale_factor = screen.scale };
     self.ns_view = screen.view;
     self.input_ring = .{};
     self.input_owner = .{ .ring = &self.input_ring };
-    self.touch.initInPlace(phoneArea(self));
+    self.touch.initInPlace(phoneArea(self), kit);
+    self.motion.initInPlace();
 
     self.running = true;
     self.quit_owner = .{ .running = &self.running };
@@ -867,6 +873,34 @@ fn onTouch(context: *anyopaque, touch: uikit.Touch) void {
     }
 }
 
+/// Before a frame reads its input: what the phone's sensors felt since the
+/// last one.
+pub fn feelPhone(self: *Engine) void {
+    if (!self.touch.kit.motion) return;
+    const right: f32 = switch (uikit.side()) {
+        .bottom_right => -1,
+        .bottom_left => 1,
+    };
+    for (0..limits.MAX_MOTION_SAMPLES) |_| {
+        const sample = sensors.take() orelse break;
+        self.motion.feel(&self.input_ring, &.{
+            .timestamp_ns = sample.timestamp_ns,
+            .turn = sample.turn,
+            .gravity = sample.gravity,
+            .right = math.Vec3.init(0, right, 0),
+        }, self.touch.motionAims());
+    }
+}
+
+/// UIKit runs the main loop from here on.
+fn listenToPhone(self: *Engine) void {
+    assert(self.display_link != null);
+    uikit.listen(.{ .context = self, .touch = onTouch, .layout = onPhoneLayout, .pause = onPhonePause });
+    if (!self.touch.kit.motion) return;
+    // Without sensors the thumb still aims.
+    if (sensors.init()) sensors.setRunning(true);
+}
+
 /// The next frame notices the new size (`metal.ensureDepthTexture`).
 fn onPhoneLayout(context: *anyopaque) void {
     const self: *Engine = @ptrCast(@alignCast(context));
@@ -879,7 +913,11 @@ fn onPhoneLayout(context: *anyopaque) void {
 fn onPhonePause(context: *anyopaque, paused: bool) void {
     const self: *Engine = @ptrCast(@alignCast(context));
     assert(self.display_link != null);
-    if (paused) self.touch.liftAll(&self.input_ring, clock.nowNanoseconds());
+    sensors.setRunning(!paused);
+    if (paused) {
+        self.touch.liftAll(&self.input_ring, clock.nowNanoseconds());
+        self.motion.initInPlace();
+    }
     vsync.setPaused(self.display_link, paused);
     coreaudio.setPaused(&self.audio, paused);
 }
@@ -1494,6 +1532,13 @@ fn initTimers(self: *Engine) void {
     );
     // Same interval: a long frame is measured in refresh intervals.
     drawable_pacing.initInPlace(&self.pacing, self.hitches.budget_ns);
+    if (on_phone) {
+        // An iPhone always hands its buffers back late. With two of them it
+        // shows 60 frames a second, and the detector cannot tell when the GPU
+        // is busy for more than half a frame.
+        self.pacing.raised = true;
+        metal.setDrawableCount(&self.renderer, limits.MAX_DRAWABLES);
+    }
 
     // Click-to-photon latency (perf tier 2). Same shape as the GPU
     // timer: init the consumer ring, then wire the render path's present
@@ -2091,7 +2136,7 @@ pub fn run(self: *Engine) void {
 
     cocoa.popAutoreleasePool(pool);
 
-    if (on_phone) return uikit.listen(.{ .context = self, .touch = onTouch, .layout = onPhoneLayout, .pause = onPhonePause });
+    if (on_phone) return listenToPhone(self);
 
     // Hand control to AppKit. Blocks until the quit path (app/window
     // delegate) flips `running` false and `step:` calls `stopMainLoop`.

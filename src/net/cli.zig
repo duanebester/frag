@@ -36,6 +36,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const limits = @import("../limits.zig");
+const touches = @import("../game/touch.zig");
 const map_card = @import("map_card.zig");
 const socket = @import("../platform/socket.zig");
 const teams = @import("../sim/teams.zig");
@@ -144,6 +145,9 @@ pub const Config = struct {
     /// `--look NAME` or `--look FILE`: start in that look. `--tron` is short for
     /// `--look tron`. Like the gun's, it never leaves this machine.
     look: ?[]const u8 = null,
+    /// Not from the command line: what the game wants from an iPhone. `main`
+    /// decides by the map.
+    phone: touches.Kit = .{},
     /// `--director`: something runs the bots, and the map if it can move.
     director: bool = false,
     /// `--adviser HOST:PORT`: a language model the director may listen to.

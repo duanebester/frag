@@ -51,6 +51,9 @@ pub const Events = struct {
     pause: *const fn (context: *anyopaque, paused: bool) void,
 };
 
+/// Which way the phone lies, named after the side its bottom is on.
+pub const Side = enum { bottom_left, bottom_right };
+
 /// Points at each edge that the camera, the corners or the home bar cover.
 pub const Insets = extern struct { top: f64, left: f64, bottom: f64, right: f64 };
 
@@ -62,6 +65,7 @@ pub const Screen = struct {
 };
 
 const ORIENTATIONS_LANDSCAPE: c_ulong = (1 << 3) | (1 << 4);
+const ORIENTATION_BOTTOM_LEFT: c_long = 4;
 const EDGES_ALL: c_ulong = 15;
 
 extern "c" fn UIApplicationMain(argc: c_int, argv: [*]?[*:0]u8, principal: objc.Id, delegate: objc.Id) c_int;
@@ -132,6 +136,15 @@ pub fn safeInsets(view: objc.Id) Insets {
     assert(insets.left >= 0);
     assert(insets.right >= 0);
     return insets;
+}
+
+/// iOS turns the picture over with the phone, without a new layout.
+pub fn side() Side {
+    assert(window_scene != null);
+    const geometry = objc.msg0(objc.Id, window_scene, objc.sel("effectiveGeometry"));
+    assert(geometry != null);
+    const orientation = objc.msg0(c_long, geometry, objc.sel("interfaceOrientation"));
+    return if (orientation == ORIENTATION_BOTTOM_LEFT) .bottom_left else .bottom_right;
 }
 
 fn nsString(text: [:0]const u8) objc.Id {

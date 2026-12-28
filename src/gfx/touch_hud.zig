@@ -20,6 +20,7 @@ pub fn append(controls: *const touch.Controls, frame: *hud.HudFrame, letters: *c
     assert(scale >= 1);
     const before = frame.instance_count;
     for (std.enums.values(touch.Button)) |button| {
+        if (!controls.has(button)) continue;
         const disc = controls.place(button);
         const held = controls.isHeld(button);
         appendDisc(frame, disc, scale, if (held) paint(WHITE, 0.45) else paint(PLATE, PLATE_ALPHA));
@@ -48,6 +49,7 @@ fn labelOf(button: touch.Button) []const u8 {
         .grenade => "NADE",
         .melee => "HIT",
         .stats => "INFO",
+        .goggles => "EYES",
     };
 }
 

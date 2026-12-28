@@ -386,8 +386,9 @@ pub fn build(b: *std.Build) void {
     // run to read what they print, so they always print all of it.
     const game_options = b.addOptions();
     game_options.addOption(bool, "log", wants_log);
+    game_options.addOption(?[]const u8, "map", null);
     for ([_]*std.Build.Module{ exe.root_module, server_exe.root_module }) |module| module.addOptions("build_options", game_options);
-    @import("build/ios.zig").addSteps(b, optimize, game_options);
+    @import("build/ios.zig").addSteps(b, optimize, wants_log);
     const tool_options = b.addOptions();
     tool_options.addOption(bool, "log", true);
     for ([_]*std.Build.Module{

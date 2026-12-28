@@ -55,6 +55,8 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (net_config.director and net_config.mode == .offline and net_config.map == null) net_config.map = "skyline_shifting";
+    // Nobody can pass a flag to an app they open from the home screen.
+    if (net_config.map == null) net_config.map = @import("build_options").map;
     const map = (try chooseMap(init.gpa, init.arena.allocator(), &net_config)).desc;
 
     if (maps.isHunt(map)) try fillHunt(&net_config);
@@ -117,6 +119,7 @@ fn fillHunt(net_config: *net_cli.Config) !void {
     if (!net_config.bots_explicit) net_config.bot_count = 1;
     net_config.bots_explicit = true;
     if (net_config.gun == null) net_config.gun = "honey_badger";
+    net_config.phone = @import("game/touch.zig").HUNT;
     assert(net_config.bot_count <= limits.MAX_HOGS);
     assert(net_config.gun != null);
 }
@@ -431,6 +434,7 @@ comptime {
     _ = @import("game/input_state.zig");
     _ = @import("game/player.zig");
     _ = @import("game/settings.zig");
+    _ = @import("game/motion.zig");
     _ = @import("game/touch.zig");
 
     // Milestone 1 — frag-limit deathmatch. `game/match.zig` is a pure
