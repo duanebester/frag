@@ -26,7 +26,8 @@
 //! its width at each end, so different ones make it taper, and
 //! `roll_degrees` turns it about its length. A rod has eight sides. Parts are
 //! `.metal` unless `material` says otherwise. `.moves = .bolt` slides a part
-//! back with each shot, and `.moves = .magazine` drops it during a reload.
+//! back with each shot, and `.moves = .magazine` drops it during a
+//! reload, before the front hand brings it back.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -127,7 +128,8 @@ pub fn parse(
             .display = math.Vec4.fromVec3(vector(text.display.at), text.display.half_height),
         },
     };
-    if (text.front_hand) |palm| gun.front_hand = vector(palm);
+    if (text.front_hand) |palm| gun.fit.front_hand = vector(palm);
+    if (rifle.magazineFoot(gun.pieces)) |foot| gun.fit.magazine = foot;
     inline for (@typeInfo(Paint).@"enum".field_names) |name| {
         if (@field(text.colors, name)) |hex| gun.fit.tints[@backingInt(@field(rifle.Material, name))] = linearColor(hex);
     }
@@ -280,7 +282,7 @@ test "gun file: text becomes the gun it describes" {
     try testing.expectApproxEqAbs(std.math.pi / 2.0, box.roll, 1e-6);
     try testing.expectEqual(rifle.Material.glass, box.material);
     try testing.expectEqual(rifle.Joint.magazine, box.joint);
-    try testing.expectEqual(math.Vec3.init(0.2, 0.03, -0.04), gun.front_hand);
+    try testing.expectEqual(math.Vec3.init(0.2, 0.03, -0.04), gun.fit.front_hand);
     try testing.expectEqual(math.Vec4.init(0.06, -0.01, 0.05, 0.012), gun.fit.display);
     try testing.expectEqual(7.5, gun.fit.zoom);
     try testing.expectEqual(.sniper, gun.kind);

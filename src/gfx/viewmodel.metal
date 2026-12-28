@@ -6,14 +6,16 @@
 using namespace metal;
 
 struct Vertex {
-    float4 position; // w = joint: 1 bolt, 2 flash, 3 magazine
+    float4 position; // w = joint: 1 bolt, 2 flash, 3 magazine, 4 hand
     float4 normal;   // w = material
 };
 
 struct ViewmodelUniforms {
     float4x4 clip;
+    float4x4 hand;     // the front hand's move away from the handguard
+    float4x4 magazine; // and the magazine's out of the rifle
     float4 sun;   // xyz = unit direction from the sun, w = ambient floor
-    float4 up;    // xyz = world up, w = magazine travel in metres
+    float4 up;    // xyz = world up
     float4 eye;   // xyz = camera position, w = low round count
     float4 state; // flash size, flash roll, bolt travel in metres, rounds
     float4 muzzle;  // xyz, w = how much sun reaches the rifle
@@ -85,12 +87,17 @@ vertex VsRifleOut viewmodel_vertex(
         spike.yz = float2(c * spike.y - s * spike.z, s * spike.y + c * spike.z);
         p = U.muzzle.xyz + spike * U.state.x;
     }
-    if (v.position.w == 3.0) p.z -= U.up.w;
+    float3 n = v.normal.xyz;
+    if (v.position.w >= 3.0) {
+        float4x4 move = v.position.w == 3.0 ? U.magazine : U.hand;
+        p = (move * float4(p, 1.0)).xyz;
+        n = (move * float4(n, 0.0)).xyz;
+    }
     uint material = uint(v.normal.w);
     VsRifleOut out;
     out.position = U.clip * float4(p, 1.0);
     out.local = p;
-    out.normal = v.normal.xyz;
+    out.normal = n;
     out.tint = U.tints[material].xyz;
     out.glow = material == 3 ? 2.0 : material == 4 ? 1.0 : 0.0;
     return out;

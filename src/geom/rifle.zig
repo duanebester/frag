@@ -23,8 +23,8 @@ const MATERIAL_COUNT = @typeInfo(Material).@"enum".field_names.len;
 
 /// Written to `position.w`. The bolt slides back on each shot. Flash
 /// pieces grow out of the muzzle and vanish within a few frames. The
-/// magazine drops out and comes back during a reload.
-pub const Joint = enum(u8) { none = 0, bolt = 1, flash = 2, magazine = 3 };
+/// magazine drops out during a reload, and the front hand brings a new one.
+pub const Joint = enum(u8) { none = 0, bolt = 1, flash = 2, magazine = 3, hand = 4 };
 
 pub const Piece = plates.Piece(Material, Joint);
 
@@ -66,8 +66,6 @@ pub const RED_ACCENT: math.Vec4 = math.Vec4.init(0.80, 0.04, 0.03, 0);
 
 pub const Gun = struct {
     pieces: []const Piece,
-    /// The palm of the hand that holds the front.
-    front_hand: math.Vec3 = FRONT_HAND,
     /// What it shoots like. The server decides what that means.
     kind: snapshot.WeaponKind = .rifle,
     fit: Fit,
@@ -84,8 +82,27 @@ pub const Fit = struct {
     /// Middle of the ammo display, which faces the shooter, and in `w` half
     /// its height. The shader lights the digits, so they cost no geometry.
     display: math.Vec4,
+    /// The palm of the hand that holds the front.
+    front_hand: math.Vec3 = FRONT_HAND,
+    /// Underside of the magazine, where that hand holds a new one. A gun
+    /// without a magazine is reloaded in front of its trigger guard.
+    magazine: math.Vec3 = math.Vec3.init(0.12, 0, -0.10),
     tints: [MATERIAL_COUNT]math.Vec4 = TINTS,
 };
+
+/// The lowest end of the magazine among `pieces`, or null without one.
+pub fn magazineFoot(pieces: []const Piece) ?math.Vec3 {
+    assert(pieces.len > 0);
+    assert(pieces.len <= limits.MAX_GUN_PIECES);
+    var foot: ?math.Vec3 = null;
+    for (pieces) |piece| {
+        if (piece.joint != .magazine) continue;
+        for ([_][3]f32{ piece.from, piece.to }) |end| {
+            if (foot == null or end[2] < foot.?.z()) foot = vector(end);
+        }
+    }
+    return foot;
+}
 
 // =============================================================================
 // Checks
@@ -159,17 +176,17 @@ const back_hand = [_]Piece{
     .{ .from = .{ -0.28, -0.17, -0.25 }, .to = .{ -0.035, -0.016, -0.095 }, .from_half = .{ 0.055, 0.050 }, .to_half = .{ 0.032, 0.030 } },
 };
 
-/// Held under the handguard, and moved with `Gun.front_hand`.
+/// Held under the handguard, and moved with `Fit.front_hand`.
 const front_hand = [_]Piece{
     // Left hand under the handguard, with thumb and fingers up its side.
-    .{ .from = .{ 0.215, 0.006, -0.076 }, .to = .{ 0.325, 0.004, -0.068 }, .from_half = .{ 0.022, 0.037 }, .to_half = .{ 0.018, 0.032 } },
-    .{ .from = .{ 0.245, 0.040, -0.062 }, .to = .{ 0.262, 0.034, -0.020 }, .from_half = .{ 0.012, 0.009 }, .to_half = .{ 0.009, 0.006 } },
-    .{ .from = .{ 0.272, 0.038, -0.060 }, .to = .{ 0.287, 0.033, -0.022 }, .from_half = .{ 0.011, 0.009 }, .to_half = .{ 0.008, 0.006 } },
-    .{ .from = .{ 0.298, 0.036, -0.058 }, .to = .{ 0.311, 0.031, -0.024 }, .from_half = .{ 0.010, 0.008 }, .to_half = .{ 0.007, 0.005 } },
+    .{ .from = .{ 0.215, 0.006, -0.076 }, .to = .{ 0.325, 0.004, -0.068 }, .from_half = .{ 0.022, 0.037 }, .to_half = .{ 0.018, 0.032 }, .joint = .hand },
+    .{ .from = .{ 0.245, 0.040, -0.062 }, .to = .{ 0.262, 0.034, -0.020 }, .from_half = .{ 0.012, 0.009 }, .to_half = .{ 0.009, 0.006 }, .joint = .hand },
+    .{ .from = .{ 0.272, 0.038, -0.060 }, .to = .{ 0.287, 0.033, -0.022 }, .from_half = .{ 0.011, 0.009 }, .to_half = .{ 0.008, 0.006 }, .joint = .hand },
+    .{ .from = .{ 0.298, 0.036, -0.058 }, .to = .{ 0.311, 0.031, -0.024 }, .from_half = .{ 0.010, 0.008 }, .to_half = .{ 0.007, 0.005 }, .joint = .hand },
     // Its cuff, sleeve and forearm guard.
-    .{ .from = .{ 0.170, 0.050, -0.116 }, .to = .{ 0.220, 0.024, -0.086 }, .from_half = .{ 0.034, 0.036 }, .to_half = .{ 0.028, 0.032 }, .material = .accent },
-    .{ .from = .{ -0.10, 0.19, -0.286 }, .to = .{ 0.175, 0.048, -0.114 }, .from_half = .{ 0.046, 0.046 }, .to_half = .{ 0.029, 0.031 } },
-    .{ .from = .{ -0.02, 0.150, -0.204 }, .to = .{ 0.140, 0.067, -0.104 }, .from_half = .{ 0.012, 0.030 }, .to_half = .{ 0.008, 0.022 }, .material = .shell },
+    .{ .from = .{ 0.170, 0.050, -0.116 }, .to = .{ 0.220, 0.024, -0.086 }, .from_half = .{ 0.034, 0.036 }, .to_half = .{ 0.028, 0.032 }, .material = .accent, .joint = .hand },
+    .{ .from = .{ -0.10, 0.19, -0.286 }, .to = .{ 0.175, 0.048, -0.114 }, .from_half = .{ 0.046, 0.046 }, .to_half = .{ 0.029, 0.031 }, .joint = .hand },
+    .{ .from = .{ -0.02, 0.150, -0.204 }, .to = .{ 0.140, 0.067, -0.104 }, .from_half = .{ 0.012, 0.030 }, .to_half = .{ 0.008, 0.022 }, .material = .shell, .joint = .hand },
 };
 
 /// A star of thin spikes from the muzzle: solid geometry, so the flash needs
@@ -208,7 +225,7 @@ pub noinline fn build(bench: *Workbench, gun: *const Gun) plates.Mesh {
     var count: u32 = 0;
     count = append(bench, count, gun.pieces, math.Vec3.zero);
     count = append(bench, count, &back_hand, math.Vec3.zero);
-    count = append(bench, count, &front_hand, gun.front_hand.sub(FRONT_HAND));
+    count = append(bench, count, &front_hand, gun.fit.front_hand.sub(FRONT_HAND));
     count = append(bench, count, &flash_spikes, gun.fit.muzzle);
     count = append(bench, count, &.{displayFace(&gun.fit)}, math.Vec3.zero);
     const vertices = bench.vertices[0 .. count * plates.PIECE_VERTS];

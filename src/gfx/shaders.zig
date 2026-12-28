@@ -941,9 +941,13 @@ pub const peer_fragment_fn_name: [:0]const u8 = "peer_fragment";
 pub const ViewmodelUniforms = extern struct {
     /// Rifle space to clip space, recoil and sway included.
     clip: math.Mat4,
+    /// Where the front hand and the magazine are, against their places on a
+    /// rifle held ready. Both turn and move without stretching.
+    hand: math.Mat4,
+    magazine: math.Mat4,
     /// `xyz` = unit direction from the sun. `.w` = ambient floor in [0,1].
     sun: math.Vec4,
-    /// `xyz` = world up; `.w` = how far the magazine is out, in metres.
+    /// `xyz` = world up; `.w` is 0.
     up: math.Vec4,
     /// `xyz` = camera position; `.w` = the rounds from which the display is red.
     eye: math.Vec4,
@@ -958,7 +962,7 @@ pub const ViewmodelUniforms = extern struct {
 };
 
 comptime {
-    assert(@sizeOf(ViewmodelUniforms) == 272);
+    assert(@sizeOf(ViewmodelUniforms) == 400);
     assert(@alignOf(ViewmodelUniforms) == 16);
 }
 

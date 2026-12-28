@@ -19,6 +19,7 @@ const assert = std.debug.assert;
 
 const buffers = @import("buffers.zig");
 const gfx_camera = @import("camera.zig");
+const guns = @import("../guns/guns.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const objc = @import("../platform/objc.zig");
@@ -106,19 +107,44 @@ const TOSS_MOVE_M: math.Vec3 = math.Vec3.init(-0.06, -0.07, -0.13);
 const TOSS_ROLL_RAD: f32 = 0.55;
 const TOSS_DROP_RAD: f32 = 0.30;
 
-/// A reload tips the rifle and keeps the ammo display in view. The magazine
-/// changes below the screen, because holding the rifle high enough to show
-/// it covers the crosshair. It is level again when the simulation lets it fire.
-const RELOAD_TIPPED_S: f32 = 1.25;
+/// A reload swings the barrel to the left and leans the top away, which
+/// brings the magazine into view below the crosshair. It is level again when
+/// the simulation lets it fire.
+const RELOAD_TIPPED_S: f32 = 1.22;
 const RELOAD_SETTLE: f32 = 13.0;
-const RELOAD_MOVE_M: math.Vec3 = math.Vec3.init(-0.02, 0.03, 0.01);
-const RELOAD_ROLL_RAD: f32 = 0.42;
-const RELOAD_RAISE_RAD: f32 = 0.16;
-/// Far enough to leave the screen.
-const MAGAZINE_DROP_M: f32 = 0.35;
-const MAGAZINE_OUT_S: f32 = 0.38;
-const MAGAZINE_BACK_FROM_S: f32 = 0.75;
-const MAGAZINE_BACK_BY_S: f32 = 1.15;
+const RELOAD_TURN_RAD: f32 = 0.45;
+const RELOAD_ROLL_RAD: f32 = 0.50;
+const RELOAD_RAISE_RAD: f32 = 0.10;
+/// Where that puts the underside of the magazine from the eye. Fixed on the
+/// screen and not on the rifle, because guns carry their magazines in front
+/// of the grip or behind it.
+const RELOAD_SHOWS_M: math.Vec3 = math.Vec3.init(0.50, -0.13, -0.28);
+
+/// The old magazine falls free while the hand goes down for a new one. Both
+/// are out of sight when the magazine drawn becomes the new one.
+const MAGAZINE_FREE_S: f32 = 0.10;
+const MAGAZINE_PUSH_MPS: f32 = 0.3;
+const MAGAZINE_FALL_MPS2: f32 = 9.0;
+const MAGAZINE_NEW_S: f32 = 0.40;
+const HAND_DOWN_FROM_S: f32 = 0.04;
+const HAND_DOWN_BY_S: f32 = 0.34;
+/// It stops just under the well, then pushes the magazine home.
+const HAND_UP_BY_S: f32 = 0.68;
+const SEAT_FROM_S: f32 = 0.74;
+const SEAT_BY_S: f32 = 0.82;
+const HAND_BACK_FROM_S: f32 = 0.92;
+const HAND_BACK_BY_S: f32 = 1.20;
+/// Far enough to leave the screen, sleeve included.
+const HAND_DROP_M: f32 = 0.42;
+const SEAT_M: f32 = 0.045;
+/// Turns the arm on the magazine so that it comes from the player's left.
+const HAND_TURN_RAD: f32 = -0.45;
+/// How far the push lifts the rifle, and how fast it settles, per second.
+const SEAT_LIFT_M: f32 = 0.012;
+const SEAT_SETTLE: f32 = 14.0;
+/// A swing or a throw ends the reload at once, but the hand still has to
+/// travel back.
+const CANCEL_SETTLE: f32 = 20.0;
 
 const AIM_SECONDS: f32 = 0.12;
 /// How far up the rifle is when the view through the scope takes over. It
@@ -170,8 +196,7 @@ pub const Viewmodel = struct {
     toss: f32,
     /// 0 held level, 1 tipped for a reload.
     tipped: f32,
-    /// 0 in the rifle, 1 out of sight.
-    magazine_out: f32,
+    swap: Swap,
     /// 0 in the sun, 1 in the level's shade.
     shade: f32,
     /// 0 held ready, 1 sighted. Moves at a steady rate, so it reaches both
@@ -179,6 +204,18 @@ pub const Viewmodel = struct {
     aim: f32,
     rounds: u8,
     low_rounds: u8,
+};
+
+/// How far a reload has moved the parts it moves. All 0 while the rifle is
+/// loaded.
+const Swap = struct {
+    /// How far the magazine and the front hand are below their places.
+    magazine_m: f32 = 0,
+    hand_m: f32 = 0,
+    /// 0 with the hand under the handguard, 1 under the magazine.
+    reach: f32 = 0,
+    /// The push that seats the magazine, felt by the whole rifle.
+    lift_m: f32 = 0,
 };
 
 pub fn initInPlace(self: *Viewmodel, fit: *const rifle.Fit) void {
@@ -264,7 +301,7 @@ pub fn update(self: *Viewmodel, inputs: UpdateInputs) void {
 
     self.swing = outAndBack(inputs.swing_s, .{ .out = SWING_OUT_S, .back_from = SWING_BACK_FROM_S, .back_by = SWING_BACK_BY_S });
     self.toss = outAndBack(inputs.throw_s, .{ .out = TOSS_OUT_S, .back_from = TOSS_BACK_FROM_S, .back_by = TOSS_BACK_BY_S });
-    self.magazine_out = outAndBack(inputs.reload_s, .{ .out = MAGAZINE_OUT_S, .back_from = MAGAZINE_BACK_FROM_S, .back_by = MAGAZINE_BACK_BY_S });
+    self.swap = if (inputs.reload_s) |age| swapAt(age) else swapEased(self.swap, 1.0 - settled(CANCEL_SETTLE, step_s));
     // Eased and not timed, because a swing or a throw can end it at any moment.
     const tip_target: f32 = if (inputs.reload_s) |age| (if (age < RELOAD_TIPPED_S) 1 else 0) else 0;
     self.tipped += (tip_target - self.tipped) * settled(RELOAD_SETTLE, step_s);
@@ -382,8 +419,10 @@ pub fn uniforms(self: *const Viewmodel, camera: *const gfx_camera.Camera, aspect
     const flash = if (self.seen_fire_ns == 0) 0.0 else 1.0 - @min(secondsSince(self.seen_fire_ns, self.last_ns) / FLASH_SECONDS, 1.0);
     return .{
         .clip = projection.mul(view_from_rifle).mul(place),
+        .hand = handMove(self),
+        .magazine = math.Mat4.translation(math.Vec3.z_axis.scale(-self.swap.magazine_m)),
         .sun = math.Vec4.fromVec3(back.rotate(sun), shaders.default_ambient),
-        .up = math.Vec4.fromVec3(back.rotate(world_up), self.magazine_out * MAGAZINE_DROP_M),
+        .up = math.Vec4.fromVec3(back.rotate(world_up), 0),
         .eye = math.Vec4.fromVec3(back.rotate(pose.offset.neg()), @floatFromInt(self.low_rounds)),
         // A new roll each shot, by the golden angle so no two look alike.
         .state = math.Vec4.init(@sqrt(flash), @as(f32, @floatFromInt(self.shots % 64)) * 2.4, @min(self.kick, 1.0) * BOLT_TRAVEL_M, @floatFromInt(self.rounds)),
@@ -435,6 +474,50 @@ fn ramp(share: f32) f32 {
     assert(std.math.isFinite(share));
     const t = std.math.clamp(share, 0, 1);
     return t * t * (3 - 2 * t);
+}
+
+/// The exchange of magazines `age` seconds into a reload.
+fn swapAt(age: f32) Swap {
+    assert(age >= 0);
+    const down = ramp((age - HAND_DOWN_FROM_S) / (HAND_DOWN_BY_S - HAND_DOWN_FROM_S));
+    const up = ramp((age - MAGAZINE_NEW_S) / (HAND_UP_BY_S - MAGAZINE_NEW_S));
+    const seated = ramp((age - SEAT_FROM_S) / (SEAT_BY_S - SEAT_FROM_S));
+    const back = ramp((age - HAND_BACK_FROM_S) / (HAND_BACK_BY_S - HAND_BACK_FROM_S));
+    // The hand turns to the magazine on its way down and back out of sight.
+    const hand_m = if (age < MAGAZINE_NEW_S) down * HAND_DROP_M else (1.0 - up) * (HAND_DROP_M - SEAT_M) + (1.0 - seated) * SEAT_M;
+    const falling_s = @max(age - MAGAZINE_FREE_S, 0);
+    const fallen_m = falling_s * (MAGAZINE_PUSH_MPS + falling_s * MAGAZINE_FALL_MPS2 / 2.0);
+    const since_seated_s = age - SEAT_BY_S;
+    const lift = if (since_seated_s < 0) seated else @exp(-SEAT_SETTLE * since_seated_s);
+    assert(hand_m >= 0);
+    return .{
+        .magazine_m = if (age < MAGAZINE_NEW_S) fallen_m else hand_m,
+        .hand_m = hand_m,
+        .reach = down * (1.0 - back),
+        .lift_m = lift * SEAT_LIFT_M,
+    };
+}
+
+/// What `share` of the way from the loaded rifle leaves of `swap`.
+fn swapEased(swap: Swap, share: f32) Swap {
+    assert(share >= 0);
+    assert(share <= 1);
+    return .{
+        .magazine_m = swap.magazine_m * share,
+        .hand_m = swap.hand_m * share,
+        .reach = swap.reach * share,
+        .lift_m = swap.lift_m * share,
+    };
+}
+
+/// The front hand's way from the handguard to the magazine and below it.
+fn handMove(self: *const Viewmodel) math.Mat4 {
+    assert(self.swap.reach >= 0);
+    assert(self.swap.reach <= 1);
+    const palm = self.fit.front_hand;
+    const place = palm.lerp(self.fit.magazine, self.swap.reach).sub(math.Vec3.z_axis.scale(self.swap.hand_m));
+    const turn = math.Quat.fromAxisAngle(math.Vec3.z_axis, HAND_TURN_RAD * self.swap.reach);
+    return math.Mat4.translation(place).mul(turn.toMat4()).mul(math.Mat4.translation(palm.neg()));
 }
 
 /// Critically damped return to rest, solved exactly for the step.
@@ -518,17 +601,18 @@ fn currentPose(self: *const Viewmodel) Pose {
     const bob_side = @sin(self.bob_angle) * BOB_SIDE_M * self.bob_size * loose;
     const bob_drop = @cos(2.0 * self.bob_angle) * BOB_DROP_M * self.bob_size * loose;
     const sway_yaw = self.sway_yaw * loose;
-    const offset = rifle.HOLD.add(math.Vec3.init(
-        -self.kick * KICK_BACK_M,
-        bob_side,
-        bob_drop - lowered * LOWER_M,
-    )).add(self.carry.scale(loose)).add(SWING_MOVE_M.scale(self.swing)).add(TOSS_MOVE_M.scale(self.toss)).add(RELOAD_MOVE_M.scale(self.tipped)).add(aimMove(self).scale(aimed));
     // Turning about +Y by a positive angle points the barrel down.
     const climb = self.kick * KICK_CLIMB_RAD + self.sway_pitch * loose - lowered * LOWER_RAD - self.toss * TOSS_DROP_RAD + self.tipped * RELOAD_RAISE_RAD;
     const roll = self.kick * KICK_ROLL_RAD * shotSide(self) + sway_yaw * 0.8 + self.swing * SWING_ROLL_RAD + self.toss * TOSS_ROLL_RAD + self.tipped * RELOAD_ROLL_RAD;
-    const turn = math.Quat.fromAxisAngle(math.Vec3.z_axis, sway_yaw + self.swing * SWING_TURN_RAD)
+    const turn = math.Quat.fromAxisAngle(math.Vec3.z_axis, sway_yaw + self.swing * SWING_TURN_RAD + self.tipped * RELOAD_TURN_RAD)
         .mul(math.Quat.fromAxisAngle(math.Vec3.y_axis, -climb))
         .mul(math.Quat.fromAxisAngle(math.Vec3.x_axis, roll));
+    const tipped_hold = RELOAD_SHOWS_M.sub(turn.rotate(self.fit.magazine));
+    const offset = rifle.HOLD.lerp(tipped_hold, self.tipped).add(math.Vec3.init(
+        -self.kick * KICK_BACK_M,
+        bob_side,
+        bob_drop - lowered * LOWER_M + self.swap.lift_m,
+    )).add(self.carry.scale(loose)).add(SWING_MOVE_M.scale(self.swing)).add(TOSS_MOVE_M.scale(self.toss)).add(aimMove(self).scale(aimed));
     return .{ .offset = offset, .turn = turn };
 }
 
@@ -654,6 +738,107 @@ test "a reload takes the scope off the eye, and both ends are exact" {
         update(&self, inputs);
     }
     try testing.expectEqual(@as(f32, 1), lensScale(&self));
+}
+
+/// Where one box of a drawn gun is on a 16:10 screen, by its corners. Working
+/// before the division also holds for corners behind the eye.
+const Seen = struct {
+    /// Every corner is beyond the bottom edge.
+    below: bool = true,
+    /// Every corner is inside all four edges.
+    inside: bool = true,
+    /// Every corner is beyond the same side of a square around the crosshair.
+    beside: [4]bool = @splat(true),
+
+    fn of(drawn: *const shaders.ViewmodelUniforms, box: anytype) Seen {
+        // As in `geom/rifle.zig`: tangent 0.06, under half of a 75 degree view.
+        const clear_y: f32 = 0.06 / @tan(std.math.degreesToRadians(37.5));
+        var seen: Seen = .{};
+        for (box) |vertex| {
+            const joint: rifle.Joint = @fromBackingInt(@as(u8, @intFromFloat(vertex.position.v[3])));
+            const at = math.Vec4.fromVec3(vertex.position, 1);
+            const c = drawn.clip.mulVec4(switch (joint) {
+                .hand => drawn.hand.mulVec4(at),
+                .magazine => drawn.magazine.mulVec4(at),
+                else => at,
+            });
+            seen.below = seen.below and c.y() < -c.w();
+            seen.inside = seen.inside and @abs(c.y()) < c.w() and @abs(c.x()) < c.w();
+            const sides = [_]f32{ c.x() * 1.6, -c.x() * 1.6, c.y(), -c.y() };
+            for (&seen.beside, sides) |*beside, reach| beside.* = beside.* and reach >= clear_y * c.w();
+        }
+        return seen;
+    }
+};
+
+test "a reload shows the magazine leave and the hand bring one, on every gun" {
+    // Draws each built-in gun through a whole reload and follows its boxes.
+    // Once a remodelled gun carried its magazine where the screen ends, and
+    // nobody saw the change any more. The other way to fail is to hold the
+    // gun so high that it hides an enemy.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const bench = try arena.allocator().create(rifle.Workbench);
+    const camera = testCamera(0.7, -0.2);
+    const exchange: usize = @intFromFloat(@ceil(MAGAZINE_NEW_S * 100.0));
+    for (guns.named) |entry| {
+        errdefer std.debug.print("gun: {s}\n", .{entry.name});
+        var diagnostics: std.zon.parse.Diagnostics = undefined;
+        var fault: guns.Fault = undefined;
+        const gun = try guns.parse(testing.allocator, arena.allocator(), entry.source, &diagnostics, &fault);
+        const model = rifle.build(bench, &gun);
+        var self = restingViewmodel();
+        self.fit = gun.fit;
+        var inputs = testInputs(2000);
+        // Frames that show the whole magazine before and after the exchange.
+        var shown = [_]u32{ 0, 0 };
+        for (0..180) |step| {
+            inputs.now_ns += 10 * std.time.ns_per_ms;
+            inputs.reload_s = if (step < 150) @as(f32, @floatFromInt(step)) / 100.0 else null;
+            update(&self, inputs);
+            const drawn = uniforms(&self, &camera, 1.6, math.Vec3.init(0, 0, -1));
+            const drop_m = -drawn.magazine.cols[3].z();
+            var whole = true;
+            var at: usize = 0;
+            while (at < model.vertices.len) : (at += 24) {
+                const joint: rifle.Joint = @fromBackingInt(@as(u8, @intFromFloat(model.vertices[at].position.v[3])));
+                if (joint == .flash) continue;
+                const seen = Seen.of(&drawn, model.vertices[at..][0..24]);
+                try testing.expect(!std.mem.allEqual(bool, &seen.beside, false));
+                if (joint == .magazine) whole = whole and seen.inside;
+                // One magazine is drawn, so it may only jump out of sight.
+                if ((step + 1 == exchange or step == exchange) and (joint == .magazine or joint == .hand)) try testing.expect(seen.below);
+            }
+            if (whole and drop_m > 0.005) shown[if (step < exchange) 0 else 1] += 1;
+            if (step == 179) try testing.expectApproxEqAbs(@as(f32, 0), drop_m, 1e-3);
+        }
+        // At least 50 ms each, so three frames at 60 Hz.
+        try testing.expect(shown[0] >= 5);
+        try testing.expect(shown[1] >= 5);
+    }
+}
+
+test "a swing during a reload sends the hand and the magazine home smoothly" {
+    // The simulation ends the reload at once. The parts must not jump, and
+    // must not stay out of the rifle either.
+    var self = restingViewmodel();
+    var inputs = testInputs(2000);
+    inputs.reload_s = 0.6;
+    update(&self, inputs);
+    const out = self.swap;
+    try testing.expect(out.magazine_m > 0.1);
+    inputs.reload_s = null;
+    inputs.swing_s = 0;
+    inputs.now_ns += 4 * std.time.ns_per_ms;
+    update(&self, inputs);
+    try testing.expect(self.swap.magazine_m > out.magazine_m * 0.9);
+    try testing.expect(self.swap.reach > out.reach * 0.9);
+    for (0..40) |_| {
+        inputs.now_ns += 10 * std.time.ns_per_ms;
+        update(&self, inputs);
+    }
+    try testing.expect(self.swap.magazine_m < 1e-3);
+    try testing.expect(self.swap.reach < 1e-2);
 }
 
 test "lights follow the camera into rifle space" {
