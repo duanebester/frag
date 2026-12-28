@@ -336,4 +336,4 @@ for the full exclusion list and why.
 
 ## License
 
-Not yet specified. (Add a `LICENSE` file before distributing.)
+`frag` is licensed under the [Apache License 2.0](LICENSE).

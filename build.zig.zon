@@ -75,7 +75,6 @@
         "build.zig.zon",
         "src",
         "README.md",
-        // Add "LICENSE" here once a license file exists (referencing a
-        // missing path here breaks the package hash when fetched as a dep).
+        "LICENSE",
     },
 }
