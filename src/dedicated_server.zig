@@ -26,6 +26,7 @@ const choice = @import("map_choice.zig");
 const input_state = @import("game/input_state.zig");
 const geom = @import("geom/comptime.zig");
 const limits = @import("limits.zig");
+const log = @import("core/log.zig");
 const map_bake = @import("geom/bake.zig");
 const maps = @import("maps/maps.zig");
 const net_cli = @import("net/cli.zig");
@@ -153,7 +154,7 @@ fn serverStep(server: *soak_peer.SoakPeer, t: u32) void {
 fn printStatus(server: *const soak_peer.SoakPeer) void {
     const c = &server.net.counters;
     assert(server.net.mode == .server);
-    std.debug.print(
+    log.note(
         "[server] tick={d} peers={d} snapshots_sent={d} input_on_time={d} input_late_or_lost={d} dec_err={d} damage={d} deaths={d}\n",
         .{
             server.sim.tick_index,

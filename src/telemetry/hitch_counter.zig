@@ -44,6 +44,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const log = @import("../core/log.zig");
 
 const clock = @import("../platform/clock.zig");
 
@@ -166,7 +167,7 @@ inline fn resetWindow(self: *HitchCounter) void {
 ///
 /// Flushes a one-line `[hitch]` summary to stderr once per report
 /// interval. The flush is bounded (CLAUDE rule 4): one
-/// `std.debug.print`, no allocation.
+/// `log.note`, no allocation.
 pub fn recordFrame(self: *HitchCounter, work_ns: u64) void {
     assert(self.budget_ns > 0);
 
@@ -214,7 +215,7 @@ fn flushReport(self: *const HitchCounter) void {
     const budget_ms: f64 = @as(f64, @floatFromInt(self.budget_ns)) / 1e6;
     const window_max_ms: f64 = @as(f64, @floatFromInt(self.window_max_ns)) / 1e6;
 
-    std.debug.print(
+    log.note(
         "[hitch] over_budget={d}/{d} this window (budget {d:>5.2} ms)  worst {d:>5.2} ms  over_total={d}/{d}\n",
         .{
             self.window_over,
@@ -249,7 +250,7 @@ pub fn flushSummary(self: *const HitchCounter) bool {
     const budget_ms: f64 = @as(f64, @floatFromInt(self.budget_ns)) / 1e6;
     const worst_ms: f64 = @as(f64, @floatFromInt(self.max_work_ns)) / 1e6;
 
-    std.debug.print(
+    log.note(
         "[hitch] summary: {d} frames, {d} over budget ({d:>5.2} ms), worst {d:>5.2} ms  warmup={d}  [{s}]\n",
         .{ self.frames_total, self.frames_over_budget, budget_ms, worst_ms, self.warmup_frames, verdict },
     );

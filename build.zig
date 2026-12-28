@@ -27,6 +27,10 @@ pub fn build(b: *std.Build) void {
     // builds, default Debug for development).
     const optimize = b.standardOptimizeOption(.{});
 
+    // Players get a quiet game: `core/log.zig` compiles its notes away in
+    // every release build that does not ask for them.
+    const wants_log = b.option(bool, "log", "Print notes for developers, such as frame times and the director's orders (default: only in Debug)") orelse (optimize == .debug);
+
     const exe = b.addExecutable(.{
         .name = "frag",
         .root_module = b.createModule(.{
@@ -378,6 +382,19 @@ pub fn build(b: *std.Build) void {
     for ([_]*std.Build.Step{ &pg_vopr.step, &pg_teams.step, &pg_messy.step }) |played| {
         for ([_]*std.Build.Step{ &pg_bench.step, &pg_bot_soak.step, &pg_stress.step, &pg_latency.step }) |timed| played.dependOn(timed);
     }
+
+    // The game and its server follow `-Dlog`. The rest are tools that people
+    // run to read what they print, so they always print all of it.
+    const game_options = b.addOptions();
+    game_options.addOption(bool, "log", wants_log);
+    for ([_]*std.Build.Module{ exe.root_module, server_exe.root_module }) |module| module.addOptions("build_options", game_options);
+    const tool_options = b.addOptions();
+    tool_options.addOption(bool, "log", true);
+    for ([_]*std.Build.Module{
+        bench_exe.root_module,  bot_soak_exe.root_module, vopr_exe.root_module,
+        vopr_tests.root_module, score_exe.root_module,    score_tests.root_module,
+        stress_exe.root_module, latency_exe.root_module,  pg_vopr_exe.root_module,
+    }) |module| module.addOptions("build_options", tool_options);
 
     // `zig build check-layers` — architectural rot insurance. Scans every
     // `@import` under `src/` and fails if a lower layer reaches up into a

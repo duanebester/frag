@@ -63,6 +63,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const log = @import("../core/log.zig");
 
 const limits = @import("../limits.zig");
 const metal_api = @import("../platform/metal_api.zig");
@@ -271,12 +272,12 @@ pub noinline fn init(metal_device: objc.Id) void {
     sel_add_completed = objc.sel("addCompletedHandler:");
 
     if (!deviceSupportsStageBoundary(metal_device)) {
-        std.debug.print("[gfx.gpu_counters] stage-boundary counter sampling unsupported — per-pass GPU timing disabled\n", .{});
+        log.note("[gfx.gpu_counters] stage-boundary counter sampling unsupported — per-pass GPU timing disabled\n", .{});
         return;
     }
 
     const timestamp_set = findTimestampCounterSet(metal_device) orelse {
-        std.debug.print("[gfx.gpu_counters] no 'timestamp' counter set — per-pass GPU timing disabled\n", .{});
+        log.note("[gfx.gpu_counters] no 'timestamp' counter set — per-pass GPU timing disabled\n", .{});
         return;
     };
 

@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const log = @import("../core/log.zig");
 
 const additions = @import("../geom/addition.zig");
 const architects = @import("architect.zig");
@@ -289,7 +290,7 @@ pub const Mason = struct {
         const arguments: []const u8 = writer.buffered();
         assert(arguments.len >= 2);
         assert(self.turns > 0);
-        if (self.loud) std.debug.print("[mason] {s} {s}\n", .{ @tagName(call.*), arguments });
+        if (self.loud) log.note("[mason] {s} {s}\n", .{ @tagName(call.*), arguments });
         var name: [16]u8 = undefined;
         try self.add(.{ .role = "assistant", .content = "", .tool_calls = .{.{
             .id = self.callName(&name),
@@ -308,7 +309,7 @@ pub const Mason = struct {
     fn answer(self: *Mason, text: []const u8, t: u32) !void {
         assert(text.len > 0);
         assert(self.job == null);
-        if (self.loud) std.debug.print("[mason]   {s}\n", .{text});
+        if (self.loud) log.note("[mason]   {s}\n", .{text});
         var name: [16]u8 = undefined;
         try self.add(.{ .role = "tool", .tool_call_id = self.callName(&name), .content = text });
         if (self.turns == limits.MAX_ADVISER_TURNS) self.close(t);

@@ -106,30 +106,10 @@
 //! off-thread path is a single bounded atomic push.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const assert = std.debug.assert;
 
 const clock = @import("../platform/clock.zig");
-
-/// Print a `[latency]` report / summary line — but only outside the test
-/// binary.
-///
-/// The per-interval report and the shutdown summary are a *runtime*
-/// artifact of a live engine run. The unit tests below assert on the
-/// returned verdict (`flushSummary` -> `bool`) and on the folded counters,
-/// never on the printed text, and several deliberately drive the over-
-/// budget `[FAIL]` branch. Letting those prints reach stderr during
-/// `zig build test` is pure noise — worse, the alarming `[FAIL]` lines,
-/// combined with how the test runner frames child output over
-/// `--listen=-`, make a fully green suite *look* broken (spurious
-/// `failed command:` lines). Gating behind `!is_test` keeps a real run's
-/// stderr byte-for-byte unchanged while the test suite stays quiet. This
-/// is control-plane reporting (CLAUDE rule 8) — safe to compile out of the
-/// test binary.
-fn reportPrint(comptime fmt: []const u8, args: anytype) void {
-    if (builtin.is_test) return;
-    std.debug.print(fmt, args);
-}
+const log = @import("../core/log.zig");
 
 /// Cross-thread photon ring + main-thread pending FIFO capacity. 256
 /// samples is far more than the handful in flight at once (presents lag
@@ -598,7 +578,7 @@ fn flushReport(self: *const LatencyStats) void {
     const max_ms: f64 = @as(f64, @floatFromInt(self.window_max_ns)) / 1e6;
     const worst_ms: f64 = @as(f64, @floatFromInt(self.worst_ns)) / 1e6;
 
-    reportPrint(
+    log.note(
         "[latency] {d:>6.2} ms (min {d:>6.2}  max {d:>6.2})  {d} samples  worst {d:>6.2} ms  no_input={d}  warmup={d}\n",
         .{ avg_ms, min_ms, max_ms, self.window_samples, worst_ms, self.total_no_input, self.warmup_samples },
     );
@@ -634,7 +614,7 @@ pub fn flushSummary(self: *LatencyStats, gate_ns: u64) bool {
         // present, or every correlated sample fell inside the warm-up
         // window (a short or sporadic session). Report the warm-up count
         // so a zero here is explained rather than mysterious.
-        reportPrint(
+        log.note(
             "[latency] summary: 0 post-warmup samples ({d} warm-up excluded)  [PASS]\n",
             .{self.warmup_samples},
         );
@@ -659,7 +639,7 @@ pub fn flushSummary(self: *LatencyStats, gate_ns: u64) bool {
     const worst_ms: f64 = @as(f64, @floatFromInt(self.worst_ns)) / 1e6;
     const budget_ms: f64 = @as(f64, @floatFromInt(gate_ns)) / 1e6;
 
-    reportPrint(
+    log.note(
         "[latency] summary: {d} samples, median {d:>6.2} ms, p99 {d:>6.2} ms, worst {d:>6.2} ms (budget {d:.1} ms)  faults={d}  unpresented={d}  warmup={d}  [{s}]\n",
         .{ self.total_samples, median_ms, p99_ms, worst_ms, budget_ms, self.pairing_faults, self.total_unpresented, self.warmup_samples, verdict },
     );

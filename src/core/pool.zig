@@ -3,9 +3,8 @@
 //! `Pool(T, N)`        — slot allocator with stable handles
 //! `BoundedQueue(T,N)` — single-producer / single-consumer FIFO
 //! `BoundedStack(T,N)` — single-threaded LIFO
-//! `RingBuffer(T,N)`   — single-producer / single-consumer overwriting ring
 //!
-//! All four take their capacity as a `comptime` `u32` so the storage is
+//! All three take their capacity as a `comptime` `u32` so the storage is
 //! sized at compile time. None of them allocate. Once the engine is
 //! initialised (CLAUDE rule 2) these are the only data structures
 //! anyone reaches for.
@@ -22,8 +21,7 @@
 //!
 //! Power-of-two ring sizes
 //! -----------------------
-//! `BoundedQueue` and `RingBuffer` mask their indices instead of
-//! taking a modulo. `comptime` asserts catch a non-power-of-two `N`
+//! `BoundedQueue` masks its indices instead of taking a modulo. `comptime` asserts catch a non-power-of-two `N`
 //! at the type-construction site, so a misuse fires before any code
 //! runs (CLAUDE rule 3 / 11).
 
@@ -312,82 +310,6 @@ pub fn BoundedStack(comptime T: type, comptime N: u32) type {
 }
 
 // =============================================================================
-// RingBuffer(T, N) — drop-on-overflow SPSC ring
-// =============================================================================
-
-/// Lock-free SPSC ring with *drop-on-overflow* semantics. Like
-/// `BoundedQueue` it never overwrites a slot the consumer hasn't
-/// drained — but instead of returning false to the producer it
-/// silently increments `dropped_count` and moves on. Used for
-/// diagnostic streams (per-thread log ring in `core/log.zig`) where
-/// the producer is a real-time thread that *cannot* back-pressure.
-///
-/// Why not overwrite-oldest? An overwriting design has the producer
-/// race against the consumer for the slot at `read_index`: the
-/// consumer can observe a half-written entry. Drop-on-overflow keeps
-/// the SPSC invariant clean (the producer only writes slots the
-/// consumer hasn't reached, and only updates `write_index` after the
-/// store) at the cost of losing the *newest* entry rather than the
-/// oldest. For a log ring that's the better trade — recent context
-/// is what you want when reading the post-mortem.
-pub fn RingBuffer(comptime T: type, comptime N: u32) type {
-    comptime {
-        assert(N > 0);
-        assert((N & (N - 1)) == 0);
-    }
-    return struct {
-        const Self = @This();
-        pub const CAPACITY: u32 = N;
-        const MASK: u32 = N - 1;
-
-        buffer: [N]T,
-        write_index: std.atomic.Value(u32),
-        read_index: std.atomic.Value(u32),
-        // Number of items the producer dropped since the last consumer
-        // drain. Single-writer (producer); the consumer reads + clears.
-        dropped_count: std.atomic.Value(u32),
-
-        pub fn initInPlace(self: *Self) void {
-            self.write_index = .init(0);
-            self.read_index = .init(0);
-            self.dropped_count = .init(0);
-        }
-
-        /// Producer-side: always *returns* — but if the ring is full
-        /// the item is dropped and `dropped_count` is bumped. Returns
-        /// true if the item was stored.
-        pub fn push(self: *Self, item: T) bool {
-            const w = self.write_index.load(.monotonic);
-            const r = self.read_index.load(.acquire);
-            if (w -% r == N) {
-                _ = self.dropped_count.fetchAdd(1, .release);
-                return false;
-            }
-
-            self.buffer[w & MASK] = item;
-            self.write_index.store(w +% 1, .release);
-            return true;
-        }
-
-        /// Consumer-side: drain a single item.
-        pub fn pop(self: *Self) ?T {
-            const r = self.read_index.load(.monotonic);
-            const w = self.write_index.load(.acquire);
-            if (w == r) return null;
-
-            const item = self.buffer[r & MASK];
-            self.read_index.store(r +% 1, .release);
-            return item;
-        }
-
-        /// Read-and-clear the dropped-count counter. Consumer only.
-        pub fn takeDropped(self: *Self) u32 {
-            return self.dropped_count.swap(0, .acq_rel);
-        }
-    };
-}
-
-// =============================================================================
 // Tests
 // =============================================================================
 
@@ -476,27 +398,4 @@ test "BoundedStack: LIFO order" {
     try std.testing.expectEqual(@as(?u32, 2), s.pop());
     try std.testing.expectEqual(@as(?u32, 1), s.pop());
     try std.testing.expectEqual(@as(?u32, null), s.pop());
-}
-
-test "RingBuffer: drops new entries on overflow and counts them" {
-    var ring: RingBuffer(u32, 4) = undefined;
-    ring.initInPlace();
-
-    try std.testing.expect(ring.push(10));
-    try std.testing.expect(ring.push(20));
-    try std.testing.expect(ring.push(30));
-    try std.testing.expect(ring.push(40));
-    // 5th push overflows; ring drops the new entry rather than
-    // touching the consumer's slot.
-    try std.testing.expect(!ring.push(50));
-    try std.testing.expectEqual(@as(u32, 1), ring.takeDropped());
-    // takeDropped resets the counter.
-    try std.testing.expectEqual(@as(u32, 0), ring.takeDropped());
-
-    // The four originals — not 50 — survive in order.
-    try std.testing.expectEqual(@as(?u32, 10), ring.pop());
-    try std.testing.expectEqual(@as(?u32, 20), ring.pop());
-    try std.testing.expectEqual(@as(?u32, 30), ring.pop());
-    try std.testing.expectEqual(@as(?u32, 40), ring.pop());
-    try std.testing.expectEqual(@as(?u32, null), ring.pop());
 }

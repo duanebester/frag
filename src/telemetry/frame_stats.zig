@@ -38,6 +38,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const log = @import("../core/log.zig");
 
 const clock = @import("../platform/clock.zig");
 
@@ -145,7 +146,7 @@ inline fn resetWindow(self: *FrameStats) void {
 ///
 /// If the report interval has elapsed, this also flushes a one-line
 /// summary to stderr and starts a new window. The flush is bounded
-/// (CLAUDE rule 4): one `std.debug.print` call, no allocation.
+/// (CLAUDE rule 4): one `log.note` call, no allocation.
 pub fn recordFrame(self: *FrameStats, work_ns: u64) void {
     const now_ns = clock.nowNanoseconds();
     assert(now_ns >= self.last_tick_ns);
@@ -211,7 +212,7 @@ fn flushReport(self: *const FrameStats, elapsed_ns: u64) void {
     const work_min_ms: f64 = @as(f64, @floatFromInt(self.window_work_min_ns)) / 1e6;
     const work_max_ms: f64 = @as(f64, @floatFromInt(self.window_work_max_ns)) / 1e6;
 
-    std.debug.print(
+    log.note(
         "[fps] {d:>5.1} fps  frame {d:>5.2} ms (min {d:>5.2}  max {d:>5.2})  cpu {d:>5.2} ms (min {d:>5.2}  max {d:>5.2})  frames_total={d}\n",
         .{
             fps_window,

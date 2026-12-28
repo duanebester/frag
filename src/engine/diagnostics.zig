@@ -32,6 +32,7 @@ const gfx_hud = @import("../gfx/hud.zig");
 const gfx_peers = @import("../gfx/peers.zig");
 const vitals = @import("../sim/health.zig");
 const limits = @import("../limits.zig");
+const log = @import("../core/log.zig");
 const network = @import("../net/net.zig");
 const peers = @import("../sim/peer_players.zig");
 const socket = @import("../platform/socket.zig");
@@ -40,7 +41,8 @@ const transport = @import("../net/transport.zig");
 const engine_root = @import("../engine.zig");
 const Engine = engine_root.Engine;
 
-/// One line per decision, so a run can be read back afterwards.
+/// One line per decision, so a run can be read back afterwards. A drill
+/// prints in every build: `--drill` is only good for what it reports.
 pub fn logDirector(self: *const Engine, beat: *const dispatches.Beat) void {
     const zones = maps.active.zones;
     const ground = &(self.ground orelse return);
@@ -49,11 +51,11 @@ pub fn logDirector(self: *const Engine, beat: *const dispatches.Beat) void {
     const seconds = @as(f32, @floatFromInt(self.sim.tick_index)) / limits.SIM_HZ;
     switch (beat.trial) {
         .none => {},
-        .refused => std.debug.print("[map] {d:.1} s: refused: {s}\n", .{ seconds, @tagName(beat.plan.?.refusal.?) }),
+        .refused => log.note("[map] {d:.1} s: refused: {s}\n", .{ seconds, @tagName(beat.plan.?.refusal.?) }),
         .moves => logLayout(self, "moves to", &self.stage.?.target, seconds),
     }
     switch (beat.action orelse return) {
-        .play => |*orders| std.debug.print("[director] {d:.1} s: {s} at {s} by {s}, {s}\n", .{
+        .play => |*orders| log.note("[director] {d:.1} s: {s} at {s} by {s}, {s}\n", .{
             seconds,                                       @tagName(orders.plan.kind),                        zones[ground.lanes[orders.plan.place]].name,
             zones[ground.lanes[orders.plan.by_lane]].name, if (orders.step == .gather) "gathering" else "go",
         }),
@@ -76,19 +78,20 @@ fn logLayout(self: *const Engine, verb: []const u8, layout: *const geom.Layout, 
     const parts = self.dispatch.?.director.parts;
     assert(parts.len > 0);
     assert(parts.len <= layout.len);
-    std.debug.print("[map] {d:.1} s: {s}", .{ seconds, verb });
-    for (parts, layout[0..parts.len]) |*part, state| if (state != 0) std.debug.print(" {s}={s}", .{ part.name, part.states[state].name });
+    log.note("[map] {d:.1} s: {s}", .{ seconds, verb });
+    for (parts, layout[0..parts.len]) |*part, state| if (state != 0) log.note(" {s}={s}", .{ part.name, part.states[state].name });
     var added: u32 = 0;
     for (layout[limits.MAX_MAP_PARTS..]) |state| added += state;
-    if (added > 0) std.debug.print(" +{d} added", .{added});
-    std.debug.print("{s}\n", .{if (std.meta.eql(layout.*, geom.AS_BUILT)) " the map as built" else ""});
+    if (added > 0) log.note(" +{d} added", .{added});
+    log.note("{s}\n", .{if (std.meta.eql(layout.*, geom.AS_BUILT)) " the map as built" else ""});
 }
 
 /// Print the multi-phase startup banner to stderr. Called once from
 /// `Engine.initInPlace` after every subsystem is up.
 pub fn logStartupBanner(self: *const Engine) void {
+    if (!log.enabled) return;
     const size = cocoa.getContentSize(&self.window);
-    std.debug.print(
+    log.note(
         "frag phase 1: window {d:.0}x{d:.0} @ {d:.1}x backing scale, drawable {d:.0}x{d:.0}px, display {d:.1} Hz\n",
         .{
             size.width,
@@ -115,7 +118,7 @@ pub fn logStartupBanner(self: *const Engine) void {
     // zero-bot run to keep the banner block compact for the
     // single-player case.
     if (self.bot_count > 0) {
-        std.debug.print(
+        log.note(
             "frag phase 7.6: bots={d} places={d} explore_ms={d:.0} aim_cap={d:.0}pts/tick fire_thresh={d:.3}rad seed=0x{x}\n",
             .{
                 self.bot_count,
@@ -137,7 +140,7 @@ fn logLevelBanner(self: *const Engine) void {
     const ms_bvh = @as(f64, @floatFromInt(self.bvh_build_ns)) / 1.0e6;
     const ms_ao = @as(f64, @floatFromInt(self.ao_bake_ns)) / 1.0e6;
     const ms_map = @as(f64, @floatFromInt(self.map_bake_ns)) / 1.0e6;
-    std.debug.print(
+    log.note(
         "frag phase 5: map verts={d} indices={d} tris={d} bvh_nodes={d} zones={d} bake_ms={d:.2} bvh_ms={d:.2} ao_ms={d:.2}\n",
         .{
             maps.active.vertices.len,
@@ -154,7 +157,7 @@ fn logLevelBanner(self: *const Engine) void {
     // time (the dominant init cost in 6.1) and total GPU bytes
     // resident. PLAN gate: render at 120 Hz, GPU < 0.5 ms.
     const ms_pso = @as(f64, @floatFromInt(self.pso_build_ns)) / 1.0e6;
-    std.debug.print(
+    log.note(
         "frag phase 6.1: gpu_bytes={d} pso_ms={d:.2} cam_eye=({d:.1},{d:.1},{d:.1})\n",
         .{
             gfx_buffers.bytesUploaded(&self.mesh),
@@ -168,7 +171,7 @@ fn logLevelBanner(self: *const Engine) void {
     // build time + the graph's pass cap so a future bump to
     // MAX_PASSES_PER_FRAME shows up in stderr.
     const ms_hud_pso = @as(f64, @floatFromInt(self.hud_pso_build_ns)) / 1.0e6;
-    std.debug.print(
+    log.note(
         "frag phase 6.2: hud_pso_ms={d:.2} hud_bar_cap={d} rg_pass_cap={d}\n",
         .{
             ms_hud_pso,
@@ -182,7 +185,7 @@ fn logPlayerBanner(self: *const Engine) void {
     // Phase 7 Pass 7.1 banner — player capsule + first-person
     // camera. Reports spawn point, initial yaw, and the sim hz.
     // Controls: WASD = walk, Space = jump, Esc = quit.
-    std.debug.print(
+    log.note(
         "frag phase 7.1: player spawn=({d:.1},{d:.1},{d:.1}) yaw_deg={d:.0} sim_hz={d} (WASD/Space/Esc)\n",
         .{
             self.sim.player.position.x(),
@@ -195,7 +198,7 @@ fn logPlayerBanner(self: *const Engine) void {
     // Phase 7 Pass 7.2 banner — capsule-vs-mesh sweep + mouse
     // capture. Reports the player capsule dims, sweep tunables,
     // and whether mouse capture armed successfully.
-    std.debug.print(
+    log.note(
         "frag phase 7.2: capsule h={d:.2}m r={d:.2}m sweep_iters={d} skin={d:.4}m mouse_capture={s}\n",
         .{
             @import("../game/player.zig").PLAYER_HEIGHT,
@@ -212,7 +215,7 @@ fn logPlayerBanner(self: *const Engine) void {
     const sim_hz_f: f32 = @floatFromInt(limits.SIM_HZ);
     const cycle_ticks = (guns.BURST_ROUNDS - 1) * guns.BURST_ROUND_INTERVAL_TICKS + guns.BURST_RECOVERY_TICKS;
     const rpm = sim_hz_f * guns.BURST_ROUNDS * 60.0 / cycle_ticks;
-    std.debug.print(
+    log.note(
         "frag phase 7.3: weapon burst={d} rpm={d:.0} range={d:.0}m decal_cap={d} crosshair_gap={d:.0}px (LMB fires)\n",
         .{
             guns.BURST_ROUNDS,
@@ -239,7 +242,7 @@ fn logEffectsBanner(self: *const Engine) void {
         sim_hz_f * 1000.0;
     const flash_ms: f32 =
         @as(f32, @floatFromInt(gfx_hud.HUD_FLASH_DURATION_NS)) / 1.0e6;
-    std.debug.print(
+    log.note(
         "frag phase 7.4: fx_pso_ms={d:.2} fx_max_instances={d} decal_fade_s={d:.0} tracer_life_ms={d:.0} flash_ms={d:.0} flash_peak={d:.2}\n",
         .{
             ms_fx_pso,
@@ -256,7 +259,7 @@ fn logEffectsBanner(self: *const Engine) void {
     // bump surfaces in stderr alongside the other render budgets.
     const ms_peer_pso = @as(f64, @floatFromInt(self.peer_pso_build_ns)) / 1.0e6;
     const bot_proxy = @import("../geom/bot_proxy.zig");
-    std.debug.print(
+    log.note(
         "frag phase 7.7: peer_pso_ms={d:.2} max_peers={d} bot_verts={d} bot_tris={d}\n",
         .{
             ms_peer_pso,
@@ -276,7 +279,7 @@ fn logAudioBanner(self: *const Engine) void {
     const buffer_ms: f32 =
         @as(f32, @floatFromInt(limits.AUDIO_BUFFER_FRAMES)) /
         @as(f32, @floatFromInt(limits.AUDIO_SAMPLE_RATE)) * 1000.0;
-    std.debug.print(
+    log.note(
         "frag phase 7.5: audio={s} sample_rate={d}Hz buffer={d}fr ({d:.2}ms) voices={d} sounds_kib={d:.1} init_errors={d}\n",
         .{
             if (self.audio.armed) "armed" else "silent",
@@ -294,7 +297,7 @@ fn logAudioBanner(self: *const Engine) void {
 /// stays under the 70-line CLAUDE rule 5 budget.
 fn logNetStartupBanner(self: *const Engine) void {
     switch (self.net_config.mode) {
-        .offline => std.debug.print(
+        .offline => log.note(
             "frag phase 8.7.2: net=offline (single-player)\n",
             .{},
         ),
@@ -305,7 +308,7 @@ fn logNetStartupBanner(self: *const Engine) void {
                 .host_port = 0,
                 ._pad = 0,
             };
-            std.debug.print(
+            log.note(
                 "frag phase 8.7.2: net=server bound=0.0.0.0:{d} max_peers={d} history_slots={d} input_ring={d} peer_players={d}\n",
                 .{
                     ep.host_port,
@@ -319,7 +322,7 @@ fn logNetStartupBanner(self: *const Engine) void {
         .client => {
             const cfg = self.net_config;
             const addr = cfg.connect_endpoint.host_addr;
-            std.debug.print(
+            log.note(
                 "frag phase 8.7.2: net=client target={d}.{d}.{d}.{d}:{d}\n",
                 .{
                     (addr >> 24) & 0xFF,
@@ -340,6 +343,7 @@ fn logNetStartupBanner(self: *const Engine) void {
 /// thread without synchronisation is safe (we may see a slightly
 /// stale value, never a torn one for u64 on aarch64).
 pub fn logAudioDiagnostic(self: *Engine) void {
+    if (!log.enabled) return;
     const now_ns = clock.nowNanoseconds();
     if (now_ns < self.last_audio_log_ns) return; // monotonic clock; defensive
     const elapsed_ns: u64 = now_ns - self.last_audio_log_ns;
@@ -380,7 +384,7 @@ pub fn logAudioDiagnostic(self: *Engine) void {
     // → ring bug. `last_*` shows the last started voice's
     // listener-relative distance and stereo gains; gain near zero
     // explains "event drained but no sound heard."
-    std.debug.print(
+    log.note(
         "[audio] {s} cb={d} shots={d} fire={d} impact={d} hit={d} active={d} ring={d}/{d} overruns={d} | last id={d} dist={d:.2}m L={d:.2} R={d:.2}\n",
         .{
             armed_str,
@@ -415,6 +419,7 @@ pub fn logAudioDiagnostic(self: *Engine) void {
 /// the server's send cadence; a stalled receive shows up as
 /// `decoded` not advancing or `errors` growing.
 pub fn logNetDiagnostic(self: *Engine) void {
+    if (!log.enabled) return;
     const ns = self.net orelse return;
     const now_ns = clock.nowNanoseconds();
     if (now_ns < self.last_net_log_ns) return; // monotonic clock; defensive
@@ -457,7 +462,7 @@ fn logServerLine(self: *const Engine, ns: *const network.NetState) void {
         lagcomp_cap_hits = hist.capsule_hits_total;
         lagcomp_oow = hist.out_of_window_drops_total;
     }
-    std.debug.print(
+    log.note(
         "[net] server peers={d}/{d} pending={d} sent={d} bytes={d} errors={d} baseline_hit={d:.1}% inputs_in={d} accepted={d} dec_err={d} stale={d} dup={d} peer_sim={d} lagcomp latest={d} rewound={d} cap_hits={d} oow={d} dmg={d} deaths={d} respawns={d} host_hp={d} loss_send={d} input_on_time={d} input_late_or_lost={d}\n",
         .{
             network.connectedPeerCount(ns),
@@ -515,7 +520,7 @@ fn logClientLine(ns: *const network.NetState) void {
     // side. Mirrors the server line so an operator
     // running both ends sees symmetric loss accounting.
     const loss_send_total = ns.transport.synthetic_send_drops_total;
-    std.debug.print(
+    log.note(
         "[net] client {s} decoded={d} errors={d} latest_tick={d} handshake_reqs={d} bad_responses={d} inputs_out={d} send_err={d} my_slot={d} reconcile invocs={d} in_sync={d} snapped={d} replay_ticks={d} too_long={d} loss_send={d} tick_corrections={d} tick_jumps={d} reconnects={d} reopen_err={d}\n",
         .{
             state_str,

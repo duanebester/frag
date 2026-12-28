@@ -69,6 +69,10 @@ zig build run -Doptimize=ReleaseFast -- --look my_look.metal --windowed
 zig build server -Doptimize=ReleaseFast -- --map aerie
 zig build run -Doptimize=ReleaseFast -- --client 127.0.0.1:24816
 
+# Print notes while you play: frame times, the director's orders, the network.
+# A Debug build always does, a release build only with -Dlog
+zig build run -Doptimize=ReleaseFast -Dlog -- --director --windowed
+
 # Run the test suite (also enforces the source-tree layer DAG)
 zig build test
 ```
@@ -116,7 +120,7 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
                        up to three parts of the map. Offline on
                        skyline_shifting it can also add and remove pieces:
                        it looks at a place, proposes a piece, has it checked
-                       and commits it. The terminal prints each step.
+                       and commits it. Build with -Dlog to see each step.
                        Turns the director on, which checks and runs each
                        play, and picks its own when the model is slow or
                        missing

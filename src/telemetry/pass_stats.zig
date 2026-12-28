@@ -43,6 +43,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const log = @import("../core/log.zig");
 
 const limits = @import("../limits.zig");
 const clock = @import("../platform/clock.zig");
@@ -315,8 +316,9 @@ inline fn resetAllWindows(self: *PassStats) void {
 }
 
 fn flushReport(self: *const PassStats) void {
+    if (!log.enabled) return;
     // Build the whole line into one fixed buffer, then emit it with a
-    // single `std.debug.print` (CLAUDE rule 4: bounded, one syscall, no
+    // single `log.note` (CLAUDE rule 4: bounded, one syscall, no
     // allocation). We accumulate via `std.fmt.bufPrint` over a running
     // slice rather than the writer interface so the formatting path
     // stays on the stable `fmt` API. The buffer is sized for the
@@ -353,7 +355,7 @@ fn flushReport(self: *const PassStats) void {
     // Every append returns 0 rather than overrun, so the running length
     // never escapes the buffer bound (CLAUDE rule 3, pairs the writes).
     assert(len <= buf.len);
-    std.debug.print("{s}", .{buf[0..len]});
+    log.note("{s}", .{buf[0..len]});
 }
 
 /// Append `s` to `buf` at `off`, returning the number of bytes written

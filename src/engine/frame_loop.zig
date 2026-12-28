@@ -75,6 +75,7 @@ const tick = @import("../sim/tick.zig");
 
 const builder = @import("builder.zig");
 const diagnostics = @import("diagnostics.zig");
+const log = @import("../core/log.zig");
 const dispatches = @import("../ai/dispatch.zig");
 
 const engine_root = @import("../engine.zig");
@@ -206,7 +207,7 @@ fn recordFrameWork(self: *Engine, cpu_work_start_ns: u64, gpu_wait_ns: u64, vsyn
     // drawable would not fix it.
     if (drawable_pacing.recordFrame(&self.pacing, cpu_work_end_ns, cpu_work_ns + gpu_wait_ns)) {
         metal.raiseDrawableCount(&self.renderer);
-        std.debug.print(
+        log.note(
             "[gfx] drawables {d}→{d}: display returned buffers late at {d:.1} Hz\n",
             .{ limits.DRAWABLES_START, limits.MAX_DRAWABLES, self.renderer.display_refresh_hz },
         );
@@ -296,7 +297,7 @@ fn runInputPhase(self: *Engine) u64 {
         // still be reading the letters.
         assert(self.renderer.in_flight_command_buffer == null);
         self.glyph_atlas.resize(@floatCast(self.renderer.drawable_pixels.height));
-        std.debug.print(
+        log.note(
             "[gfx] resize → {d:.0}x{d:.0} px (count={d})\n",
             .{
                 self.renderer.drawable_pixels.width,
@@ -314,7 +315,7 @@ fn switchSync(self: *Engine, now_ns: u64) void {
     self.display_sync = !self.display_sync;
     self.sync_changed_ns = now_ns;
     metal.setDisplaySync(&self.renderer, self.display_sync);
-    std.debug.print("[gfx] display sync {s}\n", .{if (self.display_sync) "on" else "off"});
+    log.note("[gfx] display sync {s}\n", .{if (self.display_sync) "on" else "off"});
 }
 
 /// `tick.tickAdvance`, unrolled so a server can poll and publish after
@@ -1435,7 +1436,7 @@ fn drainInputRingIntoState(ring: *input.EventRing, state: *commands.InputState) 
     // drained count can never exceed the iteration count.
     assert(events_drained <= i);
     if (ring.dropped_count > 0) {
-        std.debug.print(
+        log.note(
             "[input] dropped={d} events; raise INPUT_RING_CAPACITY\n",
             .{ring.dropped_count},
         );

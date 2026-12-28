@@ -50,6 +50,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const log = @import("../core/log.zig");
 
 const clock = @import("../platform/clock.zig");
 
@@ -271,7 +272,7 @@ fn flushReport(self: *const GpuStats, elapsed_ns: u64) void {
 
     const overruns = self.overruns_total.load(.monotonic);
 
-    std.debug.print(
+    log.note(
         "[gpu] {d:>5.2} ms (min {d:>5.2}  max {d:>5.2})  {d:>5.1} frames/s  overruns={d}  frames_total={d}\n",
         .{ avg_ms, min_ms, max_ms, gpu_fps, overruns, self.total_frames },
     );

@@ -26,6 +26,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const log = @import("../core/log.zig");
 
 const additions = @import("../geom/addition.zig");
 const advisers = @import("adviser.zig");
@@ -463,7 +464,7 @@ pub const Dispatch = struct {
     fn passOn(self: *Dispatch, reply: *const advisers.Reply) void {
         assert(self.adviser != null);
         assert(self.mason.open);
-        if (reply.word_count > 0) std.debug.print("[mason] \"{s}\"\n", .{reply.said()});
+        if (reply.word_count > 0) log.note("[mason] \"{s}\"\n", .{reply.said()});
         const call = if (reply.call) |*call| call else return self.mason.hearWords(reply.said(), self.state.tick);
         self.mason.hear(call, &self.director, &self.state, &self.site);
     }
@@ -509,13 +510,13 @@ fn run(self: *Dispatch) void {
 fn logAdvice(answer: *const advisers.Answer, taken: bool, t: u32) void {
     assert(t >= answer.asked);
     assert(limits.SIM_HZ > 0);
-    std.debug.print("[commander] {s} after {d:.1} s: {s} at {s} by {s}", .{
+    log.note("[commander] {s} after {d:.1} s: {s} at {s} by {s}", .{
         if (taken) "taken" else "refused",
         @as(f32, @floatFromInt(t - answer.asked)) / limits.SIM_HZ,
         @tagName(answer.kind),
         answer.place.text(),
         answer.by.text(),
     });
-    for (answer.changes[0..answer.change_count]) |*change| std.debug.print(", {s}", .{change.text()});
-    std.debug.print(" ({s})\n", .{answer.why()});
+    for (answer.changes[0..answer.change_count]) |*change| log.note(", {s}", .{change.text()});
+    log.note(" ({s})\n", .{answer.why()});
 }
