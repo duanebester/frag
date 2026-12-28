@@ -157,7 +157,8 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
   The phone does not aim while that thumb is down, so swing it back to where it
   is comfortable and then lift the thumb.
 - A thumb on FIRE does not stop the phone from aiming.
-- EYES switches between bare eyes, night vision and thermal.
+- A hard tap on the left or right side of the phone switches between bare eyes,
+  night vision and thermal.
 
 ### Boar Hunt's flags
 

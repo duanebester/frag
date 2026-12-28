@@ -18,7 +18,7 @@ const limits = @import("../limits.zig");
 
 pub const Point = struct { x: f32, y: f32 };
 
-pub const Button = enum { fire, zoom, jump, reload, grenade, melee, stats, goggles };
+pub const Button = enum { fire, zoom, jump, reload, grenade, melee, stats };
 pub const BUTTONS: u32 = @typeInfo(Button).@"enum".field_names.len;
 
 pub const Disc = struct { center: Point, radius: f32 };
@@ -41,10 +41,11 @@ pub const Kit = struct {
     buttons: std.EnumSet(Button) = .initMany(&.{ .fire, .zoom, .jump, .reload, .grenade, .melee, .stats }),
 };
 
-/// Boars are not worth a grenade and too quick to hit.
+/// Little stays on the glass. A tap on the phone switches the goggles or the gun
+/// (`motion.zig`), and an empty gun reloads by itself.
 pub const HUNT: Kit = .{
     .motion = true,
-    .buttons = .initMany(&.{ .fire, .zoom, .jump, .reload, .stats, .goggles }),
+    .buttons = .initMany(&.{ .fire, .zoom, .stats }),
 };
 
 /// The usable part of the screen.
@@ -67,6 +68,8 @@ pub const Controls = struct {
     finger_count: u32,
     /// Where the walking thumb landed.
     stick_origin: Point,
+    /// When a finger last landed, or 0 for never. It shakes the phone.
+    landed_ns: u64,
 
     pub fn initInPlace(self: *Controls, area: Area, kit: Kit) void {
         assert(area.width > 0);
@@ -75,6 +78,7 @@ pub const Controls = struct {
         self.kit = kit;
         self.finger_count = 0;
         self.stick_origin = .{ .x = 0, .y = 0 };
+        self.landed_ns = 0;
     }
 
     /// A finger landed.
@@ -82,6 +86,7 @@ pub const Controls = struct {
         assert(id != 0);
         // UIKit ends a touch before it uses its address again.
         assert(self.find(id) == null);
+        self.landed_ns = now_ns;
         if (self.finger_count == limits.MAX_TOUCHES) return;
         const role = self.roleAt(at);
         self.fingers[self.finger_count] = .{ .id = id, .role = role, .at = at };
@@ -177,7 +182,6 @@ pub const Controls = struct {
             .fire => .{ .center = .{ .x = right - 92, .y = bottom - 92 }, .radius = 40 },
             .jump => .{ .center = .{ .x = right - 28, .y = bottom - 32 }, .radius = 28 },
             .zoom => .{ .center = .{ .x = right - 28, .y = bottom - 148 }, .radius = 28 },
-            .goggles => .{ .center = .{ .x = right - 28, .y = bottom - 212 }, .radius = 24 },
             .reload => .{ .center = .{ .x = right - 104, .y = bottom - 176 }, .radius = 24 },
             .melee => .{ .center = .{ .x = right - 176, .y = bottom - 112 }, .radius = 24 },
             .grenade => .{ .center = .{ .x = right - 164, .y = bottom - 40 }, .radius = 24 },
@@ -220,7 +224,6 @@ fn sendButton(ring: *input.EventRing, button: Button, down: bool, now_ns: u64) v
         .grenade => sendKey(ring, keys.KEY_G, down, now_ns),
         .melee => sendKey(ring, keys.KEY_F, down, now_ns),
         .stats => sendKey(ring, keys.KEY_TAB, down, now_ns),
-        .goggles => sendKey(ring, keys.KEY_N, down, now_ns),
     }
 }
 
@@ -326,19 +329,6 @@ test "touch: leaving the app lets go of everything" {
     phone.controls.move(&phone.ring, 1, .{ .x = 10, .y = 10 }, 3);
     phone.controls.lift(&phone.ring, 2, 3);
     try testing.expect(phone.ring.pop() == null);
-}
-
-test "touch: the goggles switch once per press" {
-    var phone: Phone = undefined;
-    phone.initInPlace();
-    phone.controls.kit = HUNT;
-    phone.controls.press(&phone.ring, 1, phone.controls.place(.goggles).center, 1);
-    _ = phone.take();
-    try testing.expect(phone.state.vision_tapped);
-    phone.state.vision_tapped = false;
-    phone.controls.lift(&phone.ring, 1, 2);
-    _ = phone.take();
-    try testing.expect(!phone.state.vision_tapped);
 }
 
 test "touch: only a thumb that turns the view stops the phone from aiming" {

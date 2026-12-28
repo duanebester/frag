@@ -11,13 +11,22 @@
 //! thumb, and the view has not jumped. Only changes count, so there is no
 //! center to return to.
 //!
-//! What comes out are the events of a mouse, as from `touch.zig`. The scope
-//! slows them down and the player's sensitivity applies.
+//! A hard tap on the left or right side of the phone switches the goggles, and
+//! one on its upper or lower edge switches the gun. A tap is a jolt that comes
+//! out of nowhere, while swinging the phone builds up over many samples. It also knocks the aim off, so the aim goes
+//! back to where it was just before and holds still for a moment. A thumb that
+//! lands hard on the glass jolts the phone too, and iOS reports it only
+//! afterwards, so a tap waits a moment to see whether one did.
+//!
+//! What comes out are the events of a mouse and a key, as from `touch.zig`.
+//! The scope slows the mouse down and the player's sensitivity applies.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
 const input = @import("../platform/input.zig");
+const keys = @import("input_state.zig");
+const log = @import("../core/log.zig");
 const math = @import("../core/math.zig");
 const pawn = @import("player.zig");
 
@@ -25,11 +34,37 @@ const MS: u64 = std.time.ns_per_ms;
 
 /// The view turns this much further than the phone.
 const TURN_GAIN: f32 = 1.5;
+/// In the scope a hand should be steadier than on the open field, on top of what
+/// the zoom slows down.
+const SCOPE_GAIN: f32 = 0.6;
 /// Below this many radians per second it is mostly a trembling hand, and
 /// counts for less and less.
 const TREMOR: f32 = 0.05;
 /// Samples further apart than this are not one movement.
 const GAP_NS: u64 = 100 * MS;
+
+/// How much the push has to change from one sample to the next, in g, and how
+/// many times more than it did lately. An iPhone 18 Pro gives 100 samples a
+/// second and no more. Nine taps on its sides peaked at 1.5 to 4.5 g, and in the
+/// two minutes around them nothing else passed 0.4 g sideways or 0.7 g upward.
+const SIDE_JOLT: f32 = 0.8;
+const EDGE_JOLT: f32 = 1.0;
+const TAP_CONTRAST: f32 = 4;
+/// How fast the past is forgotten, for `TAP_CONTRAST`.
+const RUMBLE_NS: u64 = 100 * MS;
+/// A thumb that landed this close to a jolt, before or after, caused it.
+const THUMB_NS: u64 = 40 * MS;
+/// The aim holds still this long after a tap.
+const STILL_NS: u64 = 150 * MS;
+/// The phone shakes on for a while. One tap is one switch.
+const AGAIN_NS: u64 = 500 * MS;
+/// The samples whose turns a tap takes back.
+const TAKEN_BACK: u32 = 2;
+
+comptime {
+    assert(THUMB_NS < STILL_NS);
+    assert(STILL_NS < AGAIN_NS);
+}
 
 /// What the sensors felt at one moment, in the phone's own axes. See
 /// `platform/motion.zig`, which exists only on an iPhone.
@@ -37,18 +72,45 @@ pub const Feeling = struct {
     timestamp_ns: u64,
     turn: math.Vec3,
     gravity: math.Vec3,
+    /// In g, without gravity.
+    push: math.Vec3,
+    /// When a thumb last landed on the glass, or 0 for never.
+    landed_ns: u64,
+    zoomed: bool,
     /// Which way the right side of the picture points.
     right: math.Vec3,
 };
 
-const Step = struct { x: f32, y: f32 };
+const Step = struct { x: f32 = 0, y: f32 = 0 };
+
+/// `waiting` for a thumb to be reported, then `resting` until the phone is still.
+const Tap = enum { ready, waiting, resting };
 
 pub const Motion = struct {
     /// The last sample, or 0 for none.
     felt_ns: u64,
+    push: math.Vec3,
+    /// The usual size of a jolt lately, in g.
+    rumble: f32,
+    tap: Tap,
+    /// When the last tap was. Counts unless `tap` is `ready`.
+    tapped_ns: u64,
+    /// The key it presses.
+    tap_key: u16,
+    /// Until when the aim holds still.
+    still_ns: u64,
+    /// The turns sent last, the newest first.
+    steps: [TAKEN_BACK]Step,
 
     pub fn initInPlace(self: *Motion) void {
         self.felt_ns = 0;
+        self.push = math.Vec3.zero;
+        self.rumble = 0;
+        self.tap = .ready;
+        self.tapped_ns = 0;
+        self.tap_key = keys.KEY_N;
+        self.still_ns = 0;
+        self.steps = @splat(.{});
         assert(self.felt_ns == 0);
     }
 
@@ -58,10 +120,68 @@ pub const Motion = struct {
         assert(feeling.turn.isFinite());
         const spent_ns = feeling.timestamp_ns -| self.felt_ns;
         const follows = self.felt_ns != 0 and spent_ns > 0 and spent_ns < GAP_NS;
+        const jolt = feeling.push.sub(self.push);
         self.felt_ns = feeling.timestamp_ns;
-        if (!aims or !follows) return;
+        self.push = feeling.push;
+        self.settleTap(ring, feeling);
+        if (!follows) return;
+        self.feelJolt(ring, feeling, jolt, spent_ns);
         const seconds = @as(f32, @floatFromInt(spent_ns)) / std.time.ns_per_s;
-        sendStep(ring, stepOf(turnOf(feeling), seconds), feeling.timestamp_ns);
+        const still = feeling.timestamp_ns < self.still_ns;
+        const step: Step = if (aims and !still) stepOf(turnOf(feeling), if (feeling.zoomed) SCOPE_GAIN else TURN_GAIN, seconds) else .{};
+        self.steps = .{ step, self.steps[0] };
+        sendStep(ring, step, feeling.timestamp_ns);
+    }
+
+    /// Does this jolt look like a tap?
+    fn feelJolt(self: *Motion, ring: *input.EventRing, feeling: *const Feeling, jolt: math.Vec3, spent_ns: u64) void {
+        assert(spent_ns > 0);
+        assert(jolt.isFinite());
+        const now_ns = feeling.timestamp_ns;
+        const size = jolt.length();
+        const sideways = @abs(jolt.dot(feeling.right));
+        const upward = @abs(jolt.dot(math.Vec3.z_axis.cross(feeling.right)));
+        // Mostly along one of the two, so a tap on the back is neither.
+        const mostly = size * std.math.sqrt1_2;
+        const side = sideways > SIDE_JOLT and sideways > mostly;
+        const edge = upward > EDGE_JOLT and upward > mostly;
+        if ((side or edge) and size > TAP_CONTRAST * self.rumble and self.tap == .ready) {
+            assert(!(side and edge));
+            self.tap = .waiting;
+            self.tap_key = if (side) keys.KEY_N else keys.KEY_Q;
+            self.tapped_ns = now_ns;
+            self.still_ns = now_ns + STILL_NS;
+            for (&self.steps) |*step| {
+                sendStep(ring, .{ .x = -step.x, .y = -step.y }, now_ns);
+                step.* = .{};
+            }
+            log.note("[motion] tap of {d:.2} g sideways, {d:.2} g upward, over {d:.3} g\n", .{ sideways, upward, self.rumble });
+        }
+        const fresh = @min(@as(f32, @floatFromInt(spent_ns)) / @as(f32, @floatFromInt(RUMBLE_NS)), 1);
+        self.rumble += (size - self.rumble) * fresh;
+    }
+
+    fn settleTap(self: *Motion, ring: *input.EventRing, feeling: *const Feeling) void {
+        const now_ns = feeling.timestamp_ns;
+        const since_ns = now_ns -| self.tapped_ns;
+        switch (self.tap) {
+            .ready => {},
+            .waiting => {
+                const apart_ns = @max(feeling.landed_ns, self.tapped_ns) - @min(feeling.landed_ns, self.tapped_ns);
+                if (apart_ns < THUMB_NS) {
+                    self.tap = .resting;
+                    // Nothing switches, so whoever fires aims on at once.
+                    self.still_ns = now_ns;
+                    log.note("[motion] no tap: a thumb landed\n", .{});
+                } else if (since_ns >= THUMB_NS) {
+                    self.tap = .resting;
+                    sendKey(ring, self.tap_key, now_ns);
+                }
+            },
+            .resting => if (since_ns >= AGAIN_NS) {
+                self.tap = .ready;
+            },
+        }
     }
 };
 
@@ -85,11 +205,21 @@ fn turnOf(feeling: *const Feeling) Turn {
 }
 
 /// As points of a mouse.
-fn stepOf(turn: Turn, seconds: f32) Step {
+fn stepOf(turn: Turn, gain: f32, seconds: f32) Step {
     assert(seconds > 0);
     const speed = @sqrt(turn.left * turn.left + turn.raised * turn.raised);
-    const scale = TURN_GAIN * @min(speed / TREMOR, 1) * seconds / pawn.MOUSE_SENSITIVITY_RAD_PER_POINT;
+    const scale = gain * @min(speed / TREMOR, 1) * seconds / pawn.MOUSE_SENSITIVITY_RAD_PER_POINT;
     return .{ .x = -turn.left * scale, .y = -turn.raised * scale };
+}
+
+/// Press the key that does the same on a Mac.
+fn sendKey(ring: *input.EventRing, key_code: u16, now_ns: u64) void {
+    assert(now_ns > 0);
+    for ([_]bool{ true, false }) |down| ring.push(.{
+        .tag = if (down) .key_down else .key_up,
+        .timestamp_ns = now_ns,
+        .data = .{ .key = .{ .key_code = key_code, .is_repeat = false, .modifiers = 0 } },
+    });
 }
 
 fn sendStep(ring: *input.EventRing, step: Step, now_ns: u64) void {
@@ -104,11 +234,11 @@ fn sendStep(ring: *input.EventRing, step: Step, now_ns: u64) void {
 // =============================================================================
 //
 // A made-up hand turns a phone whose pose is known, and the view that comes
-// out of the real input state is checked. The phone's pose is given by where its axes point in the room, so the expected
-// signs come from the room and not from the code above.
+// out of the real input state is checked. The phone's pose is given by where
+// its axes point in the room, so the expected signs come from the room and not
+// from the code above.
 
 const testing = std.testing;
-const keys = @import("input_state.zig");
 const v = math.Vec3.init;
 
 /// The room: x is to the player's right, y ahead of them and z up.
@@ -124,6 +254,12 @@ const Hand = struct {
     yaw: f32,
     pitch: f32,
     aims: bool,
+    landed_ns: u64,
+    /// How often the goggles switched.
+    switches: u32,
+    /// And how often the gun did.
+    swaps: u32,
+    zoomed: bool,
 
     const SAMPLE_NS: u64 = 10 * MS;
 
@@ -143,6 +279,10 @@ const Hand = struct {
         self.yaw = 0;
         self.pitch = 0;
         self.aims = true;
+        self.landed_ns = 0;
+        self.switches = 0;
+        self.swaps = 0;
+        self.zoomed = false;
     }
 
     fn turned(p: math.Vec3, axis: math.Vec3, angle: f32) math.Vec3 {
@@ -155,19 +295,38 @@ const Hand = struct {
 
     /// One sample later. `turn` is in the room.
     fn sample(self: *Hand, turn: math.Vec3) void {
+        self.shake(turn, math.Vec3.zero);
+    }
+
+    /// The same with a push, in g: x to the picture's right, y up the picture
+    /// and z out of it.
+    fn shake(self: *Hand, turn: math.Vec3, push: math.Vec3) void {
+        const up = v(0, 0, 1).cross(self.right);
+        const pushed = self.right.scale(push.x()).add(up.scale(push.y())).add(v(0, 0, push.z()));
         const angle = turn.length() * @as(f32, SAMPLE_NS) / std.time.ns_per_s;
         if (angle > 0) for (&self.axes) |*axis| {
             axis.* = turned(axis.*, turn.normalize(), angle);
         };
         self.now_ns += SAMPLE_NS;
-        self.motion.feel(&self.ring, &.{ .timestamp_ns = self.now_ns, .turn = self.inPhone(turn), .gravity = self.inPhone(v(0, 0, -1)), .right = self.right }, self.aims);
+        self.motion.feel(&self.ring, &.{ .timestamp_ns = self.now_ns, .turn = self.inPhone(turn), .gravity = self.inPhone(v(0, 0, -1)), .push = pushed, .landed_ns = self.landed_ns, .zoomed = self.zoomed, .right = self.right }, self.aims);
         while (self.ring.pop()) |event| keys.applyEvent(&self.state, event);
+        self.switches += @intFromBool(self.state.vision_tapped);
+        self.state.vision_tapped = false;
+        self.swaps += @intFromBool(self.state.gun_tapped);
+        self.state.gun_tapped = false;
         const command = keys.takeFrame(&self.state);
         pawn.integrateLook(&self.yaw, &self.pitch, command.mouse_delta_x, command.mouse_delta_y);
     }
 
     fn rest(self: *Hand, samples: u32) void {
         for (0..samples) |_| self.sample(math.Vec3.zero);
+    }
+
+    /// A knuckle on the left side: a jolt that twists the phone and rings.
+    fn knock(self: *Hand) void {
+        self.shake(v(0.8, 0, 1.2), v(1.4, 0.2, 0.4));
+        self.shake(v(-0.5, 0, -0.9), v(-0.9, 0.1, -0.3));
+        self.shake(v(0.3, 0, 0.4), v(0.7, 0, 0.1));
     }
 
     /// At one radian per second, to the left if positive.
@@ -237,4 +396,88 @@ test "motion: coming back to the app does not turn the view" {
     hand.now_ns += 5 * std.time.ns_per_s;
     hand.sample(v(0, 0, 2));
     try testing.expectApproxEqAbs(yaw, hand.yaw, 1e-5);
+}
+
+test "motion: a tap on the side switches the goggles once and leaves the aim where it was" {
+    var hand: Hand = undefined;
+    hand.initInPlace(0.3, 0);
+    hand.rest(20);
+    for (1..4) |taps| {
+        hand.knock();
+        hand.rest(60);
+        try testing.expectEqual(taps, hand.switches);
+    }
+    try testing.expectApproxEqAbs(0, hand.yaw, 1e-4);
+    try testing.expectApproxEqAbs(0, hand.pitch, 1e-4);
+    // And it aims on afterwards.
+    hand.turnBy(0.1);
+    try testing.expectApproxEqAbs(0.1 * TURN_GAIN, hand.yaw, 1e-3);
+    // A second tap comes too soon, and one after half a second does not.
+    hand.knock();
+    hand.rest(30);
+    hand.knock();
+    hand.rest(60);
+    try testing.expectEqual(4, hand.switches);
+}
+
+test "motion: a tap on the upper or lower edge switches the gun, whichever way up the phone is" {
+    for ([_]f32{ -1, 1 }) |way| {
+        var hand: Hand = undefined;
+        hand.initInPlace(0.3, 0);
+        hand.right = v(0, way, 0);
+        hand.rest(20);
+        // Struck from below, then from above. Each rings sideways afterwards.
+        for ([_]f32{ 1, -1 }) |from| {
+            hand.shake(v(0.5, 0, 0), v(0.3, 1.6 * from, 0.4));
+            hand.shake(v(-0.4, 0, 0), v(-0.9, -1.1 * from, 0));
+            hand.rest(60);
+        }
+        try testing.expectEqual(2, hand.swaps);
+        try testing.expectEqual(0, hand.switches);
+        try testing.expectApproxEqAbs(0, hand.pitch, 1e-4);
+    }
+}
+
+test "motion: the scope steadies the hand" {
+    var hand: Hand = undefined;
+    hand.initInPlace(0.3, 0);
+    hand.rest(5);
+    hand.zoomed = true;
+    hand.turnBy(0.2);
+    try testing.expectApproxEqAbs(0.2 * SCOPE_GAIN, hand.yaw, 1e-3);
+}
+
+test "motion: swinging the phone or tapping its back is no tap" {
+    var hand: Hand = undefined;
+    hand.initInPlace(0.3, 0);
+    hand.rest(20);
+    // Back and forth twice a second at up to 1.5 g, harder than anyone aims.
+    for (0..300) |index| {
+        const phase = @as(f32, @floatFromInt(index)) * 0.01 * 2 * std.math.tau;
+        hand.shake(v(0, 0, 3 * @cos(phase)), v(1.5 * @sin(phase), 0, 0.2 * @cos(phase)));
+    }
+    hand.rest(60);
+    for ([_]math.Vec3{ v(0.9, 0.2, 1.5), v(0.1, 1.1, -2) }) |push| {
+        hand.shake(math.Vec3.zero, push);
+        hand.rest(60);
+    }
+    try testing.expectEqual(0, hand.switches);
+    try testing.expectEqual(0, hand.swaps);
+}
+
+test "motion: a thumb that lands is no tap, whichever is reported first" {
+    var hand: Hand = undefined;
+    hand.initInPlace(0.3, 0);
+    hand.rest(20);
+    hand.landed_ns = hand.now_ns;
+    hand.knock();
+    hand.rest(60);
+    hand.knock();
+    hand.landed_ns = hand.now_ns;
+    hand.rest(60);
+    try testing.expectEqual(0, hand.switches);
+    // It may stay there. The next tap is a tap again.
+    hand.knock();
+    hand.rest(60);
+    try testing.expectEqual(1, hand.switches);
 }

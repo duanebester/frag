@@ -882,6 +882,9 @@ pub fn feelPhone(self: *Engine) void {
             .timestamp_ns = sample.timestamp_ns,
             .turn = sample.turn,
             .gravity = sample.gravity,
+            .push = sample.push,
+            .landed_ns = self.touch.landed_ns,
+            .zoomed = self.input_state.zoomed,
             .right = math.Vec3.init(0, right, 0),
         }, self.touch.motionAims());
     }

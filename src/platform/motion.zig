@@ -1,9 +1,9 @@
 //! The iPhone's motion sensors, as CoreMotion reports them.
 //!
 //! CoreMotion already merges the gyroscope with the accelerometer. It says how
-//! fast the phone turns, without the gyroscope's own drift, and which way is
-//! down. `game/motion.zig` makes aim of that. This file only hands the samples
-//! over.
+//! fast the phone turns, without the gyroscope's own drift, which way is
+//! down, and how hard something pushes it besides. `game/motion.zig` makes aim
+//! and taps of that. This file only hands the samples over.
 //!
 //! They come through a handler, because a poll would miss some of them, and with
 //! them some of the turn. The handler has a queue of its own:
@@ -32,6 +32,8 @@ pub const Sample = struct {
     turn: math.Vec3,
     /// In g, toward the ground.
     gravity: math.Vec3,
+    /// In g, without gravity.
+    push: math.Vec3,
 };
 
 /// As often as the phone can. iOS lowers it to what the sensors manage.
@@ -58,7 +60,7 @@ var block_descriptor: BlockDescriptor = .{ .reserved = 0, .size = @sizeOf(Block)
 var block: Block = .{ .isa = null, .flags = BLOCK_IS_GLOBAL, .reserved = 0, .invoke = onSample, .descriptor = &block_descriptor };
 
 /// Resolved up front, because the cache of `objc.sel` belongs to the main thread.
-const Selectors = struct { timestamp: objc.Sel, turn: objc.Sel, gravity: objc.Sel };
+const Selectors = struct { timestamp: objc.Sel, turn: objc.Sel, gravity: objc.Sel, push: objc.Sel };
 
 var selectors: Selectors = undefined;
 var manager: objc.Id = null;
@@ -83,6 +85,7 @@ pub fn init() bool {
         .timestamp = objc.sel("timestamp"),
         .turn = objc.sel("rotationRate"),
         .gravity = objc.sel("gravity"),
+        .push = objc.sel("userAcceleration"),
     };
     block.isa = @ptrCast(&_NSConcreteGlobalBlock);
     queue = objc.msg0(objc.Id, objc.cls("NSOperationQueue"), objc.sel("new"));
@@ -130,6 +133,7 @@ fn onSample(_: ?*anyopaque, motion: objc.Id, _: objc.Id) callconv(.c) void {
         .timestamp_ns = @intFromFloat(seconds * std.time.ns_per_s),
         .turn = vector(objc.msg0(Triple, motion, selectors.turn)),
         .gravity = vector(objc.msg0(Triple, motion, selectors.gravity)),
+        .push = vector(objc.msg0(Triple, motion, selectors.push)),
     };
     written.store(index +% 1, .release);
 }

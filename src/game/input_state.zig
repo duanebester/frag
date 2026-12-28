@@ -87,6 +87,7 @@ const KEY_T: u16 = 0x11;
 const KEY_EQUAL: u16 = 0x18;
 const KEY_L: u16 = 0x25;
 pub const KEY_N: u16 = 0x2D;
+pub const KEY_Q: u16 = 0x0C;
 const KEY_MINUS: u16 = 0x1B;
 pub const KEY_TAB: u16 = 0x30;
 pub const KEY_SPACE: u16 = 0x31;
@@ -137,6 +138,9 @@ pub const InputState = struct {
     /// The player wants the next way of seeing (`hunt/vision.zig`). Handled the
     /// same way.
     vision_tapped: bool,
+    /// The player wants their other gun, in a game that gives them two. The
+    /// engine then changes `weapon`.
+    gun_tapped: bool,
     /// The player wants display sync the other way. Handled the same way.
     sync_tapped: bool,
     /// The last building key pressed. The engine clears it once it has acted
@@ -214,6 +218,7 @@ pub fn initInPlace(self: *InputState) void {
     self.side_tapped = false;
     self.look_tapped = false;
     self.vision_tapped = false;
+    self.gun_tapped = false;
     self.sync_tapped = false;
     self.build_tapped = null;
     self.held_mouse_left = false;
@@ -344,6 +349,7 @@ fn applyKeyDown(self: *InputState, ke: input.KeyEvent) void {
         KEY_T => self.side_tapped = true,
         KEY_L => self.look_tapped = true,
         KEY_N => self.vision_tapped = true,
+        KEY_Q => self.gun_tapped = true,
         KEY_Y => self.sync_tapped = true,
         KEY_B => self.build_tapped = .add,
         KEY_X => self.build_tapped = .remove,

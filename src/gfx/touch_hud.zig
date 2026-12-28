@@ -49,7 +49,6 @@ fn labelOf(button: touch.Button) []const u8 {
         .grenade => "NADE",
         .melee => "HIT",
         .stats => "INFO",
-        .goggles => "EYES",
     };
 }
 
