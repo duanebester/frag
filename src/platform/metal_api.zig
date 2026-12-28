@@ -194,6 +194,12 @@ pub const MTLPrimitiveType = enum(c_ulong) {
     triangle_strip = 4,
 };
 
+/// `MTLDataType`. The only type that `gfx/pipelines.zig` sets a function
+/// constant of.
+pub const MTLDataType = enum(c_ulong) {
+    uint = 33,
+};
+
 /// `<https://developer.apple.com/documentation/metal/mtlindextype>`.
 /// `maps.active.indices` is `[]const u32`, so we always bind `uint32`.
 pub const MTLIndexType = enum(c_ulong) {

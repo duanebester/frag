@@ -677,6 +677,18 @@ pub fn placeSmoke(frame: *FxFrame, view_proj: *const math.Mat4) f32 {
     return away / @as(f32, @floatFromInt(frame.puff_count));
 }
 
+/// Whether smoke or light needs the scene's depth copied (`fx_msl`). Runs
+/// after `placeSmoke`, which drops smoke that is out of sight.
+pub fn copiesDepths(frame: *const FxFrame) bool {
+    assert(frame.instance_count <= MAX_FX_INSTANCES);
+    assert(frame.puff_count <= MAX_PUFFS);
+    if (frame.puff_count > 0) return true;
+    for (frame.instances[0..frame.instance_count]) |*instance| {
+        if (instance.center.w() == @backingInt(shaders.FxShape.glow)) return true;
+    }
+    return false;
+}
+
 fn appendLight(frame: *FxFrame, blast: *const Blast, eye: math.Vec3) void {
     assert(blast.age_s >= 0);
     assert(eye.isFinite());

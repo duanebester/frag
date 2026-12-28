@@ -142,6 +142,10 @@ pub const FxContext = struct {
     pso: *const pipelines.FxPso,
     instance_buffer: objc.Id,
     instance_count: u32,
+    /// What the buffer starts with, `instance_count` of them, to see which
+    /// shapes to draw.
+    instances: []const shaders.FxInstance,
+    copies_depths: bool,
     uniforms: *const shaders.FxUniforms,
     smoke: *const smoke.Smoke,
     /// Behind the instances in the same buffer.
@@ -838,20 +842,15 @@ fn encodeFx(encoder: objc.Id, ctx: ?*const anyopaque) void {
     assert(ctx != null);
     const fx: *const FxContext = @ptrCast(@alignCast(ctx.?));
 
-    assert(fx.pso.pipeline_state != null);
     assert(fx.pso.depth_stencil != null);
     assert(fx.instance_buffer != null);
     assert(fx.instance_count > 0);
+    assert(fx.instances.len == fx.instance_count);
 
-    const tile: metal_api.MTLSize = .{ .width = limits.TILE_WIDTH, .height = limits.TILE_HEIGHT, .depth = 1 };
-    objc.msg(void, encoder, objc.sel("setRenderPipelineState:"), .{fx.pso.depths_state});
-    objc.msg(void, encoder, objc.sel("setThreadgroupMemoryLength:offset:atIndex:"), .{ @as(c_ulong, limits.TILE_DEPTH_BYTES), @as(c_ulong, 0), @as(c_ulong, 0) });
-    objc.msg(void, encoder, objc.sel("dispatchThreadsPerTile:"), .{tile});
+    if (fx.copies_depths) copyDepths(encoder, fx.pso);
 
-    // PSO + depth-stencil. The depth-stencil is `less + write off`
-    // so the FX pass tests against the opaque pass's depth without
-    // modifying it.
-    objc.msg(void, encoder, objc.sel("setRenderPipelineState:"), .{fx.pso.pipeline_state});
+    // The depth-stencil is `less + write off` so the FX pass tests against
+    // the opaque pass's depth without modifying it.
     objc.msg(void, encoder, objc.sel("setDepthStencilState:"), .{fx.pso.depth_stencil});
 
     // Vertex stage:
@@ -877,17 +876,50 @@ fn encodeFx(encoder: objc.Id, ctx: ?*const anyopaque) void {
     objc.msg(void, encoder, objc.sel("setFragmentTexture:atIndex:"), .{ fx.smoke.color, @as(c_ulong, 0) });
     objc.msg(void, encoder, objc.sel("setFragmentTexture:atIndex:"), .{ fx.smoke.depths, @as(c_ulong, 1) });
 
-    // Draw 6 vertices per instance, instance_count instances. The
-    // vertex shader synthesises the unit-quad corners from `vid`.
-    const draw_primitives = objc.sel(
-        "drawPrimitives:vertexStart:vertexCount:instanceCount:",
-    );
-    objc.msg(void, encoder, draw_primitives, .{
-        @as(c_ulong, @backingInt(metal_api.MTLPrimitiveType.triangle)),
-        @as(c_ulong, 0),
-        @as(c_ulong, 6),
-        @as(c_ulong, fx.instance_count),
-    });
+    drawShapes(encoder, fx);
+}
+
+/// Put one depth per pixel where the effects can read it (`fx_msl`).
+fn copyDepths(encoder: objc.Id, pso: *const pipelines.FxPso) void {
+    assert(encoder != null);
+    assert(pso.depths_state != null);
+    const tile: metal_api.MTLSize = .{ .width = limits.TILE_WIDTH, .height = limits.TILE_HEIGHT, .depth = 1 };
+    objc.msg(void, encoder, objc.sel("setRenderPipelineState:"), .{pso.depths_state});
+    objc.msg(void, encoder, objc.sel("setThreadgroupMemoryLength:offset:atIndex:"), .{ @as(c_ulong, limits.TILE_DEPTH_BYTES), @as(c_ulong, 0), @as(c_ulong, 0) });
+    objc.msg(void, encoder, objc.sel("dispatchThreadsPerTile:"), .{tile});
+}
+
+/// Draw the instances in order, because they cover each other, with one draw
+/// for each run of the same shape. The vertex shader makes a quad of each.
+fn drawShapes(encoder: objc.Id, fx: *const FxContext) void {
+    assert(encoder != null);
+    assert(fx.instances.len > 0);
+    const draw_primitives = objc.sel("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:");
+    var first: usize = 0;
+    // Bounded: every run holds at least one instance.
+    while (first < fx.instances.len) {
+        const shape = shapeOf(&fx.instances[first]);
+        var end = first + 1;
+        while (end < fx.instances.len and shapeOf(&fx.instances[end]) == shape) end += 1;
+        const state = fx.pso.shape_states.get(shape);
+        assert(state != null);
+        objc.msg(void, encoder, objc.sel("setRenderPipelineState:"), .{state});
+        objc.msg(void, encoder, draw_primitives, .{
+            @as(c_ulong, @backingInt(metal_api.MTLPrimitiveType.triangle)),
+            @as(c_ulong, 0),
+            @as(c_ulong, 6),
+            @as(c_ulong, end - first),
+            @as(c_ulong, first),
+        });
+        first = end;
+    }
+}
+
+fn shapeOf(instance: *const shaders.FxInstance) shaders.FxShape {
+    const number = instance.center.w();
+    assert(number >= 0);
+    assert(number < std.enums.values(shaders.FxShape).len);
+    return @fromBackingInt(@as(u8, @intFromFloat(number)));
 }
 
 // =============================================================================

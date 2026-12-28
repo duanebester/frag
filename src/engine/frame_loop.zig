@@ -759,6 +759,8 @@ fn uploadFx(self: *Engine, uniforms: *const gfx_shaders.FxUniforms) gfx_frame.Fx
         // trip a Metal validation assertion otherwise.
         .instance_buffer = fx_buffer orelse null,
         .instance_count = self.fx_frame.instance_count,
+        .instances = self.fx_frame.instances[0..self.fx_frame.instance_count],
+        .copies_depths = gfx_fx.copiesDepths(&self.fx_frame),
         .uniforms = uniforms,
         .smoke = &self.smoke,
         .puff_count = self.fx_frame.puff_count,

@@ -146,7 +146,8 @@ pub const SolidPso = struct {
 ///      touching the PSO.
 pub const FxPso = struct {
     library: objc.Id,
-    pipeline_state: objc.Id,
+    /// One for each shape. Null for puffs, which `gfx/smoke.zig` draws.
+    shape_states: std.enums.EnumArray(shaders.FxShape, objc.Id),
     /// Runs once per tile before the effects, to hand them the scene's depth.
     depths_state: objc.Id,
     /// `MTLDepthStencilState` configured with `less + write off` so
@@ -418,19 +419,15 @@ pub noinline fn fxInitInPlace(
     const vertex_fn = try newFunction(self.library, shaders.fx_vertex_fn_name);
     defer release(vertex_fn);
 
-    const fragment_fn = try newFunction(self.library, shaders.fx_fragment_fn_name);
-    defer release(fragment_fn);
+    self.shape_states = .initFill(null);
+    errdefer for (self.shape_states.values) |state| if (state != null) release(state);
+    for (std.enums.values(shaders.FxShape)) |shape| {
+        if (shape == .puff) continue;
+        const fragment_fn = try newShapeFunction(self.library, shape);
+        defer release(fragment_fn);
 
-    self.pipeline_state = try buildBlendedPipelineState(
-        device,
-        vertex_fn,
-        fragment_fn,
-        color_format,
-        depth_format,
-        surface_format,
-        sample_count,
-    );
-    errdefer release(self.pipeline_state);
+        self.shape_states.set(shape, try buildBlendedPipelineState(device, vertex_fn, fragment_fn, color_format, depth_format, surface_format, sample_count));
+    }
 
     self.depths_state = try buildTileState(device, self.library, color_format, surface_format, sample_count);
     errdefer release(self.depths_state);
@@ -472,6 +469,28 @@ pub fn compileLibrary(device: objc.Id, msl: [:0]const u8) PsoError!objc.Id {
         return PsoError.MslCompileFailed;
     }
     return library;
+}
+
+/// `fx_fragment`, compiled for one shape only.
+fn newShapeFunction(library: objc.Id, shape: shaders.FxShape) PsoError!objc.Id {
+    assert(library != null);
+    assert(shape != .puff);
+    const constants = objc.msg0(objc.Id, objc.cls("MTLFunctionConstantValues"), objc.sel("new"));
+    assert(constants != null);
+    defer release(constants);
+
+    const value: u32 = @backingInt(shape);
+    objc.msg(void, constants, objc.sel("setConstantValue:type:atIndex:"), .{
+        @as(?*const anyopaque, @ptrCast(&value)), @as(c_ulong, @backingInt(metal_api.MTLDataType.uint)), @as(c_ulong, 0),
+    });
+    const name = objc.msg(objc.Id, objc.cls("NSString"), objc.sel("stringWithUTF8String:"), .{@as([*:0]const u8, shaders.fx_fragment_fn_name.ptr)});
+    var ns_error: objc.Id = null;
+    const function = objc.msg(objc.Id, library, objc.sel("newFunctionWithName:constantValues:error:"), .{ name, constants, &ns_error });
+    if (function == null) {
+        logNsError("effect shader", ns_error);
+        return PsoError.EntryPointNotFound;
+    }
+    return function;
 }
 
 fn newFunction(library: objc.Id, name: [:0]const u8) PsoError!objc.Id {

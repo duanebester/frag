@@ -417,9 +417,16 @@ Non-obvious rules learned the hard way. Read before touching these areas.
   shadow.
 - Colour, depth and `surface` have `limits.EDGE_SAMPLES` samples and live only
   in tile memory, so the whole frame has to stay in one encoder.
-- An effect must never read `surface` as a `[[color(1)]]` input. That runs its
-  shader once per sample, which made smoke four times as expensive. `fx_depths`
-  puts one depth per pixel into tile memory for them.
+- Smoke and light must never read `surface` as a `[[color(1)]]` input. That runs
+  their shader once per sample, which made smoke four times as expensive.
+  `fx_depths` puts one depth per pixel into tile memory for them, and only runs
+  when a frame has smoke or light. Bullet holes do read `surface` directly:
+  they are cheap, they last 30 seconds, and the copy costs 0.08 ms at 5120x2880.
+  Do not take `fwidth` of anything made from that value: it left light specks in
+  the rims.
+- Each effect shape has its own pipeline, built from `fx_fragment` with the
+  `SHAPE` constant. One pipeline for all shapes made blast scenes cost a third
+  more. Effects cover each other, so they are still drawn in order.
 - `surface` is 0 for the sky and negative on players and the rifle: bullet
   holes skip those, and smoke takes the absolute value.
 - Smoke is drawn into its own small image before the scene (`gfx/smoke.zig`)

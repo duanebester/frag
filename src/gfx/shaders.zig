@@ -718,26 +718,42 @@ pub const fx_msl: [:0]const u8 = std.fmt.comptimePrint(
     \\               mix(fx_hash(i + float2(0, 1)), fx_hash(i + float2(1, 1)), f.x), f.y);
     \\}
     \\
-    \\fragment float4 fx_fragment(VsFxOut in [[stage_in]], threadgroup const float* depths [[threadgroup(0)]],
+    \\// Which shape a pipeline draws, set when it is built. One shader for all of
+    \\// them costs up to a third more, although every pixel takes one branch.
+    \\constant uint SHAPE [[function_constant(0)]];
+    \\// Holes take the scene's depth from its attachment instead of from
+    \\// `fx_depths`. They then run once for each sample, which costs them nothing
+    \\// that could be measured, while the copy costs 0.08 ms at 5120x2880. Smoke
+    \\// and light are too much work for that.
+    \\constant bool PER_SAMPLE = SHAPE == HOLE;
+    \\constant bool PER_PIXEL = !PER_SAMPLE;
+    \\
+    \\fragment float4 fx_fragment(VsFxOut in [[stage_in]],
+    \\                            threadgroup const float* depths [[threadgroup(0), function_constant(PER_PIXEL)]],
+    \\                            float own_depth [[color(1), function_constant(PER_SAMPLE)]],
     \\                            texture2d<float> smoke [[texture(0)]], texture2d<float> smoke_depths [[texture(1)]]) {
     \\    uint2 at = uint2(in.position.xy) % uint2(TILE_WIDTH, TILE_HEIGHT);
-    \\    float surface = depths[at.y * TILE_WIDTH + at.x];
+    \\    float surface = PER_SAMPLE ? own_depth : depths[at.y * TILE_WIDTH + at.x];
     \\    float3 color = in.color.rgb;
     \\    float alpha = in.color.a;
     \\    float2 p = float2(in.place.x, in.place.y / in.place.z);
     \\    float r = length(p);
-    \\    if (in.shape == HOLE) {
+    \\    if (SHAPE == HOLE) {
     \\        // A sphere of paint around the impact: whatever visible surface
     \\        // passes through it gets marked, so holes bend around corners
     \\        // and never hang in the air. `surface` is the distance the scene
     \\        // left in this pixel.
+    \\        // The rim is a pixel wide: the step across the quad, scaled to the
+    \\        // slope of the wall. `fwidth` of anything made from `surface` left
+    \\        // light specks in the rim. The scale is capped because around a
+    \\        // corner it is no slope, and the rim there would blur.
+    \\        float flat_r = r, step_r = fwidth(r);
     \\        r = length(in.ray * (surface / in.depth) - in.hole.xyz) / in.hole.w;
-    \\        // Capped, because distance jumps where one wall hides another.
-    \\        float edge = clamp(fwidth(r), 1e-4, 0.25);
+    \\        float edge = clamp(step_r * clamp(r / max(flat_r, 1e-4), 1.0, 2.0), 1e-4, 0.25);
     \\        float hole = saturate((0.5 - r) / edge + 0.5);
     \\        float dust = 0.5 * saturate((1.0 - r) * 2.0);
     \\        alpha *= max(hole, dust * dust * 2.0);
-    \\    } else if (in.shape == STREAK) {
+    \\    } else if (SHAPE == STREAK) {
     \\        // Alpha runs from 1 to 0 over the streak's life. Use it to pull
     \\        // the tail toward the impact, so the shot reads as moving. It
     \\        // starts slowly, and the taper is steep, because the first few
@@ -750,19 +766,19 @@ pub const fx_msl: [:0]const u8 = std.fmt.comptimePrint(
     \\        // The glow is a deeper tint, so it shows on white walls too.
     \\        color = mix(color * color * color * color, float3(1.0), core);
     \\        alpha = max(core, 0.6 * glow * glow) * reach * min(1.0, 2.0 * alpha);
-    \\    } else if (in.shape == BALL) {
+    \\    } else if (SHAPE == BALL) {
     \\        // Shaded as if round and lit from above, with a dark rim so it
     \\        // stands out on white walls.
     \\        float edge = max(fwidth(r), 1e-4);
     \\        float facing = sqrt(saturate(1.0 - r * r));
     \\        color = mix(float3(0.02), color * (0.75 + 0.5 * facing) + 0.25 * facing * facing, smoothstep(0.35, 0.55, facing));
     \\        alpha *= saturate((1.0 - r) / edge + 0.5);
-    \\    } else if (in.shape == SHELL) {
+    \\    } else if (SHAPE == SHELL) {
     \\        // A thin bright rim, faint inside, like a pressure wave.
     \\        float rim = smoothstep(0.80, 0.97, r) * (1.0 - smoothstep(0.97, 1.0, r));
     \\        color = mix(color, float3(1.0), 0.35 * rim);
     \\        alpha *= rim + 0.10 * step(r, 0.97);
-    \\    } else if (in.shape == SMOKE) {
+    \\    } else if (SHAPE == SMOKE) {
     \\        // All the smoke in the frame, a few layers of it in every pixel.
     \\        constexpr sampler smooth(filter::linear, address::clamp_to_edge);
     \\        float4 layers = smoke.sample(smooth, in.ray.xy);
@@ -777,7 +793,7 @@ pub const fx_msl: [:0]const u8 = std.fmt.comptimePrint(
     \\        float front = seen > 0.0 ? saturate((seen - in.depth - middle + spread) / (2.0 * spread + 0.6)) : 1.0;
     \\        float left = 1.0 - pow(1.0 - min(layers.a, 0.999), front);
     \\        return layers * (left / layers.a);
-    \\    } else if (in.shape == GLOW) {
+    \\    } else if (SHAPE == GLOW) {
     \\        // Light the way a lamp would: near surfaces that face it.
     \\        float3 seen = in.ray * (surface / in.depth);
     \\        float3 from = seen - in.hole.xyz;
@@ -788,7 +804,7 @@ pub const fx_msl: [:0]const u8 = std.fmt.comptimePrint(
     \\        float facing = saturate(dot(normal, -from) / max(length(from), 1e-4));
     \\        float near = saturate(1.0 - away);
     \\        alpha *= surface > 0.0 ? near * near * (0.2 + 0.8 * facing) : 0.0;
-    \\    } else if (in.shape == CHUNK) {
+    \\    } else if (SHAPE == CHUNK) {
     \\        // Five straight cuts at uneven places leave a jagged lump, and
     \\        // a crease splits it into a lit face and a dark one.
     \\        float outside = -1.0;
@@ -799,7 +815,7 @@ pub const fx_msl: [:0]const u8 = std.fmt.comptimePrint(
     \\        }
     \\        color = mix(float3(0.03), float3(0.16, 0.16, 0.18), step(0.0, p.x + 0.4 * p.y));
     \\        alpha *= saturate(0.5 - outside / max(fwidth(outside), 1e-4));
-    \\    } else if (in.shape == WISP) {
+    \\    } else if (SHAPE == WISP) {
     \\        float across = saturate(1.0 - abs(p.y));
     \\        alpha *= smoothstep(0.0, 0.6, across) * saturate(1.0 - p.x * p.x);
     \\    } else {
