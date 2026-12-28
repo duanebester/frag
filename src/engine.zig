@@ -363,6 +363,8 @@ pub const Engine = struct {
     /// instance list — produced from the snapshot every frame.
     fx_pso: gfx_pipelines.FxPso,
     smoke: gfx_smoke.Smoke,
+    /// How everything is colored. `L` changes it while playing.
+    style: gfx_shaders.Style,
     fx_buffers: gfx_fx.FxBuffers,
     fx_frame: gfx_fx.FxFrame,
 
@@ -637,6 +639,7 @@ pub noinline fn initInPlace(
 
     initWindow(self);
     initView(self, net_config.windowed);
+    self.style = if (net_config.tron) .tron else .day;
 
     try initWorld(self, gpa);
     errdefer freeWorld(self, gpa);
@@ -1122,11 +1125,16 @@ fn initLevelGraphics(
         self.renderer.depth_format,
         self.renderer.surface_format,
         limits.EDGE_SAMPLES,
-        switch (description.look) {
-            .plain => gfx_shaders.opaque_msl,
-            inline else => |look| gfx_shaders.opaque_common ++ gfx_shaders.sunlight_msl ++
-                (if (look == .skyline) "constant bool RAMP_MARKS = true;\n" else "constant bool RAMP_MARKS = false;\n") ++
-                @embedFile("gfx/skyline.metal"),
+        .{
+            .msl = switch (description.look) {
+                .plain => gfx_shaders.opaque_msl,
+                inline else => |look| gfx_shaders.opaque_common ++ gfx_shaders.sunlight_msl ++
+                    (if (look == .skyline) "constant bool RAMP_MARKS = true;\n" else "constant bool RAMP_MARKS = false;\n") ++
+                    @embedFile("gfx/skyline.metal") ++ gfx_shaders.tron_map_msl,
+            },
+            .vertex = gfx_shaders.opaque_vertex_fn_name,
+            .fragment = gfx_shaders.opaque_fragment_fn_name,
+            .tron_fragment = if (description.look.outdoors()) gfx_shaders.tron_opaque_fragment_fn_name else null,
         },
     );
     self.pso_build_ns = clock.nowNanoseconds() - t_pso_start;
@@ -1217,6 +1225,7 @@ fn initPeerGraphics(self: *Engine) !void {
             .msl = if (self.sun != null) gfx_shaders.peer_outdoor_msl else gfx_shaders.peer_msl,
             .vertex = gfx_shaders.peer_vertex_fn_name,
             .fragment = gfx_shaders.peer_fragment_fn_name,
+            .tron_fragment = gfx_shaders.tron_peer_fragment_fn_name,
         },
         self.renderer.color_format,
         self.renderer.depth_format,
@@ -1240,6 +1249,7 @@ fn initRifle(self: *Engine, gpa: std.mem.Allocator, gun: *const rifle.Gun) !void
             .msl = gfx_shaders.viewmodel_msl,
             .vertex = gfx_shaders.viewmodel_vertex_fn_name,
             .fragment = gfx_shaders.viewmodel_fragment_fn_name,
+            .tron_fragment = gfx_shaders.tron_viewmodel_fragment_fn_name,
         },
         self.renderer.color_format,
         self.renderer.depth_format,

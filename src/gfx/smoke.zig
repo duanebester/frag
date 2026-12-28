@@ -23,7 +23,7 @@ pub const Smoke = struct {
     color: objc.Id,
     /// Distance and its square, weighted like the color. Fragment texture 1.
     depths: objc.Id,
-    pipeline: objc.Id,
+    pipelines: std.enums.EnumArray(shaders.Style, objc.Id),
 };
 
 /// The puffs of one frame.
@@ -32,6 +32,7 @@ pub const Puffs = struct {
     offset_bytes: u32,
     count: u32,
     uniforms: *const shaders.FxUniforms,
+    style: shaders.Style,
 };
 
 /// `library` is the one the effects pass was built from.
@@ -40,7 +41,8 @@ pub fn initInPlace(self: *Smoke, device: objc.Id, library: objc.Id) error{SmokeF
     assert(library != null);
     self.color = try makeImage(device);
     self.depths = try makeImage(device);
-    self.pipeline = try makePipeline(device, library);
+    self.pipelines.set(.day, try makePipeline(device, library, shaders.smoke_fragment_fn_name));
+    self.pipelines.set(.tron, try makePipeline(device, library, shaders.tron_smoke_fragment_fn_name));
 }
 
 /// Metal finishes this before the effects pass of the same command buffer
@@ -62,7 +64,7 @@ pub fn draw(self: *const Smoke, command: objc.Id, puffs: *const Puffs) void {
     const encoder = objc.msg(objc.Id, command, objc.sel("renderCommandEncoderWithDescriptor:"), .{pass}) orelse return;
     defer objc.msg0(void, encoder, objc.sel("endEncoding"));
 
-    objc.msg(void, encoder, objc.sel("setRenderPipelineState:"), .{self.pipeline});
+    objc.msg(void, encoder, objc.sel("setRenderPipelineState:"), .{self.pipelines.get(puffs.style)});
     objc.msg(void, encoder, objc.sel("setCullMode:"), .{@as(c_ulong, @backingInt(metal_api.MTLCullMode.none))});
     objc.msg(void, encoder, objc.sel("setVertexBuffer:offset:atIndex:"), .{ puffs.buffer, @as(c_ulong, puffs.offset_bytes), @as(c_ulong, 0) });
     objc.msg(void, encoder, objc.sel("setVertexBytes:length:atIndex:"), .{ @as(?*const anyopaque, @ptrCast(puffs.uniforms)), @as(c_ulong, @sizeOf(shaders.FxUniforms)), @as(c_ulong, 1) });
@@ -86,7 +88,7 @@ fn makeImage(device: objc.Id) error{SmokeFailed}!objc.Id {
     return objc.msg(objc.Id, device, objc.sel("newTextureWithDescriptor:"), .{desc}) orelse error.SmokeFailed;
 }
 
-fn makePipeline(device: objc.Id, library: objc.Id) error{SmokeFailed}!objc.Id {
+fn makePipeline(device: objc.Id, library: objc.Id, fragment_name: [:0]const u8) error{SmokeFailed}!objc.Id {
     assert(device != null);
     assert(library != null);
     const desc = objc.msg0(objc.Id, objc.cls("MTLRenderPipelineDescriptor"), objc.sel("new"));
@@ -96,7 +98,7 @@ fn makePipeline(device: objc.Id, library: objc.Id) error{SmokeFailed}!objc.Id {
     const vertex = try findFunction(library, shaders.fx_vertex_fn_name);
     defer objc.msg0(void, vertex, objc.sel("release"));
 
-    const fragment = try findFunction(library, shaders.smoke_fragment_fn_name);
+    const fragment = try findFunction(library, fragment_name);
     defer objc.msg0(void, fragment, objc.sel("release"));
 
     objc.msg(void, desc, objc.sel("setVertexFunction:"), .{vertex});

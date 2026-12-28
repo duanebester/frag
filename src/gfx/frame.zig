@@ -83,6 +83,7 @@ pub const OpaqueContext = struct {
     sun: ?*sun_map.SunMap,
     /// Where the map's pieces are.
     motions: buffers.Motions,
+    style: shaders.Style,
 };
 
 /// Inputs to the HUD pass's encode callback. `frame` carries the
@@ -114,6 +115,7 @@ pub const PeerContext = struct {
     /// How many cast a shadow: those drawn, and then the local player.
     caster_count: u32,
     uniforms: *const shaders.PeerUniforms,
+    style: shaders.Style,
 };
 
 /// Inputs to the viewmodel pass: the rifle and where it is this frame.
@@ -123,6 +125,7 @@ pub const ViewmodelContext = struct {
     uniforms: *const shaders.ViewmodelUniforms,
     /// False while the player is dead.
     visible: bool,
+    style: shaders.Style,
 };
 
 /// Inputs to the FX pass's encode callback. `pso` is the static FX
@@ -140,6 +143,7 @@ pub const FxContext = struct {
     smoke: *const smoke.Smoke,
     /// Behind the instances in the same buffer.
     puff_count: u32,
+    style: shaders.Style,
 };
 
 // =============================================================================
@@ -570,6 +574,7 @@ fn submitFrame(
         .offset_bytes = fx_ctx.instance_count * @sizeOf(shaders.FxInstance),
         .count = fx_ctx.puff_count,
         .uniforms = fx_ctx.uniforms,
+        .style = fx_ctx.style,
     });
     rg.execute(graph, command_buffer);
 
@@ -685,7 +690,7 @@ fn encodeOpaque(encoder: objc.Id, ctx: ?*const anyopaque) void {
     // slot 0, the AO buffer or the light at slot 1, and `FrameUniforms` at slot 2
     // on both stages (see `bindMeshStage`).
     bindMeshStage(encoder, .{
-        .pso_state = op.pso.pipeline_state,
+        .pso_state = pipelines.styled(op.pso, op.style),
         .depth_stencil = op.pso.depth_stencil,
         .buffer_slot0 = op.mesh.vertex_buffer,
         .buffer_slot1 = op.mesh.lights[op.mesh.light_source] orelse op.mesh.ao_buffer,
@@ -724,7 +729,7 @@ fn encodeViewmodel(encoder: objc.Id, ctx: ?*const anyopaque) void {
     assert(ctx != null);
     const vc: *const ViewmodelContext = @ptrCast(@alignCast(ctx.?));
     bindMeshStage(encoder, .{
-        .pso_state = vc.pso.pipeline_state,
+        .pso_state = pipelines.styled(vc.pso, vc.style),
         .depth_stencil = vc.pso.depth_stencil,
         .buffer_slot0 = vc.mesh.vertex_buffer,
         .buffer_slot1 = vc.mesh.ao_buffer,
@@ -769,7 +774,7 @@ fn encodePeers(encoder: objc.Id, ctx: ?*const anyopaque) void {
     // overlapping peers resolve via depth and the FX pass that follows
     // can read peer depth via load=.load. See `bindMeshStage`.
     bindMeshStage(encoder, .{
-        .pso_state = pc.pso.pipeline_state,
+        .pso_state = pipelines.styled(pc.pso, pc.style),
         .depth_stencil = pc.pso.depth_stencil,
         .buffer_slot0 = pc.vertex_buffer,
         .buffer_slot1 = pc.instance_buffer,

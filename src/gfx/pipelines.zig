@@ -63,6 +63,8 @@ pub const OpaquePso = struct {
     /// `MTLRenderPipelineState` -- the immutable, validated, complete
     /// pipeline. Bind via `setRenderPipelineState:` on the encoder.
     pipeline_state: objc.Id,
+    /// The same for `Style.tron`, or null if the map has no such shader.
+    tron_state: objc.Id,
     /// `MTLDepthStencilState` -- holds depth-write + compare config.
     /// Bind via `setDepthStencilState:` on the encoder. Required for
     /// any pass with a depth attachment.
@@ -114,6 +116,8 @@ pub const HudPso = struct {
 pub const SolidPso = struct {
     library: objc.Id,
     pipeline_state: objc.Id,
+    /// The same for `Style.tron`.
+    tron_state: objc.Id,
     /// Same `less + write on` state as the opaque pass; held
     /// separately so a future blend-mode-only delta wouldn't have
     /// to fork it again.
@@ -208,7 +212,12 @@ pub noinline fn initInPlace(
 ) PsoError!void {
     assert(device != null);
     assert(sample_count >= 1);
-    return initOpaqueSource(self, device, color_format, depth_format, surface_format, sample_count, shaders.opaque_msl);
+    return initOpaqueSource(self, device, color_format, depth_format, surface_format, sample_count, .{
+        .msl = shaders.opaque_msl,
+        .vertex = shaders.opaque_vertex_fn_name,
+        .fragment = shaders.opaque_fragment_fn_name,
+        .tron_fragment = null,
+    });
 }
 
 /// The field benchmark changes the surface evaluator, keeping all raster
@@ -220,7 +229,7 @@ pub fn initOpaqueSource(
     depth_format: metal_api.MTLPixelFormat,
     surface_format: metal_api.MTLPixelFormat,
     sample_count: u32,
-    source: [:0]const u8,
+    program: Program,
 ) PsoError!void {
     assert(device != null);
     assert(sample_count >= 1);
@@ -232,13 +241,13 @@ pub fn initOpaqueSource(
     const pool = cocoa.pushAutoreleasePool();
     defer cocoa.popAutoreleasePool(pool);
 
-    self.library = try compileLibrary(device, source);
+    self.library = try compileLibrary(device, program.msl);
     errdefer release(self.library);
 
-    const vertex_fn = try newFunction(self.library, shaders.opaque_vertex_fn_name);
+    const vertex_fn = try newFunction(self.library, program.vertex);
     defer release(vertex_fn);
 
-    const fragment_fn = try newFunction(self.library, shaders.opaque_fragment_fn_name);
+    const fragment_fn = try newFunction(self.library, program.fragment);
     defer release(fragment_fn);
 
     self.pipeline_state = try buildPipelineState(
@@ -251,6 +260,15 @@ pub fn initOpaqueSource(
         sample_count,
     );
     errdefer release(self.pipeline_state);
+
+    self.tron_state = null;
+    if (program.tron_fragment) |name| {
+        const tron_fn = try newFunction(self.library, name);
+        defer release(tron_fn);
+
+        self.tron_state = try buildPipelineState(device, vertex_fn, tron_fn, color_format, depth_format, surface_format, sample_count);
+    }
+    errdefer release(self.tron_state);
 
     self.depth_stencil = try buildDepthStencilState(device);
     errdefer release(self.depth_stencil);
@@ -312,7 +330,16 @@ pub const Program = struct {
     msl: [:0]const u8,
     vertex: [:0]const u8,
     fragment: [:0]const u8,
+    /// For `Style.tron`, or null to look the same in every style.
+    tron_fragment: ?[:0]const u8,
 };
+
+/// The pipeline to bind for `style`.
+pub fn styled(pso: anytype, style: shaders.Style) objc.Id {
+    assert(pso.pipeline_state != null);
+    if (style == .day) return pso.pipeline_state;
+    return pso.tron_state orelse pso.pipeline_state;
+}
 
 /// Compile `program`, build its pipeline state + depth-stencil state,
 /// and write the result into `self`. Mirrors `OpaquePso.initInPlace`:
@@ -361,6 +388,15 @@ pub noinline fn solidInitInPlace(
         sample_count,
     );
     errdefer release(self.pipeline_state);
+
+    self.tron_state = null;
+    if (program.tron_fragment) |name| {
+        const tron_fn = try newFunction(self.library, name);
+        defer release(tron_fn);
+
+        self.tron_state = try buildPipelineState(device, vertex_fn, tron_fn, color_format, depth_format, surface_format, sample_count);
+    }
+    errdefer release(self.tron_state);
 
     // Same `less + write-on` state the opaque pass uses. We build
     // it once per program rather than

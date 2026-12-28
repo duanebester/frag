@@ -136,6 +136,9 @@ pub const Config = struct {
     gun: ?[]const u8 = null,
     /// `--windowed`. Never enter native fullscreen.
     windowed: bool = false,
+    /// `--tron`. Start in the Tron look. Like the gun's, it never leaves
+    /// this machine.
+    tron: bool = false,
     /// `--director`: something runs the bots, and the map if it can move.
     director: bool = false,
     /// `--adviser HOST:PORT`: a language model the director may listen to.
@@ -333,6 +336,8 @@ const ValueFlag = enum {
 fn parseSwitch(cfg: *Config, arg: []const u8) bool {
     if (std.mem.eql(u8, arg, "--windowed")) {
         cfg.windowed = true;
+    } else if (std.mem.eql(u8, arg, "--tron")) {
+        cfg.tron = true;
     } else if (std.mem.eql(u8, arg, "--director")) {
         cfg.director = true;
     } else if (std.mem.eql(u8, arg, "--skyline")) {

@@ -229,4 +229,6 @@ Duels run without the network, because hosting and lag would bias every balance 
 - [x] Load gun looks from files (`--gun my_gun.zon`). A file lists boxes and rods, colours, the scope's zoom, and where the muzzle, scope, ammo display and front hand are. A part that covers the crosshair is refused. Only its owner sees it and the look never crosses the network. The zoom does help its owner see further; ranked play needs a rule for it. Everyone else sees the standard rifle.
 - [x] Add a sniper with its own rules: one shot to the head or two to the body, four rounds, 1.5 seconds between shots. A gun file picks `.rifle` or `.sniper`, the choice travels with every input, and the server applies the damage and the ammo. It holds from the first shot until death.
 - [ ] Teach bots the sniper, show others which weapon a player holds, and check the balance with people. Ranked play must also decide who may bring one.
+- [x] Give the whole game a second look, picked per layer (`--tron`, or `L` while playing): map, city and sky, players, rifle, and blasts each have their own shader for it (`gfx/tron.metal`). It never leaves the player's machine.
+- [ ] Load a look from a file, so players can write their own.
 - [ ] Reload a gun file when it is saved, so a player can shape it while looking at it. Then build an editor in the game.

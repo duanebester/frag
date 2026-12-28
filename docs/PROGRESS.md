@@ -425,6 +425,8 @@ Non-obvious rules learned the hard way. Read before touching these areas.
 - Smoke is drawn into its own small image before the scene (`gfx/smoke.zig`)
   and laid over it once. A new kind of smoke belongs in there, because each
   full-screen layer at 5120x2880 costs 0.15 ms or more before it does any maths.
+- A look (`shaders.Style`) replaces fragment shaders only. `gfx/tron.metal`
+  holds one part per layer. A look must keep players easy to see.
 - Compare builds only at the same load. The same match took 0.9 ms a frame with
   the GPU kept busy and 2 to 3 ms when capped at 120 or 240 fps. A GPU that
   slows its clock when it has time to spare would explain that, but nobody has

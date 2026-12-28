@@ -77,7 +77,7 @@ by `zig build run`):
 ```
 frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--teammates N]
      [--side blue|red] [--map NAME | --map SEED | --skyline] [--gun NAME | --gun FILE]
-     [--director] [--adviser HOST:PORT] [--drill PLACES] [--windowed]
+     [--director] [--adviser HOST:PORT] [--drill PLACES] [--windowed] [--tron]
 
   --map NAME           play another map, or serve it to the people who join:
                        skyline_shifting (offline only, because it moves),
@@ -119,6 +119,8 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
                        shoot nobody: --drill bridge,tunnel,plaza. The
                        terminal prints when each one arrived. Offline only
   --windowed           stay in a window instead of going fullscreen
+  --tron               start in the Tron look: black surfaces, neon edges.
+                       L switches looks while playing. Only you see it
   --offline            single-player (default)
   --server [PORT]      listen on UDP/IPv4 (default port)
   --client HOST:PORT   connect to a server (IPv4 dotted-decimal). Waits for
@@ -167,6 +169,7 @@ A bad flag prints a usage hint and exits before touching Metal or AppKit.
 | Right mouse or `G` | Throw a grenade, two per life |
 | `F`              | Melee, with a short lunge       |
 | `R`              | Reload; an empty rifle reloads by itself |
+| `L`              | Switch between the day and the Tron look |
 | `T`              | Online: switch sides at your next respawn; again to stay |
 | `-` / `=`        | Mouse sensitivity down or up; hold to keep going |
 | `Tab` (hold)     | Score, time left, players, kill feed and frame times |
