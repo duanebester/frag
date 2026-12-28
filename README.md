@@ -199,6 +199,25 @@ Sensitivity is kept in `~/Library/Application Support/frag/settings.zon`,
 from 0.1 to 10 where 1 is the usual. You can edit the file while the game is
 closed.
 
+### Display sync
+
+Display sync is on by default: each frame waits for the screen's next refresh,
+so the picture never tears. Press `Y` in a match to turn it off or on, or start
+with `--no-sync`. The game does not remember the choice.
+
+Without sync, your aim reaches the screen sooner. In 20-second fullscreen
+matches on an M2 Max:
+
+| Screen           | Frames per second, sync on → off | Age of the input in each picture |
+| ---------------- | -------------------------------- | -------------------------------- |
+| Built-in, 120 Hz | 120 → 181–360                    | 8 → 2–3 ms                       |
+| 6K, 60 Hz        | 60 → 122                         | 33 → 3 ms                        |
+
+A 60 Hz screen gains the most. The price is possible tearing, a sideways break
+in the picture during fast turns, though it is hard to spot. The built-in screen
+also pauses for up to 25 ms now and then without sync, for a reason nobody has
+found yet. If you notice that, leave sync on.
+
 Key codes are keyed to physical key position (`[NSEvent keyCode]`), so they
 are layout-independent.
 
