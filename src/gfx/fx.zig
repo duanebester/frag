@@ -85,7 +85,10 @@ const teams = @import("../sim/teams.zig");
 pub const MAX_FX_INSTANCES: u32 =
     limits.MAX_DECALS + limits.MAX_TRACERS + limits.MAX_HIT_SPARKS * (1 + HIT_SPRAY_COUNT) +
     (limits.MAX_PLAYERS - 1) * (1 + KILL_SPRAY_COUNT) + limits.MAX_PROJECTILES * BLAST_INSTANCES +
-    limits.MAX_MAP_UPDRAFTS * UPDRAFT_STREAKS;
+    limits.MAX_MAP_UPDRAFTS * UPDRAFT_STREAKS + 1; // The smoke of every blast.
+
+/// Drawn into the smoke's own image (`gfx/smoke.zig`).
+const MAX_PUFFS: u32 = limits.MAX_PROJECTILES * BLAST_PUFF_COUNT;
 
 /// Glowing streaks thrown off by one hit, and by a kill.
 const HIT_SPRAY_COUNT: u32 = 8;
@@ -107,9 +110,8 @@ const BLAST_GLOW_RADIUS_M: f32 = 11;
 /// damage, so a player can see whether they stood too close.
 const BLAST_SHELL_SECONDS: f32 = 0.24;
 const BLAST_RING_SECONDS: f32 = 0.45;
-/// Balls of fire that cool to smoke and drift up. Each can fill the screen
-/// of a player close by, and those layers are most of what a blast costs the
-/// GPU, so a few large ones do the work of many.
+/// Balls of fire that cool to smoke and drift up. A few large ones do the
+/// work of many.
 const BLAST_PUFF_COUNT: u32 = 8;
 /// A puff thins out as it nears the eye, and is gone at half this distance.
 const PUFF_NEAR_M: f32 = 2.4;
@@ -118,8 +120,8 @@ const BLAST_FIRE_SECONDS: f32 = 0.42;
 /// Dark lumps of the roof.
 const BLAST_CHUNK_COUNT: u32 = 12;
 const BLAST_CHUNK_SECONDS: f32 = 0.90;
-/// Everything above, with one flash, glow, shell and ring.
-const BLAST_INSTANCES: u32 = 4 + BLAST_SPRAY_COUNT + BLAST_PUFF_COUNT + BLAST_CHUNK_COUNT;
+/// Everything above but the puffs, with one flash, glow, shell and ring.
+const BLAST_INSTANCES: u32 = 4 + BLAST_SPRAY_COUNT + BLAST_CHUNK_COUNT;
 /// Streaks that climb a lift, in the yellow that marks every way up. Slower
 /// than a rider, or they would flicker.
 const UPDRAFT_STREAKS: u32 = 18;
@@ -188,6 +190,10 @@ pub const FX_HIT_SPARK_LIFETIME_TICKS: u32 = 12;
 pub const FxFrame = struct {
     instances: [MAX_FX_INSTANCES]shaders.FxInstance,
     instance_count: u32,
+    puffs: [MAX_PUFFS]shaders.FxInstance,
+    puff_count: u32,
+    /// The instance that shows the puffs. Only meaningful while there are any.
+    smoke_index: u32,
     /// Where the instances are seen from, for the shader's uniforms.
     eye: math.Vec3,
 };
@@ -195,6 +201,8 @@ pub const FxFrame = struct {
 /// Initialise an empty FX frame. Out-pointer per CLAUDE rule 13.
 pub fn fxFrameInitInPlace(self: *FxFrame) void {
     self.instance_count = 0;
+    self.puff_count = 0;
+    self.smoke_index = 0;
     self.eye = math.Vec3.zero;
     // `instances` left undefined \u2014 `produce` overwrites every slot
     // it uses before bumping the count.
@@ -205,7 +213,7 @@ pub fn fxFrameInitInPlace(self: *FxFrame) void {
 // =============================================================================
 
 /// `FX_INFLIGHT_SLOTS` `MTLBuffer` handles + per-buffer capacity. Each
-/// buffer is sized at `MAX_FX_INSTANCES * sizeof(FxInstance)` bytes; we
+/// buffer holds every instance and every puff at their caps; we
 /// pick one slot per frame via `frame_index % FX_INFLIGHT_SLOTS`.
 pub const FxBuffers = struct {
     /// Shared-storage `MTLBuffer`s, one per inflight frame.
@@ -223,7 +231,7 @@ pub const FxBuffers = struct {
 pub noinline fn fxBuffersInitInPlace(self: *FxBuffers, device: objc.Id) void {
     assert(device != null);
 
-    const cap: u32 = MAX_FX_INSTANCES * @sizeOf(shaders.FxInstance);
+    const cap: u32 = (MAX_FX_INSTANCES + MAX_PUFFS) * @sizeOf(shaders.FxInstance);
     self.capacity_bytes = cap;
 
     const new_buffer_with_length = objc.sel("newBufferWithLength:options:");
@@ -240,7 +248,7 @@ pub noinline fn fxBuffersInitInPlace(self: *FxBuffers, device: objc.Id) void {
 }
 
 /// Pick the GPU buffer slot for this frame and copy the staged
-/// instances into it. Returns the buffer that the caller should
+/// instances into it, with the puffs right behind them. Returns the buffer that the caller should
 /// bind via `setVertexBuffer:`. Returns `null` when the frame has
 /// no instances \u2014 the caller skips the draw entirely.
 ///
@@ -259,9 +267,8 @@ pub fn fxBuffersUpload(
     const buffer = self.buffers[slot];
     assert(buffer != null);
 
-    const bytes_to_copy: usize = @as(usize, frame.instance_count) *
-        @sizeOf(shaders.FxInstance);
-    assert(bytes_to_copy <= self.capacity_bytes);
+    assert(frame.puff_count <= MAX_PUFFS);
+    assert((frame.instance_count + frame.puff_count) * @sizeOf(shaders.FxInstance) <= self.capacity_bytes);
 
     // `contents` returns the CPU-visible pointer for shared-mode
     // buffers. On Apple Silicon's unified memory this is the same
@@ -270,9 +277,9 @@ pub fn fxBuffersUpload(
     const contents: ?*anyopaque = objc.msg0(?*anyopaque, buffer, objc.sel("contents"));
     assert(contents != null);
 
-    const dst_bytes: [*]u8 = @ptrCast(contents.?);
-    const src_bytes: [*]const u8 = @ptrCast(&frame.instances);
-    @memcpy(dst_bytes[0..bytes_to_copy], src_bytes[0..bytes_to_copy]);
+    const target: [*]shaders.FxInstance = @ptrCast(@alignCast(contents.?));
+    @memcpy(target, frame.instances[0..frame.instance_count]);
+    @memcpy(target + frame.instance_count, frame.puffs[0..frame.puff_count]);
 
     return buffer;
 }
@@ -324,6 +331,7 @@ pub const ProduceInputs = struct {
 /// registers across the loop.
 pub fn produce(frame: *FxFrame, inputs: ProduceInputs) void {
     frame.instance_count = 0;
+    frame.puff_count = 0;
     frame.eye = inputs.eye;
 
     appendDecals(frame, inputs.snap, inputs.eye);
@@ -549,6 +557,8 @@ fn appendKills(frame: *FxFrame, peers: []const shaders.PeerInstance, eye: math.V
 fn appendProjectiles(frame: *FxFrame, inputs: *const ProduceInputs) void {
     const snap = inputs.snap;
     assert(snap.projectile_count <= limits.MAX_PROJECTILES);
+    var blasts: [limits.MAX_PROJECTILES]Blast = undefined;
+    var blast_count: u32 = 0;
     for (snap.projectiles[0..snap.projectile_count], 0..) |*shown, index| {
         const rgb: [3]f32 = if (inputs.teams) |table|
             peer_colors.sideColor(table.sides[shown.owner_slot])
@@ -557,9 +567,11 @@ fn appendProjectiles(frame: *FxFrame, inputs: *const ProduceInputs) void {
         const color = math.Vec4.init(rgb[0], rgb[1], rgb[2], 1);
         if (shown.state == .burst) {
             const age_s = (@as(f32, @floatFromInt(shown.ticks)) + inputs.alpha) / limits.SIM_HZ;
-            appendBlast(frame, .{ .at = shown.position, .color = color, .age_s = age_s, .seed = @intCast(index) }, inputs.eye);
+            blasts[blast_count] = .{ .at = shown.position, .color = color, .age_s = age_s, .seed = @intCast(index) };
+            blast_count += 1;
         } else appendGrenade(frame, shown, color, inputs);
     }
+    appendBlasts(frame, blasts[0..blast_count], inputs.eye);
     assert(frame.instance_count <= MAX_FX_INSTANCES);
 }
 
@@ -589,25 +601,101 @@ fn appendGrenade(frame: *FxFrame, shown: *const snapshot.ProjectileSnapshot, col
 const Blast = struct { at: math.Vec3, color: math.Vec4, age_s: f32, seed: u32 };
 
 /// Drawn back to front: the light on the walls, the waves, the smoke, and
-/// what flies out of it.
-fn appendBlast(frame: *FxFrame, blast: Blast, eye: math.Vec3) void {
-    assert(blast.age_s >= 0);
+/// what flies out of it. All smoke goes in one image, so each step is done
+/// for every blast before the next.
+fn appendBlasts(frame: *FxFrame, blasts: []const Blast, eye: math.Vec3) void {
+    assert(blasts.len <= limits.MAX_PROJECTILES);
+    assert(frame.puff_count == 0);
+    for (blasts) |*blast| {
+        assert(blast.age_s >= 0);
+        assert(blast.at.isFinite());
+        appendLight(frame, blast, eye);
+        appendWaves(frame, blast, eye);
+        appendPuffs(frame, blast, heartOf(blast), eye);
+    }
+    if (frame.puff_count > 0) {
+        frame.smoke_index = frame.instance_count;
+        // `placeSmoke` fills in where, once the camera's matrix is known.
+        appendInstance(frame, .{
+            .center = math.Vec4.init(0, 0, 0, @backingInt(shaders.FxShape.smoke)),
+            .axis_u = math.Vec4.zero,
+            .axis_v = math.Vec4.zero,
+            .color = math.Vec4.zero,
+        });
+    }
+    for (blasts) |*blast| appendDebris(frame, blast, eye);
+}
+
+/// Everything but the scorch starts knee high, or the floor would hide half
+/// of the fire and catch none of the light.
+fn heartOf(blast: *const Blast) math.Vec3 {
     assert(blast.at.isFinite());
-    const color = blast.color;
-    // Everything but the scorch starts knee high, or the floor would hide
-    // half of the fire and catch none of the light.
-    const heart = blast.at.add(math.Vec3.init(0, 0, 0.6));
+    return blast.at.add(math.Vec3.init(0, 0, 0.6));
+}
+
+/// Fit the smoke's one instance around every puff on the screen, so that a
+/// distant blast does not cost a screenful. Returns how far away the middle
+/// of the smoke is, for `FxUniforms.smoke`.
+pub fn placeSmoke(frame: *FxFrame, view_proj: *const math.Mat4) f32 {
+    assert(frame.puff_count <= MAX_PUFFS);
+    if (frame.puff_count == 0) return 0;
+    const shown = &frame.instances[frame.smoke_index];
+    assert(shown.center.w() == @backingInt(shaders.FxShape.smoke));
+    var low = [2]f32{ 1, 1 };
+    var high = [2]f32{ -1, -1 };
+    var away: f32 = 0;
+    for (frame.puffs[0..frame.puff_count]) |*puff| {
+        away += @max(view_proj.mulVec4(math.Vec4.fromVec3(puff.center.xyz(), 1)).w(), 0);
+        var behind: u32 = 0;
+        for (0..4) |corner| {
+            const across = puff.axis_u.xyz().scale(puff.axis_u.w() * @as(f32, if (corner & 1 == 0) -0.5 else 0.5));
+            const up = puff.axis_v.xyz().scale(puff.axis_v.w() * @as(f32, if (corner & 2 == 0) -0.5 else 0.5));
+            const clip = view_proj.mulVec4(math.Vec4.fromVec3(puff.center.xyz().add(across).add(up), 1));
+            if (clip.w() < 0.05) {
+                behind += 1;
+                continue;
+            }
+            for (&low, &high, [2]f32{ clip.x(), clip.y() }) |*least, *most, at| {
+                least.* = @min(least.*, @max(at / clip.w(), -1));
+                most.* = @max(most.*, @min(at / clip.w(), 1));
+            }
+        }
+        // It passes the eye, so it could be anywhere.
+        if (behind > 0 and behind < 4) {
+            low = .{ -1, -1 };
+            high = .{ 1, 1 };
+        }
+    }
+    if (low[0] >= high[0] or low[1] >= high[1]) {
+        // Out of sight. The empty instance draws nothing.
+        frame.puff_count = 0;
+        return 0;
+    }
+    shown.center = math.Vec4.init((low[0] + high[0]) / 2, (low[1] + high[1]) / 2, 0, shown.center.w());
+    shown.axis_u = math.Vec4.init(1, 0, 0, high[0] - low[0]);
+    shown.axis_v = math.Vec4.init(0, 1, 0, high[1] - low[1]);
+    return away / @as(f32, @floatFromInt(frame.puff_count));
+}
+
+fn appendLight(frame: *FxFrame, blast: *const Blast, eye: math.Vec3) void {
+    assert(blast.age_s >= 0);
+    assert(eye.isFinite());
     if (blast.age_s < BLAST_GLOW_SECONDS) {
         const fade = 1 - blast.age_s / BLAST_GLOW_SECONDS;
-        appendFacing(frame, .glow, heart, BLAST_GLOW_RADIUS_M, math.Vec4.init(1.0, 0.42, 0.08, 0.95 * fade * fade), eye);
+        appendFacing(frame, .glow, heartOf(blast), BLAST_GLOW_RADIUS_M, math.Vec4.init(1.0, 0.42, 0.08, 0.95 * fade * fade), eye);
     }
-    appendWaves(frame, &blast, eye);
-    appendPuffs(frame, &blast, heart, eye);
+}
+
+/// What flies out of the smoke, and the flash.
+fn appendDebris(frame: *FxFrame, blast: *const Blast, eye: math.Vec3) void {
+    assert(blast.age_s >= 0);
+    assert(eye.isFinite());
+    const heart = heartOf(blast);
     appendChunks(frame, heart, blast.age_s, blast.seed, eye);
     appendSpray(frame, .{
         .origin = heart,
         .push = math.Vec3.init(0, 0, 5),
-        .color = color,
+        .color = blast.color,
         .speed = 21,
         .age_s = blast.age_s,
         .life_s = BLAST_SPRAY_SECONDS,
@@ -665,12 +753,14 @@ fn appendPuffs(frame: *FxFrame, blast: *const Blast, from: math.Vec3, eye: math.
         const near = std.math.clamp(2 * at.sub(eye).length() / PUFF_NEAR_M - 1, 0, 1);
         if (near == 0) continue;
         const axes = uprightAxes(eye, at);
-        appendInstance(frame, .{
+        assert(frame.puff_count < MAX_PUFFS);
+        frame.puffs[frame.puff_count] = .{
             .center = math.Vec4.fromVec3(at, @backingInt(shaders.FxShape.puff)),
             .axis_u = math.Vec4.fromVec3(axes[0], radius * 2),
             .axis_v = math.Vec4.fromVec3(axes[1], radius * 2),
             .color = math.Vec4.init(heat, unitHash(seed), at.z() - blast.at.z(), 0.9 * near * (1 - share * share)),
-        });
+        };
+        frame.puff_count += 1;
     }
 }
 
@@ -1199,4 +1289,47 @@ test "every hit, kill, lift and grenade bursting at once stays inside the cap" {
     fxFrameInitInPlace(&frame);
     produce(&frame, inputs);
     try testing.expectEqual(MAX_FX_INSTANCES - limits.MAX_DECALS - limits.MAX_TRACERS, frame.instance_count);
+    try testing.expectEqual(MAX_PUFFS, frame.puff_count);
+}
+
+test "the smoke covers every puff on the screen and nothing when all are behind" {
+    // Too small a cover cuts smoke off along a straight line. Too large a one
+    // only costs time, so the far blast checks that it is small as well.
+    const view = math.Mat4.perspectiveRH_ZO(1.2, 16.0 / 9.0, 0.05, 400);
+    const Case = struct { at: math.Vec3, width_max: f32 };
+    var frame: FxFrame = undefined;
+    for ([_]Case{
+        .{ .at = math.Vec3.init(12, 4, -60), .width_max = 0.3 },
+        .{ .at = math.Vec3.init(-3, -1, -5), .width_max = 2 },
+        .{ .at = math.Vec3.init(0, 0, 40), .width_max = 0 },
+    }) |case| {
+        fxFrameInitInPlace(&frame);
+        appendBlasts(&frame, &.{.{ .at = case.at, .color = math.Vec4.init(1, 0, 0, 1), .age_s = 0.3, .seed = 3 }}, math.Vec3.zero);
+        try testing.expectEqual(BLAST_PUFF_COUNT, frame.puff_count);
+        const puffs = frame.puffs;
+        const away = placeSmoke(&frame, &view);
+        const cover = &frame.instances[frame.smoke_index];
+        try testing.expect(cover.axis_u.w() <= case.width_max);
+        if (case.width_max == 0) {
+            try testing.expectEqual(@as(u32, 0), frame.puff_count);
+            continue;
+        }
+        try testing.expectApproxEqAbs(-case.at.z(), away, 3);
+        for (puffs[0..BLAST_PUFF_COUNT]) |*puff| {
+            // Its rim, clipped to the screen, must lie within the cover.
+            for (0..16) |step| {
+                const turn = std.math.tau * @as(f32, @floatFromInt(step)) / 16;
+                const rim = puff.center.xyz()
+                    .add(puff.axis_u.xyz().scale(0.5 * puff.axis_u.w() * @cos(turn)))
+                    .add(puff.axis_v.xyz().scale(0.5 * puff.axis_v.w() * @sin(turn)));
+                const clip = view.mulVec4(math.Vec4.fromVec3(rim, 1));
+                if (clip.w() <= 0.05) continue;
+                const x = clip.x() / clip.w();
+                const y = clip.y() / clip.w();
+                if (@abs(x) > 1 or @abs(y) > 1) continue;
+                try testing.expect(@abs(x - cover.center.x()) <= cover.axis_u.w() / 2 + 1e-4);
+                try testing.expect(@abs(y - cover.center.y()) <= cover.axis_v.w() / 2 + 1e-4);
+            }
+        }
+    }
 }

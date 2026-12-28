@@ -48,6 +48,7 @@ Online match state (stage 2) can proceed alongside these. Avatars (stage 9) can 
 
 - [x] Remove the unused worker pool from the game. Keep the parallel benchmark independent. Only bring helpers back for measured work, with a way to sleep between batches.
 - [x] Establish a rendered baseline. On an M2 Max, ReleaseFast, `--offline --bots 8`, 5120×2880 at 60 Hz, process CPU time over seconds 3–13 fell from 58.44 to 0.24 seconds. The engine reported zero over-budget CPU frames after warmup in both runs. Another frag instance was active. This short stationary run measures worker cost, not input latency or sustained FPS.
+- [ ] Hold 240 fps, which leaves 4.17 ms a frame. In a 100-second Skyline match capped at 240, on an M2 Max, 71 of about 24,000 frames took the GPU longer at 2560×1440, and 1,164 did at 5120×2880. Close grenade blasts are the slowest scenes. Their smoke is now drawn small and laid over once; the light they throw on the walls is the next largest cost.
 - [ ] Repeat under movement, firing and rapid turns for 15 minutes. Track p99 and p99.9 frame intervals, GPU time, misses and input-to-present samples. Test 8 bots and a full 32-player snapshot including the local player. Check that every active player appears: the CLI currently accepts 32 bots but the snapshot has only 31 peer slots.
 
 ## 2. Make every client agree about the match

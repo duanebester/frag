@@ -420,5 +420,14 @@ Non-obvious rules learned the hard way. Read before touching these areas.
 - An effect must never read `surface` as a `[[color(1)]]` input. That runs its
   shader once per sample, which made smoke four times as expensive. `fx_depths`
   puts one depth per pixel into tile memory for them.
+- `surface` is 0 for the sky and negative on players and the rifle: bullet
+  holes skip those, and smoke takes the absolute value.
+- Smoke is drawn into its own small image before the scene (`gfx/smoke.zig`)
+  and laid over it once. A new kind of smoke belongs in there, because each
+  full-screen layer at 5120x2880 costs 0.15 ms or more before it does any maths.
+- Compare builds only at the same load. The same match took 0.9 ms a frame with
+  the GPU kept busy and 2 to 3 ms when capped at 120 or 240 fps. A GPU that
+  slows its clock when it has time to spare would explain that, but nobody has
+  measured the clock.
 - A ray starting inside a capsule returns `t = 0`; callers treat
   `max_t == 0` as no hit.

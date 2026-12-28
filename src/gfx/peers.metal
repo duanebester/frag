@@ -184,6 +184,7 @@ fragment Surface peer_fragment(VsPeerOut in [[stage_in]], constant PeerUniforms&
     // Shields light up along the outline; bare armour burns all over.
     float3 flare = in.shielded > 0.5 ? float3(0.25, 0.75, 1.0) * (0.35 + 1.2 * edge) : float3(1.0, 0.45, 0.15);
     lit = mix(lit, flare, in.flash * (in.shielded > 0.5 ? 0.35 + 0.6 * edge : 0.75));
-    // Depth 0 keeps holes in the wall from painting a passing player.
-    return { float4(lit, 1.0), 0.0 };
+    // A negative depth keeps holes in the wall from painting a passing player,
+    // and still tells the smoke how far away they are.
+    return { float4(lit, 1.0), -1.0 / in.position.w };
 }

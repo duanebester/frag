@@ -173,6 +173,10 @@ pub const EDGE_SAMPLES: u32 = 4;
 pub const TILE_WIDTH: u32 = 32;
 pub const TILE_HEIGHT: u32 = 16;
 pub const TILE_DEPTH_BYTES: u32 = TILE_WIDTH * TILE_HEIGHT * @sizeOf(f32);
+/// The image that smoke is drawn into (`gfx/smoke.zig`), stretched over the
+/// whole screen: a sixteenth of the pixels at 5120x2880.
+pub const SMOKE_IMAGE_WIDTH: u32 = 1280;
+pub const SMOKE_IMAGE_HEIGHT: u32 = 720;
 /// Sun shadow map edge in texels: under 2 cm each across the 72 m roof
 /// diagonal, for 32 MiB at 16 bits.
 pub const SUN_MAP_SIZE: u32 = 4096;

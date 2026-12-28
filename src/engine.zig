@@ -59,6 +59,7 @@ const maps = @import("maps/maps.zig");
 const skyline = @import("maps/skyline.zig");
 const canvases = @import("geom/canvas.zig");
 const gfx_shaders = @import("gfx/shaders.zig");
+const gfx_smoke = @import("gfx/smoke.zig");
 const gfx_sun_map = @import("gfx/sun_map.zig");
 const map_bake = @import("geom/bake.zig");
 const accel = @import("core/bvh.zig");
@@ -361,6 +362,7 @@ pub const Engine = struct {
     /// `fx_frame` is the CPU-side staging for the current frame's
     /// instance list — produced from the snapshot every frame.
     fx_pso: gfx_pipelines.FxPso,
+    smoke: gfx_smoke.Smoke,
     fx_buffers: gfx_fx.FxBuffers,
     fx_frame: gfx_fx.FxFrame,
 
@@ -1194,6 +1196,7 @@ fn initFx(self: *Engine) !void {
     );
     self.fx_pso_build_ns = clock.nowNanoseconds() - t_fx_pso_start;
     self.fx_pso.build_ns = self.fx_pso_build_ns;
+    try gfx_smoke.initInPlace(&self.smoke, self.renderer.device, self.fx_pso.library);
 
     gfx_fx.fxBuffersInitInPlace(&self.fx_buffers, self.renderer.device);
     gfx_fx.fxFrameInitInPlace(&self.fx_frame);

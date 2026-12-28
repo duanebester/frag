@@ -622,24 +622,19 @@ fn runRenderPhase(
     const fx_uniforms: gfx_shaders.FxUniforms = .{
         .view_proj = uniforms.view_proj,
         .eye = math.Vec4.fromVec3(self.fx_frame.eye, 0),
+        .smoke = math.Vec4.init(gfx_fx.placeSmoke(&self.fx_frame, &uniforms.view_proj), 0, 0, 0),
     };
     const fx_ctx = uploadFx(self, &fx_uniforms);
     const peer_uniforms = peerUniforms(self, uniforms.view_proj);
     const peer_ctx = uploadPeers(self, &peer_uniforms);
     var viewmodel_uniforms = gfx_viewmodel.uniforms(&self.viewmodel, &camera, aspect, maps.active.sun_dir);
-    // Red players wear red. A gun with an accent of its own keeps it.
-    const accent = &viewmodel_uniforms.tints[@backingInt(rifle.Material.accent)];
-    if (self.sim.teams) |table| {
-        const plain = std.meta.eql(accent.*, rifle.TINTS[@backingInt(rifle.Material.accent)]);
-        if (plain and table.sides[vitals.HOST_INDEX] == .east) accent.* = rifle.RED_ACCENT;
-    }
+    wearSide(self, &viewmodel_uniforms);
     const viewmodel_ctx = gfx_frame.ViewmodelContext{
         .pso = &self.viewmodel_pso,
         .mesh = &self.viewmodel_mesh,
         .uniforms = &viewmodel_uniforms,
         .visible = !host_dead and gfx_viewmodel.scopeShare(&self.viewmodel) == 0,
     };
-
     const hud_ctx = gfx_frame.HudContext{
         .pso = &self.hud_pso,
         .frame = &self.hud,
@@ -662,6 +657,15 @@ fn runRenderPhase(
         // Count it as a dropped frame and keep going.
         self.frames_dropped += 1;
     }
+}
+
+/// Red players wear red. A gun with an accent of its own keeps it.
+fn wearSide(self: *const Engine, uniforms: *gfx_shaders.ViewmodelUniforms) void {
+    assert(uniforms.tints.len > @backingInt(rifle.Material.accent));
+    const table = self.sim.teams orelse return;
+    const accent = &uniforms.tints[@backingInt(rifle.Material.accent)];
+    const plain = std.meta.eql(accent.*, rifle.TINTS[@backingInt(rifle.Material.accent)]);
+    if (plain and table.sides[vitals.HOST_INDEX] == .east) accent.* = rifle.RED_ACCENT;
 }
 
 /// Everybody there is to see, with the player at this machine first.
@@ -749,6 +753,8 @@ fn uploadFx(self: *Engine, uniforms: *const gfx_shaders.FxUniforms) gfx_frame.Fx
         .instance_buffer = fx_buffer orelse null,
         .instance_count = self.fx_frame.instance_count,
         .uniforms = uniforms,
+        .smoke = &self.smoke,
+        .puff_count = self.fx_frame.puff_count,
     };
 }
 
@@ -1091,6 +1097,7 @@ fn updateViewAngle(self: *Engine, frame_cmd: *const commands.FrameCommand, ticks
 fn produceFxFrame(self: *Engine, now_ns: u64, camera: *const gfx_camera.Camera) void {
     assert(camera.eye.isFinite());
     self.fx_frame.instance_count = 0;
+    self.fx_frame.puff_count = 0;
     if (!self.sim.initialised) return;
     const view = snapshot.renderClaim(self.snapshots);
     if (view.latest.player_count == 0) return;

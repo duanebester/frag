@@ -66,6 +66,7 @@ const present_timer = @import("present_timer.zig");
 const pipelines = @import("pipelines.zig");
 const rg = @import("rg.zig");
 const shaders = @import("shaders.zig");
+const smoke = @import("smoke.zig");
 const sun_map = @import("sun_map.zig");
 
 // =============================================================================
@@ -136,6 +137,9 @@ pub const FxContext = struct {
     instance_buffer: objc.Id,
     instance_count: u32,
     uniforms: *const shaders.FxUniforms,
+    smoke: *const smoke.Smoke,
+    /// Behind the instances in the same buffer.
+    puff_count: u32,
 };
 
 // =============================================================================
@@ -295,6 +299,7 @@ pub noinline fn encodeAndPresent(
         graph,
         opaque_ctx,
         peer_ctx,
+        fx_ctx,
         drawable,
         latency_input_ns,
         present_at_time_s,
@@ -540,6 +545,7 @@ fn submitFrame(
     graph: *rg.Graph,
     opaque_ctx: *const OpaqueContext,
     peer_ctx: *const PeerContext,
+    fx_ctx: *const FxContext,
     drawable: objc.Id,
     latency_input_ns: u64,
     present_at_time_s: f64,
@@ -559,6 +565,12 @@ fn submitFrame(
         sun_map.refresh(sun, command_buffer, opaque_ctx.mesh, &opaque_ctx.motions);
         castShadows(sun, command_buffer, peer_ctx);
     }
+    if (fx_ctx.puff_count > 0) smoke.draw(fx_ctx.smoke, command_buffer, &.{
+        .buffer = fx_ctx.instance_buffer,
+        .offset_bytes = fx_ctx.instance_count * @sizeOf(shaders.FxInstance),
+        .count = fx_ctx.puff_count,
+        .uniforms = fx_ctx.uniforms,
+    });
     rg.execute(graph, command_buffer);
 
     // Whole-frame GPU timer, per-pass GPU counter resolver, and the
@@ -852,7 +864,9 @@ fn encodeFx(encoder: objc.Id, ctx: ?*const anyopaque) void {
         @as(c_ulong, 1),
     });
 
-    // The fragment stage only needs the tile's depths, bound above.
+    // The fragment stage needs the tile's depths, bound above, and the smoke.
+    objc.msg(void, encoder, objc.sel("setFragmentTexture:atIndex:"), .{ fx.smoke.color, @as(c_ulong, 0) });
+    objc.msg(void, encoder, objc.sel("setFragmentTexture:atIndex:"), .{ fx.smoke.depths, @as(c_ulong, 1) });
 
     // Draw 6 vertices per instance, instance_count instances. The
     // vertex shader synthesises the unit-quad corners from `vid`.

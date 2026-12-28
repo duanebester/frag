@@ -213,6 +213,7 @@ pub const opaque_common =
     \\
     \\// What solid geometry leaves behind: its colour, and how far away it
     \\// is along the view axis, for `fx_msl` to project bullet holes onto.
+    \\// Negative on what moves, which takes no holes.
     \\struct Surface {
     \\    float4 color [[color(0)]];
     \\    float depth [[color(1)]];
@@ -558,7 +559,11 @@ pub const FxInstance = extern struct {
 /// opacity in w. A `glow` lights the surfaces around its center. A `chunk`
 /// is a jagged lump, and reads a random number in x and opacity in w. A
 /// `wisp` is a soft stripe in its own color, which shows on white walls.
-pub const FxShape = enum(u8) { hole = 0, streak = 1, spark = 2, ball = 3, shell = 4, puff = 5, glow = 6, chunk = 7, wisp = 8 };
+///
+/// Puffs are drawn into a small image of their own (`smoke_fragment`). One
+/// `smoke` then lays that over the scene. Its center and lengths are on the
+/// screen, from -1 to 1, and it has no color.
+pub const FxShape = enum(u8) { hole = 0, streak = 1, spark = 2, ball = 3, shell = 4, puff = 5, glow = 6, chunk = 7, wisp = 8, smoke = 9 };
 
 comptime {
     assert(@sizeOf(FxInstance) == 64);
@@ -577,10 +582,14 @@ pub const FxUniforms = extern struct {
     view_proj: math.Mat4,
     /// Camera position; `.w` unused.
     eye: math.Vec4,
+    /// `x` is how far away the middle of all smoke is. The smoke's distances
+    /// count from there, because their squares are kept in 16 bits, which is
+    /// too coarse for those from the eye. The rest is unused.
+    smoke: math.Vec4,
 };
 
 comptime {
-    assert(@sizeOf(FxUniforms) == 80);
+    assert(@sizeOf(FxUniforms) == 96);
     assert(@alignOf(FxUniforms) == 16);
 }
 
@@ -603,8 +612,8 @@ pub const fx_msl: [:0]const u8 = std.fmt.comptimePrint(
     \\
     \\// Runs between the scene and the effects: one depth per pixel, moved to
     \\// where the effects can read it. If they read the attachment itself, Metal
-    \\// would run them once for each sample, and smoke would cost four times as
-    \\// much. One sample will do, because smoke and light have soft edges.
+    \\// would run them once for each sample, at four times the cost. One sample
+    \\// will do, because smoke and light have soft edges.
     \\kernel void fx_depths(
     \\    imageblock<Pixel, imageblock_layout_implicit> pixels,
     \\    threadgroup float* depths [[threadgroup(0)]],
@@ -623,9 +632,10 @@ pub const fx_msl: [:0]const u8 = std.fmt.comptimePrint(
     \\struct FxUniforms {
     \\    float4x4 view_proj;
     \\    float4 eye;
+    \\    float4 smoke;
     \\};
     \\
-    \\constant uint HOLE = 0, STREAK = 1, BALL = 3, SHELL = 4, PUFF = 5, GLOW = 6, CHUNK = 7, WISP = 8;
+    \\constant uint HOLE = 0, STREAK = 1, BALL = 3, SHELL = 4, PUFF = 5, GLOW = 6, CHUNK = 7, WISP = 8, SMOKE = 9;
     \\
     \\struct VsFxOut {
     \\    float4 position [[position]];
@@ -682,11 +692,18 @@ pub const fx_msl: [:0]const u8 = std.fmt.comptimePrint(
     \\    out.color    = inst.color;
     \\    out.ray      = world_pos - U.eye.xyz;
     \\    out.depth    = out.position.w;
+    \\    if (out.shape == PUFF) out.depth -= U.smoke.x;
+    \\    if (out.shape == SMOKE) {
+    \\        // Already on the screen. The ray carries its place in the image.
+    \\        out.position = float4(world_pos.xy, 0.0, 1.0);
+    \\        out.depth = U.smoke.x;
+    \\        out.ray = float3(world_pos.xy * float2(0.5, -0.5) + 0.5, 0.0);
+    \\    }
     \\    return out;
     \\}
     \\
     \\// Even-looking values for whole numbers, in two steps, because the smoke
-    \\// asks for eight in every pixel of every puff.
+    \\// asks for eight in every pixel of every layer.
     \\inline float fx_hash(float2 p) {
     \\    return fract(52.9829 * fract(dot(p, float2(0.06711, 0.00584))));
     \\}
@@ -699,7 +716,8 @@ pub const fx_msl: [:0]const u8 = std.fmt.comptimePrint(
     \\               mix(fx_hash(i + float2(0, 1)), fx_hash(i + float2(1, 1)), f.x), f.y);
     \\}
     \\
-    \\fragment float4 fx_fragment(VsFxOut in [[stage_in]], threadgroup const float* depths [[threadgroup(0)]]) {
+    \\fragment float4 fx_fragment(VsFxOut in [[stage_in]], threadgroup const float* depths [[threadgroup(0)]],
+    \\                            texture2d<float> smoke [[texture(0)]], texture2d<float> smoke_depths [[texture(1)]]) {
     \\    uint2 at = uint2(in.position.xy) % uint2(TILE_WIDTH, TILE_HEIGHT);
     \\    float surface = depths[at.y * TILE_WIDTH + at.x];
     \\    float3 color = in.color.rgb;
@@ -742,27 +760,21 @@ pub const fx_msl: [:0]const u8 = std.fmt.comptimePrint(
     \\        float rim = smoothstep(0.80, 0.97, r) * (1.0 - smoothstep(0.97, 1.0, r));
     \\        color = mix(color, float3(1.0), 0.35 * rim);
     \\        alpha *= rim + 0.10 * step(r, 0.97);
-    \\    } else if (in.shape == PUFF) {
-    \\        // Smoke fills the screen many layers deep, so leave early where
-    \\        // there is none: outside the circle and behind a wall.
-    \\        if (r >= 1.0 || (surface > 0.0 && surface <= in.depth)) return float4(0.0);
-    \\        float heat = in.color.r;
-    \\        float2 q = p * 1.7 + in.color.g * 91.0;
-    \\        // It boils as it cools.
-    \\        float n = 0.65 * fx_noise(q + 0.8 * heat) + 0.35 * fx_noise(q * 2.7 - 1.5 * heat);
-    \\        float body = 1.0 - r + 0.9 * (n - 0.5);
-    \\        float temperature = heat * (0.45 + 1.1 * body);
-    \\        color = mix(float3(0.05, 0.05, 0.06), float3(0.32, 0.32, 0.34), saturate(n + 0.35 * p.y));
-    \\        color = mix(color, float3(0.95, 0.16, 0.01), smoothstep(0.08, 0.30, temperature));
-    \\        color = mix(color, float3(1.0, 0.58, 0.08), smoothstep(0.30, 0.60, temperature));
-    \\        color = mix(color, float3(1.0, 0.96, 0.80), smoothstep(0.62, 0.95, temperature));
-    \\        alpha *= smoothstep(0.08, 0.42, body) * (1.0 - smoothstep(0.85, 1.0, r));
-    \\        // Fade where it meets a wall, or the flat quad shows. Sky is 0.
-    \\        if (surface > 0.0) alpha *= saturate((surface - in.depth) / 0.6);
-    \\        // Seen at a low angle, that fade is a hairline on the ground, so
-    \\        // thin it by height too, unevenly to leave no straight edge.
-    \\        float height = in.color.b + in.ray.z - in.hole.z;
-    \\        alpha *= smoothstep(0.0, 0.25 + 1.3 * n, height);
+    \\    } else if (in.shape == SMOKE) {
+    \\        // All the smoke in the frame, a few layers of it in every pixel.
+    \\        constexpr sampler smooth(filter::linear, address::clamp_to_edge);
+    \\        float4 layers = smoke.sample(smooth, in.ray.xy);
+    \\        if (layers.a < 0.004) return float4(0.0);
+    \\        float4 far = smoke_depths.sample(smooth, in.ray.xy);
+    \\        float middle = far.x / far.a;
+    \\        float spread = 1.5 * sqrt(max(far.y / far.a - middle * middle, 0.0));
+    \\        // The share of it in front of the scene. Even one thin layer fades
+    \\        // over 0.6 m, or a flat quad shows where it meets a wall. Sky is 0,
+    \\        // and people and the rifle are negative.
+    \\        float seen = abs(surface);
+    \\        float front = seen > 0.0 ? saturate((seen - in.depth - middle + spread) / (2.0 * spread + 0.6)) : 1.0;
+    \\        float left = 1.0 - pow(1.0 - min(layers.a, 0.999), front);
+    \\        return layers * (left / layers.a);
     \\    } else if (in.shape == GLOW) {
     \\        // Light the way a lamp would: near surfaces that face it.
     \\        float3 seen = in.ray * (surface / in.depth);
@@ -800,11 +812,40 @@ pub const fx_msl: [:0]const u8 = std.fmt.comptimePrint(
     \\    // dst.rgb * (1 - in.a), out.a = in.a + dst.a * (1 - in.a).
     \\    return float4(color * alpha, alpha);
     \\}
+    \\
+    \\struct SmokeOut {
+    \\    float4 color [[color(0)]];
+    \\    float4 depths [[color(1)]];
+    \\};
+    \\
+    \\// One puff, drawn into the images of `gfx/smoke.zig`.
+    \\fragment SmokeOut smoke_fragment(VsFxOut in [[stage_in]]) {
+    \\    float2 p = in.place.xy;
+    \\    float r = length(p);
+    \\    if (r >= 1.0) return SmokeOut{ float4(0.0), float4(0.0) };
+    \\    float heat = in.color.r;
+    \\    float2 q = p * 1.7 + in.color.g * 91.0;
+    \\    // It boils as it cools.
+    \\    float n = 0.65 * fx_noise(q + 0.8 * heat) + 0.35 * fx_noise(q * 2.7 - 1.5 * heat);
+    \\    float body = 1.0 - r + 0.9 * (n - 0.5);
+    \\    float temperature = heat * (0.45 + 1.1 * body);
+    \\    float3 color = mix(float3(0.05, 0.05, 0.06), float3(0.32, 0.32, 0.34), saturate(n + 0.35 * p.y));
+    \\    color = mix(color, float3(0.95, 0.16, 0.01), smoothstep(0.08, 0.30, temperature));
+    \\    color = mix(color, float3(1.0, 0.58, 0.08), smoothstep(0.30, 0.60, temperature));
+    \\    color = mix(color, float3(1.0, 0.96, 0.80), smoothstep(0.62, 0.95, temperature));
+    \\    float alpha = in.color.a * smoothstep(0.08, 0.42, body) * (1.0 - smoothstep(0.85, 1.0, r));
+    \\    // Seen at a low angle, fading by distance leaves a hairline on the
+    \\    // ground, so thin it by height too, unevenly to leave no straight edge.
+    \\    float height = in.color.b + in.ray.z - in.hole.z;
+    \\    alpha *= smoothstep(0.0, 0.25 + 1.3 * n, height);
+    \\    return SmokeOut{ float4(color * alpha, alpha), float4(in.depth * alpha, in.depth * in.depth * alpha, 0.0, alpha) };
+    \\}
 ;
 
 pub const fx_vertex_fn_name: [:0]const u8 = "fx_vertex";
 pub const fx_fragment_fn_name: [:0]const u8 = "fx_fragment";
 pub const fx_depths_fn_name: [:0]const u8 = "fx_depths";
+pub const smoke_fragment_fn_name: [:0]const u8 = "smoke_fragment";
 
 /// Reads the images of `sun_map.zig`. Goes before any shader that is shaded.
 pub const sunlight_msl = std.fmt.comptimePrint("constant unsigned int FIGURE_CELLS = {d}, FIGURE_MAP_SIZE = {d};\n", .{ limits.FIGURE_CELLS, limits.FIGURE_MAP_SIZE }) ++ @embedFile("sunlight.metal");
@@ -960,8 +1001,8 @@ test "FxInstance layout: 64 B, fields at 0/16/32/48" {
     try testing.expectEqual(@as(usize, 48), @offsetOf(FxInstance, "color"));
 }
 
-test "FxUniforms layout: 80 B (one mat4 and the eye)" {
-    try testing.expectEqual(@as(usize, 80), @sizeOf(FxUniforms));
+test "FxUniforms layout: 96 B (one mat4, the eye and the smoke)" {
+    try testing.expectEqual(@as(usize, 96), @sizeOf(FxUniforms));
     try testing.expectEqual(@as(usize, 16), @alignOf(FxUniforms));
 }
 
@@ -971,6 +1012,7 @@ test "fx_msl is non-empty, null-terminated, and contains its entry points" {
     try testing.expect(std.mem.indexOf(u8, fx_msl, fx_vertex_fn_name) != null);
     try testing.expect(std.mem.indexOf(u8, fx_msl, fx_fragment_fn_name) != null);
     try testing.expect(std.mem.indexOf(u8, fx_msl, fx_depths_fn_name) != null);
+    try testing.expect(std.mem.indexOf(u8, fx_msl, smoke_fragment_fn_name) != null);
 }
 
 test "peer_msl is non-empty, null-terminated, and contains both entry points" {
