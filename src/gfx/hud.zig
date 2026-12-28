@@ -229,8 +229,8 @@ pub const HUD_FLASH_DURATION_NS: u64 = 80_000_000;
 // hit — so a bot shooting the host can't raise the host's marker.
 //
 // Sized like the crosshair, on a 1080-line screen. Headshot vs body is carried in
-// SHAPE/SIZE first and colour second (per HIT_FEEDBACK.md's
-// colour-collision constraint): a headshot pulls the four marks
+// SHAPE/SIZE first and colour second (the score and team
+// colours are taken): a headshot pulls the four marks
 // into a tighter, fatter cluster and tints them gold; a body hit
 // sits wider and thinner in near-white. Neither uses red — red is
 // reserved across the HUD for "terminal" states (firing flash,

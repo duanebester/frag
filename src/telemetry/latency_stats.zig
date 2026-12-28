@@ -6,7 +6,7 @@
 //! input event (a fire press or a look motion) entering the engine to
 //! the *photon* — the frame that first reflects that input lighting up
 //! the panel. AAA studios ship against this metric; frag only ever
-//! *estimated* it (PLAN §6: "< 30–50 ms"). This closes the blind spot
+//! *estimated* it ("< 30–50 ms"). This closes the blind spot
 //! by correlating two real timestamps that share the mach clock:
 //!
 //!   * **input side** — `NSEvent.timestamp` (seconds since boot, mach

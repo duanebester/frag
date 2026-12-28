@@ -99,7 +99,7 @@ pub fn square(comptime freq_hz: f32, comptime duration_s: f32, comptime amplitud
 ///
 /// Uses `@sin` (intrinsic) at comptime, which Zig evaluates with its
 /// own constant-folding path. Two builds produce byte-identical
-/// outputs — required for PLAN decision 11 (determinism).
+/// outputs — required for determinism.
 pub fn sine(comptime freq_hz: f32, comptime duration_s: f32, comptime amplitude: f32) [samplesFor(duration_s)]i16 {
     comptime {
         assert(freq_hz > 0.0);
@@ -128,7 +128,7 @@ pub fn sine(comptime freq_hz: f32, comptime duration_s: f32, comptime amplitude:
 /// `duration_s`. Amplitude is the half-range, in `[0, 1]`.
 ///
 /// We deliberately avoid `std.crypto.random` here — the noise must
-/// be byte-identical across builds (PLAN decision 11).
+/// be byte-identical across builds.
 pub fn noise(comptime seed: u64, comptime duration_s: f32, comptime amplitude: f32) [samplesFor(duration_s)]i16 {
     comptime {
         assert(amplitude >= 0.0);

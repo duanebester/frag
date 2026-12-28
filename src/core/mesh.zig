@@ -18,7 +18,7 @@
 //! `geom/ao.zig`. The vertex blob lives in `.rodata` (comptime-baked),
 //! while AO requires the BVH which is built at init. Combining them
 //! would force a runtime copy of the entire vertex blob, defeating
-//! PLAN.md §7 Phase 5's "runtime cost to load the geometry: zero".
+//! the target "runtime cost to load the geometry: zero".
 //!
 //! Cache shape: 32 B per vertex means two vertices per Apple-Silicon
 //! cache line (64 B). The BVH ray-traverse and AO bake both touch

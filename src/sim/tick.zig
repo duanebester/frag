@@ -1,4 +1,4 @@
-//! Fixed-timestep sim tick driver — Phase 4 Pass 2 (PLAN.md §7).
+//! Fixed-timestep sim tick driver — Phase 4 Pass 2.
 //!
 //! Drives the world forward at exactly `SIM_HZ = 128` ticks per
 //! second, regardless of render cadence. Each tick:
@@ -10,11 +10,11 @@
 //!
 //! Render reads `(prev, latest)` and interpolates between them by
 //! `alpha = (t_render - tick_prev) / (tick_latest - tick_prev)`,
-//! never extrapolating (PLAN §7 Phase 4 "Done when").
+//! never extrapolating.
 //!
 //! Where sim runs (Pass 2 vs the eventual shape)
 //! ---------------------------------------------
-//! PLAN §7 Phase 4 says sim runs "on a dedicated worker." Pass 2
+//! The first plan ran the sim "on a dedicated worker." Pass 2
 //! defers that — sim runs on the calling thread (worker[0])
 //! interleaved with the AppKit pump. Reasons:
 //!
@@ -44,7 +44,7 @@
 //! the remaining time without ticking. Sim falls behind real time
 //! but render still produces frames; the lost wall time is the
 //! cost of survival under stalls (e.g. the user dragging the
-//! window). Determinism (PLAN decision 11) is unaffected: replays
+//! window). Determinism is unaffected: replays
 //! drive `tickAdvance` with synthetic times that never trigger the
 //! cap.
 //!
@@ -88,7 +88,7 @@ const weapons = @import("weapons.zig");
 
 // Per-tick systems extracted from this driver. `tickOnce` is the
 // orchestrator that calls into these in a fixed order; the ordering
-// is determinism-critical (PLAN decision 11) and is the single place
+// is determinism-critical and is the single place
 // it is encoded. Each system imports this module back for `SimState`
 // (a file-level import cycle Zig resolves lazily — the systems only
 // name `tick.SimState` inside fn bodies).

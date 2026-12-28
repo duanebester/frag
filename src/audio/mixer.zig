@@ -62,7 +62,7 @@
 //!   * Linear distance attenuation to `MAX_HEAR_DIST_M = 32`
 //!     (matches the box-map half-size). Beyond that, silent.
 //!
-//! Determinism (PLAN decision 11)
+//! Determinism
 //! ------------------------------
 //! Audio is *not* part of the determinism boundary. The mixer
 //! consumes ring events but never writes back to sim. The

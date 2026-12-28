@@ -1,7 +1,7 @@
 //! All hard caps live here. CLAUDE.md rule 4: put a limit on everything.
 //!
 //! These values are deliberate caps, not hardware limits. They were sized
-//! with back-of-envelope budgets (PLAN.md §6) and are checked at every
+//! with back-of-envelope budgets and are checked at every
 //! buffer boundary with assertions. If we hit one, the assertion fires
 //! and we know the cap is wrong — the data is never wrong.
 //!
@@ -193,7 +193,7 @@ pub const SKY_IMAGE_SIZE: u32 = 1024;
 /// Threads that play duels while scoring a map (`bench/score.zig`).
 pub const SCORE_WORKERS: u32 = 8;
 
-/// Map-bake caps (docs/MILESTONE_MAPS.md §6.5). A map over any of these
+/// Map-bake caps. A map over any of these
 /// is rejected at init, never mid-frame. 1024 brushes of the largest
 /// kind (a 64-segment cylinder, 262 verts) is ~268k verts, so the vertex
 /// cap above still binds first for cylinder-heavy maps; box-only maps
@@ -470,7 +470,7 @@ pub const IP_UDP_HEADER_BYTES: u32 = 28; // IPv4 (20) + UDP (8)
 /// put into a single UDP datagram. `1500 - 28 = 1472` is the
 /// strict Ethernet-MTU answer; we round down to 1400 to leave
 /// headroom for VPN / PPPoE / IPsec tunnels that shave off a few
-/// dozen bytes. LAN deathmatch (PLAN's v1 target) won't see any
+/// dozen bytes. LAN deathmatch won't see any
 /// of those tunnels, but the discipline is correct.
 pub const MAX_PACKET_BYTES: u32 = 1400;
 

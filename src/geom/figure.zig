@@ -24,7 +24,7 @@
 //! mesh (`geom/bot_proxy.zig`) to `@import("../game/player.zig")` just
 //! to read a handful of dimensions — an *upward* `geom → game` edge
 //! that collapsed `geom` into the mutually-recursive mid-tier and
-//! blocked the aspirational `core ← geom ← sim` layering (PLAN §4).
+//! blocked the aspirational `core ← geom ← sim` layering.
 //! These are pure geometry, and `geom` is the lowest layer every
 //! consumer can reach *downward*, so the figure spec belongs here.
 //! With this module in place `geom` depends only on `core` + `limits`

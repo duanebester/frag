@@ -4,24 +4,24 @@
 //! ------------------
 //!   1. **Primitive latencies** — kick(1), kick(64), fiber switch,
 //!      waitForCounter (already zero). These are the rows of the
-//!      PLAN.md §7 Phase 3 budget table.
+//!      the budget table below.
 //!   2. **Scaling** — a parallel_for over a 1M-element array, run
 //!      with worker_count = 1, 2, 4, 8. Linear scaling is the
 //!      Phase 3 "done when" criterion.
 //!   3. **Frame-total overhead** — kick + wait round-trip for a
 //!      256-job batch (the rough shape of a real Phase 4 sim
-//!      tick). PLAN budget is < 50 µs.
+//!      tick). The budget is < 50 µs.
 //!   4. **Phase 4 sim gate** — 4096-entity `integrate_motion +
 //!      integrate_aabbs + sweep-and-prune broadphase` per tick.
-//!      PLAN.md §7 Phase 4 "done when": median wall time < 1 ms.
+//!      The gate: median wall time < 1 ms.
 //!      Pass 4.4 swapped the N² broadphase here for SAP
 //!      (`sim/broadphase.zig`); single-threaded SAP comfortably
 //!      beats the budget where parallel N² was ~5% over.
 //!
 //! How to read the output
 //! ----------------------
-//! Each row prints median + p99 over `iterations` runs. The PLAN
-//! budget table thresholds are reproduced inline so a regression
+//! Each row prints median + p99 over `iterations` runs. The
+//! budget thresholds are reproduced inline so a regression
 //! is visible at a glance ("0.5 µs > 1 µs target — FAIL").
 //!
 //! Why this is a separate executable, not a test
@@ -169,7 +169,7 @@ fn noopJob(_: *anyopaque) void {}
 // =============================================================================
 
 /// Measure: kick of 1 job (push only — not the round-trip).
-/// PLAN budget: < 50 ns. We drain the deque after timing so the
+/// Budget: < 50 ns. We drain the deque after timing so the
 /// next iteration starts from a clean state.
 fn benchKick1Push(samples: []Sample) void {
     assert(samples.len > 0);
@@ -207,7 +207,7 @@ fn benchKick1RoundTrip(samples: []Sample) void {
 }
 
 /// Measure: kick of 64 jobs (push only — not the round-trip).
-/// PLAN budget: < 1 µs. We drain the deque after timing.
+/// Budget: < 1 µs. We drain the deque after timing.
 fn benchKick64Push(samples: []Sample, scratch: *Kick64Scratch) void {
     assert(samples.len > 0);
     var c: jobs.Counter = undefined;
@@ -313,7 +313,7 @@ fn benchParallelForOnce(state: *SumState, slots: []TileSlot, job_arr: []jobs.Job
 
 fn runPrimitiveBenches(allocator: std.mem.Allocator, verdict: *bench_util.Verdict) !void {
     std.debug.print("=== Primitive latencies (1 worker, this thread only) ===\n", .{});
-    std.debug.print("Targets are PLAN.md §7 Phase 3 budget table.\n\n", .{});
+    std.debug.print("Each row shows its target.\n\n", .{});
 
     const job_system = try allocator.create(jobs.JobSystem);
     defer allocator.destroy(job_system);
@@ -361,7 +361,7 @@ fn runPrimitiveBenches(allocator: std.mem.Allocator, verdict: *bench_util.Verdic
         defer allocator.free(samples);
         benchKick1RoundTrip(samples);
         const r = medianAndP99(samples);
-        // No PLAN target; this is a derived measurement combining
+        // No target; this is a derived measurement combining
         // kick + fiber switches + counter decrement + wait.
         verdict.record(printRow("kick(1) round-trip (info)", r.median, r.p99, 1_000, 2_000));
     }
@@ -505,7 +505,7 @@ pub fn main() !void {
 // Phase 4 Pass 3 — 4096-entity collision benchmark
 // =============================================================================
 //
-// PLAN.md §7 Phase 4 "done when":
+// The gate:
 //
 //   "4096 entities integrate motion + AABB-vs-AABB collision
 //    query in < 1 ms across all P-cores"
@@ -518,7 +518,7 @@ pub fn main() !void {
 //
 // Why we drive the physics primitives directly (no World)
 // -------------------------------------------------------
-// PLAN's gate is about the *primitives* meeting the budget — it's
+// The gate is about the *primitives* meeting the budget — it's
 // the inner-loop arithmetic that needs to fit in 1 ms across
 // P-cores. The ECS layout (chunks of 1024, 4 chunks for 4096) is
 // validated by the Pass 1 + Pass 2 unit tests; bringing it into
@@ -542,7 +542,7 @@ pub fn main() !void {
 // (`sim/broadphase.zig`); the algorithmic shift from O(N²) to
 // O(N log N + N · active_set_size) is what buys the budget.
 
-/// PLAN budget for one full sim tick worth of physics. Hardcoded
+/// Budget for one full sim tick worth of physics. Hardcoded
 /// here so a regression lights up at the bottom of
 /// `zig build bench`'s output as `[FAIL]`.
 const COLLISION_TARGET_MEDIAN_NS: u64 = 1_000_000;

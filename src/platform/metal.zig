@@ -12,12 +12,11 @@
 //! drawable. With display sync enabled and a shallow drawable pool
 //! (`MAX_DRAWABLES`), this gives us free 120 Hz pacing on a ProMotion
 //! panel without a CVDisplayLink. Phase 6 will swap to a
-//! display-link-driven render thread (PLAN architecture diagram §3).
+//! display-link-driven render thread.
 //!
 //! Pixel format
 //! ------------
-//! v1 uses `bgra8unorm_srgb`. PLAN decision 12 calls out
-//! `bgra10_xr_srgb` + Display P3 colorspace as a Phase 6.3 follow-up;
+//! v1 uses `bgra8unorm_srgb`. `bgra10_xr_srgb` with the Display P3 colorspace is a possible follow-up;
 //! the `MTLPixelFormat` enum in `metal_api.zig` already exposes the
 //! value.
 //!
@@ -111,7 +110,7 @@ pub const Renderer = struct {
 // Phase 1 doesn't yet drive rendering from the display link; we just
 // query the nominal refresh period so the startup banner can report
 // it. Phase 6 will graduate this to a real callback-driven render
-// thread (PLAN architecture diagram §3).
+// thread.
 
 const CVTime = extern struct {
     time_value: i64,

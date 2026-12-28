@@ -17,12 +17,12 @@
 //! flips every alloc/free pair and any handle whose generation no
 //! longer matches the slot's is rejected at lookup time. This is the
 //! classic "EnTT-style sparse set" / Naughty Dog "GameObject handle"
-//! pattern — see PLAN reference 1.
+//! pattern.
 //!
 //! Power-of-two ring sizes
 //! -----------------------
-//! `BoundedQueue` masks its indices instead of taking a modulo. `comptime` asserts catch a non-power-of-two `N`
-//! at the type-construction site, so a misuse fires before any code
+//! `BoundedQueue` masks its indices instead of taking a modulo. `comptime`
+//! asserts catch a non-power-of-two `N` at the type-construction site, so a misuse fires before any code
 //! runs (CLAUDE rule 3 / 11).
 
 const std = @import("std");

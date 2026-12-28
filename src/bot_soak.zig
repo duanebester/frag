@@ -1,6 +1,6 @@
 //! Pass 8.9 — ECS-driven 8-bot LAN deathmatch soak test.
 //!
-//! Closes PLAN.md §7 Phase 8's done-when criterion: "8-bot LAN
+//! Checks the networking target: "8-bot LAN
 //! deathmatch on the box map, all hits server-validated, no
 //! hitches under packet loss simulation (5% drop)."
 //!
@@ -25,7 +25,7 @@
 //! ----------
 //! Each invocation runs both passes back-to-back: first
 //! `--loss 0.0` (the no-loss baseline), then `--loss 0.05` (the
-//! PLAN gate). The 5%-loss p99 must stay within the same order
+//! target). The 5%-loss p99 must stay within the same order
 //! of magnitude as the 0%-loss p99 to count as "no hitches under
 //! loss" per the done-when criterion.
 //!
@@ -53,14 +53,13 @@
 //!     stamping, audio drain, reconcile, host bot driver, CSV
 //!     row build).
 //!
-//! `lagcomp_rewind` (PROGRESS.md Pass 8.9 list) is not measured
+//! `lagcomp_rewind` is not measured
 //! independently in this v1 of the harness because it runs
 //! inside `weapons.update` and isn't separable without an
 //! intrusive instrumentation hook. It's still inside the `sim`
 //! measurement, which is gated to < 1 ms — far below the
 //! plausible cost of even thousands of capsule rewinds per
-//! tick. PROGRESS.md's "Outstanding" section captures the
-//! follow-up.
+//! tick.
 //!
 //! Engineering rules
 //! -----------------
@@ -106,13 +105,13 @@ comptime {
 /// is `1 host + N_CLIENTS = N_CLIENTS + 1` firers).
 const N_CLIENTS: u32 = 7;
 
-/// Total firer count = host + clients = 8 (PLAN done-when).
+/// Total firer count = host + clients = 8.
 const N_BOTS_TOTAL: u32 = N_CLIENTS + 1;
 
 /// Sim ticks per second. 128 Hz matches `limits.SIM_HZ`.
 const SIM_HZ: u32 = limits.SIM_HZ;
 
-/// Soak duration in seconds — the PLAN's "60 s" gate.
+/// Soak duration in seconds — the 60 s gate.
 const SOAK_SECONDS: u32 = 60;
 
 /// Total soak ticks. 60 s × 128 Hz = 7680.
@@ -122,7 +121,7 @@ const SOAK_TICKS: u32 = SOAK_SECONDS * SIM_HZ;
 /// the harness produce byte-identical command streams.
 const BOT_SEED: u64 = 0xBADC0DE_C0FFEE_42;
 
-/// PLAN gates: per-server-tick wall time. Both must hold at
+/// Gates: per-server-tick wall time. Both must hold at
 /// both 0% and 5% loss. CLAUDE rule 4: hard caps in one place.
 const TARGET_TOTAL_MEDIAN_NS: u64 = 1_000_000; // 1 ms
 const TARGET_TOTAL_P99_NS: u64 = 5_000_000; //   5 ms
@@ -131,7 +130,7 @@ const TARGET_TOTAL_P99_NS: u64 = 5_000_000; //   5 ms
 /// `[3×, 12×]` the 1-bot baseline median to count as
 /// "per-peer cost scales no worse than linearly".
 ///
-/// Why a wide band (PROGRESS.md Pass 8.9 spec said [5×, 9×]):
+/// Why a wide band (the first plan said [5×, 9×]):
 /// the first run revealed the actual ratio is ~4×, not ~6×.
 /// Reason: the host's `tickOnce` + `reconcile` + audio-drain
 /// carries a fixed cost that dominates the 1-bot baseline
@@ -244,7 +243,7 @@ pub fn main(init: std.process.Init) !void {
     // --- Scaling-ratio gate ----------------------------------------
     printScalingGate(baseline_total_median, total_median_0pct, &verdict);
 
-    std.debug.print("\ndone. PLAN.md §7 Phase 8 done-when verified iff every above row is [PASS].\n", .{});
+    std.debug.print("\ndone. The soak passed only if every row above is [PASS].\n", .{});
 
     // Exit non-zero if any gated row regressed (`perf-gate`).
     // The soak invariants already fail via `try` error returns; this
@@ -254,7 +253,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn printHeader() void {
     std.debug.print("\n", .{});
-    std.debug.print("frag bot-soak — Pass 8.9 (PLAN §7 Phase 8 done-when)\n", .{});
+    std.debug.print("frag bot-soak — 8-bot LAN deathmatch\n", .{});
     std.debug.print("optimisation: {s}\n", .{@tagName(builtin.mode)});
     std.debug.print("bots:         host + {d} clients = {d} total\n", .{ N_CLIENTS, N_BOTS_TOTAL });
     std.debug.print("duration:     {d} s × {d} Hz = {d} ticks per pass\n", .{ SOAK_SECONDS, SIM_HZ, SOAK_TICKS });
@@ -437,9 +436,7 @@ fn drainSoakTicks(
 
         // Clients run BEFORE the server-side timing window so
         // their tickOnce + netTick + send work doesn't contaminate
-        // the per-server-tick wall-time measurement. The spec
-        // (PROGRESS.md Pass 8.9 "per-subsystem timing breakdown")
-        // is explicit: "five phases on the server side". The
+        // the per-server-tick wall-time measurement. The
         // clients are the harness's stand-in for the network
         // delivering the packets — not part of the server's
         // per-tick budget.
@@ -670,7 +667,7 @@ fn printScalingGate(
 // Soak invariants
 // =============================================================================
 
-/// PROGRESS.md Pass 8.9 "Correctness invariants". Checked at the
+/// Correctness invariants. Checked at the
 /// end of every soak pass; a violation prints to stderr and
 /// returns an error (the process exit code lets a CI gate fail
 /// the build).
@@ -712,8 +709,7 @@ fn assertSoakInvariants(
     //    The bot-soak v1 doesn't keep client handles around past
     //    `runSoakPass`, so this invariant is enforced indirectly:
     //    a decode error on a client would soon cause a disconnect,
-    //    which check (1) above catches. PROGRESS.md Pass 8.9
-    //    "Outstanding" captures the direct-check follow-up.
+    //    which check (1) above catches.
     //
     // `respawn_sum` is reported in the verdict-table print, not
     // gated by a hardcoded threshold yet — the first run sets

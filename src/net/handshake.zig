@@ -27,7 +27,7 @@
 //!     module schedules `handshake_request` retransmits because the
 //!     handshake is the one thing that *must* arrive; everything
 //!     else after `connected` is best-effort UDP per CS/Quake-style
-//!     netcode (see PLAN.md §7 Phase 8).
+//!     netcode.
 //!
 //! State machine, server side
 //! --------------------------
@@ -197,7 +197,7 @@ comptime {
 /// Payload of a `handshake_response` packet — 16 bytes total.
 ///
 /// Wire format: native little-endian (same as `Header`). The first two
-/// fields are u32 because PLAN's lifetime caps for client_id (32
+/// fields are u32 because the lifetime caps for client_id (32
 /// players) and tick (overflow at ~14 days @ 128 Hz) easily fit.
 ///
 /// We don't use an `extern struct` here because the buffer is

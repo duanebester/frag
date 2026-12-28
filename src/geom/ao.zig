@@ -1,4 +1,4 @@
-//! Per-vertex ambient occlusion baker — Phase 5 (PLAN.md §7).
+//! Per-vertex ambient occlusion baker — Phase 5.
 //!
 //! For every vertex in the comptime-baked level mesh, fire
 //! `RAYS_PER_VERTEX` cosine-weighted hemisphere rays oriented around
@@ -9,7 +9,7 @@
 //!
 //! Why per-vertex and not per-pixel
 //! --------------------------------
-//! frag v1 maps are 100% static brushwork (PLAN.md §1). Per-vertex
+//! frag v1 maps are 100% static brushwork. Per-vertex
 //! AO is exactly enough fidelity for hard-edge boxy geometry where
 //! the renderer interpolates linearly across each face. Per-pixel
 //! SSAO would be ~100× more GPU work for a visible improvement only
@@ -23,7 +23,7 @@
 //! takes ~2 ms in `ReleaseFast`, so paying it once per process is
 //! free.
 //!
-//! Determinism (PLAN decision 11)
+//! Determinism
 //! ------------------------------
 //! Two engine processes started with the same seed must compute
 //! byte-identical AO values. We seed our `xoshiro256**` from a fixed
@@ -73,11 +73,11 @@ const rng = @import("../core/rng.zig");
 // =============================================================================
 
 /// Number of cosine-weighted hemisphere rays per vertex. We started
-/// at 16 (PLAN's original value) and bumped to 32 because Monte-Carlo
+/// at 16 (the original value) and bumped to 32 because Monte-Carlo
 /// variance scales as `1/√N` — the bump cuts noise by ~30 %, which
 /// is visible on big flat walls where bilinear AO interpolation
 /// amplifies vertex-to-vertex noise into patchiness. Init cost
-/// roughly doubles (still well under the 30 ms PLAN budget for AO
+/// roughly doubles (still well under the 30 ms budget for AO
 /// bake on the v1 map).
 ///
 /// This does **not** fix the corner-seam discontinuity (vertices at
@@ -378,7 +378,7 @@ test "AoPool: a vertex deeply inside an enclosed box has AO ≈ 0" {
     try testing.expectEqual(@as(f32, 0.0), ao.ao_values[0]);
 }
 
-test "AoPool: deterministic across two bakes (PLAN decision 11)" {
+test "AoPool: deterministic across two bakes" {
     const bvh = try testing.allocator.create(accel.Bvh);
     defer testing.allocator.destroy(bvh);
     accel.initInPlace(bvh);

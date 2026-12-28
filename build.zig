@@ -1,6 +1,6 @@
 //! Build script for frag.
 //!
-//! Locked decisions (see docs/PLAN.md §1):
+//! Locked decisions:
 //!   1. macOS + Apple Silicon only — we do not honour `-Dtarget=...`.
 //!   2. Hand-rolled bindings to AppKit / Metal / QuartzCore via
 //!      `objc_msgSend`. There is no `build.zig.zon` `.dependencies` block.
@@ -16,7 +16,7 @@ const assert = std.debug.assert;
 pub fn build(b: *std.Build) void {
     // Force aarch64-macos. We do not call `b.standardTargetOptions(...)`
     // because cross-compiling this engine is explicitly out of scope —
-    // see PLAN decision 1. A bad `-Dtarget=...` should never silently
+    // the engine runs on nothing else. A bad `-Dtarget=...` should never silently
     // produce a binary that won't run on Apple Silicon.
     const target = b.resolveTargetQuery(.{
         .cpu_arch = .aarch64,
@@ -48,7 +48,7 @@ pub fn build(b: *std.Build) void {
     //   - CoreGraphics:CGMainDisplayID, CGSize / CGRect (via Foundation)
     //   - CoreVideo:   CVDisplayLink (Phase 6 will use it; harmless to link)
     //   - IOKit:       IOHIDManager (NOT used in Phase 1, deferred to §10
-    //                  in PLAN.md). Excluded from the link line for now.
+    //                  until it is needed). Excluded from the link line for now.
     //   - AppKit:      pulled in transitively by Cocoa, listed for clarity
     //
     // libc gives us libSystem and the macOS dynamic linker. Without it
@@ -130,8 +130,8 @@ pub fn build(b: *std.Build) void {
     // reasons as `parallel_for_bench`: no AppKit / Metal
     // dependency, wants `-Doptimize=ReleaseFast` separately from
     // the main exe, and prints + writes CSV verdict artifacts
-    // that shouldn't pollute `zig build run`. See
-    // `docs/PROGRESS.md` Pass 8.9 for what the harness measures.
+    // that shouldn't pollute `zig build run`. The header of
+    // `src/bot_soak.zig` says what the harness measures.
     const bot_soak_exe = b.addExecutable(.{
         .name = "bot_soak",
         .root_module = b.createModule(.{
@@ -283,7 +283,7 @@ pub fn build(b: *std.Build) void {
     // models the input→present pipeline depth from `limits.zig` +
     // `platform/clock.zig` and feeds a synthetic distribution through
     // the production `telemetry/latency_stats.zig` correlation, gating
-    // the worst-case against PLAN §6's 50 ms NSEvent budget. No Metal,
+    // the worst-case against the 50 ms NSEvent budget. No Metal,
     // no window, no display — the live NSEvent measurement is the
     // `zig build run` shutdown summary; this is its CI-runnable form.
     const latency_exe = b.addExecutable(.{
@@ -310,13 +310,11 @@ pub fn build(b: *std.Build) void {
     // `zig build perf-gate` — the perf tier 5 regression gate. Runs
     // the three headless benches (`bench`, `bot-soak`, `stress`) and
     // fails the build (non-zero exit) the moment any gated row regresses
-    // past its PLAN §6 target. Each bench folds its `printRow` verdicts
+    // past its target. Each bench folds its `printRow` verdicts
     // into a `bench/util.zig` `Verdict` and calls `exitOnFailure`, so a
     // FAIL row exits the process non-zero; `addRunArtifact` then treats
     // that as a step failure and the whole gate goes red. This is the
-    // build-time enforcement of what `PROGRESS.md` records by hand —
-    // "verdict numbers are pasted in by hand; nothing fails a build on
-    // regression" is exactly the blind spot this closes.
+    // build-time enforcement: numbers written down by hand fail nothing.
     //
     // Run it in CI with `-Doptimize=ReleaseFast`: the gates encode
     // ReleaseFast budgets, and a Debug build is 5–10× slower (the
@@ -398,7 +396,7 @@ pub fn build(b: *std.Build) void {
 
     // `zig build check-layers` — architectural rot insurance. Scans every
     // `@import` under `src/` and fails if a lower layer reaches up into a
-    // higher one (PLAN.md §4). This is
+    // higher one. This is
     // the build-time analogue of `core/arena.zig`'s sentinel allocator: the
     // allocator catches alloc-after-init rot at runtime; this catches
     // architectural rot at build time. It runs as a host tool (Zig 0.17

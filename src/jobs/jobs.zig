@@ -1,4 +1,4 @@
-//! Public surface of the frag job system — Phase 3 (PLAN.md §7).
+//! Public surface of the frag job system — Phase 3.
 //!
 //! What's exported here, and only here, is the **locked** API that
 //! the rest of the engine is allowed to depend on. Internals
@@ -25,7 +25,7 @@
 //!     `kick` / `waitForCounter` through this module's free
 //!     functions.
 //!   * `Fiber`, `Context`, `Switch`, `contextSwitch` — fiber
-//!     primitives. PLAN §7 Phase 3 explicitly says
+//!     primitives. The rule was
 //!     "kick / waitForCounter is the API. Anything fancier hides
 //!     allocation or control flow (rule 6)."
 //!   * Deque internals — Chase–Lev is the worker's private

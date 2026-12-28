@@ -1,4 +1,4 @@
-//! The map indirection point (docs/MILESTONE_MAPS.md §6.1).
+//! The map indirection point.
 //!
 //! Every one of the ~15 sites that used to `@import("maps/box_map.zig")`
 //! directly should instead `@import("maps/maps.zig")` and read
@@ -8,7 +8,7 @@
 //! of a repeat of this file's own migration.
 //!
 //! `active` defaults to a comptime bake and is replaced once at init.
-//! docs/MILESTONE_MAPS.md §3 ("the hard line"): the level bakes once
+//! The hard line: the level bakes once
 //! and is immutable for the lifetime of the match — nothing downstream
 //! may reassign `active` mid-match. When a later step (§7 step 4+)
 //! makes the live map init-time-selected (CLI seed, embedded data, a
@@ -96,7 +96,7 @@ fn hashPoint(hash: *std.hash.XxHash3, point: @import("../core/math.zig").Vec3) v
 var activated: bool = false;
 
 /// Install the startup-baked map. Called once, at init, before the
-/// first frame; MILESTONE_MAPS.md §3's hard line (the level is frozen
+/// first frame; the hard line (the level is frozen
 /// for the match) is enforced here rather than by convention.
 pub fn activate(map: *const Map) void {
     assert(!activated);

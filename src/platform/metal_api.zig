@@ -160,7 +160,7 @@ pub const MTLStoreAction = enum(c_ulong) {
 /// `<https://developer.apple.com/documentation/metal/mtlpixelformat>`.
 /// Subset relevant to Phase 1 + 6.1 — `bgra8unorm_srgb` for the
 /// CAMetalLayer color attachment, `depth32float` for the depth
-/// attachment. PLAN decision 12 mentions `bgra10_xr_srgb` as a
+/// attachment. `bgra10_xr_srgb` is a
 /// future option for Display P3 wide-gamut output (Phase 6.3),
 /// listed here to keep the option open without the runtime cost.
 pub const MTLPixelFormat = enum(c_ulong) {

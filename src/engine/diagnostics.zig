@@ -136,7 +136,7 @@ fn logLevelBanner(self: *const Engine) void {
     assert(self.bvh.node_count > 0);
     assert(self.bvh.tri_count * 3 == maps.active.indices.len);
     // Phase 5 banner — vertex/index/tri/node counts plus build
-    // timings. PLAN gates: BVH < 20 ms, AO < 30 ms.
+    // timings. Budgets: BVH < 20 ms, AO < 30 ms.
     const ms_bvh = @as(f64, @floatFromInt(self.bvh_build_ns)) / 1.0e6;
     const ms_ao = @as(f64, @floatFromInt(self.ao_bake_ns)) / 1.0e6;
     const ms_map = @as(f64, @floatFromInt(self.map_bake_ns)) / 1.0e6;
@@ -155,7 +155,7 @@ fn logLevelBanner(self: *const Engine) void {
     );
     // Phase 6.1 banner — mesh + PSO + camera. Reports MSL compile
     // time (the dominant init cost in 6.1) and total GPU bytes
-    // resident. PLAN gate: render at 120 Hz, GPU < 0.5 ms.
+    // resident. Budget: render at 120 Hz, GPU < 0.5 ms.
     const ms_pso = @as(f64, @floatFromInt(self.pso_build_ns)) / 1.0e6;
     log.note(
         "frag phase 6.1: gpu_bytes={d} pso_ms={d:.2} cam_eye=({d:.1},{d:.1},{d:.1})\n",

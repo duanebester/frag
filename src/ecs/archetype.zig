@@ -1,4 +1,4 @@
-//! Archetype-based ECS for frag — Phase 4 (PLAN.md §7).
+//! Archetype-based ECS for frag — Phase 4.
 //!
 //! Layout
 //! ------
@@ -17,7 +17,7 @@
 //! lookup per component; no per-entity dispatch. This is the same
 //! shape as Unity DOTS / Bevy / EnTT's "groups".
 //!
-//! Determinism (PLAN decision 11)
+//! Determinism
 //! ------------------------------
 //! Iteration order is **chunk index ascending, then entity slot
 //! ascending within the chunk**. No hash maps in sim. Entity IDs are
@@ -313,8 +313,8 @@ pub fn registerComponent(self: *World, descriptor: ComponentDescriptor) Componen
 
 /// Convenience: register `T` by name. Uses `@sizeOf(T)` /
 /// `@alignOf(T)`. Caller-supplied name is the canonical identifier
-/// (we never derive identity from `@typeName` — see ZIG_0_16_NOTES.md
-/// §1.1 on determinism).
+/// (we never derive identity from `@typeName`, because its text may change between
+/// compiler versions and the sim must not).
 pub fn registerComponentT(self: *World, comptime T: type, name: []const u8) ComponentId {
     const size = @sizeOf(T);
     const al = @alignOf(T);

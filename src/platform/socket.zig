@@ -21,7 +21,7 @@
 //! serialises socket operations), but the *pattern* of use is not — the
 //! transport layer pins one socket to the sim thread and never lets two
 //! threads touch the same fd. Network I/O is not part of the determinism
-//! boundary (PLAN decision 11); the replay harness never talks to a
+//! boundary; the replay harness never talks to a
 //! socket.
 
 const std = @import("std");

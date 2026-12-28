@@ -87,8 +87,8 @@ pub const Config = struct {
     /// `--loss FRACTION`. Synthetic send-side packet
     /// loss in `[0.0, 1.0]`. `0.0` disables loss (the transport's
     /// hot path branches on this being non-zero and stays at zero
-    /// cost). `0.05` simulates 5% LAN drop — the PLAN §7 Phase 8
-    /// done-when target. Both server and client modes honour the
+    /// cost). `0.05` simulates 5% LAN drop — the
+    /// target for playable loss. Both server and client modes honour the
     /// flag; offline mode ignores it (no transport to configure).
     ///
     /// Stored as a value (not a pointer) so the `Config` struct

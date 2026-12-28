@@ -1,5 +1,5 @@
 //! Frozen test fixture — the deliberately-stable arena the test suite
-//! and bench harnesses target (docs/MILESTONE_MAPS.md §6.2).
+//! and bench harnesses target.
 //!
 //! Why this exists, separately from `box_map.zig`
 //! -----------------------------------------------
@@ -35,8 +35,8 @@ const math = @import("../core/math.zig");
 /// Half-extent of the fixture arena along X and Y (full extent = 64 m).
 /// Test-only convenience constant — fixture geometry is frozen, so a
 /// named scalar here carries none of `box_map.ARENA_HALF`'s risk (that
-/// risk was a *production* map assuming square/centred; see
-/// docs/MILESTONE_MAPS.md §2.4). Prefer `map.bounds_min`/`.bounds_max`
+/// risk was a *production* map assuming square/centred).
+/// Prefer `map.bounds_min`/`.bounds_max`
 /// in new test code; this stays for tests migrated verbatim from
 /// `box_map.zig`.
 pub const ARENA_HALF: f32 = 32.0;

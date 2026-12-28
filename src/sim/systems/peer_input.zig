@@ -11,7 +11,7 @@
 //! runs a mini fire pipeline that reaches into `lagcomp` (capsule
 //! build), `damage` (HP deduction), and `tick.pushAudioEvents`
 //! (audio drain). The per-slot ordering is connection-slot ascending
-//! and is determinism-critical for the replay gate (PLAN decision 11).
+//! and is determinism-critical for the replay gate.
 
 const std = @import("std");
 const assert = std.debug.assert;

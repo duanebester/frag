@@ -3,13 +3,13 @@
 //! This module wraps just enough of `NSApplication` + `NSWindow` to open
 //! a single window and pump events on thread 0. It is deliberately
 //! minimal — we don't model menus, dock interactions, or services here;
-//! those are not Phase 1 concerns (PLAN.md §10).
+//! those are not Phase 1 concerns.
 //!
 //! Threading
 //! ---------
 //! AppKit is single-threaded by contract: every `NS*` method must be
 //! called from the main thread. The Engine guarantees this by keeping
-//! the Cocoa pump on thread 0 (PLAN architecture diagram §3) and
+//! the Cocoa pump on thread 0 and
 //! spawning sim/render workers separately in Phase 3+. Phase 1 has no
 //! workers, so the entire frame happens on thread 0.
 //!
@@ -69,7 +69,7 @@ const NS_EVENT_MASK_ANY: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 extern "c" var NSDefaultRunLoopMode: ?*anyopaque;
 
 /// `NSWindowStyleMask` bit positions. We use the four "standard window"
-/// flags. PLAN.md is single-window v1, so we don't expose options.
+/// flags. The game has a single window, so we don't expose options.
 const NS_WINDOW_STYLE_MASK_TITLED: u64 = 1 << 0;
 const NS_WINDOW_STYLE_MASK_CLOSABLE: u64 = 1 << 1;
 const NS_WINDOW_STYLE_MASK_MINIATURIZABLE: u64 = 1 << 2;
@@ -118,7 +118,7 @@ pub inline fn popAutoreleasePool(pool: ?*anyopaque) void {
 // =============================================================================
 
 /// Boot `NSApplication` on the current thread (which must be thread 0 —
-/// see CLAUDE rule 3 / PLAN architecture diagram). Returns the shared
+/// see CLAUDE rule 3). Returns the shared
 /// `NSApp` `id`. Idempotent; calling this twice is harmless because
 /// `+sharedApplication` is itself idempotent.
 pub fn initApplication() objc.Id {

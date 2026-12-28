@@ -39,7 +39,7 @@
 //! Stack budget per call: `pollOnce` allocates `MAX_PACKET_BYTES = 1400`
 //! bytes for the recv buffer; `sendTo` allocates the same for the wire
 //! buffer. Both fit in the macOS thread stack budget (8 MiB main, 512
-//! KiB workers — see `docs/ZIG_0_16_NOTES.md` §1.2 / `frag/CLAUDE.md`
+//! KiB workers — see `CLAUDE.md`
 //! rule 14).
 
 const std = @import("std");
@@ -85,7 +85,7 @@ pub const MAX_DRAIN_PER_POLL: u32 = 256;
 /// ack tracker reacts identically to a real LAN drop. Recv-side
 /// loss (drop after `recvfrom` returns) would model a different
 /// failure mode (NIC corruption / late-arrival discard) and is
-/// not what PLAN §7 Phase 8's "5% drop" target refers to.
+/// not what the "5% drop" target refers to.
 ///
 /// Two transports on loopback each configured with `fraction =
 /// 0.05` produces exactly 5% loss in each direction (server
@@ -309,7 +309,7 @@ pub const Transport = struct {
     /// Total `transportSendTo` calls that took the synthetic-
     /// drop branch. Counts the packet (not the bytes). Per CLAUDE
     /// rule 16 (always say why): this is a diagnostic surface for
-    /// PLAN §7 Phase 8's "5% drop" budget — the operator can
+    /// the "5% drop" budget — the operator can
     /// confirm the configured rate is being applied by comparing
     /// this counter against the engine's net-send counters over
     /// a known window.

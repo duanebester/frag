@@ -1950,7 +1950,7 @@ test "NetState loss: server and client seeded with different RNGs" {
 
 test "NetState loss: 5% loss — handshake completes despite drops" {
     resetNetwork();
-    // Phase 8 done-when (PLAN §7): "no hitches under packet loss
+    // Phase 8 done-when: "no hitches under packet loss
     // simulation (5% drop)". This test pins the handshake's
     // resilience: under 5% bilateral send-side loss, the four-
     // message handshake must reach `connected` within the retry

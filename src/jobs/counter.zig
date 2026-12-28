@@ -1,9 +1,9 @@
 //! Atomic counter + lock-free waiter list — the synchronisation
-//! primitive for the frag job system (PLAN.md §7 Phase 3).
+//! primitive for the frag job system.
 //!
 //! Why a counter and not a futex / mutex / semaphore?
 //! --------------------------------------------------
-//! Naughty Dog GDC 2015 (PLAN reference 1) and id Tech 7 / Halo
+//! Naughty Dog GDC 2015 and id Tech 7 / Halo
 //! Infinite all converge on the same shape: every batch of jobs
 //! decrements a shared counter on completion; a fiber that wants to
 //! join the batch waits for the counter to reach zero. No thread
@@ -36,18 +36,17 @@
 //! --------------------------------
 //! * **128-byte alignment**. M-series cache lines are 128 B; false
 //!   sharing on a 64-B-aligned counter is ~2× slower under
-//!   contention (PLAN.md §7 Phase 3 tuning 1).
+//!   contention.
 //! * **No `.seq_cst` anywhere**. arm64 `STLR` (release-store) is
 //!   strictly stronger than x86 release: it provides Store-Load
 //!   ordering against a subsequent `LDAR`. We rely on this for the
 //!   wait re-check and the decrementer's drain-then-resume sequence.
-//!   See PLAN.md §7 Phase 3 tuning 2.
 //! * **No `seq_cst` CAS either**. `tryClaim` uses `acq_rel` because
 //!   we need the resume_fn write happens-before the resume_fn read.
 //!
 //! v1 limitation: `target` is asserted to be 0
 //! -------------------------------------------
-//! The locked PLAN API is `waitForCounter(c, target)`. In every
+//! The API is `waitForCounter(c, target)`. In every
 //! frag use case so far ("wait for this batch of N jobs") `target`
 //! is 0. Multi-target support is straightforward (the decrementer
 //! walks the list and resumes only the waiters whose target is
@@ -70,7 +69,7 @@ comptime {
     // The acq/rel-only memory ordering scheme above relies on arm64
     // STLR/LDAR semantics. On x86 a `.release` store does not
     // synchronise Store-Load against a subsequent `.acquire` load.
-    // frag is aarch64-only by PLAN decision 1, but we assert it
+    // frag is aarch64-only, but we assert it
     // here so a future port catches the issue at compile time.
     assert(builtin.target.cpu.arch == .aarch64);
 }
@@ -173,7 +172,7 @@ comptime {
 
 /// `value` and `waiters_head` each occupy their own cache line so a
 /// hot decrementer thread can't false-share with a hot waiter-list
-/// reader. PLAN.md §7 Phase 3 spec: "total 256 bytes, two cache
+/// reader. The spec: "total 256 bytes, two cache
 /// lines, no false sharing."
 ///
 /// `extern struct` pins the layout — useful both for the size
@@ -302,7 +301,7 @@ pub const WaitResult = enum(u8) {
 };
 
 comptime {
-    // PLAN.md §7 Phase 3: "total 256 bytes, two cache lines, no false
+    // "Total 256 bytes, two cache lines, no false
     // sharing." Pin the size so a future field addition is forced to
     // re-derive the cache-line math.
     assert(@sizeOf(Counter) == 2 * CACHE_LINE_BYTES);

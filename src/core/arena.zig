@@ -15,8 +15,8 @@
 //!                        fixed-cap pool isn't worth it. Phase 6 / 7
 //!                        scaffolding; no production consumer yet.
 //!
-//! The Phase 2 deliverable is the `Sentinel` allocator: PLAN's "done
-//! when" gate for Phase 1 was "zero allocations after init verified by
+//! The Phase 2 deliverable is the `Sentinel` allocator: the
+//! gate for Phase 1 was "zero allocations after init verified by
 //! sentinel allocator." Phase 1 met it structurally (no allocator was
 //! touched after `Engine.initInPlace` returned); this module provides
 //! the runtime-asserting wrapper that proves it.

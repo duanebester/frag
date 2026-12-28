@@ -113,7 +113,7 @@ const SMALL_CELLS_X: u32 = 2;
 const SMALL_CELLS_Y: u32 = 2;
 
 /// Large mesh for the triangle sweep: a 240×200 grid = 96 000
-/// triangles, the ceiling of PLAN §6's 30k–80k target band plus
+/// triangles, the ceiling of the 30k–80k target band plus
 /// headroom. Index count 288 000 ≤ `MAX_INDICES_TOTAL` (524 288) and
 /// vertex count 48 441 ≤ `MAX_VERTICES_TOTAL` (262 144) — asserted in
 /// `main` before upload.
@@ -724,7 +724,7 @@ fn readGpuDurationNs(gpu: *const Gpu, command_buffer: objc.Id) ?u64 {
 const Axis = enum { draw_calls, instances, triangles };
 
 /// Optional pass/fail gate for the one representative in-budget step of
-/// a sweep, fed to `bench/util.printRow` against a PLAN §6 target.
+/// a sweep, fed to `bench/util.printRow` against a target.
 const Gate = struct {
     /// Step value at which to emit the gated row.
     at_value: u32,
@@ -781,7 +781,7 @@ noinline fn runSweep(
 /// (CLAUDE rule 5 — disjoint control flow, not a branchy union). Shares
 /// the timing core (`runStep`) and the cliff bookkeeping (`CliffTracker`).
 ///
-/// No PLAN §6 gate: there is no published per-layer fill budget, and the
+/// No gate: there is no published per-layer fill budget, and the
 /// whole-frame GPU budget is already gated by the triangle sweep. This
 /// axis is exploratory — it finds the fill-rate knee ("the
 /// cliff *is* the bottleneck"), like the ungated instance sweep.
@@ -919,7 +919,7 @@ fn printStepRow(label: []const u8, value: u32, r: StepResult, is_cliff: bool) vo
     }
 }
 
-/// Emit a `[PASS]`/`[FAIL]` row for the gated step against its PLAN §6
+/// Emit a `[PASS]`/`[FAIL]` row for the gated step against its
 /// target. Skips the GPU gate (with a note) when timestamps were
 /// unavailable, so a GPU-less CI runner reports "skipped" rather than a
 /// spurious FAIL.
@@ -1132,7 +1132,7 @@ fn runGeometrySweeps(
         assert(instance_steps[instance_steps.len - 1] == limits.MAX_INSTANCES_PER_DRAW);
     }
 
-    // Gates tie the in-budget step to PLAN §6:
+    // Gates tie the in-budget step to the frame budget:
     //   * draw calls 128 (mid of the 50-150 band) → CPU render
     //     submission < 0.5 ms / < 1 ms.
     //   * triangles 80k (top of the 30k-80k band) → GPU per frame

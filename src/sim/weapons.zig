@@ -2,14 +2,14 @@
 //!
 //! Two hitscan weapons without spread: a rifle that fires three-round
 //! bursts, and a sniper with one strong shot (`Spec`). Sim ticks at
-//! 128 Hz; the cooldown is expressed in ticks so determinism (PLAN
-//! decision 11) is preserved bit-for-bit across replays — wall-clock
+//! 128 Hz; the cooldown is expressed in ticks so determinism
+//! is preserved bit-for-bit across replays — wall-clock
 //! comparisons would drift. Spread, recoil pattern, and ammo land in
 //! a future pass; the public surface here is sized so adding them
 //! doesn't move the existing fields (CLAUDE rule 9 — important
 //! things near the top, fields fixed).
 //!
-//! Pass-7.3 deliverables (PLAN.md §7 Phase 7, "Pass 7.3"):
+//! What lives here:
 //!   * `Weapon`              — per-player owned state (cooldown).
 //!   * `update`              — per-tick driver: consumes `cmd.fire`,
 //!                              gates on cooldown, runs hitscan, emits
@@ -28,7 +28,7 @@
 //!     wiring it through `SimState` is straightforward but out of
 //!     this pass's scope.
 //!
-//! Determinism (PLAN decision 11)
+//! Determinism
 //! ------------------------------
 //! `update` is a pure function of `(weapon, player, cmd, tick_index,
 //! bvh)`. The cooldown is decremented by one tick per call;
@@ -130,8 +130,7 @@ pub fn specOf(kind: snapshot.WeaponKind) *const Spec {
 /// Maximum range of a hitscan ray, in metres. The arena diagonal is
 /// `sqrt(64² + 64² + 8²) ≈ 90.9 m`; we round up to 128 m so a shot
 /// from one corner across the diagonal still has headroom even after
-/// a future map that doubles the footprint. PLAN.md §6 lists the
-/// arena at 64×64×8 m.
+/// a future map that doubles the footprint.
 pub const HITSCAN_MAX_RANGE_M: f32 = 128.0;
 
 /// Decal radius in metres, painted on the surface where the shot
@@ -609,7 +608,7 @@ pub fn traceShot(
 /// order). CLAUDE rule 11: prefer-world-on-tie reads as a positive
 /// invariant; the `t < best_t` strict-less comparison enforces it.
 ///
-/// Determinism (PLAN decision 11): identical inputs produce a
+/// Determinism: identical inputs produce a
 /// bit-identical `ShotHit`. The only float ops are those inside
 /// `accel.traceRay` and `math.rayIntersectCapsule`, both
 /// libm-free.
@@ -815,7 +814,7 @@ fn cylinderHitNormal(
 /// the forward offset tracks aim; the right axis is the horizontal
 /// `(sin yaw, -cos yaw, 0)` (matching `player.zig`'s movement basis)
 /// and "down" is the view's own, so it tilts with pitch. Pure function
-/// of primitives (CLAUDE rule 20); deterministic (PLAN decision 11).
+/// of primitives (CLAUDE rule 20); deterministic.
 pub fn muzzlePosition(yaw: f32, eye: math.Vec3, dir: math.Vec3) math.Vec3 {
     assert(std.math.isFinite(yaw));
     assert(std.math.isFinite(eye.x()));

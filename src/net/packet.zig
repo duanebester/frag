@@ -75,8 +75,7 @@ comptime {
 ///
 /// "GE3D" = `0x4445_3347` little-endian. Pinned for the lifetime
 /// of the protocol — any change is a major version bump and would
-/// break field-deployed clients (PLAN doesn't ship binaries to
-/// the field in v1, but the discipline is correct).
+/// break field-deployed clients (none are shipped yet, but the discipline is correct).
 pub const PROTOCOL_ID: u32 = (@as(u32, 'G')) |
     (@as(u32, 'E') << 8) |
     (@as(u32, '3') << 16) |

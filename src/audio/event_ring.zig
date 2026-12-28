@@ -54,7 +54,7 @@
 //! at any plausible event rate (a million events per second runs
 //! for half a million years before overflow).
 //!
-//! Determinism (PLAN decision 11)
+//! Determinism
 //! ------------------------------
 //! Audio is *not* part of the determinism boundary. The producer
 //! writes to the ring in a deterministic order (sim is single-threaded

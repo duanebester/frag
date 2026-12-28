@@ -1,4 +1,4 @@
-//! v1 box-arena map (PLAN.md §7).
+//! v1 box-arena map.
 //!
 //! A 64×64×8 m enclosed arena built from six axis-aligned brushes
 //! (floor, ceiling, four walls), with two opposing spawn points and
@@ -41,7 +41,7 @@ const math = @import("../core/math.zig");
 // Arena dimensions — internal to this file's brush construction only.
 //
 // `ARENA_HALF` used to be `pub` so spawn/patrol/camera code elsewhere
-// could read it directly. docs/MILESTONE_MAPS.md §6.1 retired that:
+// could read it directly. It no longer can:
 // a single scalar silently assumes a square arena centred at the
 // origin, which breaks for any non-square or off-centre map. External
 // consumers now read `maps.active.bounds_min`/`.bounds_max` (computed
@@ -64,7 +64,7 @@ const WALL_THICK: f32 = 0.5;
 // Description + comptime bake
 // =============================================================================
 
-/// The box arena as data (docs/MILESTONE_MAPS.md §7 step 4). The engine
+/// The box arena as data. The engine
 /// bakes this at init through `map_bake.bake`, the same path every
 /// future producer uses; `map` below is its comptime twin.
 pub const desc: map_bake.MapDesc = .{

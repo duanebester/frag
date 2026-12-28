@@ -263,8 +263,14 @@ zig build bench      -Doptimize=ReleaseFast   # parallel_for job-system benchmar
 zig build bot-soak   -Doptimize=ReleaseFast   # 8-bot LAN deathmatch soak (+ CSV)
 zig build stress     -Doptimize=ReleaseFast   # offscreen render scaling sweep
 zig build latency    -Doptimize=ReleaseFast   # deterministic click-to-photon model
+zig build vopr       -Doptimize=ReleaseSafe   # seeded simulated matches; a failing seed replays exactly
 zig build perf-gate  -Doptimize=ReleaseFast   # runs the above and FAILS on regression
 ```
+
+`vopr` first explores the map for ways off it, then plays online matches.
+Add `-- --match teams` for bot teams with the director and a moving map,
+`-- --connections messy` for people who crash and return, or `-- --map aerie`
+for another map.
 
 `perf-gate` is the enforcement layer: each bench folds its results into a
 verdict and exits non-zero if any gated row regresses past its target, so a
@@ -275,7 +281,7 @@ parametric mesh, an extracted field mesh and direct Metal ray marching at
 1440p and 5K. Pass `-- <existing-directory>` to save six raw BGRA8 images
 with dimensions in their filenames. The lab checks color against the parametric
 mesh and samples depth against collision rays outside the timed draws.
-See the [field lab results](docs/FIELD_LAB.md) for when to use each approach.
+The [roadmap](docs/ROADMAP.md#carve-shapes-from-fields) has the results.
 
 ### Budget (targets for v1 on M-series Pro/Max)
 
@@ -299,9 +305,8 @@ the engine is armed.
 
 ## Design pillars
 
-These are the load-bearing decisions. The full rationale lives in
-[`docs/PLAN.md`](docs/PLAN.md); the engineering rules that govern every line
-live in [`CLAUDE.md`](CLAUDE.md).
+These are the load-bearing decisions. The engineering rules that govern every
+line live in [`CLAUDE.md`](CLAUDE.md).
 
 - **macOS-only, Apple-Silicon-only.** One platform, ruthless focus. TBDR
   fits the workload.
@@ -325,8 +330,7 @@ live in [`CLAUDE.md`](CLAUDE.md).
 No texture/material/PBR system, no GLTF/OBJ importers, no skeletal animation,
 no virtual texturing or Nanite-style clustering, no GPU-driven culling, no
 GI/probe systems, no bindless argument buffers, no upscaling, no hot-reload
-or scripting or editor, and no cross-platform anything. See `docs/PLAN.md §1`
-for the full exclusion list and why.
+or scripting or editor, and no cross-platform anything.
 
 ---
 
@@ -335,12 +339,11 @@ for the full exclusion list and why.
 - [`CLAUDE.md`](CLAUDE.md) — the 24 engineering rules every line of `frag`
   obeys (static allocation, assertion density, hard caps, 70-line functions,
   explicit control flow, naming discipline, …).
-- [`docs/PLAN.md`](docs/PLAN.md) — the design source of truth: locked
-  decisions, architecture, hard caps, performance budget, phased roadmap.
-- [`docs/PROGRESS.md`](docs/PROGRESS.md) — the build log, phase by phase and
-  pass by pass, with verdict numbers and verification checklists.
-- [`docs/ZIG_0_16_NOTES.md`](docs/ZIG_0_16_NOTES.md) — what we adopt from and
-  reject in Zig 0.16.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — the vision, what works and what comes
+  next.
+- [`docs/MAP_DESIGN.md`](docs/MAP_DESIGN.md) — the colors, heights and jumps
+  that every map follows.
+- [`docs/PITFALLS.md`](docs/PITFALLS.md) — what you cannot guess from the code.
 
 ---
 

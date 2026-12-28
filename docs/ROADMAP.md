@@ -122,7 +122,7 @@ A scenario looks like this:
 
 A field is a formula that says how far any point is from a surface. Fields make it easy to subtract a tunnel from a wall or melt two shapes together, which is where the flexibility in the vision comes from.
 
-- [x] Compare baked and live fields in the [field lab](FIELD_LAB.md). Baking won: 0.21 ms against 7.78 ms at 5K.
+- [x] Compare baked and live fields in the field lab. Baking won: 0.21 ms against 7.78 ms at 5K.
 - [x] Carve a tunnel and windows out of one solid wall in 3D, bake it and make it playable. Edges must stay sharp and thin walls must hold. Shots and sightlines must match what players see, including moving peeks. GPU time must stay within 1–2 ms per frame.
 - [x] Add the carved wall to `MapDesc` as a brush, so built-in, file and generated maps can use it.
 - [ ] Blend shapes into each other, once a map or an avatar needs it. The exact method below only handles cuts with flat or evenly curved sides; a blend needs a sampled grid.

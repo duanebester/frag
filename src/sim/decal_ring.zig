@@ -17,7 +17,7 @@
 //! Capacity policy
 //! ---------------
 //! Fixed-capacity, oldest-overwritten-first. Pinned at `MAX_DECALS =
-//! 512` (PLAN.md §5). When full, a new push replaces the oldest
+//! 512`. When full, a new push replaces the oldest
 //! entry — a future "fade based on distance from camera" might add
 //! a different eviction policy, but FIFO matches CS conventions and
 //! is the cheapest correct policy.
@@ -30,7 +30,7 @@
 //! threads the pointer into `simInitInPlace`. CLAUDE rule 22:
 //! allocation + matching free are visually grouped in `engine.zig`.
 //!
-//! Determinism (PLAN decision 11)
+//! Determinism
 //! ------------------------------
 //! `push` is a pure function of `(ring, decal)`. The replay
 //! determinism harness emits zero shots (replay's `cmd.fire == 0`),

@@ -1,4 +1,4 @@
-//! Sim system — moving-collidable integration (PLAN.md §7).
+//! Sim system — moving-collidable integration.
 //!
 //! Extracted from `sim/tick.zig`: the
 //! per-tick physics dispatch that walks every "moving collidable"
@@ -9,7 +9,7 @@
 //!
 //! `tickOnce` calls `integrateMovingCollidables` once per tick; the
 //! call order against the player / peer / weapon updates is fixed by
-//! the orchestrator and is determinism-critical (PLAN decision 11).
+//! the orchestrator and is determinism-critical.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -22,7 +22,7 @@ const physics = @import("../physics.zig");
 /// Run integrate_motion + integrate_aabbs across every chunk of
 /// every archetype that includes the moving-collidable mask.
 ///
-/// We iterate archetypes by linear scan (PLAN §4 — `MAX_ARCHETYPES
+/// We iterate archetypes by linear scan (`MAX_ARCHETYPES
 /// = 64`, scan is < 100 ns). Pass 3's bench will measure whether
 /// this needs to become a kicked job-per-chunk fan-out; today the
 /// callback runs serially on the calling thread.

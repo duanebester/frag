@@ -1,4 +1,4 @@
-//! Map bake from brush *descriptions* — docs/MILESTONE_MAPS.md §7 step 4.
+//! Map bake from brush *descriptions*.
 //!
 //! A `MapDesc` lists brushes as small value types (box, cylinder, wedge
 //! plus parameters), not as pre-built vertex slices. The same

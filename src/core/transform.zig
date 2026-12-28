@@ -38,7 +38,7 @@ const math = @import("math.zig");
 // =============================================================================
 
 /// Position + orientation of an entity in world space. No scale —
-/// frag v1 has no non-uniform scaling (PLAN.md §10 explicitly).
+/// frag v1 has no non-uniform scaling.
 /// Render reads this; physics writes it.
 pub const Transform = extern struct {
     /// World-space position. `_pad` of `Vec3` keeps the trailing 4

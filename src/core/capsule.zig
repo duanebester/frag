@@ -29,8 +29,8 @@
 //!     iterative push-out**. At v1's tick rate (128 Hz) and walk
 //!     speed (6 m/s) the per-tick advance is < 50 mm, well under our
 //!     wall thickness (500 mm), so tunneling cannot occur and the
-//!     simpler discrete primitive suffices. PLAN.md decision 11
-//!     (determinism) is preserved: the algorithm is a pure function
+//!     simpler discrete primitive suffices. Determinism
+//!     is preserved: the algorithm is a pure function
 //!     of `(pos, motion, bvh, vertices, indices)`.
 //!   * a step-up / stair-climb solver — that's Pass 7.3+. Today the
 //!     box arena is one flat floor.

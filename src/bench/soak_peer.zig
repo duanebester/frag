@@ -29,9 +29,7 @@
 //! The real `Engine.initInPlace` is 400+ lines covering all of
 //! the above. The soak needs the *sim+net* subset only. Forking
 //! a slim copy is shorter than refactoring `Engine` to make its
-//! per-subsystem inits independently callable; PROGRESS.md Pass
-//! 8.9 explicitly green-lit this split ("Why this wasn't folded
-//! into Pass 4.4" section). The fork is contained: the
+//! per-subsystem inits independently callable. The fork is contained: the
 //! `soakPeerInitInPlace` function below is the only place that
 //! needs to track changes to the real engine's per-subsystem
 //! ordering.
@@ -486,9 +484,7 @@ pub fn soakPeerDrainAudio(self: *SoakPeer) u32 {
 /// Server-only reconciliation pass — peer_players ↔ transport
 /// connection table. Identical in spirit to `Engine.reconcilePeerPlayers`
 /// (the production path); copied verbatim against `*SoakPeer`
-/// instead of `*Engine` per PROGRESS.md Pass 8.9 ("a ~30-line
-/// copy of the helper currently in `engine.zig` rewritten
-/// against `*SoakPeer` instead of `*Engine`").
+/// instead of `*Engine`.
 ///
 /// CLAUDE rule 5: 24 lines.
 pub fn reconcilePeerPlayersHarness(self: *SoakPeer) void {

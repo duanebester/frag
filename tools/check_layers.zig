@@ -31,7 +31,7 @@ const assert = std.debug.assert;
 // body/head dimensions, which are pure geometry. Those constants moved to
 // `geom/figure.zig` (the lowest layer the render mesh, the hit volumes, the
 // FX, and the controller can all reach *downward*), so the render mesh no
-// longer reaches up. This is the first concrete cut of PLAN §4's aspirational
+// longer reaches up. This is the first concrete cut of the aspirational
 // `core ← geom ← sim ← …` chain.
 //
 // Second cut — `game → sim` removed. `game/player.zig` was the lone edge from
@@ -67,7 +67,7 @@ const assert = std.debug.assert;
 // peers, while the two that *do* (`net`, `ai`) move to rank 4, and the
 // top-level orchestration (`engine` + bench mains) follows to rank 5. The
 // checker now *enforces* that nothing below `sim` reaches up into it — the
-// concrete payoff of PLAN §4's `core ← geom ← sim ← …` chain.
+// concrete payoff of the `core ← geom ← sim ← …` chain.
 //
 // The rank-2 group (`maps, game, platform`) stays coarsely grouped at one
 // rank: it is acyclic (`game → platform`, `game → maps`; `maps`/`platform` are

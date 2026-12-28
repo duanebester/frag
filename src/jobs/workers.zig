@@ -1,8 +1,8 @@
-//! Worker pool — Phase 3's last lock-free piece (PLAN.md §7 Phase 3).
+//! Worker pool — Phase 3's last lock-free piece.
 //!
 //! A `WorkerSet` owns N pthreads, each pinned to
 //! `QOS_CLASS_USER_INTERACTIVE` and running a Chase–Lev work-steal
-//! loop. The locked public API from PLAN.md §7 — `kick(jobs)` and
+//! loop. The public API — `kick(jobs)` and
 //! `waitForCounter(c, target)` — both flow through here, finding
 //! the calling worker via a single threadlocal pointer.
 //!
@@ -15,8 +15,8 @@
 //!      gooey1 sibling project sidesteps the question (see
 //!      `gooey/src/platform/mutex.zig`'s POSIX path), but for an FPS
 //!      that *cannot* tolerate an E-core migration mid-frame we have
-//!      to make the call ourselves. PLAN §7 Phase 3 calls this out
-//!      explicitly: "USER_INITIATED lets the scheduler migrate
+//!      to make the call ourselves. The reason:
+//!      "USER_INITIATED lets the scheduler migrate
 //!      workers to E-cores under thermal pressure (i.e. exactly when
 //!      a busy combat scene needs the throughput most)."
 //!   2. **Stack ownership.** We don't want libc's default 512 KiB
@@ -28,19 +28,19 @@
 //!
 //! Why not park between frames in v1
 //! ---------------------------------
-//! PLAN §7 Phase 3 promises eventual parking on a display-link
-//! semaphore once Phase 6 lands. For Phase 3 the workers spin —
+//! Parking them on a display-link semaphore was planned and never
+//! built. The workers spin —
 //! `std.atomic.spinLoopHint()` between empty-steal attempts — until
 //! the shutdown flag flips. This is correct, simple, and the right
 //! shape for a per-frame test/bench: workers don't sleep "during" a
-//! frame anyway (PLAN §7 Phase 3 tuning 3), they only sleep
+//! frame anyway, they only sleep
 //! *between* frames, and "between frames" doesn't exist yet.
 //!
 //! Why no fiber-mid-job suspension in v1
 //! -------------------------------------
 //! `waitForCounter` from inside a fiber-running job *should* park
 //! the fiber and let the worker keep stealing — the canonical
-//! Naughty Dog pattern (PLAN ref 1). But Phase 3's "done when" gate
+//! Naughty Dog pattern. But Phase 3's "done when" gate
 //! is `parallel_for` on a flat job graph (kick N → wait N → no
 //! nested kicks), which exercises only top-level
 //! `waitForCounter` from the worker scheduler — no fiber is
@@ -88,7 +88,7 @@ comptime {
 }
 
 // =============================================================================
-// Locked public types — PLAN.md §7 Phase 3 "API surface (locked)"
+// Locked public types
 // =============================================================================
 
 /// Re-export so callers don't have to chase through `counter.zig`.
@@ -98,8 +98,8 @@ pub const Counter = counters.Counter;
 /// run inside a fiber; the trampoline decrements `counter` (if any)
 /// when `func` returns.
 ///
-/// We deliberately use a plain (non-extern) struct here. The PLAN.md
-/// §7 "API surface (locked)" sketch wrote `extern struct`, which
+/// We deliberately use a plain (non-extern) struct here. The first
+/// sketch wrote `extern struct`, which
 /// Zig 0.16 now requires to spell out a `callconv` on every
 /// function-pointer field. That would propagate `callconv(.c)` into
 /// every user-written job callback in the engine — noise we don't
@@ -120,7 +120,7 @@ comptime {
     assert(@sizeOf(Job) == 24);
 }
 
-/// Each worker's deque has its own capacity. PLAN §5
+/// Each worker's deque has its own capacity.
 /// `MAX_JOBS_PER_FRAME = 4096` is the global per-frame cap; split
 /// across the 8-way pool that's 512 jobs per worker, which we round
 /// up to the next power of two (deque.zig requires this) and add
@@ -369,7 +369,7 @@ pub const WorkerSet = struct {
 };
 
 // =============================================================================
-// Public API — PLAN.md §7 Phase 3 "API surface (locked)"
+// Public API
 // =============================================================================
 
 /// Push N jobs onto the calling worker's deque. Lock-free; the only
@@ -382,7 +382,7 @@ pub const WorkerSet = struct {
 pub fn kick(jobs: []const Job) void {
     const w = current_worker orelse {
         // Calling kick from a non-worker thread is a programming
-        // error — there is no deque to push onto. PLAN §7 Phase 3:
+        // error — there is no deque to push onto:
         // "kick / waitForCounter is the API." No injection queue.
         unreachable;
     };
@@ -396,7 +396,7 @@ pub fn kick(jobs: []const Job) void {
 /// Park the calling thread on `counter` until `counter.value <= target`.
 /// While parked, the thread keeps draining work — owns its own deque,
 /// steals from peers — so the worker thread never sleeps inside a
-/// frame. PLAN §7 Phase 3: "wait_for_counter yields the fiber, never
+/// frame: "wait_for_counter yields the fiber, never
 /// blocks the worker."
 ///
 /// v1 limitation: `target` must be 0 (asserted in `counter.zig`).
@@ -656,8 +656,8 @@ fn workerLoop(w: *Worker) void {
     while (w.set.shutdown_flag.load(.acquire) == 0) runOneOrSteal(w);
 }
 
-/// Pin the calling thread to USER_INTERACTIVE QoS. PLAN §7 Phase 3
-/// tuning: USER_INTERACTIVE keeps the worker on a P-core; the next
+/// Pin the calling thread to USER_INTERACTIVE QoS.
+/// USER_INTERACTIVE keeps the worker on a P-core; the next
 /// QoS class down (USER_INITIATED) lets the scheduler migrate to
 /// an E-core under thermal pressure, which is the worst possible
 /// time to lose ~3× IPC.

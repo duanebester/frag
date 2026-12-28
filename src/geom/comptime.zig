@@ -1,4 +1,4 @@
-//! Comptime geometry generators + map bake — Phase 5 (PLAN.md §7).
+//! Comptime geometry generators + map bake — Phase 5.
 //!
 //! What runs at comptime
 //! ---------------------
@@ -14,8 +14,8 @@
 //! The result is a `BakedMap` whose `vertices` and `indices` slices
 //! point into `.rodata`. The runtime cost of "loading" the geometry
 //! is therefore zero — `map.vertices` is a handle to a table the
-//! linker placed at a fixed address. PLAN.md §7 Phase 5: "Done when
-//! ... runtime cost to 'load' the geometry itself is zero."
+//! linker placed at a fixed address, so
+//! loading the geometry itself costs nothing at runtime.
 //!
 //! What does *not* run at comptime
 //! -------------------------------
@@ -23,7 +23,7 @@
 //! full vertex blob; doing them at comptime would shred Zig's
 //! `@setEvalBranchQuota` on anything larger than the toy box map.
 //! They live in `core/bvh.zig` and `geom/ao.zig` and are built once
-//! at engine init from this file's output (PLAN.md §7 Phase 5).
+//! at engine init from this file's output.
 //!
 //! Static collision uses the BVH built from the merged vertex/index
 //! blob (`core/bvh.zig` + `core/capsule.zig`), so brushes carry no
@@ -32,7 +32,7 @@
 //!
 //! Index reordering for post-T&L cache locality
 //! --------------------------------------------
-//! PLAN.md §7 Phase 5 calls for a Tom Forsyth (2006) reorder of the
+//! The first plan called for a Tom Forsyth (2006) reorder of the
 //! index buffer to maximise the post-transform vertex cache hit rate
 //! on the GPU. We deliberately do not implement Forsyth in v1: `box`
 //! emits each face's six indices back-to-back over four shared
@@ -168,7 +168,7 @@ pub const BakedMap = struct {
     spawns: []const math.Vec3,
     sun_dir: math.Vec3,
     /// Axis-aligned bounds across every baked vertex, in world space.
-    /// This is what docs/MILESTONE_MAPS.md §6.1 uses to retire the old
+    /// This retired the old
     /// per-map `ARENA_HALF` scalar: a single half-extent constant
     /// silently assumes a square arena centred at the origin, which a
     /// non-square, off-centre, or generated map breaks. Consumers that
@@ -322,7 +322,7 @@ const BOX_INDICES = [_]u32{
 // =============================================================================
 
 /// World-space capped-cylinder brush — pillars, sightline blockers,
-/// cover (docs/MILESTONE_MAPS.md §6.3 item 1). Shares its ring/cap
+/// cover. Shares its ring/cap
 /// math with the peer/bot render proxy through `geom/primitives.zig`;
 /// this is the "reuse, not rewrite" the milestone calls for (CLAUDE
 /// rule 10 — single source of truth for the ring/cap emission).
@@ -388,8 +388,8 @@ pub fn cylinder(center: math.Vec3, radius: f32, height: f32, comptime segments: 
 // wedge(min, max, rising_axis)
 // =============================================================================
 
-/// World-space wedge (ramp) brush — verticality + crouch cover
-/// (docs/MILESTONE_MAPS.md §6.3 item 2). A right-triangular prism:
+/// World-space wedge (ramp) brush — verticality + crouch cover.
+/// A right-triangular prism:
 /// the base and the two faces perpendicular to `rising_axis` are
 /// flush with the `[min_corner, max_corner]` box; the top face
 /// slants from `min_corner.z()` at the low end of `rising_axis` up

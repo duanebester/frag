@@ -18,7 +18,7 @@
 //! Capacity policy
 //! ---------------
 //! Fixed-capacity, oldest-overwritten-first. Pinned at `MAX_TRACERS
-//! = 128` (PLAN.md §5). At 600 RPM = 10 RPS, a single shooter fills
+//! = 128`. At 600 RPM = 10 RPS, a single shooter fills
 //! the ring in ~13 seconds; with 32 players in a CS-class arena
 //! the ring saturates in <1 second of sustained fire. Wraparound
 //! is correct \u2014 the FX producer skips entries whose `tick_spawned`
@@ -35,7 +35,7 @@
 //! hot path. CLAUDE rule 22: allocation + matching free are
 //! visually grouped in `engine.zig`.
 //!
-//! Determinism (PLAN decision 11)
+//! Determinism
 //! ------------------------------
 //! `push` is a pure function of `(ring, tracer)`. The replay
 //! determinism harness emits zero shots (replay's `cmd.fire == 0`),

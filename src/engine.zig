@@ -815,7 +815,7 @@ fn freeWorld(self: *Engine, gpa: std.mem.Allocator) void {
 
 /// Check the map description, bake it, and make it the active map.
 fn bakeMap(self: *Engine, gpa: std.mem.Allocator, description: *const map_bake.MapDesc) !void {
-    // 7. Map bake (MILESTONE_MAPS.md step 4). The description is
+    // 7. Map bake. The description is
     // validated as untrusted input and expanded into a pool allocated
     // here, before `main` arms the sentinel. A rejected map stops init
     // with a named error before Metal buffers or the BVH see it.
@@ -837,7 +837,7 @@ fn initCollision(self: *Engine, gpa: std.mem.Allocator) !void {
     // *before* sim init so `simInitInPlace` can hand the BVH
     // pointer to the player's capsule sweep. The vertex/index
     // slices live in `.rodata`; only the BVH and AO pool need
-    // heap allocations. PLAN budgets are < 20 ms BVH + < 30 ms AO
+    // heap allocations. The budgets are < 20 ms BVH + < 30 ms AO
     // = < 50 ms total; we measure both and stash the results so
     // the startup banner can print them.
     self.bvh = try gpa.create(accel.Bvh);
@@ -1827,7 +1827,7 @@ fn onEnteredFullScreen(self: *Engine) void {
 
     // Resync the drawable to the panel. `scale_factor` is the creation-
     // time backing scale; on the same display it is unchanged, and v1 is
-    // single-display (PLAN decision 1). The next frame's resize poll
+    // single-display. The next frame's resize poll
     // rebuilds the depth attachment and logs the size.
     const pixels = metal.syncDrawableSize(&self.renderer, self.ns_view, self.window.scale_factor);
     assert(pixels.width > 0);

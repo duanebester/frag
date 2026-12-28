@@ -132,7 +132,7 @@ const limits = @import("limits.zig");
 // Model constants
 // =============================================================================
 
-/// Design-target panel: ProMotion 120 Hz (PLAN §6). The live NSEvent
+/// Design-target panel: ProMotion 120 Hz. The live NSEvent
 /// witness measures whatever panel is attached; the gate models the
 /// target the budget was written for. A 60 Hz fallback is honestly
 /// slower (its present intervals are 2× as long) and out of the gated

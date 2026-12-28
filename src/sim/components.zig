@@ -1,7 +1,7 @@
 //! v1 ECS components for frag — Phase 4.
 //!
 //! These are the *minimum* component set the Phase 4 "done when"
-//! gate needs (PLAN.md §7):
+//! gate needs:
 //!
 //!     "4096 entities integrate motion + AABB-vs-AABB collision
 //!      query in < 1 ms across all P-cores."
@@ -42,8 +42,8 @@
 //! Registration order
 //! ------------------
 //! Components must be registered in a fixed order at engine init so
-//! their `ComponentId` values are stable across builds (PLAN
-//! decision 11). The `register` helper at the bottom of this file
+//! their `ComponentId` values are stable across builds.
+//! The `register` helper at the bottom of this file
 //! is the single source of truth.
 
 const std = @import("std");

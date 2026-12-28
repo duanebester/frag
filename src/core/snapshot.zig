@@ -1,5 +1,5 @@
 //! Triple-buffered snapshot ring for the sim → render handshake.
-//! Phase 4 (PLAN.md §7 + §8 "Triple-buffered snapshot").
+//! Phase 4.
 //!
 //! Why this lives in `core/` (not `sim/`)
 //! --------------------------------------
@@ -33,15 +33,15 @@
 //! ----------------------------------
 //! Render interpolates between the two most-recent committed
 //! snapshots by `alpha = (t_render - tick_prev) / (tick_latest -
-//! tick_prev)`, and **never extrapolates** (PLAN §7 Phase 4 "Done
-//! when"). With three buffers we can let render hold both for the
+//! tick_prev)`, and **never extrapolates**.
+//! With three buffers we can let render hold both for the
 //! duration of a frame while sim still has one to write into.
 //!
 //! Producer / consumer roles
 //! -------------------------
 //! Sim is the **only** producer. Phase 4 wires it onto a single
 //! dedicated worker; Phase 7 keeps it that way (no parallel
-//! producers — that breaks determinism, PLAN decision 11).
+//! producers — that breaks determinism).
 //!
 //! Render is the primary consumer. Phase 6 will move it onto a
 //! display-link callback, but it stays a single consumer too.
@@ -755,8 +755,7 @@ pub fn renderClaim(self: *const Snapshots) RenderView {
 
 /// Compute the interpolation alpha for a render at `tick_render`
 /// nanoseconds (sim time, not wall clock). Returns a value in
-/// `[0, 1]` clamped — render never extrapolates (PLAN §7 Phase 4
-/// "Done when").
+/// `[0, 1]` clamped — render never extrapolates.
 ///
 /// Returns 0 when both snapshots have the same tick (the first
 /// frame after init, before sim has run twice).

@@ -1,4 +1,4 @@
-//! Sweep-and-prune broadphase — Pass 4.4 (PLAN.md §7 follow-up).
+//! Sweep-and-prune broadphase — Pass 4.4.
 //!
 //! Replaces the N² broadphase in `physics.zig` for the Phase 4 sim
 //! budget gate ("4096 entities in < 1 ms"). The N² implementation

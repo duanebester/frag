@@ -15,8 +15,8 @@
 //!
 //! `@Vector(4, f32)` storage
 //! -------------------------
-//! Per `docs/ZIG_0_16_NOTES.md` §5, runtime indexing into a `@Vector`
-//! is forbidden in Zig 0.16 \u2014 we expose `.x`/`.y`/`.z`/`.w` accessors
+//! Runtime indexing into a `@Vector`
+//! is forbidden since Zig 0.16 \u2014 we expose `.x`/`.y`/`.z`/`.w` accessors
 //! and stop. We also never `@ptrCast` between `[N]f32` and a vector;
 //! the only allowed coercion is the value-level `const a: [4]f32 =
 //! v.v;`. Functions that need component access pull components into
@@ -24,7 +24,7 @@
 //!
 //! No transcendentals from libm in hot paths
 //! -----------------------------------------
-//! PLAN decision 11 (determinism): cross-platform `sin`/`cos`/`sqrt`
+//! Determinism: cross-platform `sin`/`cos`/`sqrt`
 //! drift across libm versions. We use `std.math.sqrt`/`sin`/`cos` for
 //! init-time work (camera matrices, geometry bake) but Phase 4's
 //! `integrate_motion` and Phase 5's BVH math do not call any of them.
@@ -729,7 +729,7 @@ comptime {
 // * `radius ≤ 0`: an invalid capsule. Asserted at the top.
 // * `max_t ≤ 0`: an invalid ray window. Asserted at the top.
 //
-// Determinism (PLAN decision 11)
+// Determinism
 // ------------------------------
 // Uses only `+`, `-`, `*`, `/`, and `std.math.sqrt`. No
 // transcendentals; no libm-version-dependent paths. Bit-for-bit
@@ -911,7 +911,7 @@ inline fn entryRoot(a: f32, half_b: f32, c: f32) ?f32 {
 // `rayIntersectCapsule` does, so the two probes compose identically
 // inside `traceShotWithCapsules`.
 //
-// Determinism (PLAN decision 11): only +,-,*,/,sqrt. No libm.
+// Determinism: only +,-,*,/,sqrt. No libm.
 // CLAUDE rule 20: primitive args; no `self`.
 pub fn rayIntersectVerticalCylinder(
     ray: Ray,

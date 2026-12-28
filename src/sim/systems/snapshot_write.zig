@@ -7,7 +7,7 @@
 //! fills it. The single public entry point is `writeSnapshot`; the
 //! rest are private leaves it composes.
 //!
-//! Determinism (PLAN decision 11): `writePlayers` appends peers in
+//! Determinism: `writePlayers` appends peers in
 //! connection-slot ascending order, and the field write order here
 //! is part of the byte-image every client receives — keep it stable.
 

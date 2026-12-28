@@ -1,11 +1,11 @@
-//! Replay determinism harness — Phase 4 Pass 3 gate (PLAN.md §7).
+//! Replay determinism harness — Phase 4 Pass 3 gate.
 //!
 //! What this proves
 //! ----------------
 //! Two runs of the sim, starting from the same seed and stepping
 //! the same number of ticks, must produce byte-identical world
 //! state and byte-identical published snapshots — every tick,
-//! every byte, no exceptions. PLAN decision 11 (determinism) is
+//! every byte, no exceptions. Determinism is
 //! the contract; this module is its witness.
 //!
 //! Why determinism is non-negotiable
@@ -72,7 +72,7 @@ const tracer = @import("tracer_ring.zig");
 // =============================================================================
 
 /// Number of ticks in one replay run. 7680 = 60 s × 128 Hz — the
-/// PLAN gate phrasing ("a recorded input stream replayed twice")
+/// The gate's phrasing ("a recorded input stream replayed twice")
 /// is silent on length, but a full minute is the canonical
 /// sanity bar; anything shorter doesn't probe the interesting
 /// drift patterns (low bits of FMLA accumulators on long sums).
@@ -90,7 +90,7 @@ pub const REPLAY_ENTITIES: u32 = limits.MAX_ENTITIES;
 pub const REPLAY_SEED: u64 = 0xDEADBEEF_C0FFEE42;
 
 /// Half-extent of the spawn arena, in metres. 32 m matches the
-/// box map's order of magnitude (PLAN §7 Phase 5 — 64×64×8 m
+/// box map's order of magnitude (64×64×8 m
 /// arena). Entities won't hit the bounds in 60 s at the speeds
 /// below; that's intentional — we don't want bounds bouncing in
 /// v1, just clean integration.

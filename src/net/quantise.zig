@@ -7,7 +7,7 @@
 //!      position is 6 B. At 64 Hz × 32 players × 4 fields, the
 //!      savings reach a few kilobits per second per session — small
 //!      but free.
-//!   2. **Determinism (PLAN decision 11).** Two clients agreeing on
+//!   2. **Determinism.** Two clients agreeing on
 //!      a snapshot must agree to the bit. Truncating to a fixed
 //!      quantum removes the question "does this libm `sqrtf` produce
 //!      the same low-order bit as that one?". The integer encode/
@@ -20,8 +20,7 @@
 //! one of them is a code-review event, not a silently re-quantised
 //! payload.
 //!
-//! Range / precision summary (sized for the v1 box-map game, see
-//! PLAN.md §7 Phase 8):
+//! Range / precision summary (sized for the first box map):
 //!
 //!   | Field        | Wire type | Quantum         | Range            |
 //!   |--------------|-----------|-----------------|------------------|
@@ -66,8 +65,7 @@ const math = @import("../core/math.zig");
 // Scales (pinned)
 // =============================================================================
 
-/// Position quantum: 1/4096 m ≈ 0.244 mm. Pinned by PLAN.md §7
-/// Phase 8. A bump here is a wire-format break and a code-review
+/// Position quantum: 1/4096 m ≈ 0.244 mm. A bump here is a wire-format break and a code-review
 /// event. Module-private: no external consumer (CLAUDE rule 10).
 const POSITION_QUANTUM_DENOM: i32 = 4096;
 

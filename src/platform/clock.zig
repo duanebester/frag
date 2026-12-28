@@ -3,8 +3,8 @@
 //! Why mach time and not `clock_gettime(CLOCK_MONOTONIC)`?
 //! ----------------------------------------------------------
 //! Both are available on macOS, but `mach_absolute_time` is what
-//! `CVDisplayLink`'s `CVTimeStamp.host_time` reports — see PLAN
-//! decision 13 and the CoreVideo headers. Using the same clock as the
+//! `CVDisplayLink`'s `CVTimeStamp.host_time` reports — see
+//! the CoreVideo headers. Using the same clock as the
 //! display link means we can subtract a vsync-delivered host_time from
 //! `mach_absolute_time()` to measure render latency without an offset
 //! correction. `display_link.zig` and `latency_stats.zig` consume this

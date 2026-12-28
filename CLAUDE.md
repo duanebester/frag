@@ -8,7 +8,8 @@ no allocator jitter.
 
 `frag` is an Apple-Silicon-only Metal-only first-person shooter engine in
 pure Zig. No third-party dependencies. The whole game lives in `.rodata` plus
-a few pre-allocated pools. See `docs/PLAN.md` for the design and roadmap.
+a few pre-allocated pools. See `docs/ROADMAP.md` for where it is
+going and `docs/PITFALLS.md` before changing something unfamiliar.
 
 ### 1. **Zero Technical Debt Policy**
 

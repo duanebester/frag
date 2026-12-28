@@ -1,12 +1,11 @@
-//! Stackful fibers for the frag job system (PLAN.md §7 Phase 3,
-//! file `jobs/fiber.zig`).
+//! Stackful fibers for the frag job system.
 //!
 //! What this module owns
 //! ---------------------
 //! 1. The `Fiber` struct: a `Waiter` (first field, per the design in
 //!    `counter.zig`) plus a saved `Context` plus the bookkeeping a
 //!    suspended fiber needs to be re-enqueued onto a worker.
-//! 2. Two stack pools sized exactly per PLAN.md §7 Phase 3:
+//! 2. Two stack pools with a fixed size:
 //!      * 224 × 64 KiB  =  14 MiB  — sim systems, render-graph passes,
 //!        anything that respects CLAUDE rule 6 (no recursion).
 //!      * 32 × 512 KiB  =  16 MiB  — reserved for stack-heavy edges
@@ -22,11 +21,11 @@
 //! The arm64 context-switch assembly. `std.Io.fiber.contextSwitch`
 //! already implements it (~30 lines of inline asm tested by Zig CI on
 //! every release). We import `std.Io.fiber.{Context, Switch,
-//! contextSwitch}` and stop there. PLAN.md §7 Phase 3 prescribed "30
-//! lines of inline asm" because at the time the standard library did
+//! contextSwitch}` and stop there. The first plan was 30
+//! lines of inline asm, because at the time the standard library did
 //! not expose it; 0.16.0 does, so we delete that work. CLAUDE rule
 //! 12 reminds us "zero dependencies" excepts the standard library —
-//! `std.Io.fiber` is `std`. Cf. `docs/ZIG_0_16_NOTES.md` §1.4.
+//! `std.Io.fiber` is `std`.
 //!
 //! Trampoline shape
 //! ----------------
@@ -69,8 +68,6 @@
 //! which keeps the same stack hot in cache. A fresh pool hands out
 //! slot 0 first because `initInPlace` links the free list back-to-front.
 //!
-//! [PLAN]: ../../docs/PLAN.md
-//! [ZIG]:  ../../docs/ZIG_0_16_NOTES.md
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -81,7 +78,7 @@ const limits = @import("../limits.zig");
 
 comptime {
     // The trampoline asm and the Context layout are aarch64-specific.
-    // frag is aarch64-only by PLAN decision 1; assert it loud so a
+    // frag is aarch64-only; assert it loud so a
     // future port catches the issue at compile time.
     assert(builtin.target.cpu.arch == .aarch64);
 }
@@ -209,7 +206,7 @@ comptime {
 // Sizing
 // =============================================================================
 
-/// Page-aligned stack sizes chosen to match PLAN.md §7 Phase 3 exactly.
+/// Page-aligned stack sizes.
 /// macOS aarch64 pages are 16 KiB; both sizes are multiples.
 pub const NORMAL_STACK_BYTES: u32 = 64 * 1024;
 pub const LARGE_STACK_BYTES: u32 = 512 * 1024;
@@ -218,7 +215,7 @@ pub const NORMAL_FIBER_COUNT: u32 = 224;
 pub const LARGE_FIBER_COUNT: u32 = 32;
 
 comptime {
-    // PLAN.md §7 Phase 3 envelope: 224×64 KiB + 32×512 KiB = 30 MiB
+    // The envelope: 224×64 KiB + 32×512 KiB = 30 MiB
     // total. Re-derive here so a future bump that breaks the budget
     // table's memory line trips this assertion.
     assert(NORMAL_FIBER_COUNT * NORMAL_STACK_BYTES + LARGE_FIBER_COUNT * LARGE_STACK_BYTES == 30 * 1024 * 1024);
@@ -228,8 +225,8 @@ comptime {
     // 16 KiB pages on aarch64 macOS: stacks must be page-aligned for
     // clean mmap'd allocation if we ever switch off the GPA. The same
     // alignment leaves the door open for guard pages, but guard-page
-    // (`mprotect`) protection is a deliberately-deferred, tracked item
-    // (PLAN.md §7) — not shipped, and kept page-aligned so adding it
+    // (`mprotect`) protection is a deliberately-deferred, tracked item,
+    // not shipped, and kept page-aligned so adding it
     // later needs no layout change here.
     assert(NORMAL_STACK_BYTES % (16 * 1024) == 0);
     assert(LARGE_STACK_BYTES % (16 * 1024) == 0);
@@ -240,14 +237,14 @@ comptime {
 // =============================================================================
 
 /// A job is "run this function with this payload." The function pointer
-/// shape mirrors PLAN.md §7 Phase 3 "API surface (locked)": `fn (payload:
+/// shape is `fn (payload:
 /// *anyopaque) void`. Counter decrement is the trampoline's job, not
 /// the user function's — that way a job doesn't have to remember to
 /// decrement on every return path.
 pub const JobFn = *const fn (payload: *anyopaque) void;
 
 /// Which pool a fiber comes from. `large` is reserved for stack-heavy
-/// edges (BVH build, asset bake) per PLAN.md §7 Phase 3.
+/// edges (BVH build, asset bake).
 pub const StackKind = enum(u8) {
     normal,
     large,
@@ -438,7 +435,7 @@ fn StackPool(comptime stack_bytes: u32, comptime fiber_count: u32) type {
 
         /// Backing stacks. 16-KiB aligned (page-sized) so each stack
         /// starts on a page boundary. Guard-page (`mprotect`) setup is
-        /// a deliberately-deferred, tracked item (PLAN.md §7); the page
+        /// a deliberately-deferred, tracked item; the page
         /// alignment is kept now so wiring it in later needs no layout
         /// change here.
         stacks: [fiber_count][stack_bytes]u8 align(16 * 1024),

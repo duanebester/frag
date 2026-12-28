@@ -1,8 +1,7 @@
 //! Entry point for frag.
 //!
-//! Phase 1 wired `std.process.Init` ("juicy main", see
-//! `docs/ZIG_0_16_NOTES.md` §3) into the engine. Phase 2 adds the
-//! sentinel allocator (`core/arena.zig`): every alloc/free after
+//! Phase 1 wired `std.process.Init` ("juicy main") into the engine.
+//! Phase 2 adds the sentinel allocator (`core/arena.zig`): every alloc/free after
 //! `Engine.initInPlace` returns trips a panic with context. Phase 1's
 //! "zero allocations after init" gate now has a runtime witness.
 //!
@@ -12,7 +11,7 @@
 //! without touching Metal / AppKit.
 //!
 //! Threading: this function runs on thread 0, which is exactly where
-//! AppKit needs to live (PLAN.md architecture diagram §3). The engine's
+//! AppKit needs to live. The engine's
 //! `run()` method is the Cocoa pump.
 
 const std = @import("std");
@@ -33,8 +32,7 @@ const settings = @import("game/settings.zig");
 const socket = @import("platform/socket.zig");
 
 /// Default AI bot population for a plain offline launch (no `--bots`
-/// flag). Matches PLAN §7's Phase 7 done-when — "a player + 4 bots
-/// run around the box map" — so the arena is populated the moment
+/// flag). The arena is populated the moment
 /// you run `zig build run` with no arguments.
 ///
 /// A server gets them only with `--director`, which needs someone to
@@ -242,7 +240,7 @@ fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
             "  --server [{d}]            listen on UDP/IPv4 (default port {d})\n" ++
             "  --client HOST:PORT        connect to a server (IPv4 dotted-decimal) and play its map\n" ++
             "  --loss FRACTION           synthetic send-side packet loss in [0.0, 1.0]\n" ++
-            "                            (e.g. 0.05 = 5% drop — PLAN Phase 8 target)\n" ++
+            "                            (e.g. 0.05 = 5% drop)\n" ++
             "  --bots N                  spawn N AI bots, offline or on a server\n" ++
             "                            (0 to 32 offline, 0 to 30 on a server; never on a client)\n",
         .{ @errorName(err), program, net_cli.DEFAULT_PORT, net_cli.DEFAULT_PORT },
@@ -348,7 +346,7 @@ comptime {
     _ = @import("gfx/look.zig");
     _ = @import("net/map_card.zig");
 
-    // Maps milestone (docs/MILESTONE_MAPS.md §6.1, §6.2) — the
+    // Maps — the
     // `maps.active` indirection every other production site now reads
     // through, and the frozen fixture the test suite + benches target
     // instead of the (now free-to-change) shipping map.

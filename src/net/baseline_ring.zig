@@ -38,7 +38,7 @@
 //!
 //! Sizing rationale (CLAUDE rule 7, back-of-envelope)
 //! --------------------------------------------------
-//! * Server sends snapshots at 64 Hz (PLAN §7 Phase 8). A ring of
+//! * Server sends snapshots at 64 Hz. A ring of
 //!   64 covers exactly 1 second of outgoing snapshots — long
 //!   enough that an ack from a 500 ms-RTT peer (worst plausible
 //!   LAN+NAT scenario) still hits a cached pair.
@@ -455,7 +455,7 @@ test "duplicate sequence (which shouldn't happen in practice) is not specially-c
 }
 
 test "sequence value 0 (legitimate after u32 wrap) is recorded and found" {
-    // PLAN.md: sequence is u32 and wraps modulo 2^32. After a
+    // The sequence is u32 and wraps modulo 2^32. After a
     // ~7-month run at 64 Hz the sender's outgoing_sequence will
     // wrap to 0 — the ring must handle that. Only `tick == 0` is
     // the empty sentinel; `sequence == 0` is a legal value.

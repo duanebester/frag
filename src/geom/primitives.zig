@@ -9,8 +9,8 @@
 //!     pair of capped cylinders in **model space** (centred at the
 //!     origin; a vertex shader translates + rotates the whole mesh
 //!     per instance).
-//!   * `geom/comptime.zig`'s `cylinder()` brush
-//!     (docs/MILESTONE_MAPS.md §6.3) — static level geometry baked
+//!   * `geom/comptime.zig`'s `cylinder()` brush —
+//!     static level geometry baked
 //!     directly in **world space**, so its rings need an arbitrary
 //!     `(center_x, center_y)` instead of the origin.
 //!

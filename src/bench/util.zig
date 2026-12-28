@@ -206,8 +206,7 @@ pub const Verdict = struct {
 /// Print one informational row: name, median, p99, no targets,
 /// no verdict. Used by Pass 8.9's per-subsystem rows
 /// (`sim`, `net_tick`, `snapshot_encode`, `lagcomp_rewind`,
-/// `other`) which are reported, not gated — see PROGRESS.md
-/// Pass 8.9 "Gates to pin in the verdict table".
+/// `other`) which are reported, not gated.
 ///
 /// The column widths match `printRow`'s so an informational row
 /// lines up visually with a gated row above or below it in the

@@ -78,7 +78,7 @@
 //! `std.mem.writeInt(.little)` keeps the wire format portable to a
 //! hypothetical future BE peer without a single-bit divergence.
 //!
-//! Determinism (PLAN decision 11)
+//! Determinism
 //! ------------------------------
 //! Two senders encoding the same `(latest, baseline)` pair must
 //! produce byte-identical wire blobs so a server can authoritatively

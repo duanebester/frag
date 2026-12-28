@@ -52,8 +52,8 @@ const updraft = @import("../core/updraft.zig");
 // z-offsets) are *geometry*, and they used to live here. They now live in
 // `geom/figure.zig`: the rendered proxy (`geom/bot_proxy.zig`) needs them
 // too, and reaching up from `geom` into `game/` for them was the lone
-// `geom → game` import that trapped `geom` in the mid-tier cycle (PLAN §4,
-// build.zig's layer-DAG notes). `geom` is the lowest layer all consumers —
+// `geom → game` import that trapped `geom` in the mid-tier cycle (see
+// `tools/check_layers.zig`). `geom` is the lowest layer all consumers —
 // render, hit volumes, FX, and this controller — can reach *downward*, so
 // the figure spec belongs there.
 //

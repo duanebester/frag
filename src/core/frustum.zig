@@ -57,8 +57,7 @@ pub const Frustum = struct {
 pub fn fromViewProjection(view_proj: math.Mat4) Frustum {
     // Pull the four row-vectors out of the column-major matrix. The
     // ColMajor `Mat4.cols[c].v[r]` lookup needs to coerce to an array
-    // first because Zig 0.16 forbids runtime indexing into `@Vector`
-    // (see ZIG_0_16_NOTES.md §5).
+    // first because Zig 0.16 forbids runtime indexing into `@Vector`.
     const c0: [4]f32 = view_proj.cols[0].v;
     const c1: [4]f32 = view_proj.cols[1].v;
     const c2: [4]f32 = view_proj.cols[2].v;

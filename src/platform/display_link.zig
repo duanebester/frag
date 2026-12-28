@@ -19,7 +19,7 @@
 //! Minimum OS
 //! ----------
 //! `-[NSView displayLinkWithTarget:selector:]` is macOS 14+. This is the
-//! engine's first hard OS-floor constraint; PLAN pins none below it.
+//! engine's first hard OS-floor constraint.
 //! Running on macOS < 14 raises an unrecognised-selector exception at
 //! `createForView` (the `assert(link != null)` would not even be reached).
 //!

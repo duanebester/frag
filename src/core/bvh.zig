@@ -1,4 +1,4 @@
-//! Static SAH BVH for level geometry — Phase 5 (PLAN.md §7).
+//! Static SAH BVH for level geometry — Phase 5.
 //!
 //! Builds **once at init** from the comptime vertex+index blob into
 //! a fixed-capacity `[MAX_BVH_NODES]Node` pool; never grows or

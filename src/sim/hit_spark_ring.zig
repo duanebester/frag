@@ -20,7 +20,7 @@
 //! Capacity policy
 //! ---------------
 //! Fixed-capacity, oldest-overwritten-first. Pinned at
-//! `MAX_HIT_SPARKS = 64` (PLAN.md §5 sibling). Sparks are emitted
+//! `MAX_HIT_SPARKS = 64`. Sparks are emitted
 //! only on *connecting* shots (not every shot), so 64 covers a full
 //! burst of fast fire well past the spark lifetime; the FX producer
 //! skips entries older than the lifetime, so post-wraparound stale
@@ -34,7 +34,7 @@
 //! rings so `SimState` stays "few pointers + counters". CLAUDE
 //! rule 22: allocation + matching free are grouped in `engine.zig`.
 //!
-//! Local-only FX (determinism note, PLAN decision 11)
+//! Local-only FX (determinism note)
 //! --------------------------------------------------
 //! Only the *local* player's fire feeds this ring — the peer/bot
 //! fire path leaves it untouched, so a bot shooting the host never

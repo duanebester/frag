@@ -1,11 +1,10 @@
 //! Chase–Lev work-stealing deque, single-owner / multi-thief
-//! (PLAN.md §7 Phase 3, file `jobs/deque.zig`).
 //!
 //! One deque per worker. The worker that owns the deque pushes and
 //! pops at the *bottom* (LIFO, cache-hot tail). Every *other* worker
 //! is a thief: thieves steal from the *top* (FIFO, oldest work). This
-//! is the shape every modern AAA engine ships — Naughty Dog GDC 2015
-//! (PLAN reference 1), id Tech 7, Halo Infinite — and is the
+//! is the shape every modern AAA engine ships — Naughty Dog GDC 2015,
+//! id Tech 7, Halo Infinite — and is the
 //! algorithmic core of any 120 Hz scheduler.
 //!
 //! Algorithm: Lê et al. 2013 "Correct and Efficient Work-Stealing for
@@ -21,7 +20,7 @@
 //!     and hung `waitForCounter` (the race test below catches it).
 //!   * `seq_cst` loads and stores lower to plain `LDAR`/`STLR` on
 //!     arm64, with no `DMB`, so this costs nothing over the
-//!     acquire/release shape PLAN.md §7 Phase 3 tuning 2 asked for.
+//!     acquire/release shape that Apple Silicon runs fastest.
 //!
 //! Memory model walk-through
 //! -------------------------

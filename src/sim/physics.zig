@@ -1,4 +1,4 @@
-//! Physics hot loops — Phase 4 Pass 2 (PLAN.md §7).
+//! Physics hot loops — Phase 4 Pass 2.
 //!
 //! Four primitive-pointer functions (CLAUDE rule 20: no `self`,
 //! only primitive args; no field captured across iterations):
@@ -107,7 +107,7 @@ pub fn integrate_motion(
 }
 
 /// Translate world-space AABBs by velocity over `dt_seconds`. Does
-/// not rotate the box (v1 has no angular velocity, PLAN §10).
+/// not rotate the box (v1 has no angular velocity).
 ///
 /// Why we maintain world-space `min/max` rather than recomputing
 /// from `(center, half_extent)` every tick: the broadphase below

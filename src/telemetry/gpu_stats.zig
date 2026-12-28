@@ -7,7 +7,7 @@
 //! `MTLCommandBuffer` exposes `GPUStartTime` / `GPUEndTime` (seconds,
 //! `f64`) once it has *completed* on the device. Their difference is
 //! the wall-clock time the command buffer spent executing on the GPU
-//! — the single number PLAN §6 commits to ("GPU per frame < 2 ms")
+//! — the number in the frame budget ("GPU per frame < 2 ms")
 //! but that the engine never measured before. `drawFrame` attaches a
 //! completion handler (`gfx/gpu_timer.zig`) that reads the pair and
 //! pushes one sample into this ring.

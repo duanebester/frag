@@ -12,7 +12,7 @@
 //! most three snapshots at any instant: the buffer sim is writing
 //! into, the published `latest`, and the published `prev`. Render
 //! interpolates between `prev` and `latest` and never extrapolates
-//! (PLAN §7 Phase 4 "Done when"). Three slots is the *minimum*
+//! Three slots is the *minimum*
 //! that lets sim keep writing while render holds both.
 //!
 //! Network deltas have a different lifetime: a peer's ack tells us
