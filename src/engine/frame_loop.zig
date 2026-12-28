@@ -27,6 +27,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const gfx_buffers = @import("../gfx/buffers.zig");
+const accel = @import("../core/bvh.zig");
 const maps = @import("../maps/maps.zig");
 const clock = @import("../platform/clock.zig");
 const directors = @import("../ai/director.zig");
@@ -45,6 +46,7 @@ const gfx_combat_hud = @import("../gfx/combat_hud.zig");
 const sounds = @import("../audio/sounds.zig");
 const audio_event_ring = @import("../audio/event_ring.zig");
 const gfx_peers = @import("../gfx/peers.zig");
+const gfx_sun_map = @import("../gfx/sun_map.zig");
 const gfx_viewmodel = @import("../gfx/viewmodel.zig");
 const gfx_shaders = @import("../gfx/shaders.zig");
 const damage = @import("../sim/systems/damage.zig");
@@ -765,27 +767,25 @@ fn peerUniforms(self: *const Engine, view_proj: math.Mat4) gfx_shaders.PeerUnifo
 
 /// Upload this frame's fighters and describe their pass.
 fn uploadPeers(self: *Engine, uniforms: *const gfx_shaders.PeerUniforms) gfx_frame.PeerContext {
-    // 6b. Pass 7.7 — upload the peer instances. The list skips `players[0]` (the local
-    // viewer); emits one instance per active peer slot. The
-    // upload is null when there are no peers, which the render
-    // graph uses to skip the peer pass entirely (saves a Metal
-    // command-encoder allocation in single-player frames).
+    // 6b. Pass 7.7 — upload the peer instances: one per active peer slot,
+    // then the local viewer, who is only drawn as a shadow. The render
+    // graph skips the peer pass when there are no peers.
     const peer_buffer = gfx_peers.peerBuffersUpload(
         &self.peer_buffers,
         self.frame_index,
         &self.peer_frame,
     );
-    if (self.peer_frame.instance_count > 0) assert(peer_buffer != null);
+    if (self.peer_frame.caster_count > 0) assert(peer_buffer != null);
+    if (self.sun) |*sun| gfx_sun_map.markFigures(sun, self.peer_frame.instances[0..self.peer_frame.caster_count]);
     return .{
         .pso = &self.peer_pso,
         .vertex_buffer = self.peer_buffers.vertex_buffer,
         .index_buffer = self.peer_buffers.index_buffer,
-        // When `instance_count == 0` the buffer is null and the
-        // graph skips the peer pass entirely; binding null would
-        // trip a Metal validation assertion otherwise.
+        // Null when `caster_count == 0`, and then nothing binds it.
         .instance_buffer = peer_buffer orelse null,
         .index_count = self.peer_buffers.index_count,
         .instance_count = self.peer_frame.instance_count,
+        .caster_count = self.peer_frame.caster_count,
         .uniforms = uniforms,
     };
 }
@@ -977,6 +977,20 @@ fn frameCamera(self: *const Engine, now_ns: u64) gfx_camera.Camera {
     return camera;
 }
 
+/// Whether the level hides the sun from the player's eye. One ray answers
+/// for the whole rifle, because its shader works in the rifle's own space
+/// and cannot look places up in the sun map.
+fn inShade(self: *const Engine) bool {
+    if (self.sun == null or !self.sim.initialised) return false;
+    const toward_sun = maps.active.sun_dir.neg();
+    assert(@abs(toward_sun.length() - 1) < 1e-2);
+    const eye = pawn.eyePosition(&self.sim.player);
+    assert(eye.isFinite());
+    return accel.traceRay(self.bvh, math.Ray.init(eye, toward_sun.normalize()), FARTHEST_SHADE_M).hit;
+}
+/// Longer than any playable map is wide.
+const FARTHEST_SHADE_M: f32 = 200;
+
 /// Feed the rifle this frame's aim, speed and newest shot. `last_fire_ns`
 /// was re-armed earlier this frame if a shot landed in the snapshot. The
 /// zoom it ends up with slows the mouse from the next frame on.
@@ -993,6 +1007,7 @@ fn updateViewmodel(self: *Engine, now_ns: u64, host_dead: bool) void {
         .velocity = if (ready) player.velocity.linear else math.Vec3.zero,
         .on_ground = !ready or player.flags & snapshot.PLAYER_FLAG_ON_GROUND != 0,
         .dead = host_dead,
+        .shaded = inShade(self),
         .swing_s = secondsInto(self, pawn.swingAge(&self.sim.player), now_ns),
         .throw_s = secondsInto(self, weapons.throwAge(&self.sim.weapon), now_ns),
         .reload_s = secondsInto(self, weapons.reloadAge(&self.sim.weapon), now_ns),
@@ -1099,21 +1114,18 @@ fn produceFxFrame(self: *Engine, now_ns: u64, camera: *const gfx_camera.Camera) 
 /// Peer poses blend between two snapshots (see `everyone` and
 /// `gfx_peers.produce`), so they move smoothly at any refresh rate.
 fn producePeerFrame(self: *Engine, now_ns: u64) void {
-    if (!self.sim.initialised) {
-        self.peer_frame.instance_count = 0;
-        return;
-    }
+    self.peer_frame.instance_count = 0;
+    self.peer_frame.caster_count = 0;
+    if (!self.sim.initialised) return;
     const view = snapshot.renderClaim(self.snapshots);
-    if (view.latest.player_count == 0) {
-        self.peer_frame.instance_count = 0;
-        return;
-    }
+    if (view.latest.player_count == 0) return;
     const alpha = renderInterpAlpha(self, now_ns);
     const crowd = everyone(self, now_ns);
     gfx_peers.produce(&self.peer_frame, .{
         .prev = crowd.prev,
         .snap = crowd.latest,
         .alpha = crowd.alpha,
+        .own = .{ .before = &view.prev.players[0], .latest = &view.latest.players[0], .alpha = alpha },
         .now_ns = now_ns,
         .eye = gfx_camera.fromPlayerSnapshots(&view.prev.players[0], &view.latest.players[0], alpha).eye,
         .body_hp = vitals.BODY_HP,

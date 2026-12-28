@@ -109,6 +109,8 @@ pub const PeerContext = struct {
     instance_buffer: objc.Id,
     index_count: u32,
     instance_count: u32,
+    /// How many cast a shadow: those drawn, and then the local player.
+    caster_count: u32,
     uniforms: *const shaders.PeerUniforms,
 };
 
@@ -291,6 +293,7 @@ pub noinline fn encodeAndPresent(
         renderer,
         graph,
         opaque_ctx,
+        peer_ctx,
         drawable,
         latency_input_ns,
         present_at_time_s,
@@ -526,6 +529,7 @@ fn submitFrame(
     renderer: *const metal.Renderer,
     graph: *rg.Graph,
     opaque_ctx: *const OpaqueContext,
+    peer_ctx: *const PeerContext,
     drawable: objc.Id,
     latency_input_ns: u64,
     present_at_time_s: f64,
@@ -541,7 +545,10 @@ fn submitFrame(
     );
     assert(command_buffer != null);
 
-    if (opaque_ctx.sun) |sun| sun_map.refresh(sun, command_buffer, opaque_ctx.mesh, &opaque_ctx.motions);
+    if (opaque_ctx.sun) |sun| {
+        sun_map.refresh(sun, command_buffer, opaque_ctx.mesh, &opaque_ctx.motions);
+        castShadows(sun, command_buffer, peer_ctx);
+    }
     rg.execute(graph, command_buffer);
 
     // Whole-frame GPU timer, per-pass GPU counter resolver, and the
@@ -748,7 +755,29 @@ fn encodePeers(encoder: objc.Id, ctx: ?*const anyopaque) void {
         .uniforms_len = @sizeOf(shaders.PeerUniforms),
     });
 
-    // Instanced indexed draw.
+    drawFigures(encoder, pc, pc.instance_count);
+}
+
+/// Draw everyone as the sun sees them, for the level and the figures to look
+/// up. Runs with nobody there too, or the last shadows would stay.
+fn castShadows(sun: *const sun_map.SunMap, command_buffer: objc.Id, pc: *const PeerContext) void {
+    assert(command_buffer != null);
+    assert(pc.caster_count >= pc.instance_count);
+    const encoder = sun_map.beginFigures(sun, command_buffer);
+    if (encoder == null) return;
+    defer objc.msg0(void, encoder, objc.sel("endEncoding"));
+
+    if (pc.caster_count == 0) return;
+    const set_vertex_buffer = objc.sel("setVertexBuffer:offset:atIndex:");
+    objc.msg(void, encoder, set_vertex_buffer, .{ pc.vertex_buffer, @as(c_ulong, 0), @as(c_ulong, 0) });
+    objc.msg(void, encoder, set_vertex_buffer, .{ pc.instance_buffer, @as(c_ulong, 0), @as(c_ulong, 1) });
+    drawFigures(encoder, pc, pc.caster_count);
+}
+
+/// One instanced indexed draw of the first `count` figures.
+fn drawFigures(encoder: objc.Id, pc: *const PeerContext, count: u32) void {
+    assert(count > 0);
+    assert(pc.instance_buffer != null);
     const draw_indexed = objc.sel(
         "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:",
     );
@@ -758,7 +787,7 @@ fn encodePeers(encoder: objc.Id, ctx: ?*const anyopaque) void {
         @as(c_ulong, @backingInt(metal_api.MTLIndexType.uint32)),
         pc.index_buffer,
         @as(c_ulong, 0),
-        @as(c_ulong, pc.instance_count),
+        @as(c_ulong, count),
     });
 }
 

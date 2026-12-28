@@ -2,6 +2,7 @@
 // Players and bots: one instanced draw of the plate figure in
 // `geom/bot_proxy.zig`. Legs run, hits flare, and a killed figure flies
 // apart here, so the CPU sends only 64 bytes per peer.
+// `OUTDOORS` is 1 on maps with a sun map; `sunlight.metal` comes first there.
 
 #include <metal_stdlib>
 using namespace metal;
@@ -34,6 +35,9 @@ struct VsPeerOut {
     float3 world;
     float3 normal;
     float3 tint;
+#if OUTDOORS
+    float3 sun_uvz;
+#endif
     float flash [[flat]];
     float shielded [[flat]];
     float glow [[flat]];
@@ -80,14 +84,12 @@ static Flight fly(float3 velocity, float height, float time) {
     return out;
 }
 
-vertex VsPeerOut peer_vertex(
-    uint vid [[vertex_id]], uint iid [[instance_id]],
-    device const Vertex* vertices [[buffer(0)]],
-    device const PeerInstance* instances [[buffer(1)]],
-    constant PeerUniforms& U [[buffer(2)]])
-{
+struct Posed { float3 world; float3 normal; };
+
+// Where a vertex is this frame: running, standing or flying off. The figure
+// and its shadow both come from here, so they cannot part.
+static Posed pose(uint vid, device const Vertex* vertices, PeerInstance peer) {
     Vertex v = vertices[vid];
-    PeerInstance peer = instances[iid];
     float joint = v.position.w;
     float3 p = stride(v.position.xyz, joint, peer.facing);
     float3 n = stride(v.position.xyz + v.normal.xyz, joint, peer.facing) - p;
@@ -112,11 +114,39 @@ vertex VsPeerOut peer_vertex(
         p = pivot + flight.offset + spin(p - pivot, axis, turn) * size;
         n = spin(n, axis, turn);
     }
+    return { p + peer.centre.xyz, n };
+}
 
+vertex float4 peer_shadow_vertex(
+    uint vid [[vertex_id]], uint iid [[instance_id]],
+    device const Vertex* vertices [[buffer(0)]],
+    device const PeerInstance* instances [[buffer(1)]],
+    constant float4x4& sun_matrix [[buffer(3)]])
+{
+    return sun_matrix * float4(pose(vid, vertices, instances[iid]).world, 1.0);
+}
+
+vertex VsPeerOut peer_vertex(
+    uint vid [[vertex_id]], uint iid [[instance_id]],
+    device const Vertex* vertices [[buffer(0)]],
+    device const PeerInstance* instances [[buffer(1)]],
+    constant PeerUniforms& U [[buffer(2)]]
+#if OUTDOORS
+    , constant float4x4& sun_matrix [[buffer(3)]]
+#endif
+    )
+{
+    Vertex v = vertices[vid];
+    PeerInstance peer = instances[iid];
+    Posed posed = pose(vid, vertices, peer);
+    float dead = peer.centre.w;
     VsPeerOut out;
-    out.world = p + peer.centre.xyz;
+    out.world = posed.world;
     out.position = U.view_proj * float4(out.world, 1.0);
-    out.normal = n;
+    out.normal = posed.normal;
+#if OUTDOORS
+    out.sun_uvz = sun_place(sun_matrix, posed.world, normalize(posed.normal));
+#endif
     // Charcoal suit, team-coloured armour, bright visor.
     bool visor = v.normal.w == 2.0;
     out.tint = v.normal.w == 0.0 ? float3(0.055, 0.06, 0.075) : peer.color.rgb;
@@ -131,12 +161,23 @@ vertex VsPeerOut peer_vertex(
     return out;
 }
 
-fragment Surface peer_fragment(VsPeerOut in [[stage_in]], constant PeerUniforms& U [[buffer(2)]]) {
+fragment Surface peer_fragment(VsPeerOut in [[stage_in]], constant PeerUniforms& U [[buffer(2)]]
+#if OUTDOORS
+    , depth2d<float> level [[texture(0)]], depth2d<float> figures [[texture(2)]], constant uint* near [[buffer(6)]]
+#endif
+    )
+{
     float3 n = normalize(in.normal);
     float3 view = normalize(U.eye.xyz - in.world);
     float edge = 1.0 - saturate(dot(n, view));
     float ambient = U.sun_dir.w * (1.4 + 0.5 * n.z);
-    float3 lit = in.tint * (ambient + (1.0 - U.sun_dir.w) * saturate(dot(n, -U.sun_dir.xyz)));
+    float direct = saturate(dot(n, -U.sun_dir.xyz));
+#if OUTDOORS
+    if (direct > 0.0) direct *= sunlight(level, figures, near, in.sun_uvz);
+#endif
+    // Shade takes only the sun, never the ambient floor, so a runner in a
+    // tunnel is as easy to make out as the dark side of one outdoors.
+    float3 lit = in.tint * (ambient + (1.0 - U.sun_dir.w) * direct);
     // A thin sky-coloured edge separates the dark suit from dark ground.
     lit += float3(0.10, 0.15, 0.22) * edge * edge * edge;
     lit = mix(lit, mix(in.tint, float3(1.0), 0.55), in.glow);

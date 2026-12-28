@@ -69,6 +69,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const bot_proxy = @import("../geom/bot_proxy.zig");
+const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const rifle = @import("../geom/rifle.zig");
 
@@ -782,6 +783,9 @@ pub const fx_msl: [:0]const u8 =
 pub const fx_vertex_fn_name: [:0]const u8 = "fx_vertex";
 pub const fx_fragment_fn_name: [:0]const u8 = "fx_fragment";
 
+/// Reads the images of `sun_map.zig`. Goes before any shader that is shaded.
+pub const sunlight_msl = std.fmt.comptimePrint("constant unsigned int FIGURE_CELLS = {d}, FIGURE_MAP_SIZE = {d};\n", .{ limits.FIGURE_CELLS, limits.FIGURE_MAP_SIZE }) ++ @embedFile("sunlight.metal");
+
 // =============================================================================
 // Peer pass -- Phase 7 Pass 7.7
 // =============================================================================
@@ -816,13 +820,17 @@ comptime {
     assert(@alignOf(PeerUniforms) == 16);
 }
 
+/// Figures on maps with a sun map, which shades them, and on those without.
+pub const peer_outdoor_msl: [:0]const u8 = "#define OUTDOORS 1\n" ++ sunlight_msl ++ peer_common;
+pub const peer_msl: [:0]const u8 = "#define OUTDOORS 0\n" ++ peer_common;
 /// The figure's joints come from the mesh, so the two cannot disagree.
-pub const peer_msl: [:0]const u8 = std.fmt.comptimePrint(
+const peer_common = std.fmt.comptimePrint(
     "constant float HIP_Z = {d}, KNEE_Z = {d};\nconstant unsigned int PIECE_VERTS = {d};\n",
     .{ bot_proxy.HIP_Z, bot_proxy.KNEE_Z, bot_proxy.PIECE_VERTS },
 ) ++ @embedFile("peers.metal");
 
 pub const peer_vertex_fn_name: [:0]const u8 = "peer_vertex";
+pub const peer_shadow_fn_name: [:0]const u8 = "peer_shadow_vertex";
 pub const peer_fragment_fn_name: [:0]const u8 = "peer_fragment";
 
 // =============================================================================
@@ -843,7 +851,8 @@ pub const ViewmodelUniforms = extern struct {
     /// Flash size in `[0, 1]`, flash roll in radians, bolt travel in
     /// metres, rounds to show on the display.
     state: math.Vec4,
-    /// The rest is `rifle.Fit`, which no frame changes.
+    /// The rest is `rifle.Fit`, which no frame changes, but for `muzzle.w`:
+    /// the share of the sun that reaches the rifle.
     muzzle: math.Vec4,
     display: math.Vec4,
     tints: [rifle.TINTS.len]math.Vec4,

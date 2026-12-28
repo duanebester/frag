@@ -167,6 +167,12 @@ pub const MAX_LIGHT_PATCHES: u32 = 8192;
 /// Sun shadow map edge in texels: under 2 cm each across the 72 m roof
 /// diagonal, for 32 MiB at 16 bits.
 pub const SUN_MAP_SIZE: u32 = 4096;
+/// The same view of only the players, drawn every frame. Coarser, because
+/// what it costs is clearing and storing it; an arm is still two texels wide.
+pub const FIGURE_MAP_SIZE: u32 = 2048;
+/// Cells along each edge of the bit map that says where in it to look. One
+/// is about half a metre, and all of them fit in 2 KiB.
+pub const FIGURE_CELLS: u32 = 128;
 /// Sky image edge in texels. Clouds are soft, so 1024 covers the whole
 /// sphere without visible texels, for 8 MiB at 16 bits per channel.
 pub const SKY_IMAGE_SIZE: u32 = 1024;

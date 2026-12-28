@@ -1122,7 +1122,7 @@ fn initLevelGraphics(
         1, // sample_count -- no MSAA in 6.1
         switch (description.look) {
             .plain => gfx_shaders.opaque_msl,
-            inline else => |look| gfx_shaders.opaque_common ++
+            inline else => |look| gfx_shaders.opaque_common ++ gfx_shaders.sunlight_msl ++
                 (if (look == .skyline) "constant bool RAMP_MARKS = true;\n" else "constant bool RAMP_MARKS = false;\n") ++
                 @embedFile("gfx/skyline.metal"),
         },
@@ -1211,7 +1211,7 @@ fn initPeerGraphics(self: *Engine) !void {
         &self.peer_pso,
         self.renderer.device,
         .{
-            .msl = gfx_shaders.peer_msl,
+            .msl = if (self.sun != null) gfx_shaders.peer_outdoor_msl else gfx_shaders.peer_msl,
             .vertex = gfx_shaders.peer_vertex_fn_name,
             .fragment = gfx_shaders.peer_fragment_fn_name,
         },
@@ -1225,6 +1225,7 @@ fn initPeerGraphics(self: *Engine) !void {
 
     gfx_peers.peerBuffersInitInPlace(&self.peer_buffers, self.renderer.device);
     gfx_peers.peerFrameInitInPlace(&self.peer_frame);
+    if (self.sun) |*sun| try gfx_sun_map.attachFigures(sun, self.renderer.device, self.peer_pso.library);
 }
 
 fn initRifle(self: *Engine, gpa: std.mem.Allocator, gun: *const rifle.Gun) !void {

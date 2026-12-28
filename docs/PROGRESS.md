@@ -409,5 +409,8 @@ Non-obvious rules learned the hard way. Read before touching these areas.
   shown player's `shots_fired` rises. It must never hurt anyone.
 - On a client `HOST_INDEX` means its own player, and on the wire the
   server's. Hits and shown players both swap the two slots.
+- The figures' shadow image is only read in the cells `sun_map.markFigures`
+  sets. A figure that reaches further than `FIGURE_REACH_M` loses part of its
+  shadow.
 - A ray starting inside a capsule returns `t = 0`; callers treat
   `max_t == 0` as no hit.

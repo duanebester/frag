@@ -16,7 +16,7 @@ struct ViewmodelUniforms {
     float4 up;    // xyz = world up, w = magazine travel in metres
     float4 eye;   // xyz = camera position, w = low round count
     float4 state; // flash size, flash roll, bolt travel in metres, rounds
-    float4 muzzle;  // xyz
+    float4 muzzle;  // xyz, w = how much sun reaches the rifle
     float4 display; // xyz = middle, w = half height
     float4 tints[TINT_COUNT]; // by material: 3 is the display, 4 the flash
 };
@@ -109,7 +109,7 @@ fragment Surface viewmodel_fragment(VsRifleOut in [[stage_in]], constant Viewmod
     float3 n = normalize(in.normal);
     float edge = 1.0 - saturate(dot(n, normalize(U.eye.xyz - in.local)));
     float ambient = U.sun.w * (1.4 + 0.6 * dot(n, U.up.xyz));
-    float3 lit = in.tint * (ambient + (1.0 - U.sun.w) * saturate(dot(n, -U.sun.xyz)));
+    float3 lit = in.tint * (ambient + (1.0 - U.sun.w) * U.muzzle.w * saturate(dot(n, -U.sun.xyz)));
     // The same sky-coloured edge the runners have, for dark on dark.
     lit += float3(0.10, 0.15, 0.22) * edge * edge * edge;
     // Each shot lights the front of the gun, strongest near the muzzle.

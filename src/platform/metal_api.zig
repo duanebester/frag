@@ -120,6 +120,13 @@ comptime {
     assert(@sizeOf(c_ulong) == 8);
 }
 
+/// `<https://developer.apple.com/documentation/metal/mtldepthclipmode>`.
+/// What happens to geometry in front of or behind the depth range.
+pub const MTLDepthClipMode = enum(c_ulong) {
+    clip = 0,
+    clamp = 1,
+};
+
 /// `<https://developer.apple.com/documentation/metal/mtlloadaction>`.
 /// What to do with the contents of an attachment when a render pass starts.
 pub const MTLLoadAction = enum(c_ulong) {

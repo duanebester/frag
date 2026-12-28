@@ -68,6 +68,8 @@ const teams = @import("../sim/teams.zig");
 /// at slot 0. The producer never emits more than this, asserted at
 /// the bottom of `produce`.
 pub const MAX_PEER_INSTANCES: u32 = limits.MAX_PLAYERS - 1;
+/// Everyone drawn, and the local viewer's shadow.
+const MAX_CASTERS: u32 = MAX_PEER_INSTANCES + 1;
 
 /// MTLBuffer ring depth: one slot per inflight drawable so the GPU
 /// read of slot N can overlap with the CPU write of slot N+1. Same
@@ -82,11 +84,18 @@ pub const PEER_INFLIGHT_SLOTS: u32 = limits.MAX_DRAWABLES;
 // =============================================================================
 
 /// Staged instance list for the current frame. Sized at
-/// `MAX_PEER_INSTANCES * sizeof(PeerInstance)` =
-/// 31 * 64 B = 1984 B -- inline-OK (CLAUDE rule 14, < 50 KiB cap).
+/// `MAX_CASTERS * sizeof(PeerInstance)` =
+/// 32 * 64 B = 2 KiB -- inline-OK (CLAUDE rule 14, < 50 KiB cap).
 pub const PeerFrame = struct {
-    instances: [MAX_PEER_INSTANCES]shaders.PeerInstance,
+    instances: [MAX_CASTERS]shaders.PeerInstance,
     instance_count: u32,
+    /// `instance_count`, plus one while the local viewer is alive. They come
+    /// after everyone drawn, so the draw leaves them out and the shadows
+    /// do not.
+    caster_count: u32,
+    /// The viewer's own stride. Kept apart from `reactions` because an online
+    /// player's slot there is not known to this file.
+    own: Reaction,
     /// Indexed by connection slot, with the host last.
     reactions: [limits.MAX_NET_PLAYERS + 1]Reaction,
     last_ns: u64,
@@ -112,8 +121,9 @@ const Reaction = struct {
 /// Initialise an empty peer frame. Out-pointer per CLAUDE rule 13.
 pub fn peerFrameInitInPlace(self: *PeerFrame) void {
     self.instance_count = 0;
+    self.caster_count = 0;
     self.last_ns = 0;
-    self.reactions = @splat(.{
+    self.own = .{
         .health = 0,
         .shielded = false,
         .pose = .{ .position = math.Vec3.zero, .yaw = 0 },
@@ -122,7 +132,8 @@ pub fn peerFrameInitInPlace(self: *PeerFrame) void {
         .death_ns = 0,
         .stride_angle = 0,
         .stride_size = 0,
-    });
+    };
+    self.reactions = @splat(self.own);
     // `instances` left undefined -- `produce` overwrites every slot
     // it uses before bumping the count.
 }
@@ -151,7 +162,7 @@ pub const PeerBuffers = struct {
     index_buffer: objc.Id,
     /// Triple-buffered ring of instance buffers, one per inflight
     /// drawable. Each is sized at
-    /// `MAX_PEER_INSTANCES * sizeof(PeerInstance)` = 1984 B.
+    /// `MAX_CASTERS * sizeof(PeerInstance)` = 2 KiB.
     instance_buffers: [PEER_INFLIGHT_SLOTS]objc.Id,
     /// Bytes per instance buffer; pinned at init, asserted by the
     /// per-frame upload.
@@ -207,7 +218,7 @@ pub noinline fn peerBuffersInitInPlace(self: *PeerBuffers, device: objc.Id) void
 
     self.index_count = @intCast(mesh_data.indices.len);
 
-    const cap: u32 = MAX_PEER_INSTANCES * @sizeOf(shaders.PeerInstance);
+    const cap: u32 = MAX_CASTERS * @sizeOf(shaders.PeerInstance);
     self.instance_capacity_bytes = cap;
 
     var i: u32 = 0;
@@ -223,7 +234,7 @@ pub noinline fn peerBuffersInitInPlace(self: *PeerBuffers, device: objc.Id) void
 /// Pick the GPU instance buffer for this frame and memcpy the
 /// staged instances in. Returns the buffer the caller should bind
 /// via `setVertexBuffer:` at MSL slot 1, or `null` when the frame
-/// has no instances (the caller skips the pass entirely).
+/// has nobody in it.
 ///
 /// Same triple-buffer rotation strategy as `gfx/fx.zig`'s
 /// `fxBuffersUpload`. The frame_index is incremented once per
@@ -234,14 +245,15 @@ pub fn peerBuffersUpload(
     frame_index: u64,
     frame: *const PeerFrame,
 ) ?objc.Id {
-    if (frame.instance_count == 0) return null;
-    assert(frame.instance_count <= MAX_PEER_INSTANCES);
+    if (frame.caster_count == 0) return null;
+    assert(frame.instance_count <= frame.caster_count);
+    assert(frame.caster_count <= MAX_CASTERS);
 
     const slot: u32 = @intCast(frame_index % @as(u64, PEER_INFLIGHT_SLOTS));
     const buffer = self.instance_buffers[slot];
     assert(buffer != null);
 
-    const bytes_to_copy: usize = @as(usize, frame.instance_count) *
+    const bytes_to_copy: usize = @as(usize, frame.caster_count) *
         @sizeOf(shaders.PeerInstance);
     assert(bytes_to_copy <= self.instance_capacity_bytes);
 
@@ -280,6 +292,7 @@ pub const ProduceInputs = struct {
     snap: *const snapshot.WorldSnapshot,
     /// Blend from `prev` to `snap`, the same one the camera uses.
     alpha: f32,
+    own: Own,
     now_ns: u64,
     eye: math.Vec3,
     /// Health at or below this means the shield is gone.
@@ -288,8 +301,16 @@ pub const ProduceInputs = struct {
     teams: ?*const teams.Teams,
 };
 
+/// The local viewer, always from this machine's own simulation: online the
+/// others are shown a little in the past, and a shadow must stay underfoot.
+pub const Own = struct {
+    before: *const snapshot.PlayerSnapshot,
+    latest: *const snapshot.PlayerSnapshot,
+    alpha: f32,
+};
+
 /// Stage one instance per living peer, and one per recently killed peer.
-/// Skips `players[0]`, the local viewer.
+/// Skips `players[0]`, the local viewer, who only adds a shadow.
 ///
 /// Peers are drawn between their poses in `prev` and `snap`. Without
 /// that they jump by however many ticks ran this frame: at 60 Hz that
@@ -326,6 +347,12 @@ pub fn produce(frame: *PeerFrame, inputs: ProduceInputs) void {
         appendPeer(frame, reaction, if (inputs.teams) |table| sideColor(table.sides[fighter]) else colorForId(id), inputs.now_ns);
     }
     assert(frame.instance_count <= MAX_PEER_INSTANCES);
+    frame.caster_count = frame.instance_count;
+    if (inputs.own.latest.health == 0) return;
+    frame.own.pose = between(inputs.own.before, inputs.own.latest, inputs.own.alpha);
+    run(&frame.own, inputs.own.latest.velocity.linear, step_s);
+    frame.instances[frame.caster_count] = instanceOf(&frame.own, .{ 0, 0, 0 }, inputs.now_ns);
+    frame.caster_count += 1;
 }
 
 // =============================================================================
@@ -416,27 +443,40 @@ fn blendedPose(
 ) Pose {
     assert(id != snapshot.PLAYER_ID_NONE);
     assert(prev.player_count <= limits.MAX_PLAYERS);
-    const latest: Pose = .{ .position = latest_pose.transform.position, .yaw = latest_pose.look_yaw };
 
     var i: u32 = 1;
     while (i < prev.player_count) : (i += 1) {
         if (prev.player_ids[i] != id) continue;
-        const before = &prev.players[i];
-        if (before.health == 0) return latest;
-        const from = before.transform.position;
-        if (from.sub(latest.position).length() > MAX_BLEND_DISTANCE_M) return latest;
-        return .{
-            .position = from.lerp(latest.position, alpha),
-            .yaw = gfx_camera.lerpAngleShortest(before.look_yaw, latest.yaw, alpha),
-        };
+        return between(&prev.players[i], latest_pose, alpha);
     }
-    return latest;
+    return between(latest_pose, latest_pose, 1);
 }
 
-/// Encode one peer. Yaw's `cos`/`sin` are worked out here so the vertex
-/// shader rotates without trig.
+/// One player's pose between two snapshots, or the later one if they died or
+/// jumped in between.
+fn between(before: *const snapshot.PlayerSnapshot, after: *const snapshot.PlayerSnapshot, alpha: f32) Pose {
+    assert(alpha >= 0);
+    assert(alpha <= 1);
+    const latest: Pose = .{ .position = after.transform.position, .yaw = after.look_yaw };
+    if (before.health == 0) return latest;
+    const from = before.transform.position;
+    if (from.sub(latest.position).length() > MAX_BLEND_DISTANCE_M) return latest;
+    return .{
+        .position = from.lerp(latest.position, alpha),
+        .yaw = gfx_camera.lerpAngleShortest(before.look_yaw, latest.yaw, alpha),
+    };
+}
+
 fn appendPeer(frame: *PeerFrame, reaction: *const Reaction, tint: [3]f32, now_ns: u64) void {
     assert(frame.instance_count < MAX_PEER_INSTANCES);
+    frame.instances[frame.instance_count] = instanceOf(reaction, tint, now_ns);
+    frame.instance_count += 1;
+}
+
+/// Encode one player. Yaw's `cos`/`sin` are worked out here so the vertex
+/// shader rotates without trig.
+fn instanceOf(reaction: *const Reaction, tint: [3]f32, now_ns: u64) shaders.PeerInstance {
+    assert(reaction.stride_size >= 0);
     const pose = reaction.pose;
     assert(pose.position.isFinite());
     const fade = 1.0 - @min(secondsSince(reaction.hit_ns, now_ns) / HIT_FLASH_SECONDS, 1.0);
@@ -444,13 +484,12 @@ fn appendPeer(frame: *PeerFrame, reaction: *const Reaction, tint: [3]f32, now_ns
     // At least a hair above 0, which the shader reads as alive.
     const dead_s = if (reaction.death_ns == 0) 0.0 else @max(secondsSince(reaction.death_ns, now_ns), 1e-4);
 
-    frame.instances[frame.instance_count] = .{
+    return .{
         .centre = math.Vec4.fromVec3(pose.position, dead_s),
         .facing = math.Vec4.init(@cos(pose.yaw), @sin(pose.yaw), reaction.stride_angle, reaction.stride_size),
         .color = math.Vec4.init(tint[0], tint[1], tint[2], flash),
         .push = math.Vec4.fromVec3(reaction.push, if (reaction.shielded) 1.0 else 0.0),
     };
-    frame.instance_count += 1;
 }
 
 /// Teams wear the colour their end of the map is painted in, so one glance
@@ -500,7 +539,7 @@ fn emptySnapshot() snapshot.WorldSnapshot {
 }
 
 fn testInputs(prev: *const snapshot.WorldSnapshot, snap: *const snapshot.WorldSnapshot, alpha: f32) ProduceInputs {
-    return .{ .prev = prev, .snap = snap, .alpha = alpha, .now_ns = std.time.ns_per_s, .eye = math.Vec3.zero, .body_hp = 45, .teams = null };
+    return .{ .prev = prev, .snap = snap, .alpha = alpha, .own = .{ .before = &prev.players[0], .latest = &snap.players[0], .alpha = alpha }, .now_ns = std.time.ns_per_s, .eye = math.Vec3.zero, .body_hp = 45, .teams = null };
 }
 
 test "peerFrameInitInPlace produces an empty frame" {
@@ -529,6 +568,31 @@ test "produce on a 1-player snapshot emits zero instances (slot 0 is local)" {
     snap.player_ids[0] = snapshot.PLAYER_ID_HOST;
     produce(&frame, testInputs(&snap, &snap, 0.0));
     try testing.expectEqual(@as(u32, 0), frame.instance_count);
+}
+
+test "the viewer casts a shadow behind everyone drawn, and only while alive" {
+    // The viewer sits after the peers, so the draw's count leaves them out
+    // and the shadows' count does not. The peer checks the order, and the
+    // half-way blend that the shadow follows the camera, not the tick.
+    var frame: PeerFrame = undefined;
+    peerFrameInitInPlace(&frame);
+    var prev = emptySnapshot();
+    prev.players[0].health = 100;
+    prev.players[0].transform.position = math.Vec3.init(1, 2, 0.9);
+    var snap = prev;
+    snap.player_count = 2;
+    snap.player_ids[1] = 3;
+    snap.players[1].health = 100;
+    snap.players[1].transform.position = math.Vec3.init(-9, 0, 0.9);
+    snap.players[0].transform.position = math.Vec3.init(1.5, 2, 0.9);
+    produce(&frame, testInputs(&prev, &snap, 0.5));
+    try testing.expectEqual(@as(u32, 1), frame.instance_count);
+    try testing.expectEqual(@as(u32, 2), frame.caster_count);
+    try testing.expectApproxEqAbs(@as(f32, 1.25), frame.instances[1].centre.x(), 1e-5);
+
+    snap.players[0].health = 0;
+    produce(&frame, testInputs(&prev, &snap, 0.5));
+    try testing.expectEqual(@as(u32, 1), frame.caster_count);
 }
 
 test "produce on a host + 1 peer snapshot emits one peer instance" {

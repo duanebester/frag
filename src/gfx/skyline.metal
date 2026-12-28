@@ -1,8 +1,8 @@
 
 // Skyline: one draw for the rooftop, the city and the sky. Sky light and
-// bounced sunlight are baked per vertex. Sun shadows and the sky come from
-// two images drawn once at startup (`sun_map.zig`), because neither
-// changes unless part of the map slides. Colour is `half`: Apple GPUs run it faster than `float`, and it
+// bounced sunlight are baked per vertex. The level's own shadows and the sky
+// come from two images drawn once at startup (`sun_map.zig`), because neither
+// changes unless part of the map slides. Players' shadows are drawn anew. Colour is `half`: Apple GPUs run it faster than `float`, and it
 // is still far finer than the 8-bit display.
 
 // Paired with SUN, SKY and ALBEDO in `geom/canvas.zig`.
@@ -174,10 +174,7 @@ vertex SkylineOut opaque_vertex(uint id [[vertex_id]],
     }
     out.ambient = SKY * half(open) + bounced;
     out.direct = half(dot(normal, -U.sun_dir.xyz));
-    // Step off the surface by more than the shadow filter's radius, or
-    // slanted walls shadow themselves in stripes.
-    float4 lit = sun_matrix * float4(out.world + normal * 0.06, 1);
-    out.sun_uvz = float3(lit.xy * float2(0.5, -0.5) + 0.5, lit.z);
+    out.sun_uvz = sun_place(sun_matrix, out.world, normal);
     out.veil = veil(out, normal, open, camera_position(U.view_proj), -U.sun_dir.xyz, sky_image);
     // Remove camera translation for the sky and pin it behind every building.
     bool sky = out.material == SKYBOX;
@@ -185,17 +182,6 @@ vertex SkylineOut opaque_vertex(uint id [[vertex_id]],
     if (sky) out.position.z = out.position.w * 0.99999;
     out.depth = sky ? 0.0 : out.position.w;
     return out;
-}
-
-static half sunlight(depth2d<float> map, float3 uvz) {
-    constexpr sampler near(filter::linear, address::clamp_to_edge, compare_func::less_equal);
-    float texel = 1.0 / float(map.get_width());
-    float total = 0;
-    // Each sample already blends 2x2 texels, so four of them soften an edge
-    // almost as far as a 3x3 grid does, for less than half the reads.
-    for (int corner = 0; corner < 4; corner++)
-        total += map.sample_compare(near, uvz.xy + (float2(corner & 1, corner >> 1) - 0.5) * 1.5 * texel, uvz.z);
-    return half(total * 0.25);
 }
 
 static half3 city(SkylineOut in, float3 normal, float3 sun, float3 eye, texture2d<half> sky) {
@@ -243,7 +229,7 @@ static half panels(float3 world, float3 normal) {
     return half(1.0 - 0.38 * joint);
 }
 
-static half4 shade(SkylineOut in, constant FrameUniforms& U, depth2d<float> sun_map, texture2d<half> sky) {
+static half4 shade(SkylineOut in, constant FrameUniforms& U, depth2d<float> sun_map, depth2d<float> figures, constant uint* near, texture2d<half> sky) {
     float3 sun = -U.sun_dir.xyz;
     if (in.material == SKYBOX) {
         float3 ray = normalize(in.world);
@@ -262,12 +248,13 @@ static half4 shade(SkylineOut in, constant FrameUniforms& U, depth2d<float> sun_
     if (in.material == 0) tint = PLAIN * panels(in.world, normal);
     if (in.material == ROOF) tint = paving(in.world);
     half direct = saturate(in.direct);
-    if (direct > 0) direct *= sunlight(sun_map, in.sun_uvz);
+    if (direct > 0) direct *= half(sunlight(sun_map, figures, near, in.sun_uvz));
     half3 color = expose(tint * (SUN * direct + in.ambient));
     return half4(color * in.veil.a + in.veil.rgb, 1);
 }
 
 fragment Surface opaque_fragment(SkylineOut in [[stage_in]], constant FrameUniforms& U [[buffer(2)]],
-    depth2d<float> sun_map [[texture(0)]], texture2d<half> sky [[texture(1)]]) {
-    return { float4(shade(in, U, sun_map, sky)), in.depth };
+    depth2d<float> sun_map [[texture(0)]], texture2d<half> sky [[texture(1)]], depth2d<float> figures [[texture(2)]],
+    constant uint* near [[buffer(6)]]) {
+    return { float4(shade(in, U, sun_map, figures, near, sky)), in.depth };
 }

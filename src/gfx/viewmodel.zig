@@ -132,6 +132,9 @@ const AIM_LOOSE: f32 = 0.2;
 const LOWER_M: f32 = 0.22;
 const LOWER_RAD: f32 = 0.7;
 const RAISE_SETTLE: f32 = 9.0;
+/// The rifle takes about a tenth of a second to go from sun to shade, as
+/// long as it takes to carry it across the line at a run.
+const SHADE_SETTLE: f32 = 18.0;
 
 pub const Viewmodel = struct {
     /// The gun held, which is the only thing here that outlives a frame of
@@ -169,6 +172,8 @@ pub const Viewmodel = struct {
     tipped: f32,
     /// 0 in the rifle, 1 out of sight.
     magazine_out: f32,
+    /// 0 in the sun, 1 in the level's shade.
+    shade: f32,
     /// 0 held ready, 1 sighted. Moves at a steady rate, so it reaches both
     /// ends exactly; `aimed` smooths it.
     aim: f32,
@@ -208,6 +213,8 @@ pub const UpdateInputs = struct {
     velocity: math.Vec3,
     on_ground: bool,
     dead: bool,
+    /// Something in the level is between the eye and the sun.
+    shaded: bool,
     /// Seconds into a melee swing, null without one.
     swing_s: ?f32,
     /// The same for a throw.
@@ -261,6 +268,7 @@ pub fn update(self: *Viewmodel, inputs: UpdateInputs) void {
     // Eased and not timed, because a swing or a throw can end it at any moment.
     const tip_target: f32 = if (inputs.reload_s) |age| (if (age < RELOAD_TIPPED_S) 1 else 0) else 0;
     self.tipped += (tip_target - self.tipped) * settled(RELOAD_SETTLE, step_s);
+    self.shade += (@as(f32, if (inputs.shaded) 1 else 0) - self.shade) * settled(SHADE_SETTLE, step_s);
     self.rounds = inputs.rounds;
     self.low_rounds = weapons.specOf(inputs.weapon).low_rounds;
 
@@ -379,7 +387,7 @@ pub fn uniforms(self: *const Viewmodel, camera: *const gfx_camera.Camera, aspect
         .eye = math.Vec4.fromVec3(back.rotate(pose.offset.neg()), @floatFromInt(self.low_rounds)),
         // A new roll each shot, by the golden angle so no two look alike.
         .state = math.Vec4.init(@sqrt(flash), @as(f32, @floatFromInt(self.shots % 64)) * 2.4, @min(self.kick, 1.0) * BOLT_TRAVEL_M, @floatFromInt(self.rounds)),
-        .muzzle = math.Vec4.fromVec3(self.fit.muzzle, 0),
+        .muzzle = math.Vec4.fromVec3(self.fit.muzzle, 1.0 - self.shade),
         .display = self.fit.display,
         .tints = self.fit.tints,
     };
@@ -543,6 +551,7 @@ fn testInputs(now_ms: u64) UpdateInputs {
         .throw_s = null,
         .reload_s = null,
         .aiming = false,
+        .shaded = false,
         .rounds = 36,
         .weapon = .rifle,
     };

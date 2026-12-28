@@ -29,6 +29,8 @@ With `--director`, the red bots play as one team. They gather, then push through
 
 Online matches have two teams as well. Whoever joins gets the smaller side or the one they ask for, and every player sees the same score, kills, deaths and result as the server.
 
+Players cast shadows on the map, on each other and on themselves.
+
 Two gaps matter most. Online play has only Skyline, because the server does not yet tell clients which map it runs. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
 
 ## Build order
