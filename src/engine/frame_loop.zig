@@ -280,6 +280,8 @@ fn runInputPhase(self: *Engine) u64 {
     builder.press(self, clock.nowNanoseconds());
     if (self.input_state.look_tapped) self.look.worn = !self.look.worn;
     self.input_state.look_tapped = false;
+    if (self.input_state.sync_tapped) switchSync(self, clock.nowNanoseconds());
+    self.input_state.sync_tapped = false;
     assert(self.renderer.in_flight_command_buffer == null);
     looks.refresh(&self.look, clock.nowNanoseconds());
     syncMouseCapture(self);
@@ -305,6 +307,14 @@ fn runInputPhase(self: *Engine) u64 {
     }
 
     return drain.newest_latency_input_ns;
+}
+
+fn switchSync(self: *Engine, now_ns: u64) void {
+    assert(now_ns > 0);
+    self.display_sync = !self.display_sync;
+    self.sync_changed_ns = now_ns;
+    metal.setDisplaySync(&self.renderer, self.display_sync);
+    std.debug.print("[gfx] display sync {s}\n", .{if (self.display_sync) "on" else "off"});
 }
 
 /// `tick.tickAdvance`, unrolled so a server can poll and publish after
@@ -538,6 +548,13 @@ fn sensitivityNote(self: *Engine, buffer: *[48]u8, now_ns: u64) ?[]const u8 {
     // Online the stats already have a note there, about sides.
     if (!just_changed and !(self.input_state.held_stats and self.net == null)) return null;
     return std.fmt.bufPrint(buffer, "- + MOUSE SENSITIVITY {d:.2}", .{sensitivity}) catch unreachable;
+}
+
+/// Which way display sync is, just after a switch.
+fn syncNote(self: *const Engine, now_ns: u64) ?[]const u8 {
+    assert(self.sync_changed_ns <= now_ns);
+    if (self.sync_changed_ns == 0 or now_ns - self.sync_changed_ns >= SENSITIVITY_NOTE_NS) return null;
+    return if (self.display_sync) "Y: DISPLAY SYNC ON" else "Y: DISPLAY SYNC OFF";
 }
 
 /// The client half of the network drive: send inputs, then correct the
@@ -1296,7 +1313,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
         .scope = gfx_viewmodel.scopeShare(&self.viewmodel),
         .world = world,
         .show_stats = self.input_state.held_stats,
-        .side_note = sensitivityNote(self, &note, now_ns) orelse sideNote(self, world, now_ns),
+        .side_note = syncNote(self, now_ns) orelse sensitivityNote(self, &note, now_ns) orelse sideNote(self, world, now_ns),
         .notice = if (client) |ns| switch (network.clientLink(ns)) {
             .joining => "CONNECTING TO THE SERVER",
             .playing => null,

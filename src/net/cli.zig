@@ -20,8 +20,7 @@
 //! Why not a third-party arg parser (Zig has several): CLAUDE
 //! rule 12 (zero dependencies). v1's CLI has exactly three flags;
 //! a hand-rolled parser is ~80 lines and matches our engineering
-//! discipline. A future debug HUD flag (`--no-vsync` etc.) plugs
-//! in via the same `ParseError` shape.
+//! discipline.
 //!
 //! Allocator: zero. Caller hands in a `[]const []const u8` of argv
 //! (typically from `init.minimal.args.toSlice(arena)` in
@@ -136,6 +135,12 @@ pub const Config = struct {
     gun: ?[]const u8 = null,
     /// `--windowed`. Never enter native fullscreen.
     windowed: bool = false,
+    /// `--no-sync` clears it: draw as fast as the screen takes frames, which
+    /// makes the input fresher and may tear the picture.
+    display_sync: bool = true,
+    /// `--screen N`, counted from 1, the one with the menu bar. Null leaves
+    /// the window where macOS opens it.
+    screen: ?u32 = null,
     /// `--look NAME` or `--look FILE`: start in that look. `--tron` is short for
     /// `--look tron`. Like the gun's, it never leaves this machine.
     look: ?[]const u8 = null,
@@ -202,6 +207,8 @@ pub const ParseError = error{
     BadBotCount,
     /// `--side` was neither `blue` nor `red`.
     BadSide,
+    /// `--screen` was not a number from 1 to `limits.MAX_SCREENS`.
+    BadScreen,
 };
 
 // =============================================================================
@@ -331,12 +338,15 @@ const ValueFlag = enum {
     @"--bots",
     @"--teammates",
     @"--side",
+    @"--screen",
 };
 
 /// Flags that stand alone. Returns whether `arg` was one of them.
 fn parseSwitch(cfg: *Config, arg: []const u8) bool {
     if (std.mem.eql(u8, arg, "--windowed")) {
         cfg.windowed = true;
+    } else if (std.mem.eql(u8, arg, "--no-sync")) {
+        cfg.display_sync = false;
     } else if (std.mem.eql(u8, arg, "--tron")) {
         cfg.look = "tron";
     } else if (std.mem.eql(u8, arg, "--director")) {
@@ -409,6 +419,7 @@ fn parseValue(cfg: *Config, flag: ValueFlag, value: []const u8) ParseError!void 
             .east
         else
             return ParseError.BadSide,
+        .@"--screen" => cfg.screen = try parseScreen(value),
     }
 }
 
@@ -460,6 +471,14 @@ fn parseBotCount(text: []const u8) ParseError!u32 {
     const v = std.fmt.parseInt(u32, text, 10) catch return ParseError.BadBotCount;
     if (v > limits.MAX_NET_PLAYERS) return ParseError.BadBotCount;
     return v;
+}
+
+/// Parse `--screen N`'s argument. Whether that screen is connected is only
+/// known once AppKit runs (`cocoa.placeOnScreen`).
+fn parseScreen(text: []const u8) ParseError!u32 {
+    const number = std.fmt.parseInt(u32, text, 10) catch return ParseError.BadScreen;
+    if (number == 0 or number > limits.MAX_SCREENS) return ParseError.BadScreen;
+    return number;
 }
 
 /// Cheap predicate for "looks like a port literal". Used to decide
@@ -790,4 +809,17 @@ test "--windowed sets the flag in any position" {
     try testing.expect(!(try parseArgs(&.{"frag"})).windowed);
     try testing.expect((try parseArgs(&.{ "frag", "--windowed" })).windowed);
     try testing.expect((try parseArgs(&.{ "frag", "--bots", "2", "--windowed" })).windowed);
+}
+
+test "--no-sync and --screen go with any mode, and screens count from 1" {
+    const plain = try parseArgs(&.{"frag"});
+    try testing.expect(plain.display_sync);
+    try testing.expectEqual(null, plain.screen);
+    const chosen = try parseArgs(&.{ "frag", "--screen", "2", "--client", "127.0.0.1:24816", "--no-sync" });
+    try testing.expect(!chosen.display_sync);
+    try testing.expectEqual(2, chosen.screen);
+    for ([_][]const u8{ "0", "-1", "left", "", "17" }) |bad| {
+        try testing.expectError(ParseError.BadScreen, parseArgs(&.{ "frag", "--screen", bad }));
+    }
+    try testing.expectError(ParseError.MissingArgument, parseArgs(&.{ "frag", "--screen" }));
 }

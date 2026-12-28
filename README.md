@@ -82,7 +82,7 @@ by `zig build run`):
 frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bots N] [--teammates N]
      [--side blue|red] [--map NAME | --map SEED | --skyline] [--gun NAME | --gun FILE]
      [--director] [--adviser HOST:PORT] [--drill PLACES] [--windowed]
-     [--look NAME | --look FILE | --tron]
+     [--screen N] [--no-sync] [--look NAME | --look FILE | --tron]
 
   --map NAME           play another map, or serve it to the people who join:
                        skyline_shifting (offline only, because it moves),
@@ -124,6 +124,11 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
                        shoot nobody: --drill bridge,tunnel,plaza. The
                        terminal prints when each one arrived. Offline only
   --windowed           stay in a window instead of going fullscreen
+  --screen N           open on that screen. 1 has the menu bar; a number
+                       that is not connected lists them all
+  --no-sync            draw frames as fast as the screen takes them, not
+                       once per refresh. Aiming reaches the screen sooner,
+                       but the picture can tear. Y switches in the game
   --look NAME          start in another look: tron (black glass, neon edges)
                        or noir (black and white, but for the teams).
                        L switches looks while playing. Only you see it
@@ -180,6 +185,7 @@ A bad flag prints a usage hint and exits before touching Metal or AppKit.
 | `F`              | Melee, with a short lunge       |
 | `R`              | Reload; an empty rifle reloads by itself |
 | `L`              | Switch between the day look and the other one (Tron unless `--look`) |
+| `Y`              | Display sync on or off, to compare tearing with input delay |
 | `T`              | Online: switch sides at your next respawn; again to stay |
 | `-` / `=`        | Mouse sensitivity down or up; hold to keep going |
 | `Tab` (hold)     | Score, time left, players, kill feed and frame times |

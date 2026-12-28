@@ -82,6 +82,7 @@ const KEY_V: u16 = 0x09;
 const KEY_B: u16 = 0x0B;
 const KEY_W: u16 = 0x0D;
 const KEY_R: u16 = 0x0F;
+const KEY_Y: u16 = 0x10;
 const KEY_T: u16 = 0x11;
 const KEY_EQUAL: u16 = 0x18;
 const KEY_L: u16 = 0x25;
@@ -129,6 +130,8 @@ pub const InputState = struct {
     side_tapped: bool,
     /// The player wants the other look (`gfx/look.zig`). Handled the same way.
     look_tapped: bool,
+    /// The player wants display sync the other way. Handled the same way.
+    sync_tapped: bool,
     /// The last building key pressed. The engine clears it once it has acted
     /// (`engine/builder.zig`); the sim never sees it.
     build_tapped: ?Build,
@@ -201,6 +204,7 @@ pub fn initInPlace(self: *InputState) void {
     self.held_stats = false;
     self.side_tapped = false;
     self.look_tapped = false;
+    self.sync_tapped = false;
     self.build_tapped = null;
     self.held_mouse_left = false;
     self.zoomed = false;
@@ -323,6 +327,7 @@ fn applyKeyDown(self: *InputState, ke: input.KeyEvent) void {
         },
         KEY_T => self.side_tapped = true,
         KEY_L => self.look_tapped = true,
+        KEY_Y => self.sync_tapped = true,
         KEY_B => self.build_tapped = .add,
         KEY_X => self.build_tapped = .remove,
         KEY_V => self.build_tapped = .next_shape,

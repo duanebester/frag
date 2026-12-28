@@ -348,6 +348,49 @@ pub fn createWindow(options: WindowOptions) Window {
     };
 }
 
+/// Centre the window on screen `number`, counted from 1, and shrink it if it
+/// is larger: macOS opens it fullscreen on whichever screen holds most of it.
+/// Returns false, and lists the screens, if there is no such screen.
+pub fn placeOnScreen(window: *Window, number: u32) bool {
+    assert(window.ns_window != null);
+    assert(number >= 1);
+    const screens = objc.msg0(objc.Id, objc.cls("NSScreen"), objc.sel("screens"));
+    const count = objc.msg0(c_ulong, screens, objc.sel("count"));
+    if (number > count) {
+        listScreens(screens, @min(count, limits.MAX_SCREENS));
+        return false;
+    }
+    const screen = objc.msg(objc.Id, screens, objc.sel("objectAtIndex:"), .{@as(c_ulong, number - 1)});
+    assert(screen != null);
+
+    const room = objc.msg0(NSRect, screen, objc.sel("visibleFrame"));
+    var frame = objc.msg0(NSRect, window.ns_window, objc.sel("frame"));
+    assert(room.size.width > 0);
+    assert(room.size.height > 0);
+    frame.size.width = @min(frame.size.width, room.size.width);
+    frame.size.height = @min(frame.size.height, room.size.height);
+    frame.origin.x = room.origin.x + (room.size.width - frame.size.width) / 2;
+    frame.origin.y = room.origin.y + (room.size.height - frame.size.height) / 2;
+    objc.msg(void, window.ns_window, objc.sel("setFrame:display:"), .{ frame, @as(bool, false) });
+
+    // Screens can differ in pixels per point.
+    window.scale_factor = objc.msg0(f64, screen, objc.sel("backingScaleFactor"));
+    assert(window.scale_factor > 0);
+    return true;
+}
+
+fn listScreens(screens: objc.Id, count: c_ulong) void {
+    assert(screens != null);
+    assert(count <= limits.MAX_SCREENS);
+    std.debug.print("warning: no such screen. These are connected:\n", .{});
+    for (0..count) |index| {
+        const screen = objc.msg(objc.Id, screens, objc.sel("objectAtIndex:"), .{@as(c_ulong, index)});
+        const name = objc.msg0(objc.Id, screen, objc.sel("localizedName"));
+        const text = objc.msg0([*:0]const u8, name, objc.sel("UTF8String"));
+        std.debug.print("  --screen {d}  {s}, {d} Hz\n", .{ index + 1, text, objc.msg0(i64, screen, objc.sel("maximumFramesPerSecond")) });
+    }
+}
+
 /// Order the window front and make it the key window. Usually called
 /// after `metal.attachLayer` so the first paint shows the cleared
 /// drawable rather than the AppKit default grey.

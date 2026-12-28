@@ -441,5 +441,11 @@ Non-obvious rules learned the hard way. Read before touching these areas.
   the GPU kept busy and 2 to 3 ms when capped at 120 or 240 fps. A GPU that
   slows its clock when it has time to spare would explain that, but nobody has
   measured the clock.
+- Without display sync (`--no-sync`, `Y`), `drawThisRefresh` draws frame after
+  frame and returns at each refresh, because AppKit needs its run loop to end
+  the fullscreen switch. Present with `presentDrawable:`; `atTime:`, even with
+  0, holds it to 120 fps. The built-in screen then stalls for 24 ms at a time
+  on some runs. `drawable_pacing` adds the spare drawable for that, and leaves
+  the 6K at two, where a third would double the age of the input.
 - A ray starting inside a capsule returns `t = 0`; callers treat
   `max_t == 0` as no hit.

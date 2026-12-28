@@ -24,6 +24,9 @@
 //! them raises once; a window under it resets. The raise is one-way: a
 //! spare drawable never hurts pacing, so there is nothing to flap back to.
 //!
+//! It also runs without display sync, where the built-in panel stalls for
+//! three refreshes at a time on some runs with two drawables.
+//!
 //! The module is pure (the caller passes the clock), main-thread only, and
 //! holds a few scalars: no ring, no heap (CLAUDE rule 2).
 

@@ -538,6 +538,10 @@ pub const Engine = struct {
     /// screen.
     sensitivity_seen: f32,
     sensitivity_changed_ns: u64,
+    /// Whether frames wait for the screen's refresh, and when the player last
+    /// switched it.
+    display_sync: bool,
+    sync_changed_ns: u64,
     explore_ns: u64,
 
     /// `--director` only, on a map with parts that change. The stage moves
@@ -639,8 +643,8 @@ pub noinline fn initInPlace(
     self.gpa = gpa;
     clock.init();
 
-    initWindow(self);
-    initView(self, net_config.windowed);
+    initWindow(self, net_config.screen);
+    initView(self, &net_config);
 
     try initWorld(self, gpa);
     errdefer freeWorld(self, gpa);
@@ -698,12 +702,14 @@ pub noinline fn initInPlace(
 }
 
 /// Bring up AppKit: the app, the window, its input ring and the quit path.
-fn initWindow(self: *Engine) void {
+fn initWindow(self: *Engine, screen: ?u32) void {
     // 1. NSApp
     self.ns_app = cocoa.initApplication();
 
     // 2. Window
     self.window = cocoa.createWindow(.{});
+    // A screen that is not there leaves the window where it is.
+    if (screen) |number| _ = cocoa.placeOnScreen(&self.window, number);
 
     // 3. Input wiring. The owner outlives the view because both live
     // inside `Engine` and the `Engine` outlives the run loop.
@@ -747,7 +753,7 @@ fn initWindow(self: *Engine) void {
 }
 
 /// Put our view in the window and a Metal layer in the view.
-fn initView(self: *Engine, windowed: bool) void {
+fn initView(self: *Engine, net_config: *const net_cli.Config) void {
     // Install a minimal main menu. Without this, AppKit has nowhere
     // to dispatch Cmd+Q (it walks the menu tree looking for a
     // matching `keyEquivalent`), so the keystroke falls through to
@@ -775,12 +781,15 @@ fn initView(self: *Engine, windowed: bool) void {
     // happens after `setContentView:` because `setLayer:` is what we
     // actually set during init.
     metal.initInPlace(&self.renderer, self.ns_view, content_size, self.window.scale_factor);
+    self.display_sync = net_config.display_sync;
+    self.sync_changed_ns = 0;
+    metal.setDisplaySync(&self.renderer, self.display_sync);
 
     // perf lever 3: arm the one-shot fullscreen latch. Consumed on
     // the first display-link tick (`stepThunk`) so the toggle fires
     // under a pumping `[NSApp run]`, not here mid-init. `--windowed`
     // skips it.
-    self.fullscreen_pending = limits.FULLSCREEN_ON_LAUNCH and !windowed;
+    self.fullscreen_pending = limits.FULLSCREEN_ON_LAUNCH and !net_config.windowed;
 }
 
 /// Allocate the ECS world and the snapshot ring.
@@ -1741,7 +1750,7 @@ fn stepThunk(context: *anyopaque, target_timestamp_s: f64) bool {
 
     if (self.running) {
         self.frame_in_progress = true;
-        const keep_running = frame_loop.runOneFrame(self, target_timestamp_s);
+        const keep_running = drawThisRefresh(self, target_timestamp_s);
         self.frame_in_progress = false;
 
         // perf lever 3: request native fullscreen exactly once, after
@@ -1759,6 +1768,22 @@ fn stepThunk(context: *anyopaque, target_timestamp_s: f64) bool {
     } else {
         return false;
     }
+}
+
+/// Draw one frame, or without display sync as many as fit before the next
+/// refresh. Returning at each refresh lets AppKit deliver what does not come
+/// as an event, such as the end of the fullscreen switch.
+fn drawThisRefresh(self: *Engine, target_timestamp_s: f64) bool {
+    assert(self.running);
+    assert(self.frame_in_progress);
+    if (self.display_sync) return frame_loop.runOneFrame(self, target_timestamp_s);
+    for (0..limits.MAX_FRAMES_PER_REFRESH) |_| {
+        // No present time: show it at once.
+        if (!frame_loop.runOneFrame(self, 0)) return false;
+        if (self.display_sync) break;
+        if (clock.nowSeconds() >= target_timestamp_s) break;
+    }
+    return true;
 }
 
 /// Thunk bridging `app_delegate.Owner.entered_fullscreen_fn` (an opaque

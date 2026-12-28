@@ -595,12 +595,13 @@ fn submitFrame(
     gpu_counters.attach(command_buffer);
     present_timer.attach(drawable, latency_input_ns);
 
-    objc.msg(
-        void,
-        command_buffer,
-        objc.sel("presentDrawable:atTime:"),
-        .{ drawable, present_at_time_s },
-    );
+    if (present_at_time_s > 0) {
+        objc.msg(void, command_buffer, objc.sel("presentDrawable:atTime:"), .{ drawable, present_at_time_s });
+    } else {
+        // At once. Any time at all, even one long past, holds the frame rate
+        // to 120 with display sync off.
+        objc.msg(void, command_buffer, objc.sel("presentDrawable:"), .{drawable});
+    }
     objc.msg0(void, command_buffer, objc.sel("commit"));
 
     // Released by `waitForInFlightFrame` (CLAUDE rule 22).

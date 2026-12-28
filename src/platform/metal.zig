@@ -229,6 +229,14 @@ pub fn raiseDrawableCount(self: *const Renderer) void {
     assert(count == limits.MAX_DRAWABLES);
 }
 
+/// Wait for the screen's refresh before showing a frame, or show each one at
+/// once, even halfway down the picture.
+pub fn setDisplaySync(self: *const Renderer, on: bool) void {
+    assert(self.layer != null);
+    objc.msg(void, self.layer, objc.sel("setDisplaySyncEnabled:"), .{on});
+    assert(objc.msg0(bool, self.layer, objc.sel("displaySyncEnabled")) == on);
+}
+
 /// Create the command queue, build the `CAMetalLayer`, configure it, and
 /// wire it into `ns_view`. Split out of `initInPlace` to keep that
 /// function under the 70-line limit (CLAUDE rule 5).
