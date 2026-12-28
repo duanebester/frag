@@ -323,15 +323,15 @@ fn runAndCheck(gpa: std.mem.Allocator, course: *vopr.Course, scenario: *const sc
 
     if (failure) |reason| {
         std.debug.print("FAIL\n  {s}\n", .{reason});
-        if (first.places.first) |at| std.debug.print("  first at ({d:.2}, {d:.2}, {d:.2})\n", .{ at.x(), at.y(), at.z() });
+        if (first.places.first orelse first.bodies.first) |at| std.debug.print("  first at ({d:.2}, {d:.2}, {d:.2})\n", .{ at.x(), at.y(), at.z() });
         std.debug.print("  {any}\n", .{first});
         printReplay(seed, options);
         return false;
     }
     if (first.hits.falls > 0) std.debug.print("falls={d} alone={d}  ", .{ first.hits.falls, first.hits.falls_alone });
     std.debug.print(
-        "ok  delivered={d} dropped={d} hits={d} swings={d} blasts={d} deaths={d} rounds={d} moves={d} refusals={d} prediction_error={d:.4}m\n",
-        .{ first.delivered, first.dropped, first.hits.checked, first.hits.swings, first.hits.blasts, first.deaths_total, first.rounds_won, first.sides.moves, first.sides.refusals, first.prediction_error_m_max },
+        "ok  delivered={d} dropped={d} hits={d} swings={d} touches={d}/{d} squeezed={d} blasts={d} deaths={d} rounds={d} moves={d} refusals={d} prediction_error={d:.4}m\n",
+        .{ first.delivered, first.dropped, first.hits.checked, first.hits.swings, first.bodies.touches, first.bodies.shown_touches, first.bodies.squeezed, first.hits.blasts, first.deaths_total, first.rounds_won, first.sides.moves, first.sides.refusals, first.prediction_error_m_max },
     );
     if (conditions.messy) printCrowd(&first);
     people.joins += first.crowd.joins;
@@ -392,7 +392,7 @@ fn runTeamSeed(gpa: std.mem.Allocator, yard: *team_match.Yard, seed: u64, option
         team_match.violation(&first);
     if (failure) |reason| {
         std.debug.print("FAIL\n  {s}\n", .{reason});
-        const at: ?math.Vec3 = first.places.first orelse first.stranded_at orelse first.phantom_at orelse first.stuck_at;
+        const at: ?math.Vec3 = first.places.first orelse first.bodies.first orelse first.stranded_at orelse first.phantom_at orelse first.stuck_at;
         if (at) |point| std.debug.print("  near ({d:.2}, {d:.2}, {d:.2})\n", .{ point.x(), point.y(), point.z() });
         std.debug.print("  {any}\n", .{first});
         printReplay(seed, options);
@@ -412,12 +412,10 @@ fn runTeamSeed(gpa: std.mem.Allocator, yard: *team_match.Yard, seed: u64, option
     sum.standing_max = @max(sum.standing_max, first.standing_max);
     for (&sum.edits_refused, first.edits_refused) |*total, refused| total.* += refused;
     if (first.hits.falls > 0) std.debug.print("falls={d} alone={d}  ", .{ first.hits.falls, first.hits.falls_alone });
-    std.debug.print("ok  hits={d} swings={d} blasts={d} deaths={d} rounds={d} moves={d}/{d} orders={d}/{d} stuck={d:.1}s blocked={d:.1}s built={d}-{d}\n", .{
-        first.hits.checked,                                         first.hits.swings,                                            first.hits.blasts,
-        first.deaths,                                               first.rounds,                                                 first.moves,
-        first.moves + first.refused,                                first.orders - first.orders_refused,                          first.orders,
-        @as(f64, @floatFromInt(first.stuck_ticks)) / limits.SIM_HZ, @as(f64, @floatFromInt(first.blocked_ticks)) / limits.SIM_HZ, first.added,
-        first.removed,
+    std.debug.print("ok  hits={d} swings={d} touches={d} squeezed={d} blasts={d} deaths={d} rounds={d} moves={d}/{d} orders={d}/{d} stuck={d:.1}s blocked={d:.1}s built={d}-{d}\n", .{
+        first.hits.checked, first.hits.swings,                                          first.bodies.touches,                                         first.bodies.squeezed,       first.hits.blasts,
+        first.deaths,       first.rounds,                                               first.moves,                                                  first.moves + first.refused, first.orders - first.orders_refused,
+        first.orders,       @as(f64, @floatFromInt(first.stuck_ticks)) / limits.SIM_HZ, @as(f64, @floatFromInt(first.blocked_ticks)) / limits.SIM_HZ, first.added,                 first.removed,
     });
     return true;
 }

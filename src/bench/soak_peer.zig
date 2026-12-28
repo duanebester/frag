@@ -75,6 +75,7 @@ const net_cli = @import("../net/cli.zig");
 const network = @import("../net/net.zig");
 const sim_network = @import("../net/sim_network.zig");
 const peers = @import("../sim/peer_players.zig");
+const playback = @import("../net/playback.zig");
 const pose_history = @import("../sim/player_history.zig");
 const snapshot = @import("../core/snapshot.zig");
 const socket = @import("../platform/socket.zig");
@@ -156,6 +157,9 @@ pub const SoakPeer = struct {
     /// Client-only input + predicted-state ring for reconciliation.
     /// Null on the server; ~7 KiB per client allocation.
     input_history: ?*input_log.InputHistory,
+    /// Client-only: where it shows everybody else, as in the engine.
+    /// Nobody until `soakPeerShowOthers` runs.
+    others: ?*playback.Playback,
 
     // -- Networking -----------------------------------------------------
     net: *network.NetState,
@@ -235,6 +239,7 @@ noinline fn soakPeerInitInPlaceOn(
     // honest (CLAUDE rule 10: shrink scope).
     self.input_history = null;
     self.player_history = null;
+    self.others = null;
     try soakPeerAllocHistories(self, gpa, cfg.mode);
 
     // 5. Sim init. Spawns the local player at test-arena spawn 0
@@ -334,7 +339,10 @@ fn soakPeerAllocHistories(
             const h = try gpa.create(input_log.InputHistory);
             errdefer gpa.destroy(h);
             input_log.inputHistoryInitInPlace(h);
+            const others = try gpa.create(playback.Playback);
+            others.initInPlace();
             self.input_history = h;
+            self.others = others;
         },
         .server => {
             const h = try gpa.create(pose_history.PlayerHistory);
@@ -386,6 +394,7 @@ fn soakPeerAttachSimSurfaces(self: *SoakPeer, mode: net_cli.Mode) void {
             tick.simAttachPeerPlayers(&self.sim, null, null, null);
             tick.simAttachInputHistory(&self.sim, self.input_history);
             tick.simAttachPlayerHistory(&self.sim, null);
+            self.sim.shown = &self.others.?.gunfire.shown;
         },
         .offline => unreachable,
     }
@@ -405,6 +414,10 @@ pub fn soakPeerDeinit(self: *SoakPeer) void {
     if (self.player_history) |h| {
         gpa.destroy(h);
         self.player_history = null;
+    }
+    if (self.others) |others| {
+        gpa.destroy(others);
+        self.others = null;
     }
     gpa.destroy(self.peer_players);
     gpa.destroy(self.audio_event_ring);
@@ -461,6 +474,30 @@ pub fn soakPeerClientStep(client: *SoakPeer, command: *const input_state.FrameCo
     const now_tick: u32 = @intCast(client.sim.tick_index);
     network.netTick(client.net, now_tick, soakPeerLatestPublished(client));
     network.clientSendRecentInputs(client.net, client.input_history.?, client.sim.tick_index, client.net.counters.latest_decoded_tick);
+}
+
+/// Bring the people a client shows up to `now_ns`, as the engine does for
+/// each frame it draws (`advanceOthers` in `frame_loop.zig`). The client's
+/// next tick then runs into them.
+pub fn soakPeerShowOthers(client: *SoakPeer, now_ns: u64) void {
+    assert(!client.is_host);
+    assert(now_ns > 0);
+    const world = soakPeerLatestPublished(client) orelse return;
+    const others = client.others.?;
+    others.advance(.{
+        .own = .{ .prev = world, .latest = world },
+        .history = client.net.history,
+        .newest_tick = client.net.counters.latest_decoded_tick,
+        .own_id = client.net.client_handshake.response.client_id,
+        .now_ns = now_ns,
+    });
+    others.gunfire.show(&others.before, &others.after, others.alpha, &.{
+        .bvh = client.bvh,
+        .rings = .{ .decals = client.decal_ring, .tracers = client.tracer_ring, .hit_sparks = null },
+        .audio_events = client.audio_event_ring,
+        .tick_index = client.sim.tick_index,
+        .teams = client.sim.teams,
+    });
 }
 
 /// Drain the audio event ring inline so it doesn't overrun

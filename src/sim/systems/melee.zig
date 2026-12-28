@@ -13,6 +13,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const accel = @import("../../core/bvh.zig");
+const bodies = @import("bodies.zig");
 const damage = @import("damage.zig");
 const math = @import("../../core/math.zig");
 const pawn = @import("../../game/player.zig");
@@ -33,8 +34,13 @@ pub const REACH_M: f32 = 1.7;
 /// Feet to feet. Someone on a crate is in reach, someone on a floor above
 /// is not.
 const REACH_HEIGHT_M: f32 = 1.4;
-/// Half the swing's width: 50 degrees either side of the view.
+/// Half the swing's width: 50 degrees either side of the view, and 85 for
+/// someone at arm's length. Enemies are solid, so a dash that meets one off
+/// centre slides around them, and whoever still touches the attacker's
+/// shoulder should feel it.
 const FACING_COSINE: f32 = 0.643;
+const CLOSE_FACING_COSINE: f32 = 0.087;
+const CLOSE_M: f32 = bodies.TOUCH_M + 0.3;
 
 /// Distance to `target` if this tick of `attacker`'s swing can hit it.
 pub fn reaches(attacker: *const pawn.Player, target: *const pawn.Player, bvh: *const accel.Bvh) ?f32 {
@@ -48,7 +54,8 @@ pub fn reaches(attacker: *const pawn.Player, target: *const pawn.Player, bvh: *c
     if (flat > REACH_M) return null;
     // Two players can overlap, and then there is no direction to face.
     const ahead = way.x() * @cos(attacker.yaw) + way.y() * @sin(attacker.yaw);
-    if (flat > 0.1 and ahead < FACING_COSINE * flat) return null;
+    const facing: f32 = if (flat < CLOSE_M) CLOSE_FACING_COSINE else FACING_COSINE;
+    if (flat > 0.1 and ahead < facing * flat) return null;
     const distance = way.length();
     if (distance > 0.1) {
         const ray = math.Ray.init(attacker.position, way.scale(1 / distance));

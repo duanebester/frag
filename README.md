@@ -178,7 +178,8 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
                        runs bots; it sees them as players
   --teammates N        N bots on your side: offline 3 by default on Skyline,
                        0 elsewhere. With any, there are two teams: each
-                       spawns at its own end, shots pass through teammates,
+                       spawns at its own end, you and your shots pass
+                       through teammates but not through enemies,
                        and the first side to 30 kills wins, or whoever
                        leads after ten minutes. If that is a tie, they play
                        on until one side leads. The clock runs only while

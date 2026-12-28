@@ -71,6 +71,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const accel = @import("../core/bvh.zig");
+const bodies = @import("../sim/systems/bodies.zig");
 const input_history = @import("../sim/input_history.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
@@ -207,6 +208,7 @@ pub fn reconcile(
     player: *pawn.Player,
     sim_tick_index: u64,
     bvh: *const accel.Bvh,
+    enemies: []const math.Vec3,
     counters: *Counters,
 ) Outcome {
     counters.invocations_total += 1;
@@ -263,7 +265,7 @@ pub fn reconcile(
     }
 
     snapPlayerFromSnapshot(player, authoritative, &predicted.player);
-    replayCommands(player, history, snap_tick, last_predicted_tick, bvh);
+    replayCommands(player, history, snap_tick, last_predicted_tick, bvh, enemies);
 
     counters.snapped_total += 1;
     counters.replay_ticks_total += replay_ticks;
@@ -336,6 +338,7 @@ fn replayCommands(
     snap_tick: u32,
     last_predicted_tick: u32,
     bvh: *const accel.Bvh,
+    enemies: []const math.Vec3,
 ) void {
     assert(last_predicted_tick > snap_tick);
     assert(last_predicted_tick - snap_tick <= MAX_REPLAY_TICKS);
@@ -345,7 +348,12 @@ fn replayCommands(
     while (t <= last_predicted_tick) : (t += 1) {
         const slot = input_history.inputHistoryLookup(history, t);
         const cmd: input_state.FrameCommand = if (slot) |s| s.cmd else input_state.zero_command;
+        const before = player.position;
         pawn.update(player, &cmd, tick_period_s, bvh);
+        // Against where they are shown now. Where they were at each of
+        // these ticks is a few centimetres off, which the next snapshot
+        // settles.
+        bodies.block(player, before, enemies, bvh);
     }
 }
 
@@ -420,7 +428,7 @@ test "no_history: tick without matching history entry returns no_history" {
 
     var player = makePlayerAt(0);
     var counters = Counters{};
-    const outcome = reconcile(h, snap, 1, &player, 6, bvh, &counters);
+    const outcome = reconcile(h, snap, 1, &player, 6, bvh, &.{}, &counters);
 
     try testing.expectEqual(Outcome.no_history, outcome);
     try testing.expectEqual(@as(u64, 1), counters.no_history_total);
@@ -441,7 +449,7 @@ test "slot_absent: my_slot >= snap.player_count returns slot_absent" {
 
     var player = makePlayerAt(0);
     var counters = Counters{};
-    const outcome = reconcile(h, snap, 1, &player, 6, bvh, &counters);
+    const outcome = reconcile(h, snap, 1, &player, 6, bvh, &.{}, &counters);
 
     try testing.expectEqual(Outcome.slot_absent, outcome);
     try testing.expectEqual(@as(u64, 1), counters.slot_absent_total);
@@ -467,7 +475,7 @@ test "in_sync: predicted matches authoritative within threshold" {
     // Local player matches the prediction (no mutation expected).
     var player = predicted;
     var counters = Counters{};
-    const outcome = reconcile(h, snap, 1, &player, 11, bvh, &counters);
+    const outcome = reconcile(h, snap, 1, &player, 11, bvh, &.{}, &counters);
 
     try testing.expectEqual(Outcome.in_sync, outcome);
     try testing.expectEqual(@as(u64, 1), counters.in_sync_total);
@@ -498,7 +506,7 @@ test "snapped_and_replayed: mismatch triggers snap with no replay needed" {
     var counters = Counters{};
     // sim_tick_index = 11 means last_predicted = 10 = snap.tick.
     // No replay ticks needed.
-    const outcome = reconcile(h, snap, 1, &player, 11, bvh, &counters);
+    const outcome = reconcile(h, snap, 1, &player, 11, bvh, &.{}, &counters);
 
     try testing.expectEqual(Outcome.snapped_and_replayed, outcome);
     try testing.expectEqual(@as(u64, 1), counters.snapped_total);
@@ -542,7 +550,7 @@ test "snapped_and_replayed: replay walks predicted commands forward" {
 
     var counters = Counters{};
     // sim_tick_index = 14 → last_predicted = 13. Replay 11..13 = 3 ticks.
-    const outcome = reconcile(h, snap, 1, &player, 14, bvh, &counters);
+    const outcome = reconcile(h, snap, 1, &player, 14, bvh, &.{}, &counters);
 
     try testing.expectEqual(Outcome.snapped_and_replayed, outcome);
     try testing.expectEqual(@as(u64, 1), counters.snapped_total);
@@ -579,7 +587,7 @@ test "replay_too_long: snapshot older than MAX_REPLAY_TICKS is skipped" {
     // sim_tick_index = MAX_REPLAY_TICKS + 5 → replay distance =
     // MAX_REPLAY_TICKS + 3 (> cap).
     const sim_tick: u64 = MAX_REPLAY_TICKS + 5;
-    const outcome = reconcile(h, snap, 1, &player, sim_tick, bvh, &counters);
+    const outcome = reconcile(h, snap, 1, &player, sim_tick, bvh, &.{}, &counters);
 
     try testing.expectEqual(Outcome.replay_too_long, outcome);
     try testing.expectEqual(@as(u64, 1), counters.replay_too_long_total);
@@ -601,9 +609,9 @@ test "counters: invocations_total counts every call regardless of outcome" {
 
     var player = makePlayerAt(0);
     var counters = Counters{};
-    _ = reconcile(h, snap, 1, &player, 6, bvh, &counters);
-    _ = reconcile(h, snap, 1, &player, 6, bvh, &counters);
-    _ = reconcile(h, snap, 1, &player, 6, bvh, &counters);
+    _ = reconcile(h, snap, 1, &player, 6, bvh, &.{}, &counters);
+    _ = reconcile(h, snap, 1, &player, 6, bvh, &.{}, &counters);
+    _ = reconcile(h, snap, 1, &player, 6, bvh, &.{}, &counters);
 
     try testing.expectEqual(@as(u64, 3), counters.invocations_total);
 }
@@ -646,7 +654,29 @@ test "a correction in the middle of a swing plays out the rest of the swing" {
         snap.players[1].velocity.linear = server.velocity;
     }
     var counters = Counters{};
-    try testing.expectEqual(Outcome.snapped_and_replayed, reconcile(h, snap, 1, &client, last + 1, bvh, &counters));
+    try testing.expectEqual(Outcome.snapped_and_replayed, reconcile(h, snap, 1, &client, last + 1, bvh, &.{}, &counters));
     try testing.expectApproxEqAbs(server.position.x(), client.position.x(), 1e-3);
     try testing.expectEqual(server.melee_ticks, client.melee_ticks);
+}
+
+test "a replay stops at an enemy, as the live tick does" {
+    // The client ran into somebody standing 2 m ahead. A replay without them
+    // would end inside, and the picture would jump with every snapshot.
+    const gpa = testing.allocator;
+    const bvh = try makeBvh(gpa);
+    defer gpa.destroy(bvh);
+    const h = try makeHistory(gpa);
+    defer gpa.destroy(h);
+    const snap = try makeSnapshot(gpa);
+    defer gpa.destroy(snap);
+    var player = makePlayerAt(0);
+    var cmd = zeroCmd();
+    cmd.move_forward = 1;
+    const last: u32 = 50;
+    for (1..last + 1) |t| _ = input_history.inputHistoryRecord(h, @intCast(t), cmd, &player);
+    populateSnapshotPlayer(snap, 1, 1, player.position.add(math.Vec3.init(0.05, 0, 0)));
+    var counters: Counters = .{};
+    const enemy = player.position.add(math.Vec3.init(2, 0, 0));
+    try testing.expectEqual(Outcome.snapped_and_replayed, reconcile(h, snap, 1, &player, last + 1, bvh, &.{enemy}, &counters));
+    try testing.expectApproxEqAbs(bodies.TOUCH_M, enemy.sub(player.position).length(), 0.01);
 }

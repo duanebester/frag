@@ -27,6 +27,7 @@ const accel = @import("../core/bvh.zig");
 const ai_bot = @import("../ai/bot.zig");
 const additions = @import("../geom/addition.zig");
 const architects = @import("../ai/architect.zig");
+const body_check = @import("body_check.zig");
 const geom = @import("../geom/comptime.zig");
 const damage = @import("../sim/systems/damage.zig");
 const directors = @import("../ai/director.zig");
@@ -235,6 +236,7 @@ pub const Outcome = struct {
     stuck_at: ?math.Vec3 = null,
     /// Longest the map waited for someone in its way.
     blocked_ticks: u32 = 0,
+    bodies: body_check.Tally = .{},
 };
 
 /// The checker's own idea of the match.
@@ -278,6 +280,7 @@ const Match = struct {
     /// What they are taking away.
     removing: ?additions.Addition,
     book: Book,
+    bodies: body_check.BodyCheck,
     outcome: Outcome,
 
     fn bots(self: *const Match) u32 {
@@ -335,6 +338,7 @@ pub fn run(gpa: std.mem.Allocator, yard: *Yard, seed: u64, ticks: u32) !Outcome 
         _ = soak_peer.soakPeerDrainAudio(server);
         readHits(self, reset);
         checkBook(self, reset);
+        self.bodies.look(&server.sim);
         _ = vopr.checkPlaces(yard.course, &self.book.positions, &server.sim, &self.outcome.places);
         watchProgress(self);
         findStranded(self);
@@ -343,6 +347,7 @@ pub fn run(gpa: std.mem.Allocator, yard: *Yard, seed: u64, ticks: u32) !Outcome 
             self.outcome.fingerprint = std.hash.XxHash3.hash(self.outcome.fingerprint, std.mem.asBytes(snap));
         }
     }
+    self.outcome.bodies = self.bodies.tally;
     return self.outcome;
 }
 
@@ -351,6 +356,7 @@ noinline fn matchInitInPlace(self: *Match, yard: *Yard, server: *soak_peer.SoakP
     self.yard = yard;
     self.conditions = conditions;
     self.server = server;
+    self.bodies = .{};
     self.outcome = .{ .fingerprint = seed };
     self.ground = yard.known();
     self.walker.initInPlace();
@@ -888,6 +894,7 @@ pub fn violation(outcome: *const Outcome) ?[]const u8 {
     assert(outcome.hits.invalid <= 3 * (outcome.hits.checked + outcome.hits.swings + outcome.hits.blasts + outcome.hits.falls));
     if (outcome.places.off_map != 0) return "a player left the map";
     if (outcome.places.in_wall != 0) return "a player was inside something solid";
+    if (outcome.bodies.entered != 0) return "a player went into an enemy";
     if (outcome.hits.invalid != 0) return "a hit landed that could not have";
     if (outcome.betrayals != 0) return "someone hurt a teammate";
     if (outcome.wrong_scores != 0) return "the score does not match the kills";

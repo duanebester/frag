@@ -86,6 +86,10 @@ somebody a bug. Read the part you are about to touch.
   snapshots the client has confirmed (`net/server.zig`), and at 25 ticks back
   (`limits.MAX_REWIND_TICKS`). Playback that ran further behind than
   `MAX_VIEW_LAG_TICKS` would make honest shots miss.
+- Enemies are solid (`sim/systems/bodies.zig`), so whatever moves a player
+  with `pawn.update` in a match must call `bodies.block` after it. A client
+  blocks against the people it shows, in the live tick and in a replay.
+  VOPR fails when anyone gets deeper into an enemy (`bench/body_check.zig`).
 - Only the server's word marks a hit online. `net/hit_feed.zig` repeats each
   hit at the end of every snapshot until the client confirms one. The client
   must read those hits even from a snapshot it cannot decode, because the

@@ -19,6 +19,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const accel = @import("../core/bvh.zig");
+const bodies = @import("../sim/systems/bodies.zig");
 const decal = @import("../sim/decal_ring.zig");
 const geom = @import("../geom/comptime.zig");
 const input_state = @import("../game/input_state.zig");
@@ -223,8 +224,10 @@ fn step(space: *Workspace, ground: *const tactics.Ground, t: u32) void {
         if (was_hurt and !fighter.mind.hurt) space.outcome.recovered += 1;
         space.outcome.lanes[fighter.mind.lane].ticks += 1;
     }
-    for (fighters, &commands, alive) |*fighter, *command, living| {
+    for (fighters, &commands, alive, 0..) |*fighter, *command, living, side| {
+        const before = fighter.player.position;
         if (living) pawn.update(&fighter.player, command, DT, ground.bvh);
+        if (living and alive[1 - side]) bodies.block(&fighter.player, before, &.{fighters[1 - side].player.position}, ground.bvh);
         weapons.holsterForSwing(&fighter.weapon, command, &fighter.player);
         fighter.trail[t % tactics.AIM_LAG_TICKS] = fighter.player.position;
     }

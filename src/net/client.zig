@@ -47,6 +47,7 @@ const transport = @import("transport.zig");
 const reconcile = @import("reconcile.zig");
 const input_log = @import("../sim/input_history.zig");
 const pawn = @import("../game/player.zig");
+const math = @import("../core/math.zig");
 const vitals = @import("../sim/health.zig");
 const accel = @import("../core/bvh.zig");
 
@@ -615,6 +616,7 @@ pub fn netReconcileLocal(
     sim_player: *pawn.Player,
     sim_tick_index: u64,
     bvh: *const accel.Bvh,
+    enemies: []const math.Vec3,
 ) reconcile.Outcome {
     // Pre: only client mode reconciles. Server / offline are
     // no-ops; surfaced as `slot_absent` so a tested caller can
@@ -667,6 +669,7 @@ pub fn netReconcileLocal(
         sim_player,
         sim_tick_index,
         bvh,
+        enemies,
         &self.reconcile_counters,
     );
 

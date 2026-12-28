@@ -63,6 +63,7 @@ const assert = std.debug.assert;
 const archetype = @import("../ecs/archetype.zig");
 const audio_event_ring = @import("../audio/event_ring.zig");
 const accel = @import("../core/bvh.zig");
+const bodies = @import("systems/bodies.zig");
 const components = @import("components.zig");
 const decal = @import("decal_ring.zig");
 const stages = @import("stage.zig");
@@ -721,7 +722,10 @@ pub fn tickOnce(self: *SimState, dt_seconds: f32, cmd: *const input_state.FrameC
     // Order against the ECS integration is irrelevant in Pass 7.2
     // (the player's capsule sweep tests the static BVH only — the
     // moving-collidable archetype isn't part of that mesh).
+    const before = self.player.position;
     pawn.update(&self.player, &host_cmd, dt_seconds, self.bvh);
+    var room: bodies.Room = undefined;
+    bodies.block(&self.player, before, bodies.enemiesOf(self, vitals.HOST_INDEX, &room), self.bvh);
 
     // Pass 8.7.2 — advance every active peer player. No-op when
     // sim isn't attached to a `PeerPlayers` (offline / client /

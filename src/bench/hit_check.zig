@@ -26,6 +26,12 @@ const weapons = @import("../sim/weapons.zig");
 /// one tick off moves the surface about 5 cm, still ten times this.
 const HIT_TOLERANCE_M: f32 = 0.005;
 
+/// Half the width of a swing, and of one at somebody within arm's length.
+const SWING_DEGREES: f32 = 50;
+const CLOSE_SWING_DEGREES: f32 = 85;
+const CLOSE_SWING_M: f32 = 1.1;
+const SWING_TOLERANCE_DEGREES: f32 = 0.5;
+
 /// Where each slot stood just before its own move this tick. Only a match
 /// without lag history needs it.
 pub const Before = [limits.MAX_NET_PLAYERS]math.Vec3;
@@ -70,8 +76,8 @@ pub fn countInvalid(sim: *const tick.SimState, log: *const damage.HitLog, before
     return invalid;
 }
 
-/// Whether a melee hit from the tick just run was close enough, with no
-/// wall between. Nobody has moved since, not even the dead.
+/// Whether a melee hit from the tick just run was close enough and in front
+/// of the attacker, with no wall between. Nobody has moved since, not even the dead.
 pub fn swingCouldLand(sim: *const tick.SimState, hit: *const combat_log.Hit) bool {
     assert(hit.kind == .melee);
     const seat = if (hit.victim == limits.MAX_NET_PLAYERS) 0 else hit.victim + 1;
@@ -79,7 +85,15 @@ pub fn swingCouldLand(sim: *const tick.SimState, hit: *const combat_log.Hit) boo
     const way = victim.position.sub(hit.from);
     const distance = way.length();
     assert(std.math.isFinite(distance));
-    if (@sqrt(way.x() * way.x() + way.y() * way.y()) > melee.REACH_M + HIT_TOLERANCE_M) return false;
+    const flat = @sqrt(way.x() * way.x() + way.y() * way.y());
+    if (flat > melee.REACH_M + HIT_TOLERANCE_M) return false;
+    const attacker = seatPlayer(sim, if (hit.attacker == limits.MAX_NET_PLAYERS) 0 else hit.attacker + 1) orelse return false;
+    if (flat > 0.1) {
+        const turn = std.math.atan2(way.y(), way.x()) - attacker.yaw;
+        const off_degrees = std.math.radiansToDegrees(@abs(std.math.atan2(@sin(turn), @cos(turn))));
+        const width = if (flat < CLOSE_SWING_M + HIT_TOLERANCE_M) CLOSE_SWING_DEGREES else SWING_DEGREES;
+        if (off_degrees > width + SWING_TOLERANCE_DEGREES) return false;
+    }
     if (distance < 0.1) return true;
     return !accel.traceRay(sim.bvh, math.Ray.init(hit.from, way.scale(1 / distance)), distance).hit;
 }

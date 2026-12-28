@@ -18,7 +18,9 @@
 //! player could. In a fight each turns toward the nearest live player in
 //! its own view of the world with the gameplay bot's aim (`ai_bot.aimAt`)
 //! and fires when the aim settles. A client aims at where it *sees* a
-//! target, so its hits depend on lag-comp rewinding to that view.
+//! target, so its hits depend on lag-comp rewinding to that view. Every
+//! third player instead runs people down and swings at them, so that bodies
+//! meet (`bench/body_check.zig`).
 //!
 //! In a messy scenario people also come and go, lines go dead and packets
 //! arrive damaged (`bench/crowd.zig`).
@@ -34,6 +36,8 @@ const assert = std.debug.assert;
 
 const accel = @import("../core/bvh.zig");
 const ai_bot = @import("../ai/bot.zig");
+const bodies = @import("../sim/systems/bodies.zig");
+const body_check = @import("body_check.zig");
 const combat_log = @import("../sim/combat_log.zig");
 const crowds = @import("crowd.zig");
 const damage = @import("../sim/systems/damage.zig");
@@ -94,6 +98,9 @@ const GO_TO_TICKS_MAX: u32 = 45 * limits.SIM_HZ;
 /// The capsule is 0.4 m wide and is pushed out of walls every tick, so
 /// being squeezed this far in is never normal contact.
 const WALL_CLEARANCE_M: f32 = 0.2;
+
+/// From here a chaser leaves its route and runs straight at somebody.
+const CHARGE_M: f32 = 4;
 
 comptime {
     assert(SETTLE_TICKS > limits.SIM_HZ * 4 + vitals.RESPAWN_DELAY_TICKS);
@@ -222,6 +229,7 @@ pub const Outcome = struct {
     refused_inputs: u64,
     crowd: crowds.Tally,
     sides: side_check.Tally,
+    bodies: body_check.Tally,
     /// Player-ticks spent off the map or inside something solid.
     places: PlaceTally,
     /// Bit i is set when someone entered the map's zone i.
@@ -438,6 +446,7 @@ const Judge = struct {
     combat_seen: u64,
     tally: HitTally,
     sides: side_check.SideCheck = .{},
+    bodies: body_check.BodyCheck = .{},
     /// The server's side by slot, since that slot's player joined.
     dealt: [limits.MAX_NET_PLAYERS]Account,
     /// The clients' side by crowd seat, since the client last joined.
@@ -535,6 +544,7 @@ const Judge = struct {
         outcome.boards_checked = self.boards_checked;
         outcome.rounds_won = self.rounds_won;
         outcome.sides = self.sides.tally;
+        outcome.bodies = self.bodies.tally;
         assert(outcome.clients_misled <= crowd.count);
     }
 
@@ -544,6 +554,7 @@ const Judge = struct {
         assert(self.log.count <= self.log.records.len);
         assert(self.combat_seen <= sim.combat.total);
         self.sides.look(sim);
+        self.bodies.look(sim);
         self.tally.checked += self.log.count;
         self.tally.invalid += hit_check.countInvalid(sim, &self.log, null);
         self.log.count = 0;
@@ -738,22 +749,7 @@ fn stepTick(
             .my_id = clientPlayerId(client),
             .teams = server.sim.teams,
         });
-        soak_peer.soakPeerClientStep(client, &command);
-
-        // The bot soak skips this; the VOPR runs it, because client
-        // prediction under loss and reordering is what it is here to test.
-        _ = network.netReconcileLocal(
-            client.net,
-            client.input_history.?,
-            &client.sim.player,
-            client.sim.tick_index,
-            client.bvh,
-        );
-        const view_tick = client.net.counters.latest_decoded_tick;
-        while (network.clientNextThrow(client.net, view_tick)) |throw| grenade.showThrow(&client.sim, &throw, view_tick - throw.tick);
-        if (network.clientPlayer(client.net)) |player| respawn.adoptOwnPlayer(&client.sim, player, client.net.counters.latest_decoded_tick);
-        if (network.clientBoard(client.net)) |board| referee.adopt(&client.sim, &client.teams, &board);
-        _ = soak_peer.soakPeerDrainAudio(client);
+        stepClient(client, &command, &judge.bodies, t);
     }
 
     judge.listen(crowd);
@@ -774,6 +770,36 @@ fn stepTick(
     if (soak_peer.soakPeerLatestPublished(server)) |snap| network.serverPublishToPeers(server.net, snap, t);
     soak_peer.reconcilePeerPlayersHarness(server);
     _ = soak_peer.soakPeerDrainAudio(server);
+}
+
+/// One tick of a client, in the engine's order: move, hear from the server,
+/// correct the move, and only then show people where they are by now.
+fn stepClient(client: *soak_peer.SoakPeer, command: *const input_state.FrameCommand, watch: *body_check.BodyCheck, t: u32) void {
+    assert(!client.is_host);
+    assert(t > 0);
+    const from = client.sim.player.position;
+    soak_peer.soakPeerClientStep(client, command);
+    watch.lookAtShown(&client.sim, from);
+
+    // The bot soak skips this; the VOPR runs it, because client
+    // prediction under loss and reordering is what it is here to test.
+    var room: bodies.Room = undefined;
+    const outcome = network.netReconcileLocal(
+        client.net,
+        client.input_history.?,
+        &client.sim.player,
+        client.sim.tick_index,
+        client.bvh,
+        bodies.enemiesOf(&client.sim, vitals.HOST_INDEX, &room),
+    );
+    // A replay sets out from where the server says the player was.
+    if (outcome == .snapped_and_replayed) watch.lookAtShown(&client.sim, network.clientPlayer(client.net).?.transform.position);
+    const view_tick = client.net.counters.latest_decoded_tick;
+    while (network.clientNextThrow(client.net, view_tick)) |throw| grenade.showThrow(&client.sim, &throw, view_tick - throw.tick);
+    if (network.clientPlayer(client.net)) |player| respawn.adoptOwnPlayer(&client.sim, player, client.net.counters.latest_decoded_tick);
+    if (network.clientBoard(client.net)) |board| referee.adopt(&client.sim, &client.teams, &board);
+    soak_peer.soakPeerShowOthers(client, @as(u64, t) * tick.TICK_PERIOD_NS);
+    _ = soak_peer.soakPeerDrainAudio(client);
 }
 
 /// What a bot knows: itself, and the last world it was told about.
@@ -804,18 +830,46 @@ fn commandFor(course: *const Course, cast: *Cast, seat: u32, director: ?*const D
         .fight => null,
     };
     const fighting = zone == null;
+    const target = if (fighting) nearestTarget(world, view.my_id, view.me.position, view.teams) else null;
+    // Every third player runs people down and only swings. Left to roam,
+    // hardly anybody ever gets near enough to touch.
+    if (seat % 3 == 2) if (target) |point| return chaseCommand(course, cast, seat, view.me, point);
     if (walker.goal == null) pickGoal(course, walker, zone, &cast.randoms[seat]);
     const push = pathing.steer(walker, &cast.planner, course.routes, view.me);
     // Never settle: a goal on a zone's edge can leave a player a hair
     // outside it, so a `go_to` keeps roaming the zone until all are in.
     if (push.arrived) walker.goal = null;
 
-    const target = if (fighting) nearestTarget(world, view.my_id, view.me.position, view.teams) else null;
     var command = fightCommand(view.me, target);
     // Every third player brings the sniper, so both weapons meet the network.
     if (seat % 3 == 1) command.weapon = .sniper;
     pathing.steerCommand(&command, view.me, push);
     assert(command.fire == 0.0 or command.fire == 1.0);
+    return command;
+}
+
+/// Follow a route to `target`, and run straight at them for the last bit.
+fn chaseCommand(course: *const Course, cast: *Cast, seat: u32, me: *const pawn.Player, target: math.Vec3) input_state.FrameCommand {
+    assert(target.isFinite());
+    const walker = &cast.walkers[seat];
+    const way = target.sub(me.position);
+    const flat = @sqrt(way.x() * way.x() + way.y() * way.y());
+    var command = fightCommand(me, target);
+    command.fire = 0;
+    command.grenade = 0;
+    const same_floor = @abs(way.z()) < pawn.PLAYER_HEIGHT;
+    if (same_floor and flat > 0.1 and flat < CHARGE_M) {
+        // Whatever route there was ends somewhere else by now.
+        walker.goal = null;
+        pathing.steerCommand(&command, me, .{ .x = way.x() / flat, .y = way.y() / flat, .jump = false, .arrived = false });
+        return command;
+    }
+    const lost = if (walker.goal) |goal| course.routes.positions[goal].sub(target).length() > 2 * CHARGE_M else true;
+    if (lost) walker.setGoal(pathing.nearestPlace(course.routes, target), &cast.randoms[seat]);
+    const push = pathing.steer(walker, &cast.planner, course.routes, me);
+    if (push.arrived) walker.goal = null;
+    pathing.steerCommand(&command, me, push);
+    assert(command.fire == 0);
     return command;
 }
 
@@ -910,6 +964,7 @@ fn outcomeOf(crowd: *const crowds.Crowd, server_fingerprint: u64) Outcome {
         .corrupted = sim_net.counters.corrupted_total,
         .crowd = crowd.tally,
         .sides = .{},
+        .bodies = .{},
         .calm_hit = 0,
         .calm_missed = 0,
         .queue_full = sim_net.counters.queue_full_total,
@@ -1001,6 +1056,8 @@ pub fn violation(outcome: *const Outcome, conditions: *const Conditions) ?[]cons
     if (outcome.places.unseen != 0) return "the server let in more players than a snapshot can show";
     if (outcome.places.off_map != 0) return "a player left the map";
     if (outcome.places.in_wall != 0) return "a player was inside something solid";
+    if (outcome.bodies.entered != 0) return "a player went into an enemy";
+    if (outcome.bodies.shown_entered != 0) return "a client let its player into an enemy it shows";
     if (outcome.step_unfinished != null) return "a player never reached the zone it was sent to";
     if (outcome.clients_misled != 0) return "a client did not hear of exactly the hits it dealt and took";
     if (outcome.boards_wrong != 0) return "a client disagrees with the server about the sides, the round or the score";
@@ -1056,6 +1113,9 @@ test "vopr: one faulty seed walks, fights, replays, and holds every invariant" {
     try testing.expect(wild.crowd.losses > 0);
     try testing.expect(wild.crowd.early > 0);
     try testing.expect(wild.crowd.joins > chaos.client_count);
+    // People met, so that nobody going into an enemy means something.
+    try testing.expect(wild.bodies.touches > 0);
+    try testing.expect(wild.bodies.shown_touches > 0);
 
     // The same map played by two teams of bots with a director.
     var yard = try team_match.Yard.init(std.heap.page_allocator, &course, &@import("../maps/arena.zig").desc);

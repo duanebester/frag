@@ -1511,7 +1511,7 @@ test "netReconcileLocal: server mode is a no-op (returns slot_absent)" {
     var player: pawn.Player = undefined;
     pawn.initInPlace(&player, math.Vec3.init(0, 0, 1), 0);
 
-    const outcome = netReconcileLocal(server, history, &player, 1, bvh);
+    const outcome = netReconcileLocal(server, history, &player, 1, bvh, &.{});
     try testing.expectEqual(reconcile.Outcome.slot_absent, outcome);
     // Counters stay at zero — server doesn't reconcile.
     try testing.expectEqual(@as(u64, 0), server.reconcile_counters.invocations_total);
@@ -1537,7 +1537,7 @@ test "netReconcileLocal: pre-handshake client returns slot_absent (sentinel)" {
     // function returns slot_absent without touching the snapshot
     // or history.
     try testing.expectEqual(@as(u32, limits.MAX_PLAYERS), client.client_my_slot);
-    const outcome = netReconcileLocal(client, history, &player, 1, bvh);
+    const outcome = netReconcileLocal(client, history, &player, 1, bvh, &.{});
     try testing.expectEqual(reconcile.Outcome.slot_absent, outcome);
 
     // The lazy slot pin didn't fire because handshake hasn't
@@ -1565,7 +1565,7 @@ test "netReconcileLocal: post-handshake without snapshot returns no_history" {
     client.client_handshake.response_received = true;
     // latest_decoded is freshly zeroed (tick==0), which the function
     // treats as "no snapshot yet" via the sentinel.
-    const outcome = netReconcileLocal(client, history, &player, 5, bvh);
+    const outcome = netReconcileLocal(client, history, &player, 5, bvh, &.{});
     try testing.expectEqual(reconcile.Outcome.no_history, outcome);
 
     // Pass 8.7.4: `client_my_slot` is updated only on a successful
@@ -1613,7 +1613,7 @@ test "netReconcileLocal: same snapshot reconciled twice — second call is in_sy
     var player = predicted;
 
     // First call: in_sync (matches within threshold).
-    const o1 = netReconcileLocal(client, history, &player, 11, bvh);
+    const o1 = netReconcileLocal(client, history, &player, 11, bvh, &.{});
     try testing.expectEqual(reconcile.Outcome.in_sync, o1);
     try testing.expectEqual(@as(u32, 10), client.client_last_reconciled_tick);
     // Diagnostic mirror reflects the located slot.
@@ -1623,7 +1623,7 @@ test "netReconcileLocal: same snapshot reconciled twice — second call is in_sy
     // takes the dedup branch (snap_tick <= last_reconciled_tick),
     // so no new invocation reaches `reconcile.reconcile`.
     const invocs_before: u64 = client.reconcile_counters.invocations_total;
-    const o2 = netReconcileLocal(client, history, &player, 11, bvh);
+    const o2 = netReconcileLocal(client, history, &player, 11, bvh, &.{});
     try testing.expectEqual(reconcile.Outcome.in_sync, o2);
     try testing.expectEqual(invocs_before, client.reconcile_counters.invocations_total);
 }
@@ -1661,7 +1661,7 @@ test "netReconcileLocal: fresh snapshot triggers snap+replay end-to-end" {
     decoded.players[1].flags = snapshot.PLAYER_FLAG_ON_GROUND;
 
     var player = predicted;
-    const outcome = netReconcileLocal(client, history, &player, 11, bvh);
+    const outcome = netReconcileLocal(client, history, &player, 11, bvh, &.{});
 
     try testing.expectEqual(reconcile.Outcome.snapped_and_replayed, outcome);
     try testing.expectEqual(@as(u64, 1), client.reconcile_counters.snapped_total);
@@ -1742,7 +1742,7 @@ test "netReconcileLocal: peer at non-1 slot is located by id" {
     decoded.players[2].transform.rotation = math.Quat.identity;
 
     var player = predicted;
-    const outcome = netReconcileLocal(client, history, &player, 21, bvh);
+    const outcome = netReconcileLocal(client, history, &player, 21, bvh, &.{});
 
     try testing.expectEqual(reconcile.Outcome.in_sync, outcome);
     try testing.expectEqual(@as(u32, 3), client.client_my_slot);
@@ -1791,7 +1791,7 @@ test "netReconcileLocal: peer composition shift follows identity, not slot" {
     decoded.players[2].transform.rotation = math.Quat.identity;
 
     var player = predicted;
-    const o1 = netReconcileLocal(client, history, &player, 31, bvh);
+    const o1 = netReconcileLocal(client, history, &player, 31, bvh, &.{});
     try testing.expectEqual(reconcile.Outcome.in_sync, o1);
     try testing.expectEqual(@as(u32, 2), client.client_my_slot);
 
@@ -1812,7 +1812,7 @@ test "netReconcileLocal: peer composition shift follows identity, not slot" {
     decoded.players[2].transform.position = math.Vec3.init(100, 100, 0.9);
     decoded.players[2].transform.rotation = math.Quat.identity;
 
-    const o2 = netReconcileLocal(client, history, &player, 32, bvh);
+    const o2 = netReconcileLocal(client, history, &player, 32, bvh, &.{});
     try testing.expectEqual(reconcile.Outcome.in_sync, o2);
     try testing.expectEqual(@as(u32, 1), client.client_my_slot);
     // Position untouched.
@@ -1852,7 +1852,7 @@ test "netReconcileLocal: client id missing from snapshot returns slot_absent" {
     decoded.player_ids[0] = snapshot.PLAYER_ID_HOST;
     decoded.player_ids[1] = 1; // Not us.
 
-    const outcome = netReconcileLocal(client, history, &player, 8, bvh);
+    const outcome = netReconcileLocal(client, history, &player, 8, bvh, &.{});
     try testing.expectEqual(reconcile.Outcome.slot_absent, outcome);
     try testing.expectEqual(@as(u32, 0), client.client_last_reconciled_tick);
     // Diagnostic mirror left untouched at the init sentinel.

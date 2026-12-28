@@ -16,6 +16,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const bodies = @import("bodies.zig");
 const damage = @import("damage.zig");
 const grenade = @import("grenade.zig");
 const vitals = @import("../health.zig");
@@ -114,7 +115,10 @@ fn applyOnePeerInput(
         cmd.reload = 0;
         pp.weapons[slot].burst_remaining = 0;
     }
+    const before = pp.players[slot].position;
     pawn.update(&pp.players[slot], &cmd, dt_seconds, self.bvh);
+    var room: bodies.Room = undefined;
+    bodies.block(&pp.players[slot], before, bodies.enemiesOf(self, slot, &room), self.bvh);
     weapons.equip(&pp.weapons[slot], cmd.weapon);
     weapons.holsterForSwing(&pp.weapons[slot], &cmd, &pp.players[slot]);
     grenade.handle(self, @intCast(slot), &cmd);

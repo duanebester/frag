@@ -45,6 +45,7 @@ const gfx_hud = @import("../gfx/hud.zig");
 const gfx_combat_hud = @import("../gfx/combat_hud.zig");
 const sounds = @import("../audio/sounds.zig");
 const audio_event_ring = @import("../audio/event_ring.zig");
+const bodies = @import("../sim/systems/bodies.zig");
 const gfx_peers = @import("../gfx/peers.zig");
 const gfx_sun_map = @import("../gfx/sun_map.zig");
 const gfx_viewmodel = @import("../gfx/viewmodel.zig");
@@ -590,12 +591,14 @@ fn driveClient(self: *Engine, ns: *network.NetState, history: *input_log.InputHi
     // Skipping the call entirely on server / offline keeps
     // the offline path bit-for-bit identical to Pass 7 (no
     // history allocated either; see `initInPlace`).
+    var room: bodies.Room = undefined;
     _ = network.netReconcileLocal(
         ns,
         history,
         &self.sim.player,
         self.sim.tick_index,
         self.bvh,
+        bodies.enemiesOf(&self.sim, vitals.HOST_INDEX, &room),
     );
     while (network.clientNextHit(ns)) |hit| damage.hearOfHit(&self.sim, &hit);
     const view_tick = self.others.?.viewTick();

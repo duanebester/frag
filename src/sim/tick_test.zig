@@ -3066,7 +3066,7 @@ test "melee: strips a shield, then kills, and both sides of a trade land" {
     try testing.expectEqual(1, rig.sim.host_capsule_hits_landed);
 
     pp.last_input_cmd[3] = input_state.zero_command;
-    // Put them back: the dash carried each past the other.
+    // Put them back where the next dash starts from a known gap.
     pawn.initInPlace(&rig.sim.player, math.Vec3.z_axis, 0);
     pp.players[3].position = math.Vec3.init(1.2, 0, pawn.PLAYER_HEIGHT * 0.5);
     var cmd = input_state.zero_command;
@@ -3110,6 +3110,67 @@ test "melee: misses out of reach, behind, a teammate, and from the dead" {
         for (0..60) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
         try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[3]);
     }
+}
+
+/// The host and a peer in slot 3 run at each other from `gap_m` apart, the
+/// peer coming from `off_rad` beside the host's view.
+fn runAtEachOther(rig: *TestRig, pp: *peers.PeerPlayers, gap_m: f32, off_rad: f32) void {
+    pawn.initInPlace(&rig.sim.player, math.Vec3.z_axis, 0);
+    peers.peerActivate(pp, 3, math.Vec3.init(gap_m * @cos(off_rad), gap_m * @sin(off_rad), 1), std.math.pi + off_rad);
+    rig.sim.peer_players = pp;
+    pp.last_input_cmd[3] = input_state.zero_command;
+    pp.last_input_cmd[3].move_forward = 1;
+}
+
+test "bodies: enemies stop each other, teammates do not, and nobody is stuck" {
+    for ([_]bool{ false, true }) |allies| {
+        var rig = try TestRig.init(testing.allocator);
+        defer rig.deinit(testing.allocator);
+        const pp = try allocPeerPlayers(testing.allocator);
+        defer testing.allocator.destroy(pp);
+        var sides: @import("teams.zig").Teams = undefined;
+        sides.initInPlace(.{ .first_slot = 0, .enemies = 0, .teammates = 4 });
+        if (allies) rig.sim.teams = &sides;
+        runAtEachOther(&rig, pp, 3, 0);
+        var cmd = input_state.zero_command;
+        cmd.move_forward = 1;
+        var nearest: f32 = 3;
+        for (0..limits.SIM_HZ) |_| {
+            tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+            nearest = @min(nearest, pp.players[3].position.sub(rig.sim.player.position).length());
+        }
+        if (allies) {
+            try testing.expect(rig.sim.player.position.x() > pp.players[3].position.x() + 2);
+            continue;
+        }
+        try testing.expectApproxEqAbs(2 * pawn.PLAYER_RADIUS, nearest, 0.01);
+        try testing.expect(rig.sim.player.position.x() < pp.players[3].position.x());
+
+        // Both in one place, as after a respawn: walking away works at once.
+        pp.players[3].position = rig.sim.player.position.add(math.Vec3.init(0.2, 0, 0));
+        pp.last_input_cmd[3] = input_state.zero_command;
+        const start = rig.sim.player.position;
+        cmd.move_forward = -1;
+        for (0..limits.SIM_HZ / 2) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+        try testing.expect(start.x() - rig.sim.player.position.x() > 2);
+    }
+}
+
+test "melee: a dash into an enemy who runs at you lands, also off centre" {
+    // The dash used to end behind them, so the closer they were the more
+    // often it missed. The gaps are those at the press.
+    for ([_]f32{ 0.85, 1.2, 1.8, 2.6 }) |gap_m| for ([_]f32{ -0.4, 0, 0.4 }) |off_rad| {
+        var rig = try TestRig.init(testing.allocator);
+        defer rig.deinit(testing.allocator);
+        const pp = try allocPeerPlayers(testing.allocator);
+        defer testing.allocator.destroy(pp);
+        runAtEachOther(&rig, pp, gap_m, off_rad);
+        var cmd = input_state.zero_command;
+        cmd.move_forward = 1;
+        cmd.melee = 1;
+        for (0..40) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+        try testing.expectEqual(vitals.BODY_HP, rig.sim.health.hp[3]);
+    };
 }
 
 /// Run until the host's grenade has gone off and its blast has cleared.
