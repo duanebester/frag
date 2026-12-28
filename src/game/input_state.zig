@@ -127,8 +127,8 @@ pub const InputState = struct {
     /// The player wants the other side. The engine clears it once it has
     /// passed that on; the sim never sees it.
     side_tapped: bool,
-    /// The player wants the other look (`shaders.Style`). Handled the same way.
-    style_tapped: bool,
+    /// The player wants the other look (`gfx/look.zig`). Handled the same way.
+    look_tapped: bool,
     /// The last building key pressed. The engine clears it once it has acted
     /// (`engine/builder.zig`); the sim never sees it.
     build_tapped: ?Build,
@@ -200,7 +200,7 @@ pub fn initInPlace(self: *InputState) void {
     self.reload_tapped = false;
     self.held_stats = false;
     self.side_tapped = false;
-    self.style_tapped = false;
+    self.look_tapped = false;
     self.build_tapped = null;
     self.held_mouse_left = false;
     self.zoomed = false;
@@ -322,7 +322,7 @@ fn applyKeyDown(self: *InputState, ke: input.KeyEvent) void {
             self.reload_tapped = true;
         },
         KEY_T => self.side_tapped = true,
-        KEY_L => self.style_tapped = true,
+        KEY_L => self.look_tapped = true,
         KEY_B => self.build_tapped = .add,
         KEY_X => self.build_tapped = .remove,
         KEY_V => self.build_tapped = .next_shape,

@@ -16,6 +16,7 @@ const assert = std.debug.assert;
 const limits = @import("../limits.zig");
 const metal_api = @import("../platform/metal_api.zig");
 const objc = @import("../platform/objc.zig");
+const pipelines = @import("pipelines.zig");
 const shaders = @import("shaders.zig");
 
 pub const Smoke = struct {
@@ -23,7 +24,7 @@ pub const Smoke = struct {
     color: objc.Id,
     /// Distance and its square, weighted like the color. Fragment texture 1.
     depths: objc.Id,
-    pipelines: std.enums.EnumArray(shaders.Style, objc.Id),
+    pipeline: objc.Id,
 };
 
 /// The puffs of one frame.
@@ -32,7 +33,8 @@ pub const Puffs = struct {
     offset_bytes: u32,
     count: u32,
     uniforms: *const shaders.FxUniforms,
-    style: shaders.Style,
+    /// Null for the usual pipeline (`look.zig`).
+    look: objc.Id,
 };
 
 /// `library` is the one the effects pass was built from.
@@ -41,8 +43,7 @@ pub fn initInPlace(self: *Smoke, device: objc.Id, library: objc.Id) error{SmokeF
     assert(library != null);
     self.color = try makeImage(device);
     self.depths = try makeImage(device);
-    self.pipelines.set(.day, try makePipeline(device, library, shaders.smoke_fragment_fn_name));
-    self.pipelines.set(.tron, try makePipeline(device, library, shaders.tron_smoke_fragment_fn_name));
+    self.pipeline = try makePipeline(device, library, shaders.smoke_fragment_fn_name);
 }
 
 /// Metal finishes this before the effects pass of the same command buffer
@@ -64,7 +65,7 @@ pub fn draw(self: *const Smoke, command: objc.Id, puffs: *const Puffs) void {
     const encoder = objc.msg(objc.Id, command, objc.sel("renderCommandEncoderWithDescriptor:"), .{pass}) orelse return;
     defer objc.msg0(void, encoder, objc.sel("endEncoding"));
 
-    objc.msg(void, encoder, objc.sel("setRenderPipelineState:"), .{self.pipelines.get(puffs.style)});
+    objc.msg(void, encoder, objc.sel("setRenderPipelineState:"), .{puffs.look orelse self.pipeline});
     objc.msg(void, encoder, objc.sel("setCullMode:"), .{@as(c_ulong, @backingInt(metal_api.MTLCullMode.none))});
     objc.msg(void, encoder, objc.sel("setVertexBuffer:offset:atIndex:"), .{ puffs.buffer, @as(c_ulong, puffs.offset_bytes), @as(c_ulong, 0) });
     objc.msg(void, encoder, objc.sel("setVertexBytes:length:atIndex:"), .{ @as(?*const anyopaque, @ptrCast(puffs.uniforms)), @as(c_ulong, @sizeOf(shaders.FxUniforms)), @as(c_ulong, 1) });
@@ -86,6 +87,16 @@ fn makeImage(device: objc.Id) error{SmokeFailed}!objc.Id {
     objc.msg(void, desc, objc.sel("setUsage:"), .{@as(c_ulong, usage)});
     objc.msg(void, desc, objc.sel("setStorageMode:"), .{@as(c_ulong, @backingInt(metal_api.MTLStorageMode.private))});
     return objc.msg(objc.Id, device, objc.sel("newTextureWithDescriptor:"), .{desc}) orelse error.SmokeFailed;
+}
+
+/// The same for a look, from source. The caller releases it.
+pub fn makeState(device: objc.Id, program: pipelines.Program) !objc.Id {
+    assert(device != null);
+    const library = try pipelines.compileLibrary(device, program.msl);
+    defer objc.msg0(void, library, objc.sel("release"));
+
+    assert(std.mem.eql(u8, program.vertex, shaders.fx_vertex_fn_name));
+    return makePipeline(device, library, program.fragment);
 }
 
 fn makePipeline(device: objc.Id, library: objc.Id, fragment_name: [:0]const u8) error{SmokeFailed}!objc.Id {

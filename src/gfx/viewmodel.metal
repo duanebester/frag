@@ -96,16 +96,14 @@ vertex VsRifleOut viewmodel_vertex(
     return out;
 }
 
-fragment Surface viewmodel_fragment(VsRifleOut in [[stage_in]], constant ViewmodelUniforms& U [[buffer(2)]]) {
+static float3 light_rifle(VsRifleOut in, constant ViewmodelUniforms& U) {
     float3 to_muzzle = U.muzzle.xyz - in.local;
     float reach = length(to_muzzle);
-    // A negative depth keeps holes in the wall from painting the rifle, and
-    // still tells the smoke that it is in front.
-    if (in.glow > 1.0) return { float4(display_color(in.local, U.display, U.state.w, U.eye.w, in.tint), 1.0), -1.0 / in.position.w };
+    if (in.glow > 1.0) return display_color(in.local, U.display, U.state.w, U.eye.w, in.tint);
     if (in.glow > 0.0) {
         // The flash is white at the muzzle and cools along each spike.
         float heat = in.local.x >= U.muzzle.x ? saturate(1.0 - 12.0 * reach) : 0.0;
-        return { float4(mix(in.tint, float3(1.0, 0.97, 0.88), heat), 1.0), -1.0 / in.position.w };
+        return mix(in.tint, float3(1.0, 0.97, 0.88), heat);
     }
     float3 n = normalize(in.normal);
     float edge = 1.0 - saturate(dot(n, normalize(U.eye.xyz - in.local)));
@@ -115,6 +113,11 @@ fragment Surface viewmodel_fragment(VsRifleOut in [[stage_in]], constant Viewmod
     lit += float3(0.10, 0.15, 0.22) * edge * edge * edge;
     // Each shot lights the front of the gun, strongest near the muzzle.
     float flash = U.state.x * (0.35 + 0.65 * saturate(dot(n, to_muzzle) / max(reach, 0.01)));
-    lit += (0.08 + in.tint) * float3(1.0, 0.55, 0.20) * flash * saturate(0.09 / (reach * reach + 0.04));
-    return { float4(lit, 1.0), -1.0 / in.position.w };
+    return lit + (0.08 + in.tint) * float3(1.0, 0.55, 0.20) * flash * saturate(0.09 / (reach * reach + 0.04));
+}
+
+fragment Surface viewmodel_fragment(VsRifleOut in [[stage_in]], constant ViewmodelUniforms& U [[buffer(2)]]) {
+    // A negative depth keeps holes in the wall from painting the rifle, and
+    // still tells the smoke that it is in front.
+    return { float4(light_rifle(in, U), 1.0), -1.0 / in.position.w };
 }

@@ -1258,12 +1258,7 @@ fn measureField(gpu: *const Gpu, scene: *field.Scene, uniforms: *const shaders.F
     rg.graphInitInPlace(&graph);
     var pso: pipelines.OpaquePso = undefined;
     const source = if (mode == .direct) field_source else shaders.opaque_msl;
-    try pipelines.initOpaqueSource(&pso, gpu.device, .bgra8unorm_srgb, .depth32float, .invalid, 1, .{
-        .msl = source,
-        .vertex = shaders.opaque_vertex_fn_name,
-        .fragment = shaders.opaque_fragment_fn_name,
-        .tron_fragment = null,
-    });
+    try pipelines.initOpaqueSource(&pso, gpu.device, .bgra8unorm_srgb, .depth32float, .invalid, 1, source);
     defer for ([_]objc.Id{ pso.pipeline_state, pso.depth_stencil, pso.library }) |handle| {
         objc.msg0(void, handle, objc.sel("release"));
     };

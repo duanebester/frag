@@ -229,7 +229,13 @@ static half panels(float3 world, float3 normal) {
     return half(1.0 - 0.38 * joint);
 }
 
-static half4 shade(SkylineOut in, constant FrameUniforms& U, depth2d<float> sun_map, depth2d<float> figures, constant uint* near, texture2d<half> sky) {
+// The city and the sky do without shadows.
+static half direct_sun(SkylineOut in, depth2d<float> sun_map, depth2d<float> figures, constant uint* near) {
+    if (in.material > ROOF || in.direct <= 0) return 0;
+    return saturate(in.direct) * half(sunlight(sun_map, figures, near, in.sun_uvz));
+}
+
+static half4 shade(SkylineOut in, constant FrameUniforms& U, half direct, texture2d<half> sky) {
     float3 sun = -U.sun_dir.xyz;
     if (in.material == SKYBOX) {
         float3 ray = normalize(in.world);
@@ -247,8 +253,6 @@ static half4 shade(SkylineOut in, constant FrameUniforms& U, depth2d<float> sun_
     half3 tint = half3(MATERIAL_ALBEDO[min(in.material, 3u)]);
     if (in.material == 0) tint = PLAIN * panels(in.world, normal);
     if (in.material == ROOF) tint = paving(in.world);
-    half direct = saturate(in.direct);
-    if (direct > 0) direct *= half(sunlight(sun_map, figures, near, in.sun_uvz));
     half3 color = expose(tint * (SUN * direct + in.ambient));
     return half4(color * in.veil.a + in.veil.rgb, 1);
 }
@@ -256,5 +260,5 @@ static half4 shade(SkylineOut in, constant FrameUniforms& U, depth2d<float> sun_
 fragment Surface opaque_fragment(SkylineOut in [[stage_in]], constant FrameUniforms& U [[buffer(2)]],
     depth2d<float> sun_map [[texture(0)]], texture2d<half> sky [[texture(1)]], depth2d<float> figures [[texture(2)]],
     constant uint* near [[buffer(6)]]) {
-    return { float4(shade(in, U, sun_map, figures, near, sky)), in.depth };
+    return { float4(shade(in, U, direct_sun(in, sun_map, figures, near), sky)), in.depth };
 }

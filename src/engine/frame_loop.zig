@@ -48,6 +48,7 @@ const audio_event_ring = @import("../audio/event_ring.zig");
 const gfx_peers = @import("../gfx/peers.zig");
 const gfx_sun_map = @import("../gfx/sun_map.zig");
 const gfx_viewmodel = @import("../gfx/viewmodel.zig");
+const looks = @import("../gfx/look.zig");
 const gfx_shaders = @import("../gfx/shaders.zig");
 const damage = @import("../sim/systems/damage.zig");
 const grenade = @import("../sim/systems/grenade.zig");
@@ -277,8 +278,10 @@ fn runInputPhase(self: *Engine) u64 {
     const drain = drainInputRingIntoState(&self.input_ring, &self.input_state);
     if (self.input_state.quit_requested) self.running = false;
     builder.press(self, clock.nowNanoseconds());
-    if (self.input_state.style_tapped) self.style = if (self.style == .day) .tron else .day;
-    self.input_state.style_tapped = false;
+    if (self.input_state.look_tapped) self.look.worn = !self.look.worn;
+    self.input_state.look_tapped = false;
+    assert(self.renderer.in_flight_command_buffer == null);
+    looks.refresh(&self.look, clock.nowNanoseconds());
     syncMouseCapture(self);
 
     // 2. Resize check. AppKit may have resized the drawable since
@@ -623,7 +626,7 @@ fn runRenderPhase(
     produceFxFrame(self, now_ns, &camera);
     const fx_uniforms: gfx_shaders.FxUniforms = .{
         .view_proj = uniforms.view_proj,
-        .eye = math.Vec4.fromVec3(self.fx_frame.eye, @backingInt(self.style)),
+        .eye = math.Vec4.fromVec3(self.fx_frame.eye, @floatFromInt(@intFromBool(self.look.worn))),
         .smoke = math.Vec4.init(gfx_fx.placeSmoke(&self.fx_frame, &uniforms.view_proj), 0, 0, 0),
     };
     const fx_ctx = uploadFx(self, &fx_uniforms);
@@ -636,7 +639,7 @@ fn runRenderPhase(
         .mesh = &self.viewmodel_mesh,
         .uniforms = &viewmodel_uniforms,
         .visible = !host_dead and gfx_viewmodel.scopeShare(&self.viewmodel) == 0,
-        .style = self.style,
+        .look = self.look.stateFor(.gun),
     };
     const hud_ctx = gfx_frame.HudContext{
         .pso = &self.hud_pso,
@@ -729,7 +732,7 @@ fn levelContext(
         .uniforms = uniforms,
         .sun = if (self.sun) |*sun| sun else null,
         .motions = pieceMotions(self, now_ns),
-        .style = self.style,
+        .look = self.look.stateFor(.map),
     };
 }
 
@@ -759,7 +762,7 @@ fn uploadFx(self: *Engine, uniforms: *const gfx_shaders.FxUniforms) gfx_frame.Fx
         .uniforms = uniforms,
         .smoke = &self.smoke,
         .puff_count = self.fx_frame.puff_count,
-        .style = self.style,
+        .look = self.look.stateFor(.smoke),
     };
 }
 
@@ -789,7 +792,7 @@ fn uploadPeers(self: *Engine, uniforms: *const gfx_shaders.PeerUniforms) gfx_fra
     if (self.peer_frame.caster_count > 0) assert(peer_buffer != null);
     if (self.sun) |*sun| gfx_sun_map.markFigures(sun, self.peer_frame.instances[0..self.peer_frame.caster_count]);
     return .{
-        .style = self.style,
+        .look = self.look.stateFor(.player),
         .pso = &self.peer_pso,
         .vertex_buffer = self.peer_buffers.vertex_buffer,
         .index_buffer = self.peer_buffers.index_buffer,
@@ -1297,7 +1300,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
             .playing => null,
             .rejoining => "CONNECTION LOST. RECONNECTING",
             .wrong_map => "THE SERVER PLAYS ANOTHER MAP. START THE GAME AGAIN",
-        } else builder.notice(&self.builder, now_ns),
+        } else looks.notice(&self.look, now_ns) orelse builder.notice(&self.builder, now_ns),
         .letters = &self.glyph_atlas.letters,
     });
     assert(self.hud.instance_count > 0);

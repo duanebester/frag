@@ -23,6 +23,7 @@ const choice = @import("map_choice.zig");
 const engine = @import("engine.zig");
 const guns = @import("guns/guns.zig");
 const limits = @import("limits.zig");
+const looks = @import("gfx/look.zig");
 const map_bake = @import("geom/bake.zig");
 const map_card = @import("net/map_card.zig");
 const maps = @import("maps/maps.zig");
@@ -60,6 +61,8 @@ pub fn main(init: std.process.Init) !void {
 
     const gun = try loadGun(init.io, init.gpa, init.arena.allocator(), net_config.gun orelse guns.named[0].name);
 
+    if (net_config.look) |name| try checkLook(init.io, name);
+
     try fillTeams(&net_config, map);
 
     const home = init.environ_map.get("HOME") orelse "";
@@ -77,7 +80,7 @@ pub fn main(init: std.process.Init) !void {
     const eng = try gpa.create(engine.Engine);
     defer gpa.destroy(eng);
 
-    try engine.initInPlace(eng, gpa, net_config, map, &gun);
+    try engine.initInPlace(eng, gpa, init.io, net_config, map, &gun);
     // Note: `engine.deinit` is called *after* the disarm below; we
     // can't `defer` it ahead of `sentinel.armed = false` because
     // teardown frees memory and a still-armed sentinel would abort.
@@ -199,6 +202,22 @@ fn loadGun(io: std.Io, gpa: std.mem.Allocator, gun_arena: std.mem.Allocator, nam
     };
 }
 
+/// Refuse a look that is neither built in nor a file. A mistake inside the
+/// file is for the running game to report, where it can still be mended.
+fn checkLook(io: std.Io, name: []const u8) !void {
+    if (looks.find(name) != null) return;
+    if (name.len == 0 or !looks.isFile(name)) {
+        std.debug.print("error: no look named {s}\nlooks: any .metal file,", .{name});
+        for (looks.named) |entry| std.debug.print(" {s}", .{entry.name});
+        std.debug.print("\n", .{});
+        return error.UnknownLook;
+    }
+    std.Io.Dir.cwd().access(io, name, .{}) catch |err| {
+        std.debug.print("error: cannot read {s}\n", .{name});
+        return err;
+    };
+}
+
 /// One-shot usage hint printed when argv parsing fails. Kept tiny
 /// — the binary's `--help` surface lives in this comment block
 /// rather than a dedicated flag, because we'd otherwise have to
@@ -211,6 +230,7 @@ fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
             "  --director                offline or server: bots are led; offline, Skyline splits its bridge\n" ++
             "  --drill PLACES            bots only walk this path, such as bridge,tunnel,plaza; nobody shoots\n" ++
             "  --gun NAME                hold another gun: battle_rifle, carbine, honey_badger, fix (10x scope) or your own .zon file\n" ++
+            "  --look NAME               start in another look: tron, noir or your own .metal file; L switches\n" ++
             "  --map NAME                play or serve another map; a wrong name lists them all\n" ++
             "  --map SEED                play or serve the generated map with that number; random picks one\n" ++
             "  --teammates N             N bots on your side (3 offline on Skyline and generated maps, 0 elsewhere)\n" ++
@@ -323,6 +343,7 @@ comptime {
     _ = @import("geom/ao.zig");
     _ = @import("maps/box_map.zig");
     _ = @import("map_choice.zig");
+    _ = @import("gfx/look.zig");
     _ = @import("net/map_card.zig");
 
     // Maps milestone (docs/MILESTONE_MAPS.md §6.1, §6.2) — the

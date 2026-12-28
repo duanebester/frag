@@ -551,21 +551,6 @@ pub const FxInstance = extern struct {
     color: math.Vec4,
 };
 
-/// How the whole game is colored. It only picks fragment shaders, on this
-/// machine alone, so it can change between two frames.
-pub const Style = enum(u8) { day, tron };
-
-/// The part of `tron.metal` for one layer. Goes behind that layer's shader.
-fn tronPart(comptime layer: []const u8) [:0]const u8 {
-    return "\n#define TRON_MAP 1\n#define TRON_FIGURES 2\n#define TRON_GUN 3\n#define TRON_SMOKE 4\n" ++
-        "#define TRON_LAYER " ++ layer ++ "\n" ++ @embedFile("tron.metal");
-}
-pub const tron_map_msl = tronPart("TRON_MAP");
-pub const tron_opaque_fragment_fn_name: [:0]const u8 = "tron_opaque_fragment";
-pub const tron_peer_fragment_fn_name: [:0]const u8 = "tron_peer_fragment";
-pub const tron_viewmodel_fragment_fn_name: [:0]const u8 = "tron_viewmodel_fragment";
-pub const tron_smoke_fragment_fn_name: [:0]const u8 = "tron_smoke_fragment";
-
 /// What the fragment shader draws inside an FX quad. The values are
 /// repeated in `fx_msl`.
 ///
@@ -595,7 +580,7 @@ comptime {
 /// the opaque pass's ABI.
 pub const FxUniforms = extern struct {
     view_proj: math.Mat4,
-    /// Camera position; `.w` is the `Style`.
+    /// Camera position; `.w` is 1 while a look is worn (`look.zig`), else 0.
     eye: math.Vec4,
     /// `x` is how far away the middle of all smoke is. The smoke's distances
     /// count from there, because their squares are kept in 16 bits, which is
@@ -708,7 +693,7 @@ pub const fx_msl: [:0]const u8 = std.fmt.comptimePrint(
     \\    out.ray      = world_pos - U.eye.xyz;
     \\    out.depth    = out.position.w;
     \\    if (out.shape == PUFF) out.depth -= U.smoke.x;
-    \\    // Black holes would not show on the black walls of Tron.
+    \\    // Black holes would not show on the black walls of some looks.
     \\    if (out.shape == HOLE && U.eye.w > 0.0) out.color.rgb = float3(1.0, 0.45, 0.08);
     \\    if (out.shape == SMOKE) {
     \\        // Already on the screen. The ray carries its place in the image.
@@ -835,11 +820,14 @@ pub const fx_msl: [:0]const u8 = std.fmt.comptimePrint(
     \\    float4 depths [[color(1)]];
     \\};
     \\
-    \\// One puff, drawn into the images of `gfx/smoke.zig`.
-    \\fragment SmokeOut smoke_fragment(VsFxOut in [[stage_in]]) {
+    \\inline SmokeOut smoke_out(float3 color, float alpha, float depth) {
+    \\    return SmokeOut{ float4(color * alpha, alpha), float4(depth * alpha, depth * depth * alpha, 0.0, alpha) };
+    \\}
+    \\
+    \\inline float4 puff_color(VsFxOut in) {
     \\    float2 p = in.place.xy;
     \\    float r = length(p);
-    \\    if (r >= 1.0) return SmokeOut{ float4(0.0), float4(0.0) };
+    \\    if (r >= 1.0) return float4(0.0);
     \\    float heat = in.color.r;
     \\    float2 q = p * 1.7 + in.color.g * 91.0;
     \\    // It boils as it cools.
@@ -855,9 +843,15 @@ pub const fx_msl: [:0]const u8 = std.fmt.comptimePrint(
     \\    // ground, so thin it by height too, unevenly to leave no straight edge.
     \\    float height = in.color.b + in.ray.z - in.hole.z;
     \\    alpha *= smoothstep(0.0, 0.25 + 1.3 * n, height);
-    \\    return SmokeOut{ float4(color * alpha, alpha), float4(in.depth * alpha, in.depth * in.depth * alpha, 0.0, alpha) };
+    \\    return float4(color, alpha);
     \\}
-++ tronPart("TRON_SMOKE");
+    \\
+    \\// One puff, drawn into the images of `gfx/smoke.zig`.
+    \\fragment SmokeOut smoke_fragment(VsFxOut in [[stage_in]]) {
+    \\    float4 color = puff_color(in);
+    \\    return smoke_out(color.rgb, color.a, in.depth);
+    \\}
+;
 
 pub const fx_vertex_fn_name: [:0]const u8 = "fx_vertex";
 pub const fx_fragment_fn_name: [:0]const u8 = "fx_fragment";
@@ -901,6 +895,14 @@ comptime {
     assert(@alignOf(PeerUniforms) == 16);
 }
 
+/// The level, the city and the sky of an outdoor map. Only Skyline has marks
+/// painted in front of its ramps.
+pub fn outdoorMap(comptime ramp_marks: bool) [:0]const u8 {
+    return opaque_common ++ sunlight_msl ++
+        (if (ramp_marks) "constant bool RAMP_MARKS = true;\n" else "constant bool RAMP_MARKS = false;\n") ++
+        @embedFile("skyline.metal");
+}
+
 /// Figures on maps with a sun map, which shades them, and on those without.
 pub const peer_outdoor_msl: [:0]const u8 = "#define OUTDOORS 1\n" ++ sunlight_msl ++ peer_common;
 pub const peer_msl: [:0]const u8 = "#define OUTDOORS 0\n" ++ peer_common;
@@ -908,7 +910,7 @@ pub const peer_msl: [:0]const u8 = "#define OUTDOORS 0\n" ++ peer_common;
 const peer_common = std.fmt.comptimePrint(
     "constant float HIP_Z = {d}, KNEE_Z = {d};\nconstant unsigned int PIECE_VERTS = {d};\n",
     .{ bot_proxy.HIP_Z, bot_proxy.KNEE_Z, bot_proxy.PIECE_VERTS },
-) ++ @embedFile("peers.metal") ++ tronPart("TRON_FIGURES");
+) ++ @embedFile("peers.metal");
 
 pub const peer_vertex_fn_name: [:0]const u8 = "peer_vertex";
 pub const peer_shadow_fn_name: [:0]const u8 = "peer_shadow_vertex";
@@ -947,7 +949,7 @@ comptime {
 pub const viewmodel_msl: [:0]const u8 = std.fmt.comptimePrint(
     "constant float DISPLAY_ASPECT = {d};\nconstant unsigned int TINT_COUNT = {d};\n",
     .{ rifle.DISPLAY_ASPECT, rifle.TINTS.len },
-) ++ @embedFile("viewmodel.metal") ++ tronPart("TRON_GUN");
+) ++ @embedFile("viewmodel.metal");
 
 pub const viewmodel_vertex_fn_name: [:0]const u8 = "viewmodel_vertex";
 pub const viewmodel_fragment_fn_name: [:0]const u8 = "viewmodel_fragment";

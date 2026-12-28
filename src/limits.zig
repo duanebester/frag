@@ -205,6 +205,10 @@ pub const MAX_MAP_SPAWNS: u32 = 32;
 pub const MAX_GUN_PIECES: u32 = 256;
 /// Largest gun file read. One line per box comes to about 60 KB.
 pub const MAX_GUN_FILE_BYTES: u32 = 256 * 1024;
+/// Largest look file read (`gfx/look.zig`). Tron is 6 KB.
+pub const MAX_LOOK_FILE_BYTES: u32 = 64 * 1024;
+/// The same with one layer's own shaders around it.
+pub const MAX_LOOK_SOURCE_BYTES: u32 = 128 * 1024;
 /// Parts of a map that change during play, such as a bridge that splits,
 /// and the states each can be in. Skyline has ten.
 pub const MAX_MAP_PARTS: u32 = 12;

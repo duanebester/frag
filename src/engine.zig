@@ -60,6 +60,7 @@ const skyline = @import("maps/skyline.zig");
 const canvases = @import("geom/canvas.zig");
 const gfx_shaders = @import("gfx/shaders.zig");
 const gfx_smoke = @import("gfx/smoke.zig");
+const looks = @import("gfx/look.zig");
 const gfx_sun_map = @import("gfx/sun_map.zig");
 const map_bake = @import("geom/bake.zig");
 const accel = @import("core/bvh.zig");
@@ -363,8 +364,8 @@ pub const Engine = struct {
     /// instance list — produced from the snapshot every frame.
     fx_pso: gfx_pipelines.FxPso,
     smoke: gfx_smoke.Smoke,
-    /// How everything is colored. `L` changes it while playing.
-    style: gfx_shaders.Style,
+    /// Another way to color everything. `L` puts it on and off.
+    look: looks.Look,
     fx_buffers: gfx_fx.FxBuffers,
     fx_frame: gfx_fx.FxFrame,
 
@@ -628,6 +629,7 @@ pub const Engine = struct {
 pub noinline fn initInPlace(
     self: *Engine,
     gpa: std.mem.Allocator,
+    io: std.Io,
     net_config: net_cli.Config,
     description: *const map_bake.MapDesc,
     gun: *const rifle.Gun,
@@ -639,7 +641,6 @@ pub noinline fn initInPlace(
 
     initWindow(self);
     initView(self, net_config.windowed);
-    self.style = if (net_config.tron) .tron else .day;
 
     try initWorld(self, gpa);
     errdefer freeWorld(self, gpa);
@@ -680,6 +681,7 @@ pub noinline fn initInPlace(
     try initFx(self);
     try initPeerGraphics(self);
     try initRifle(self, gpa, gun);
+    try initLook(self, description, io, net_config.look);
 
     try initAudio(self, gpa);
     errdefer gpa.destroy(self.mixer);
@@ -1093,6 +1095,31 @@ fn initSim(self: *Engine) void {
     tick.simAttachPlayerHistory(&self.sim, self.player_history);
 }
 
+/// The level's own shaders, or null for a map with the plain look.
+fn outdoorSource(description: *const map_bake.MapDesc) ?[:0]const u8 {
+    assert(description.brushes.len > 0);
+    if (!description.look.outdoors()) return null;
+    return if (description.look == .skyline) gfx_shaders.outdoorMap(true) else gfx_shaders.outdoorMap(false);
+}
+
+fn initLook(self: *Engine, description: *const map_bake.MapDesc, io: std.Io, name: ?[]const u8) !void {
+    try looks.initInPlace(&self.look, &.{
+        .io = io,
+        .name = name orelse looks.named[0].name,
+        .worn = name != null,
+        .device = self.renderer.device,
+        .formats = .{
+            .color = self.renderer.color_format,
+            .depth = self.renderer.depth_format,
+            .surface = self.renderer.surface_format,
+            .sample_count = limits.EDGE_SAMPLES,
+        },
+        .map_msl = outdoorSource(description),
+        .player_msl = if (self.sun != null) gfx_shaders.peer_outdoor_msl else gfx_shaders.peer_msl,
+        .now_ns = clock.nowNanoseconds(),
+    });
+}
+
 /// Upload the level and build the pipeline and sun shadows that draw it.
 fn initLevelGraphics(
     self: *Engine,
@@ -1125,17 +1152,7 @@ fn initLevelGraphics(
         self.renderer.depth_format,
         self.renderer.surface_format,
         limits.EDGE_SAMPLES,
-        .{
-            .msl = switch (description.look) {
-                .plain => gfx_shaders.opaque_msl,
-                inline else => |look| gfx_shaders.opaque_common ++ gfx_shaders.sunlight_msl ++
-                    (if (look == .skyline) "constant bool RAMP_MARKS = true;\n" else "constant bool RAMP_MARKS = false;\n") ++
-                    @embedFile("gfx/skyline.metal") ++ gfx_shaders.tron_map_msl,
-            },
-            .vertex = gfx_shaders.opaque_vertex_fn_name,
-            .fragment = gfx_shaders.opaque_fragment_fn_name,
-            .tron_fragment = if (description.look.outdoors()) gfx_shaders.tron_opaque_fragment_fn_name else null,
-        },
+        outdoorSource(description) orelse gfx_shaders.opaque_msl,
     );
     self.pso_build_ns = clock.nowNanoseconds() - t_pso_start;
     self.opaque_pso.build_ns = self.pso_build_ns;
@@ -1225,7 +1242,6 @@ fn initPeerGraphics(self: *Engine) !void {
             .msl = if (self.sun != null) gfx_shaders.peer_outdoor_msl else gfx_shaders.peer_msl,
             .vertex = gfx_shaders.peer_vertex_fn_name,
             .fragment = gfx_shaders.peer_fragment_fn_name,
-            .tron_fragment = gfx_shaders.tron_peer_fragment_fn_name,
         },
         self.renderer.color_format,
         self.renderer.depth_format,
@@ -1249,7 +1265,6 @@ fn initRifle(self: *Engine, gpa: std.mem.Allocator, gun: *const rifle.Gun) !void
             .msl = gfx_shaders.viewmodel_msl,
             .vertex = gfx_shaders.viewmodel_vertex_fn_name,
             .fragment = gfx_shaders.viewmodel_fragment_fn_name,
-            .tron_fragment = gfx_shaders.tron_viewmodel_fragment_fn_name,
         },
         self.renderer.color_format,
         self.renderer.depth_format,
@@ -1473,6 +1488,7 @@ pub fn deinit(self: *Engine) void {
     // `main` is the sole caller — so teardown never races a live frame.
     assert(!self.running);
     unbindGpu(self);
+    looks.deinit(&self.look);
 
     // Stop the audio render callback FIRST so the OS-owned audio
     // thread can't touch the mixer's snapshot pointer mid-tear-down.

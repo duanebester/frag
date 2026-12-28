@@ -41,6 +41,12 @@ below is **CLEANED** (audited, with actions done or deliberately triaged).
 - **Interface:** `Atlas` (`initInPlace`, `resize`), `Letters` (`bake`, `widthOf`, `capHeight`, `glyph`), `Style`, `HEADSHOT`, `FIST`, `GRENADE`. To add a text size, add a `Style` and its `specs` row; a test fails if the texture is then too small.
 - **Used by:** `engine.zig` and `engine/frame_loop.zig` own and resize the atlas; `gfx/hud.zig` and `gfx/combat_hud.zig` write with it.
 
+## `gfx/look.zig` (rank 3)
+
+- **Does:** Holds the second way to color the game that `L` puts on, built in (`src/looks/`) or from a player's file. It puts the text between `look_types.metal` and `look_entries.metal`, behind the usual shaders of each layer, and compiles it on a thread. A saved file is read again; a mistake keeps the last good version.
+- **Interface:** `named`, `find`, `isFile`, `Look` (`initInPlace`, `deinit`, `refresh` once per frame, `stateFor`), `notice`. To give looks another layer, add it to `Layer` and `PAINTERS`, and its types and entry point to the two Metal files.
+- **Used by:** `main.zig` checks the name, `engine.zig` owns it, `engine/frame_loop.zig` refreshes it and hands its pipelines to `gfx/frame.zig`.
+
 ## `gfx/pipelines.zig` (801 lines, rank 3)
 
 - **Does:** Builds and holds the four runtime PSO bundles for the render passes (opaque / HUD / FX / peer): each wraps a compiled `MTLLibrary`, an `MTLRenderPipelineState`, and (where depth is used) an `MTLDepthStencilState`. Every Metal descriptor field is spelled out so an SDK default can't silently change the render path.

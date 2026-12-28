@@ -161,20 +161,11 @@ vertex VsPeerOut peer_vertex(
     return out;
 }
 
-fragment Surface peer_fragment(VsPeerOut in [[stage_in]], constant PeerUniforms& U [[buffer(2)]]
-#if OUTDOORS
-    , depth2d<float> level [[texture(0)]], depth2d<float> figures [[texture(2)]], constant uint* near [[buffer(6)]]
-#endif
-    )
-{
+static float3 light_figure(VsPeerOut in, constant PeerUniforms& U, float direct) {
     float3 n = normalize(in.normal);
     float3 view = normalize(U.eye.xyz - in.world);
     float edge = 1.0 - saturate(dot(n, view));
     float ambient = U.sun_dir.w * (1.4 + 0.5 * n.z);
-    float direct = saturate(dot(n, -U.sun_dir.xyz));
-#if OUTDOORS
-    if (direct > 0.0) direct *= sunlight(level, figures, near, in.sun_uvz);
-#endif
     // Shade takes only the sun, never the ambient floor, so a runner in a
     // tunnel is as easy to make out as the dark side of one outdoors.
     float3 lit = in.tint * (ambient + (1.0 - U.sun_dir.w) * direct);
@@ -183,8 +174,20 @@ fragment Surface peer_fragment(VsPeerOut in [[stage_in]], constant PeerUniforms&
     lit = mix(lit, mix(in.tint, float3(1.0), 0.55), in.glow);
     // Shields light up along the outline; bare armour burns all over.
     float3 flare = in.shielded > 0.5 ? float3(0.25, 0.75, 1.0) * (0.35 + 1.2 * edge) : float3(1.0, 0.45, 0.15);
-    lit = mix(lit, flare, in.flash * (in.shielded > 0.5 ? 0.35 + 0.6 * edge : 0.75));
+    return mix(lit, flare, in.flash * (in.shielded > 0.5 ? 0.35 + 0.6 * edge : 0.75));
+}
+
+fragment Surface peer_fragment(VsPeerOut in [[stage_in]], constant PeerUniforms& U [[buffer(2)]]
+#if OUTDOORS
+    , depth2d<float> level [[texture(0)]], depth2d<float> figures [[texture(2)]], constant uint* near [[buffer(6)]]
+#endif
+    )
+{
+    float direct = saturate(dot(normalize(in.normal), -U.sun_dir.xyz));
+#if OUTDOORS
+    if (direct > 0.0) direct *= sunlight(level, figures, near, in.sun_uvz);
+#endif
     // A negative depth keeps holes in the wall from painting a passing player,
     // and still tells the smoke how far away they are.
-    return { float4(lit, 1.0), -1.0 / in.position.w };
+    return { float4(light_figure(in, U, direct), 1.0), -1.0 / in.position.w };
 }

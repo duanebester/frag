@@ -136,9 +136,9 @@ pub const Config = struct {
     gun: ?[]const u8 = null,
     /// `--windowed`. Never enter native fullscreen.
     windowed: bool = false,
-    /// `--tron`. Start in the Tron look. Like the gun's, it never leaves
-    /// this machine.
-    tron: bool = false,
+    /// `--look NAME` or `--look FILE`: start in that look. `--tron` is short for
+    /// `--look tron`. Like the gun's, it never leaves this machine.
+    look: ?[]const u8 = null,
     /// `--director`: something runs the bots, and the map if it can move.
     director: bool = false,
     /// `--adviser HOST:PORT`: a language model the director may listen to.
@@ -327,6 +327,7 @@ const ValueFlag = enum {
     @"--drill",
     @"--map",
     @"--gun",
+    @"--look",
     @"--bots",
     @"--teammates",
     @"--side",
@@ -337,7 +338,7 @@ fn parseSwitch(cfg: *Config, arg: []const u8) bool {
     if (std.mem.eql(u8, arg, "--windowed")) {
         cfg.windowed = true;
     } else if (std.mem.eql(u8, arg, "--tron")) {
-        cfg.tron = true;
+        cfg.look = "tron";
     } else if (std.mem.eql(u8, arg, "--director")) {
         cfg.director = true;
     } else if (std.mem.eql(u8, arg, "--skyline")) {
@@ -392,6 +393,7 @@ fn parseValue(cfg: *Config, flag: ValueFlag, value: []const u8) ParseError!void 
         },
         .@"--map" => cfg.map = value,
         .@"--gun" => cfg.gun = value,
+        .@"--look" => cfg.look = value,
         .@"--bots" => {
             cfg.bot_count = try parseBotCount(value);
             cfg.bots_explicit = true;
@@ -694,6 +696,9 @@ test "a client cannot choose the map, and an empty inspection run is allowed" {
     // A gun is only a look, so a client may bring one.
     const armed = try parseArgs(&.{ "frag", "--client", "127.0.0.1:9000", "--gun", "my.zon" });
     try testing.expectEqualStrings("my.zon", armed.gun.?);
+    const painted = try parseArgs(&.{ "frag", "--client", "127.0.0.1:9000", "--look", "my.metal" });
+    try testing.expectEqualStrings("my.metal", painted.look.?);
+    try testing.expectEqualStrings("tron", (try parseArgs(&.{ "frag", "--tron" })).look.?);
     const hosted = try parseArgs(&.{ "frag", "--server", "--map", "aerie" });
     try testing.expectEqualStrings("aerie", hosted.map.?);
     try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--map", "aerie", "--client", "127.0.0.1:1234" }));
