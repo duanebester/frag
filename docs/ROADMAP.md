@@ -1,50 +1,35 @@
 # frag competitive roadmap
 
-## The vision
+**Four humans against four humans.** A team wins by hitting shots, covering each other and reading the next rotation before their opponents do. When the bridge drops on Skyline, can you give up the high ground, cover a teammate crossing below and take the next angle together?
 
-**Everything is math, described as data and baked once.** frag is a fast competitive shooter with no textures and no downloaded art. A small description becomes an arena, a player's body or a weapon. The engine turns it into triangles at startup, so players get the flexibility without paying for it every frame.
+That fight sets the priorities. Players need to trust every shot. A squad needs opponents it can practise that rotation against. Both teams need to understand when the bridge can move. And we need to find out whether moving it makes the fight worth playing again.
 
-- **Maps** come from a seed, a file or a person's description. Tunnels and windows are carved out of solid walls, and curves blend into flat ones.
-- **Avatars** are bodies that players design from simple shapes. Every body has the same hitboxes, so looks never change a fight.
-- **Weapons and scenery** change their look through a few numbers.
-- **VOPR**, the seeded match simulator, plays every generated map and rejects the broken or unfair ones. That is what lets the maps vary this much and stay competitive.
+## Next playtest: eight people on fixed Skyline
 
-These rules hold the vision together:
+The server already hosts teams on fixed maps. The default local game is one human and seven bots. Moving geometry works offline. The map scorer runs duels, so it cannot tell us whether four people can break a coordinated hold.
 
-- What you see is what stops a shot. Combat surfaces use the same shape for drawing and collision.
-- Keep GPU time at 1–2 ms per frame. Bake at startup and never evaluate fields per pixel during play.
-- Keep the Mirror's Edge look: white structure, strong colour for routes, clear silhouettes.
-- Keep ranked maps fixed and learnable. Use daily seeds, custom games and training to discover new ones.
-- Simulations shortlist maps. People decide which ones are fun.
-
-## Where we are
-
-Players can fight bots on Skyline, a rooftop with an exposed bridge, an underpass and a service block with a vaulted tunnel carved through it. The rifle, the bots and their hit effects are all generated shapes. VOPR explores each map, then plays seeded online matches along every kind of route on it.
-
-`--map 1234` plays a rooftop generated from that number, and `--map random` picks a new one. Every map has three lanes: a bridge with an underpass, plus two of an open plaza, a tunnel block and a walk behind archways. One yellow-topped landmark stands in the middle. Both halves mirror each other, so neither side has the better map.
-
-Skyline is four against four: you and three blue bots start in the west, four red bots in the east. Bots fight as a squad: at most two shoot at the same player, and they tell their own side where an enemy was. The screen stays nearly empty: one bar for shield and body, a radar, and an arc towards whoever hit you. The rifle shows its own rounds, 36 to a magazine, and `R` reloads. It is modelled on Halo 2's battle rifle: three-round bursts and a 2× scope. `--gun` swaps its look for another one, or for a file you wrote yourself. Clicking the mouse wheel turns the scope on or off, and the mouse slows to match, while damage, accuracy and running speed stay the same. A reload, a throw or a melee swing turns it off. Holding `Tab` shows the score, everyone's kills and deaths, and who killed whom. `F` lunges and strikes: it breaks a full shield, or kills if none is left. The right mouse button or `G` throws one of two grenades per life: it bounces, goes off a second after it first lands, and walls block the blast. Bots throw them too. `-` and `=` set the mouse sensitivity, which the game keeps. Landing, strafing and shooting move the view without moving the aim, and everyone's footsteps can be heard, so you can tell when somebody is coming.
-
-With `--director`, the red bots play as one team. They gather, then push through one lane or pin you from the front while others come round, and they fall back together after losses. Settle in one place and you get the pincer. Stay longer and the map itself drives you out: Skyline has ten parts that rise, sink or slide, in any combination. Before the map moves, the game tries the new layout out on a private copy and refuses it if anyone could get out or get stuck. You can change the map too: `B` adds a cover, wall, steps, ramp or bridge where you look, `V` picks which, and `X` takes an added piece away. With `--adviser`, a language model on this machine commands them: it picks the plays and which parts change, and it can add or remove pieces of its own.
-
-Online matches have two teams as well. Whoever joins gets the smaller side or the one they ask for, and every player sees the same score, kills, deaths and result as the server. A server can run any map that stands still, such as Aerie or a generated rooftop, and whoever joins gets its map without asking for it.
-
-Players cast shadows on the map, on each other and on themselves, and edges are smoothed.
-
-Two gaps matter most. A map that moves works only offline. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
+- [ ] Put two intact squads on the same build, with the standard battle rifle, zoom and look. Play a full match, swap ends and play again. Keep the rosters together through the reset.
+- [ ] Have one squad contest the bridge and the other try the underpass and tunnel. Can teammates trade a kill, escape to recharge, regroup after a wipe and break a hold more than one way?
+- [ ] Check disputed shots at cover, spawn deaths, late hit feedback and frame stalls against the server record. Verify the score, winner and reset on all eight clients.
+- [ ] Ask each squad independently where it lost control and what it would try in a rematch. Turn a repeatable mistake into the first bot drill and a suspected map exploit into a simulation case.
 
 ## Build order
 
-1. **VOPR as an API**, with the map explorer and bots that follow real routes (stage 3). Built, for online matches, team matches with the director, and matches where people drop out and return.
-2. **The carved wall**, the first proof of the flexible geometry (stage 4). Built; blended shapes remain.
-3. **The scoring test**: matches between bots with different styles must score deliberately broken maps lowest (stages 5 and 7). Built, and not passed yet: see stage 7.
-4. **The map generator**, then the search across many generated maps (stages 4 and 7). The generator is built; the search remains.
+| Priority | What earns the next step |
+| --- | --- |
+| 1. Movement and shooting | Players can repeat a jump, peek and burst under load. The visible edge of cover stops the shot. |
+| 2. Online 4v4 and replay | Eight clients finish, reconnect and reset consistently. A disputed fight can be replayed from the server record. |
+| 3. Practice against a squad | Four humans can rehearse a specific weakness against four directed bots, then use the counter against people. |
+| 4. Evaluate whole teams | Side-swapped 4v4 simulations find known exploits on maps the bots were never tuned on. |
+| 5. Move the arena online | Both teams can anticipate and counter one server-controlled change. Every client agrees about the moving cover. |
+| 6. Search at scale | Compare thousands of layouts and transition sequences, then bring distinct finalists back to human squads. |
 
-The first playable target is still a rooftop duel on Skyline: two protected starts, a fast exposed bridge and a longer covered flank. A bot should be able to take either route on command. A player should be able to read the routes, peek over cover and trust every shot at the edge of a wall.
+The sections below track work by system. Use fixed Skyline as the comparison throughout. Keep its white structure, coloured ends, yellow routes and clear silhouettes across [every arena](MAP_DESIGN.md). New shape tools, cosmetics and model experiments can wait unless a playtest needs them.
 
-Online match state (stage 2) can proceed alongside these. Avatars (stage 9) can start too.
+## Make movement and shooting repeatable
 
-## 1. Spend CPU time on the match
+- [ ] Repeat a strafe out of cover, a three-round burst at the edge and a jump back to safety. Compare the shooter's view, the target's view and the server ruling under delay and loss. Include a grenade blast during the peek.
+- [ ] Prioritise input age and the slowest frames in real fights over peak off-screen throughput. Target 1–2 ms of GPU work and keep simulation at 128 Hz.
 
 - [x] Remove the unused worker pool from the game. Keep the parallel benchmark independent. Only bring helpers back for measured work, with a way to sleep between batches.
 - [x] Establish a rendered baseline. On an M2 Max, ReleaseFast, `--offline --bots 8`, 5120×2880 at 60 Hz, process CPU time over seconds 3–13 fell from 58.44 to 0.24 seconds. The engine reported zero over-budget CPU frames after warmup in both runs. Another frag instance was active. This short stationary run measures worker cost, not input latency or sustained FPS.
@@ -52,7 +37,11 @@ Online match state (stage 2) can proceed alongside these. Avatars (stage 9) can 
 - [ ] Reach 1,000 fps in the game. The renderer can: an off-screen benchmark of a 60-second Skyline 4v4 at 5120×2880 averaged 1,028 to 1,063 fps in three runs, and 2,936 at 2560×1440. It starts each frame about 0.1 ms before the GPU finishes the last one, which the game does not do yet. Without that, the same benchmark averaged 867 at 5120×2880. The game itself now has a mode without display sync (`--no-sync`, or `Y` while playing), but macOS hands back drawables too slowly to get near that. In 20-second fullscreen matches it drew 181 to 360 fps on the built-in 120 Hz screen and 122 on a 60 Hz 6K. The input in each picture was 2 to 3 ms old instead of 8 on the first, and 3 instead of 33 on the second. The built-in still stalls for up to 25 ms now and then, and nobody knows why.
 - [ ] Repeat under movement, firing and rapid turns for 15 minutes. Track p99 and p99.9 frame intervals, GPU time, misses and input-to-present samples. Test 8 bots and a full 32-player snapshot including the local player. Check that every active player appears: the CLI currently accepts 32 bots but the snapshot has only 31 peer slots.
 
-## 2. Make every client agree about the match
+## Make all eight clients agree about the match
+
+- [ ] Add a competitive ruleset with four locked places per side. Enforce the same weapon choices, scope limits and visibility rules for everyone. Keep unrestricted custom looks and weapons in practice until tested.
+- [ ] Record the build, map version and seed, starting state, inputs and authoritative events. Replay through a round reset and compare fingerprints. Find the first divergent tick before building spectator views or training ghosts.
+- [ ] Run the scripted fight below with eight clients. Include a one-way outage, a return during play and a tied finish. Reserve the returning player's side and score rather than moving an opponent to fill the gap.
 
 - [x] Send sides, phase, scores and the winner to clients. Each snapshot carries all but the score table, which goes around every nine snapshots (70 ms), so a lost packet needs no repeat. Someone who joins gets the smaller side unless they ask for one, and the kills of someone who leaves stay with theirs. VOPR compares every client's match with the server's on every tick. Server and clients must be the same build.
 - [x] Show other people's grenades on a client. The server reports each throw in 15 bytes, repeated until it is confirmed, and the client flies it bounce for bounce to the same blast. VOPR checks that nobody is hurt by a grenade they were not shown.
@@ -68,7 +57,7 @@ Online match state (stage 2) can proceed alongside these. Avatars (stage 9) can 
 - [x] Show your own death on a client: the rifle drops, the view dims, and a bar counts down the four seconds. The client takes its health from the server and never heals or revives itself. VOPR checks each client's deaths against the server's.
 - [ ] Keep a returning player's place. The server cannot tell who came back, so kills and deaths start over, and after a one-way outage the old body stands there until it times out.
 
-## 3. Compile a playable map and prove it with VOPR
+## Check every arena with VOPR, the seeded match simulator
 
 ### One map, everywhere
 
@@ -91,7 +80,7 @@ Online match state (stage 2) can proceed alongside these. Avatars (stage 9) can 
 - [x] Send bots along explored routes, including high ones and jumps.
 - [x] Check positions on every map without anyone writing a scenario: no player leaves the map or enters a wall.
 - [x] Report the share of reachable space and the zones visited. Fail a batch that misses a required zone.
-- [ ] Add disconnect and full-round steps, which stage 2 needs.
+- [ ] Add disconnect and full-round steps for the eight-client fight.
 
 A scenario looks like this:
 
@@ -107,7 +96,7 @@ A scenario looks like this:
 }
 ```
 
-## 4. Generate routes before architecture
+## Generate routes before architecture
 
 - [x] Turn a seeded arena specification (lanes, elevation, cover, connections) into brushes, zones and spawn poses. Reproduce each layout from its version and seed. Reject invalid layouts within a fixed attempt budget. `maps/generate.zig` turns a seed into a plan and a plan into brushes. `ai/drafts.zig` explores each layout with the real movement code, and tries the next one if a player could leave the roof, get stuck, miss a zone or see an enemy spawn from their own. Of 360 seeds, 88% passed with their first layout and none needed more than three of the 16 allowed. A test holds every layout to the color and height rules in `docs/MAP_DESIGN.md`.
 - [x] Reward good jumping. Every generated map has a climb from the middle to the bridge that takes about a third of the ramp's time, and a second line of pillars across a plaza or between two lanes. `drafts.leapFault` makes each jump with the real movement code and turns down a layout where one is out of reach or too easy.
@@ -120,7 +109,7 @@ A scenario looks like this:
 
 ### Carve shapes from fields
 
-A field is a formula that says how far any point is from a surface. Fields make it easy to subtract a tunnel from a wall or melt two shapes together, which is where the flexibility in the vision comes from.
+A field is a formula that says how far any point is from a surface. Carve a tunnel once and use the same edges for rendering, movement and shots.
 
 - [x] Compare baked and live fields in the field lab. Baking won: 0.21 ms against 7.78 ms at 5K.
 - [x] Carve a tunnel and windows out of one solid wall in 3D, bake it and make it playable. Edges must stay sharp and thin walls must hold. Shots and sightlines must match what players see, including moving peeks. GPU time must stay within 1–2 ms per frame.
@@ -145,7 +134,16 @@ Prefer startup extraction for curved profiles. Each path agreed with all 72,000 
 
 Reject openings that change who can see or shoot whom. Compare GPU splats with instanced meshes separately for distant scenery. No GPU readback in simulation.
 
-## 5. Give bots destinations and opponents
+## Give squads opponents worth practising against
+
+First drill: four humans have to retake Skyline's bridge. Two bots hold crossing angles, one watches the tunnel and one rotates when a teammate calls contact. Reset the same opening until the squad can break it. Then vary the rotation so memorising the script stops working.
+
+- [ ] Give the director a repeatable opening, a fallback and a seed. Run the drill from either end. Keep the map fixed until the squad asks to practise a transition.
+- [ ] Limit calls to what a teammate could see or hear. Test a silent flank behind a wall and an old sighting after the player changes direction. Neither should give the bots a live target.
+- [ ] Raise difficulty through spacing, coordinated bursts, trades, retreats and regrouping. Compare the current two-shooter cap with human focus fire before using these bots to judge maps.
+- [ ] Report time to retake, isolated deaths and trades. Replay the first missed opportunity. Test the counter against a different human squad and feed failures back into the drill.
+
+### Bot foundations
 
 - [x] Pin a player in place while another bot takes the most sheltered route round.
 - [ ] Script “hold catwalk” and “flank south.” Test from both sides with blocked paths. Choose visible opponents beyond the host, retreat to recharge and re-engage through ordinary player commands.
@@ -153,11 +151,25 @@ Reject openings that change who can see or shoot whom. Compare GPU splats with i
 - [x] Give simulated bots distinct styles: rusher, flanker and holder (`bench/duel.zig`). They see only what is in front of them, react late, miss more at range and run to cover when hurt.
 - [x] Give the same styles to the bots people play against (`ai/tactics.zig`). They take turns to shoot, two at a time, and share where they last saw the player (`ai/squad.zig`).
 
-## 6. Direct encounters outside ranked play
+## Give the director two distinct jobs
+
+In practice the director coaches the opposing bots and can deliberately attack a weakness. In human 4v4 it controls **only the arena**, even with zero bots. Never use the practice rule that helps a struggling bot team to decide a competitive match.
+
+| Format | Rule to test |
+| --- | --- |
+| Fixed | Play the same layout throughout. Use this as the baseline for every comparison. |
+| Scheduled | Publish the sequence and timing before play. Start with one bridge change and give both teams the same warning. |
+| Adaptive | Choose among tested moves using public, side-neutral conditions. Swapping team labels must leave the decision unchanged. Never use the score to help a trailing team. |
+
+- [ ] Test the scheduled bridge first. Check the whole path for trapping, crushing, blocked exits and exposed spawns. Give both teams the same cue if an occupied space delays or cancels a move.
+- [ ] Have the server announce the move and its start tick, replicate progress and record each decision for replay. Test riders, grenades, shots past moving cover, late joins and packet loss. Prediction and shot rewind must use the geometry at the relevant tick.
+- [ ] Play the same squads on fixed and scheduled Skyline, swap sides and reverse the order. Can each squad explain the cue and name a counterplay? Reject changes that routinely decide a fight before either side can react.
+- [ ] Test adaptive rules only after scheduled play passes. Keep new sequences out of ranked play until simulations and human rematches show both sides have viable responses.
+
+### What the practice director can do today
 
 - [x] Run the director on its own thread (`--director`). Twice a second the game hands it a copy of the match and carries out the orders from the last one. It reads how long each person stays in each zone and gives orders that expire. The bots keep their aim, reactions and eyesight. If it is late, the game plays on. A slower thinker, such as a decision model, can take its place.
 - [x] Run the bots and the director on the server (`--server --bots 4 --director`). Clients only receive the results.
-- [ ] Move the map on a server. Clients need the pieces' position in each snapshot to predict against them.
 - [x] Run the bots as one team (`ai/plays.zig`): push, pincer, hold, hunt and regroup. In simulated matches against a player who camps the bridge, the red team went from 0.62 to 0.85 kills per death. Against equal bots it stayed even, partly because only two bots may shoot at one player.
 - [x] Move the map during play. An alarm warns for 1.5 seconds, then the pieces slide for 2.5. People and bullet holes ride along, and a move waits rather than crush anyone.
 - [x] Make all of Skyline dynamic, offline (`skyline_shifting`). Ten parts, made of 24 pieces, change on their own: the bridge, its barricades, two lifts, a pier, the plaza, the underpass, the tunnel, the service run, the north lane and the screens. The landmark, the ramps and the block around the tunnel stay, so people can still find their way. The director picks among equally good changes at random, anew in every match.
@@ -170,15 +182,24 @@ Reject openings that change who can see or shoot whom. Compare GPU splats with i
 - [ ] Record accepted advice, so a match with an adviser can be replayed.
 - [ ] Have people play it and tune it. The five seconds before a flank, the nine before the map moves and the alarm's volume are guesses.
 
-Next to try: parts that change on generated maps too, a different arena each round, and prepared walls that break. Ranked maps stay still.
+## Judge arenas by the fights they produce
 
-## 7. Let people describe and evaluate arenas
+### Build a 4v4 benchmark before searching at scale
+
+Duels cheaply expose a bare lane. They cannot tell us whether a crossfire locks all four opponents in spawn. Keep map scoring separate from VOPR's checks that the game runs correctly.
+
+- [ ] Run full rounds with eight bots under the same movement, damage, respawn and scoring rules as people. Pair each matchup with a side swap. Vary match seeds independently of the layout seed.
+- [ ] Cross a coordinated rush, a split push and a patient hold against each other. Compare equally skilled teams for side bias, then give one squad better aim or coordination to test whether skill wins from either end.
+- [ ] Measure opening routes, time to contact, trades, spawn traps, recovery after a wipe and how long a team can hold high ground. Compare each transition with the same opening on a fixed map. Report sample counts and uncertainty alongside win rates.
+- [ ] Reserve unseen broken maps and harmless variants. Require the benchmark to flag the broken ones without penalising the controls across seeds. Check the perch cases with people before trusting bot rankings.
+
+### Existing team rules and duel experiments
 
 - [ ] Accept structured specifications from people or an external model through the same compiler.
 - [x] Put two teams at opposite ends of the map, offline (`sim/teams.zig`). Each side respawns at home, cannot hurt its own and wins on its combined kills. A tie at the limit plays on until one side leads.
 - [x] Send the sides to clients, so a server can host teams.
 - [x] Let people choose a side online, with `--side` or `T` in the game. A move waits for the next respawn, so it is no way out of a fight, and no side may get more than two players larger. The kills stay with the side they were made for.
-- [ ] Move someone when enough people leave to make the sides uneven.
+- [ ] In casual games only, rebalance when people leave. Keep competitive squads intact.
 - [ ] Add a duel mode with sides, so a match can show whether one side of a map wins more.
 - [x] Build the scoring and a test for it. `zig build map-score -Doptimize=ReleaseFast` plays duels between every pairing of styles on the arena, Skyline and 14 deliberately broken copies. The broken maps must rank last, or the search would optimize for the wrong thing.
 - [x] Teach the duel bots to use cover. Once their shield is gone they run to the nearest place the other player cannot see, heal there, then come back. Every style sidesteps in close fights; when only rushers did, holders lost two fights in three on Skyline.
@@ -202,9 +223,10 @@ Use the score to reject maps with no cover or a useless lane. It cannot yet judg
 ### Search many maps for good ones
 
 - [x] Generate a map from a seed, then reject bad layouts with the explorer before playing a match. `map-score` and `vopr` accept seeds as map names. Seeds 1 to 16 score 0.33 to 0.61, where Skyline scores 0.59; pacing is almost always the lowest part. Fairness runs from 0.75 to 0.99 although the halves mirror each other. Much of that number is chance, so the search must score a map on several seeds.
-- [ ] Score the survivors, then play them through VOPR.
+- [ ] Start with a reproducible batch of 1,000 layout seeds. Log the generator version, rejection reasons, match seeds, bot policies, transition schedule, elapsed time and games per core-hour. Make interrupted batches resumable.
+- [ ] Reject unsafe layouts with the explorer, screen cheap faults with duels, then spend repeated 4v4 matches on promising or uncertain cases. Run VOPR with network faults on finalists. Keep a replay for every unexpected result.
 - [ ] Keep the best of each kind, such as tight, open and vertical, then vary those and repeat. One overall score would return many copies of the same map.
-- [ ] Have people playtest the finalists before any layout becomes ranked. Bots cannot judge whether a map is fun or readable.
+- [ ] Give squads finalists and a familiar control without showing scores. Swap ends and ask which map they want to replay and why. Turn exploits the bots missed into new tests. Freeze the chosen layout, rules and transitions for competitive play.
 
 | Score | Question it answers |
 | --- | --- |
@@ -217,11 +239,7 @@ Use the score to reject maps with no cover or a useless lane. It cannot yet judg
 
 Duels run without the network, because hosting and lag would bias every balance number. A map takes 11 to 19 seconds for 1,800 two-minute duels on eight cores. Fairness, route balance, style balance and pacing are scored; comebacks and cost are not yet. Fairness is judged at best play: a spot that wins every time decides few fights between bots that choose at random.
 
-## 8. Make matches reviewable
-
-- [ ] Replay map identity, initial state, inputs and authoritative events. Verify matching fingerprints through a round reset. Build spectator views, kill cams, training ghosts and match analysis on that record. Reuse the same rules and maps for team and objective modes.
-
-## 9. Let players design their own look
+## Keep customisation fair and readable
 
 - [ ] Describe an avatar as a short list of shapes. The bots' bodies already work this way, with 22 plates each. Bake it once when the player joins, into memory reserved at startup, so a late join never causes a hitch.
 - [ ] Keep the same two hit cylinders for every body. Limit how far shapes can extend past them or fall short, so an avatar can neither hide its hitbox nor mislead a shooter.

@@ -1,23 +1,24 @@
 # frag
 
-A first-person shooter engine in **pure Zig**, hand-rolled top to bottom,
-targeting **Apple Silicon only**. The brief is "stripped-down
-Counter-Strike": flat-shaded geometric primitives, startup-baked maps,
-deterministic simulation, snapshot/delta networking with client prediction
-and lag compensation — and ridiculous performance.
+**frag is a competitive 4v4 first-person shooter for Apple Silicon Macs.**
+On Skyline, the fastest way across the roof is an exposed bridge. Take it
+with a teammate covering you, slip underneath, or send two through the
+tunnel to catch the other squad looking the wrong way.
 
-No engine. No third-party libraries. No `build.zig.zon` dependencies. Just
-Zig, Metal, Cocoa, CoreAudio, and ~63k lines of code that all fits in
-`.rodata` plus a handful of pre-allocated pools.
+The game is built for **four humans against four humans**. You can host a
+match on a fixed arena today. The first team to 30 kills wins, or the team
+ahead after ten minutes. A tie plays on until one team leads.
 
-See the [competitive roadmap](docs/ROADMAP.md) for the next playable target.
+| | Play today | Where we're headed |
+| --- | --- | --- |
+| Practice | A director coordinates bot pushes, pincers and retreats. | Rehearse a bridge retake against four bots, then test it against another squad. |
+| Moving arenas | Offline, ten parts of Skyline can rise, sink or slide during a fight. | A neutral director warns both human teams before a change so each can plan a response. |
+| Map discovery | Share a rooftop by seed, simulate matches and score bot duels. | Play thousands of layouts with simulated 4v4 squads. Let people choose which finalists deserve a rematch. |
 
-> **Status:** playable. `zig build run` drops you onto Skyline, a rooftop map, with
-> a first-person capsule, mouse-look, hitscan shooting with decals/tracers/
-> muzzle-flash + synthesized audio, and AI bots to frag. The full
-> snapshot/delta netcode (UDP transport, handshake, client prediction,
-> server reconciliation, lag-comp rewind, damage + respawn) is implemented
-> and exercised by an 8-bot LAN soak harness.
+The [competitive roadmap](docs/ROADMAP.md) starts with eight people on
+fixed Skyline. Underneath is a custom **Zig and Metal** engine with a
+128 Hz simulation, client prediction, lag compensation and no third-party
+libraries. The same geometry draws the wall and stops the shot.
 
 ---
 
@@ -35,6 +36,37 @@ block, by design.
 ---
 
 ## Build & run
+
+### Play 4v4 on a LAN
+
+Use the same build on every Mac. Start one dedicated server. It runs the
+match without taking a player slot on either team.
+
+```sh
+zig build server -Doptimize=ReleaseFast -- --map skyline
+```
+
+Each player runs one of these commands. Replace `192.168.1.20` with the
+server's LAN address. Have one player from each side join in turn until
+there are four per team. The server limits uneven teams but does not lock
+the rosters at four.
+
+```sh
+zig build run -Doptimize=ReleaseFast -- --client 192.168.1.20:24816 --side blue
+zig build run -Doptimize=ReleaseFast -- --client 192.168.1.20:24816 --side red
+```
+
+### Practise against bots
+
+To play against a directed squad with friends, one player hosts the blue
+team in the game window. Three others join blue with the client command
+above. The four red bots run on the host. The arena stays fixed online.
+
+```sh
+zig build run -Doptimize=ReleaseFast -- --server --map skyline --bots 4 --director
+```
+
+### Play locally
 
 ```sh
 # Debug build, four against four on Skyline by default
@@ -64,10 +96,6 @@ zig build run -Doptimize=ReleaseFast -- --gun fix --windowed
 # Color the game your own way: edit the copy while you play and save it
 cp src/looks/noir.metal my_look.metal
 zig build run -Doptimize=ReleaseFast -- --look my_look.metal --windowed
-
-# Host a match on Aerie, then join it. A client asks the server for its map
-zig build server -Doptimize=ReleaseFast -- --map aerie
-zig build run -Doptimize=ReleaseFast -- --client 127.0.0.1:24816
 
 # Print notes while you play: frame times, the director's orders, the network.
 # A Debug build always does, a release build only with -Dlog
@@ -225,7 +253,7 @@ are layout-independent.
 
 ## What's in the box
 
-A walk through the source tree (`src/`, ~105 files, ~63k lines of Zig):
+A walk through the source tree (`src/`):
 
 | Layer         | Path             | What lives there                                                                 |
 | ------------- | ---------------- | -------------------------------------------------------------------------------- |
@@ -272,10 +300,26 @@ graph TD
 
 ---
 
-## Performance tooling
+## Simulate a match
 
-`frag` treats performance as a build-time invariant, not a vibe. Several
-headless harnesses are wired as build steps:
+VOPR explores an arena, then plays seeded matches without a window. Its
+online mode exercises the real network code over a simulated connection.
+Team mode runs the offline director and moving geometry. The separate
+`map-score` tool compares bot duels. A passing simulation tells you the
+rules held, not whether a team of four can break a spawn trap.
+
+```sh
+# Replay a 4v4 on shifting Skyline with a fixed match seed
+zig build vopr -Doptimize=ReleaseSafe -- --match teams --seed 1234 --ticks 15360
+
+# Exercise disconnects and returns on the rooftop generated from seed 42
+zig build vopr -Doptimize=ReleaseSafe -- --map 42 --connections messy --seed 1234
+
+# Compare reference arenas with deliberately broken variants
+zig build map-score -Doptimize=ReleaseFast
+```
+
+## Performance tooling
 
 ```sh
 zig build bench      -Doptimize=ReleaseFast   # parallel_for job-system benchmark
@@ -285,11 +329,6 @@ zig build latency    -Doptimize=ReleaseFast   # deterministic click-to-photon mo
 zig build vopr       -Doptimize=ReleaseSafe   # seeded simulated matches; a failing seed replays exactly
 zig build perf-gate  -Doptimize=ReleaseFast   # runs the above and FAILS on regression
 ```
-
-`vopr` first explores the map for ways off it, then plays online matches.
-Add `-- --match teams` for bot teams with the director and a moving map,
-`-- --connections messy` for people who crash and return, or `-- --map aerie`
-for another map.
 
 `perf-gate` is the enforcement layer: each bench folds its results into a
 verdict and exits non-zero if any gated row regresses past its target, so a
