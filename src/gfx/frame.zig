@@ -6,7 +6,7 @@
 //! render passes, executes the graph against a single command buffer,
 //! then presents and commits. The frame loop calls them with input +
 //! sim work in between, so the just-in-time late-latch can sample the
-//! freshest input after the wait. `encodeAndPresent` runs five passes,
+//! freshest input after the wait. `encodeAndPresent` runs six passes,
 //! which `rg.zig` draws in one encoder so the image never leaves tile
 //! memory between them:
 //!
@@ -26,7 +26,9 @@
 //!      over premultiplied alpha, depth read-only (test on, write
 //!      off), no cull (so wall decals work from either side).
 //!      Skipped entirely when `FxFrame.instance_count == 0`.
-//!   5. **hud**    -- loads the FX output (no clear), draws the
+//!   5. **vision** -- repaints all of that as night vision or a thermal sight
+//!      would show it. Skipped while the player uses their own eyes.
+//!   6. **hud**    -- loads the FX output (no clear), draws the
 //!      frame-time histogram + crosshair with the `HudPso`. Source-
 //!      over premultiplied alpha, depth ignored, no cull.
 //!
@@ -54,6 +56,7 @@ const assert = std.debug.assert;
 
 const buffers = @import("buffers.zig");
 const clock = @import("../platform/clock.zig");
+const crop = @import("crop.zig");
 const gpu_counters = @import("gpu_counters.zig");
 const gpu_timer = @import("gpu_timer.zig");
 const hud = @import("hud.zig");
@@ -63,11 +66,13 @@ const metal_api = @import("../platform/metal_api.zig");
 const objc = @import("../platform/objc.zig");
 const pass_stats = @import("../telemetry/pass_stats.zig");
 const present_timer = @import("present_timer.zig");
+const peers = @import("peers.zig");
 const pipelines = @import("pipelines.zig");
 const rg = @import("rg.zig");
 const shaders = @import("shaders.zig");
 const smoke = @import("smoke.zig");
 const sun_map = @import("sun_map.zig");
+const vision = @import("vision.zig");
 
 // =============================================================================
 // Pass contexts
@@ -83,6 +88,9 @@ pub const OpaqueContext = struct {
     sun: ?*sun_map.SunMap,
     /// Where the map's pieces are.
     motions: buffers.Motions,
+    /// Wheat, on the map that has it, and the time by which it sways.
+    crop: ?*const crop.Crop,
+    now_ns: u64,
     /// Drawn with instead of the usual pipeline, unless null (`look.zig`).
     look: objc.Id,
 };
@@ -111,7 +119,8 @@ pub const PeerContext = struct {
     vertex_buffer: objc.Id,
     index_buffer: objc.Id,
     instance_buffer: objc.Id,
-    index_count: u32,
+    /// What the peers look like. The local player's shadow is a runner's.
+    figure: peers.Figure,
     instance_count: u32,
     /// How many cast a shadow: those drawn, and then the local player.
     caster_count: u32,
@@ -261,6 +270,7 @@ pub noinline fn encodeAndPresent(
     peer_ctx: *const PeerContext,
     viewmodel_ctx: *const ViewmodelContext,
     fx_ctx: *const FxContext,
+    vision_ctx: ?*const vision.Context,
     hud_ctx: *const HudContext,
     drawable: objc.Id,
     latency_input_ns: u64,
@@ -293,7 +303,9 @@ pub noinline fn encodeAndPresent(
     if (peer_ctx.instance_count > 0) addPeerPass(graph, peer_ctx, &targets);
     if (viewmodel_ctx.visible) addViewmodelPass(graph, viewmodel_ctx, &targets);
     if (fx_ctx.instance_count > 0) addFxPass(graph, fx_ctx, &targets);
-    addHudPass(graph, hud_ctx, &targets);
+    if (vision_ctx) |ctx| addOverlayPass(graph, &targets, .{ .name = "vision", .timing_id = null, .encode = vision.encode, .ctx = @ptrCast(ctx) });
+    assert(hud_ctx.pso.pipeline_state != null);
+    addOverlayPass(graph, &targets, .{ .name = "hud", .timing_id = pass_stats.PASS_HUD, .encode = encodeHud, .ctx = @ptrCast(hud_ctx) });
 
     // 4. Validate before allocating the command buffer.
     if (!rg.compile(graph)) {
@@ -499,16 +511,16 @@ fn addFxPass(graph: *rg.Graph, ctx: *const FxContext, targets: *const FrameTarge
     });
 }
 
-/// Append the HUD pass: load the prior pass's colour (don't clear — a
-/// `.clear` here would obliterate the scene), draw the HUD quads. The
-/// HUD's screen-aligned quads need no depth test and no cull (the
+/// Append the vision or the HUD pass: load the prior pass's colour (don't
+/// clear — a `.clear` here would obliterate the scene) and draw over it. Their
+/// screen-aligned shapes need no depth test and no cull (the
 /// pixel-space winding flips to CW after the y-flip into NDC, so
 /// disabling cull means we don't have to reason about it).
-fn addHudPass(graph: *rg.Graph, ctx: *const HudContext, targets: *const FrameTargets) void {
+fn addOverlayPass(graph: *rg.Graph, targets: *const FrameTargets, overlay: struct { name: [:0]const u8, timing_id: ?u32, encode: rg.EncodeFn, ctx: *const anyopaque }) void {
     assert(targets.color_texture != null);
-    assert(ctx.pso.pipeline_state != null);
+    assert(targets.depth_texture != null);
     rg.addPass(graph, .{
-        .name = "hud",
+        .name = overlay.name,
         .color = .{
             .texture = targets.color_texture,
             .resolve = targets.drawable_texture,
@@ -530,9 +542,9 @@ fn addHudPass(graph: *rg.Graph, ctx: *const HudContext, targets: *const FrameTar
         .viewport = targets.viewport,
         .cull_mode = metal_api.MTLCullMode.none,
         .front_facing = metal_api.MTLWinding.counter_clockwise,
-        .timing_id = pass_stats.PASS_HUD,
-        .encode = encodeHud,
-        .ctx = @ptrCast(ctx),
+        .timing_id = overlay.timing_id,
+        .encode = overlay.encode,
+        .ctx = overlay.ctx,
     });
 }
 
@@ -707,7 +719,12 @@ fn encodeOpaque(encoder: objc.Id, ctx: ?*const anyopaque) void {
         .uniforms_len = @sizeOf(shaders.FrameUniforms),
     });
     if (op.sun) |sun| sun_map.bind(sun, encoder);
-    if (op.mesh.lights[0] == null) return drawStaticMesh(encoder, op.mesh);
+    if (op.mesh.lights[0] == null) {
+        drawStaticMesh(encoder, op.mesh);
+        if (op.crop) |wheat| crop.draw(wheat, encoder, op.now_ns);
+        return;
+    }
+    assert(op.crop == null);
     objc.msg(void, encoder, objc.sel("setVertexBuffer:offset:atIndex:"), .{ op.mesh.lights[op.mesh.light_target], @as(c_ulong, 0), @as(c_ulong, 4) });
     buffers.drawPieces(op.mesh, encoder, &op.motions);
 }
@@ -772,7 +789,7 @@ fn encodePeers(encoder: objc.Id, ctx: ?*const anyopaque) void {
     assert(pc.vertex_buffer != null);
     assert(pc.index_buffer != null);
     assert(pc.instance_buffer != null);
-    assert(pc.index_count > 0);
+    assert(pc.figure.index_count > 0);
     assert(pc.instance_count > 0);
 
     // Bind the PSO + shared vertex stage: the capsule vertex buffer at
@@ -791,7 +808,7 @@ fn encodePeers(encoder: objc.Id, ctx: ?*const anyopaque) void {
         .uniforms_len = @sizeOf(shaders.PeerUniforms),
     });
 
-    drawFigures(encoder, pc, pc.instance_count);
+    drawFigures(encoder, pc, pc.figure, .{ .first = 0, .count = pc.instance_count });
 }
 
 /// Draw everyone as the sun sees them, for the level and the figures to look
@@ -807,23 +824,28 @@ fn castShadows(sun: *const sun_map.SunMap, command_buffer: objc.Id, pc: *const P
     const set_vertex_buffer = objc.sel("setVertexBuffer:offset:atIndex:");
     objc.msg(void, encoder, set_vertex_buffer, .{ pc.vertex_buffer, @as(c_ulong, 0), @as(c_ulong, 0) });
     objc.msg(void, encoder, set_vertex_buffer, .{ pc.instance_buffer, @as(c_ulong, 0), @as(c_ulong, 1) });
-    drawFigures(encoder, pc, pc.caster_count);
+    if (pc.instance_count > 0) drawFigures(encoder, pc, pc.figure, .{ .first = 0, .count = pc.instance_count });
+    const own = pc.caster_count - pc.instance_count;
+    if (own > 0) drawFigures(encoder, pc, peers.RUNNER, .{ .first = pc.instance_count, .count = own });
 }
 
-/// One instanced indexed draw of the first `count` figures.
-fn drawFigures(encoder: objc.Id, pc: *const PeerContext, count: u32) void {
-    assert(count > 0);
+/// One instanced indexed draw of some of the instances.
+fn drawFigures(encoder: objc.Id, pc: *const PeerContext, figure: peers.Figure, instances: struct { first: u32, count: u32 }) void {
+    assert(instances.count > 0);
+    assert(instances.first + instances.count <= pc.caster_count);
     assert(pc.instance_buffer != null);
     const draw_indexed = objc.sel(
-        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:",
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:",
     );
     objc.msg(void, encoder, draw_indexed, .{
         @as(c_ulong, @backingInt(metal_api.MTLPrimitiveType.triangle)),
-        @as(c_ulong, pc.index_count),
+        @as(c_ulong, figure.index_count),
         @as(c_ulong, @backingInt(metal_api.MTLIndexType.uint32)),
         pc.index_buffer,
-        @as(c_ulong, 0),
-        @as(c_ulong, count),
+        @as(c_ulong, figure.first_index * @sizeOf(u32)),
+        @as(c_ulong, instances.count),
+        @as(c_long, 0),
+        @as(c_ulong, instances.first),
     });
 }
 

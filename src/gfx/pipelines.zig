@@ -259,8 +259,8 @@ pub fn initOpaqueSource(
     self.build_ns = 0;
 }
 
-/// Compile MSL, build the HUD pipeline state, and write the result
-/// into `self`. Mirrors `OpaquePso.initInPlace` but produces a PSO
+/// Compile `program`, which is `hud_program` or another overlay, build
+/// its pipeline state, and write the result into `self`. Mirrors `OpaquePso.initInPlace` but produces a PSO
 /// configured for blended overlay drawing -- see `HudPso` for the
 /// configuration deltas.
 ///
@@ -270,6 +270,7 @@ pub fn initOpaqueSource(
 pub noinline fn hudInitInPlace(
     self: *HudPso,
     device: objc.Id,
+    program: Program,
     color_format: metal_api.MTLPixelFormat,
     depth_format: metal_api.MTLPixelFormat,
     surface_format: metal_api.MTLPixelFormat,
@@ -281,13 +282,13 @@ pub noinline fn hudInitInPlace(
     const pool = cocoa.pushAutoreleasePool();
     defer cocoa.popAutoreleasePool(pool);
 
-    self.library = try compileLibrary(device, shaders.hud_msl);
+    self.library = try compileLibrary(device, program.msl);
     errdefer release(self.library);
 
-    const vertex_fn = try newFunction(self.library, shaders.hud_vertex_fn_name);
+    const vertex_fn = try newFunction(self.library, program.vertex);
     defer release(vertex_fn);
 
-    const fragment_fn = try newFunction(self.library, shaders.hud_fragment_fn_name);
+    const fragment_fn = try newFunction(self.library, program.fragment);
     defer release(fragment_fn);
 
     // The same blended build as FX; only the depth state differs.
@@ -314,6 +315,8 @@ pub const Program = struct {
     vertex: [:0]const u8,
     fragment: [:0]const u8,
 };
+
+pub const hud_program: Program = .{ .msl = shaders.hud_msl, .vertex = shaders.hud_vertex_fn_name, .fragment = shaders.hud_fragment_fn_name };
 
 /// What a pipeline draws into.
 pub const Formats = struct {

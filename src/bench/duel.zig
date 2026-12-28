@@ -194,7 +194,7 @@ fn pickPlan(mix: *const Mix, random: *rng.Rng) u32 {
 fn step(space: *Workspace, ground: *const tactics.Ground, t: u32) void {
     assert(t > 0);
     const fighters = &space.fighters;
-    vitals.regenerate(&space.health, t);
+    vitals.regenerate(&space.health, t, 0);
     for (fighters, 0..) |*fighter, side| {
         if (!vitals.isRespawnReady(&space.health, @intCast(side), t)) continue;
         enter(fighter, ground, &space.mixes[side], @intCast(side), t, &fighters[1 - side]);

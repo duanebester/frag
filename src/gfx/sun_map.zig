@@ -102,8 +102,8 @@ pub fn attachFigures(self: *SunMap, device: objc.Id, library: objc.Id) error{Sun
 }
 
 /// Farthest any part of a figure is from its middle, plus what the shadow's
-/// soft edge adds.
-const FIGURE_REACH_M: f32 = 1.2;
+/// soft edge adds. The feet of a galloping boar reach farther than a runner's.
+const FIGURE_REACH_M: f32 = 1.7;
 
 /// Note where this frame's players can cast a shadow.
 pub fn markFigures(self: *SunMap, casters: []const shaders.PeerInstance) void {

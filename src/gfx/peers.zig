@@ -50,12 +50,14 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const bot_proxy = @import("../geom/bot_proxy.zig");
+const hog = @import("../geom/hog.zig");
 const grenade = @import("../sim/systems/grenade.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const gfx_camera = @import("camera.zig");
 const metal_api = @import("../platform/metal_api.zig");
 const objc = @import("../platform/objc.zig");
+const plates = @import("../geom/plates.zig");
 const shaders = @import("shaders.zig");
 const snapshot = @import("../core/snapshot.zig");
 const teams = @import("../sim/teams.zig");
@@ -116,6 +118,8 @@ const Reaction = struct {
     death_ns: u64,
     stride_angle: f32,
     stride_size: f32,
+    /// How far a boar's head is down. Null for people.
+    dip: ?f32,
 };
 
 /// Initialise an empty peer frame. Out-pointer per CLAUDE rule 13.
@@ -132,6 +136,7 @@ pub fn peerFrameInitInPlace(self: *PeerFrame) void {
         .death_ns = 0,
         .stride_angle = 0,
         .stride_size = 0,
+        .dip = null,
     };
     self.reactions = @splat(self.own);
     // `instances` left undefined -- `produce` overwrites every slot
@@ -167,11 +172,25 @@ pub const PeerBuffers = struct {
     /// Bytes per instance buffer; pinned at init, asserted by the
     /// per-frame upload.
     instance_capacity_bytes: u32,
-    /// Index count of the static mesh -- passed to
-    /// `drawIndexedPrimitives:indexCount:`. Captured at init so the
-    /// encoder doesn't have to re-derive it from the comptime
-    /// constants.
-    index_count: u32,
+};
+
+/// The indices of one of the figures in the shared mesh.
+pub const Figure = struct { first_index: u32, index_count: u32 };
+
+const runner_mesh = bot_proxy.bake();
+const hog_mesh = hog.bake();
+pub const RUNNER: Figure = .{ .first_index = 0, .index_count = runner_mesh.indices.len };
+pub const HOG: Figure = .{ .first_index = runner_mesh.indices.len, .index_count = hog_mesh.indices.len };
+
+/// Both figures, so that a hunter and a boar can cast shadows in one frame
+/// with the same buffers. `peers.metal` finds a vertex's plate by dividing its
+/// number, which still works because every plate has as many.
+const figures_mesh: plates.Mesh = figures: {
+    @setEvalBranchQuota(20_000);
+    assert(runner_mesh.vertices.len % bot_proxy.PIECE_VERTS == 0);
+    var hog_indices: [hog_mesh.indices.len]u32 = undefined;
+    for (&hog_indices, hog_mesh.indices) |*index, own| index.* = own + runner_mesh.vertices.len;
+    break :figures .{ .vertices = runner_mesh.vertices ++ hog_mesh.vertices, .indices = runner_mesh.indices ++ hog_indices };
 };
 
 /// Allocate the static figure mesh on the GPU + the triple-
@@ -187,7 +206,7 @@ pub const PeerBuffers = struct {
 pub noinline fn peerBuffersInitInPlace(self: *PeerBuffers, device: objc.Id) void {
     assert(device != null);
 
-    const mesh_data = comptime bot_proxy.bake();
+    const mesh_data = &figures_mesh;
 
     // CLAUDE rule 3 -- split assertions for each precondition.
     assert(mesh_data.vertices.len > 0);
@@ -215,8 +234,6 @@ pub noinline fn peerBuffersInitInPlace(self: *PeerBuffers, device: objc.Id) void
         shared,
     });
     assert(self.index_buffer != null);
-
-    self.index_count = @intCast(mesh_data.indices.len);
 
     const cap: u32 = MAX_CASTERS * @sizeOf(shaders.PeerInstance);
     self.instance_capacity_bytes = cap;
@@ -286,6 +303,12 @@ const BLAST_FRESH_TICKS: u32 = limits.SIM_HZ / 20;
 const STRIDE_LENGTH_M: f32 = 2.6;
 /// Speed at which the legs swing fully; about a normal run.
 const FULL_STRIDE_MPS: f32 = 6.0;
+/// The same for a boar, which takes short steps at a walk and long ones at a
+/// gallop.
+const HOG_STEP_M: f32 = 1.25;
+const HOG_BOUND_M: f32 = 2.8;
+/// What flies off a boar that is hit for good: straw, not blood.
+const CHAFF: [3]f32 = .{ 1.0, 0.62, 0.18 };
 
 pub const ProduceInputs = struct {
     prev: *const snapshot.WorldSnapshot,
@@ -299,6 +322,8 @@ pub const ProduceInputs = struct {
     body_hp: u16,
     /// Null while everyone fights for themselves.
     teams: ?*const teams.Teams,
+    /// Every peer is a boar.
+    hunt: bool,
 };
 
 /// The local viewer, always from this machine's own simulation: online the
@@ -339,18 +364,21 @@ pub fn produce(frame: *PeerFrame, inputs: ProduceInputs) void {
         observe(reaction, player, &inputs);
         if (player.health > 0) {
             reaction.pose = blendedPose(inputs.prev, player, id, inputs.alpha);
-            run(reaction, player.velocity.linear, step_s);
+            const stride_m = if (inputs.hunt) std.math.lerp(HOG_STEP_M, HOG_BOUND_M, @min(reaction.stride_size, 1)) else STRIDE_LENGTH_M;
+            run(reaction, player.velocity.linear, step_s, stride_m);
+            if (inputs.hunt) reaction.dip = hog.dipOf(player.look_pitch);
         } else {
             if (reaction.death_ns == 0) continue;
             if (secondsSince(reaction.death_ns, inputs.now_ns) >= WRECK_SECONDS) continue;
         }
-        appendPeer(frame, reaction, if (inputs.teams) |table| sideColor(table.sides[fighter]) else colorForId(id), inputs.now_ns);
+        const tint = if (inputs.hunt) CHAFF else if (inputs.teams) |table| sideColor(table.sides[fighter]) else colorForId(id);
+        appendPeer(frame, reaction, tint, inputs.now_ns);
     }
     assert(frame.instance_count <= MAX_PEER_INSTANCES);
     frame.caster_count = frame.instance_count;
     if (inputs.own.latest.health == 0) return;
     frame.own.pose = between(inputs.own.before, inputs.own.latest, inputs.own.alpha);
-    run(&frame.own, inputs.own.latest.velocity.linear, step_s);
+    run(&frame.own, inputs.own.latest.velocity.linear, step_s, STRIDE_LENGTH_M);
     frame.instances[frame.caster_count] = instanceOf(&frame.own, .{ 0, 0, 0 }, inputs.now_ns);
     frame.caster_count += 1;
 }
@@ -409,15 +437,16 @@ fn blastPush(snap: *const snapshot.WorldSnapshot, body: math.Vec3) ?math.Vec3 {
 }
 
 /// Advance the running stride by the ground covered this frame.
-fn run(reaction: *Reaction, velocity: math.Vec3, step_s: f32) void {
+fn run(reaction: *Reaction, velocity: math.Vec3, step_s: f32, stride_m: f32) void {
     assert(step_s >= 0);
+    assert(stride_m > 0);
     assert(velocity.isFinite());
     const forward = velocity.x() * @cos(reaction.pose.yaw) + velocity.y() * @sin(reaction.pose.yaw);
     const speed = @sqrt(velocity.x() * velocity.x() + velocity.y() * velocity.y());
     // Backing away runs the stride in reverse.
     const signed = if (forward < -0.1 * speed) -speed else speed;
     const turn = 2.0 * std.math.pi;
-    reaction.stride_angle = @mod(reaction.stride_angle + signed * step_s / STRIDE_LENGTH_M * turn, turn);
+    reaction.stride_angle = @mod(reaction.stride_angle + signed * step_s / stride_m * turn, turn);
     const target = @min(speed / FULL_STRIDE_MPS, 1.0);
     // Ease in and out, so starting and stopping do not snap the legs.
     reaction.stride_size += (target - reaction.stride_size) * (1.0 - @exp(-12.0 * step_s));
@@ -488,7 +517,7 @@ fn instanceOf(reaction: *const Reaction, tint: [3]f32, now_ns: u64) shaders.Peer
         .centre = math.Vec4.fromVec3(pose.position, dead_s),
         .facing = math.Vec4.init(@cos(pose.yaw), @sin(pose.yaw), reaction.stride_angle, reaction.stride_size),
         .color = math.Vec4.init(tint[0], tint[1], tint[2], flash),
-        .push = math.Vec4.fromVec3(reaction.push, if (reaction.shielded) 1.0 else 0.0),
+        .push = math.Vec4.fromVec3(reaction.push, reaction.dip orelse if (reaction.shielded) 1.0 else 0.0),
     };
 }
 
@@ -539,7 +568,7 @@ fn emptySnapshot() snapshot.WorldSnapshot {
 }
 
 fn testInputs(prev: *const snapshot.WorldSnapshot, snap: *const snapshot.WorldSnapshot, alpha: f32) ProduceInputs {
-    return .{ .prev = prev, .snap = snap, .alpha = alpha, .own = .{ .before = &prev.players[0], .latest = &snap.players[0], .alpha = alpha }, .now_ns = std.time.ns_per_s, .eye = math.Vec3.zero, .body_hp = 45, .teams = null };
+    return .{ .prev = prev, .snap = snap, .alpha = alpha, .own = .{ .before = &prev.players[0], .latest = &snap.players[0], .alpha = alpha }, .now_ns = std.time.ns_per_s, .eye = math.Vec3.zero, .body_hp = 45, .teams = null, .hunt = false };
 }
 
 test "peerFrameInitInPlace produces an empty frame" {

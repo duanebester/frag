@@ -57,6 +57,8 @@ pub fn main(init: std.process.Init) !void {
     if (net_config.director and net_config.mode == .offline and net_config.map == null) net_config.map = "skyline_shifting";
     const map = (try chooseMap(init.gpa, init.arena.allocator(), &net_config)).desc;
 
+    if (maps.isHunt(map)) try fillHunt(&net_config);
+
     const gun = try loadGun(init.io, init.gpa, init.arena.allocator(), net_config.gun orelse guns.named[0].name);
 
     if (net_config.look) |name| try checkLook(init.io, name);
@@ -95,6 +97,28 @@ pub fn main(init: std.process.Init) !void {
     if (home.len > 0 and !std.meta.eql(chosen, saved)) {
         settings.save(init.io, home, &chosen) catch |err| std.debug.print("warning: cannot save the settings: {s}\n", .{@errorName(err)});
     }
+}
+
+/// A hunt starts with one boar and the honey badger, and is offline only:
+/// clients would draw and hit people instead of boars.
+fn fillHunt(net_config: *net_cli.Config) !void {
+    if (net_config.mode != .offline) {
+        std.debug.print("error: the hog field only works offline so far\n", .{});
+        return error.HuntOnline;
+    }
+    if (net_config.director or net_config.teammate_count > 0) {
+        std.debug.print("error: boars take no orders and no sides; leave out --director, --drill, --adviser and --teammates\n", .{});
+        return error.HuntWithTeams;
+    }
+    if (net_config.bot_count > limits.MAX_HOGS) {
+        std.debug.print("error: at most {d} boars on the hog field\n", .{limits.MAX_HOGS});
+        return error.TooManyBots;
+    }
+    if (!net_config.bots_explicit) net_config.bot_count = 1;
+    net_config.bots_explicit = true;
+    if (net_config.gun == null) net_config.gun = "honey_badger";
+    assert(net_config.bot_count <= limits.MAX_HOGS);
+    assert(net_config.gun != null);
 }
 
 /// Everything that is settled before there is a window.
@@ -253,6 +277,7 @@ fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
             "  --gun NAME                hold another gun: battle_rifle, carbine, honey_badger, fix (10x scope) or your own .zon file\n" ++
             "  --look NAME               start in another look: tron, noir or your own .metal file; L switches\n" ++
             "  --map NAME                play or serve another map; a wrong name lists them all\n" ++
+            "  --map hog_field           hunt a boar from dusk into the night; --bots N for up to 8, N for night vision and thermal\n" ++
             "  --map SEED                play or serve the generated map with that number; random picks one\n" ++
             "  --teammates N             N bots on your side (3 offline on Skyline and generated maps, 0 elsewhere)\n" ++
             "  --side blue|red           the side you want, online; T switches in the game\n" ++
@@ -377,6 +402,7 @@ comptime {
     _ = @import("maps/test_arena.zig");
     _ = @import("maps/arena.zig");
     _ = @import("maps/skyline.zig");
+    _ = @import("maps/hog_field.zig");
     _ = @import("maps/generate.zig");
     _ = @import("gfx/sun_map.zig");
 
@@ -583,6 +609,7 @@ comptime {
     // The PSO + render-graph pass live in `gfx/pipelines.zig` and
     // `gfx/frame.zig` (already imported above).
     _ = @import("geom/bot_proxy.zig");
+    _ = @import("geom/hog.zig");
     _ = @import("gfx/peers.zig");
 
     // The first-person rifle: its mesh, and the recoil and sway that move it.
@@ -603,6 +630,7 @@ comptime {
     _ = @import("ai/dispatch.zig");
     _ = @import("ai/plays.zig");
     _ = @import("ai/squad.zig");
+    _ = @import("ai/boar.zig");
     _ = @import("sim/teams.zig");
     _ = @import("sim/combat_log.zig");
     _ = @import("sim/systems/bodies.zig");

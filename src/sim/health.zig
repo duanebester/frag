@@ -88,6 +88,11 @@ pub const MAX_HP: u16 = SHIELD_HP + BODY_HP;
 /// finishes; a body-only kill needs 15 rounds.
 pub const DAMAGE_PER_HIT: u16 = 8;
 
+/// The same for a rifle on a hunt. Two bursts into a boar's body kill it, with
+/// one round to spare. With a player's numbers it would take five, and it bolts
+/// at the first.
+pub const HUNT_DAMAGE_PER_HIT: u16 = 24;
+
 /// Ticks after the last damage before vitals start regenerating.
 /// 4 s: long enough that breaking line of sight is a commitment, short
 /// enough that a won fight leaves you full for the next one.
@@ -169,6 +174,8 @@ comptime {
     assert(8 * @as(u32, DAMAGE_PER_HIT) < SHIELD_HP);
     assert(14 * @as(u32, DAMAGE_PER_HIT) < MAX_HP);
     assert(15 * @as(u32, DAMAGE_PER_HIT) >= MAX_HP);
+    assert(4 * @as(u32, HUNT_DAMAGE_PER_HIT) < MAX_HP);
+    assert(5 * @as(u32, HUNT_DAMAGE_PER_HIT) >= MAX_HP);
     // Regeneration must wait at least one tick and must advance.
     assert(REGEN_DELAY_TICKS >= 1);
     assert(REGEN_INTERVAL_TICKS >= 1);
@@ -408,9 +415,12 @@ pub fn headshotDamage(self: *const HealthState, target_id: u8) u16 {
 /// once per sim tick; 33 slots of integer math, so it costs nothing
 /// and stays deterministic. Wrapping subtraction keeps the elapsed
 /// count right across a u32 tick wrap.
-pub fn regenerate(self: *HealthState, tick: u32) void {
+///
+/// Slots before `first_slot` keep their wounds, as boars do.
+pub fn regenerate(self: *HealthState, tick: u32, first_slot: u32) void {
     assert(self.hp.len == HEALTH_TABLE_SIZE);
-    var idx: u32 = 0;
+    assert(first_slot <= HOST_INDEX);
+    var idx: u32 = first_slot;
     while (idx < HEALTH_TABLE_SIZE) : (idx += 1) {
         const hp = self.hp[idx];
         assert(hp <= MAX_HP);
@@ -587,22 +597,22 @@ test "regenerate: waits the delay, refills one HP per interval, stops at full" {
     _ = applyDamage(&h, 1, MAX_HP, 10);
     const damaged = MAX_HP - DAMAGE_PER_HIT;
     var tick: u32 = 11;
-    while (tick < 10 + REGEN_DELAY_TICKS) : (tick += 1) regenerate(&h, tick);
+    while (tick < 10 + REGEN_DELAY_TICKS) : (tick += 1) regenerate(&h, tick, 0);
     try testing.expectEqual(damaged, h.hp[0]);
     // Another hit just before recovery pushes the start back a full delay.
     _ = applyDamage(&h, 0, DAMAGE_PER_HIT, tick - 1);
-    regenerate(&h, tick);
+    regenerate(&h, tick, 0);
     const twice_damaged = damaged - DAMAGE_PER_HIT;
     try testing.expectEqual(twice_damaged, h.hp[0]);
     const restart_tick = tick - 1 + REGEN_DELAY_TICKS;
-    while (tick < restart_tick) : (tick += 1) regenerate(&h, tick);
-    regenerate(&h, tick);
+    while (tick < restart_tick) : (tick += 1) regenerate(&h, tick, 0);
+    regenerate(&h, tick, 0);
     try testing.expectEqual(twice_damaged + 1, h.hp[0]);
-    regenerate(&h, tick + 1);
+    regenerate(&h, tick + 1, 0);
     try testing.expectEqual(twice_damaged + 1, h.hp[0]);
     tick += 2;
     const refill_end = restart_tick + 2 * DAMAGE_PER_HIT * REGEN_INTERVAL_TICKS + 64;
-    while (tick < refill_end) : (tick += 1) regenerate(&h, tick);
+    while (tick < refill_end) : (tick += 1) regenerate(&h, tick, 0);
     try testing.expectEqual(MAX_HP, h.hp[0]);
     try testing.expectEqual(@as(u16, 0), h.hp[1]);
 }

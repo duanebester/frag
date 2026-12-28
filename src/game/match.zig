@@ -31,6 +31,9 @@ pub const MatchPhase = enum(u8) {
     over = 1, // winner decided; scoreboard frozen, then round reset
 };
 
+/// A `frag_limit` for rounds that only the clock ends.
+pub const NO_FRAG_LIMIT: u16 = std.math.maxInt(u16);
+
 /// Fixed-cap, fully inline. No allocation, ever (rule 2).
 pub const MatchState = struct {
     // Fields first (rule 9), important things near the top.

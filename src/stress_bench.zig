@@ -1107,6 +1107,7 @@ fn initPipelines(gpu: *const Gpu, pso: *pipelines.OpaquePso, hud_pso: *pipelines
     try pipelines.hudInitInPlace(
         hud_pso,
         gpu.device,
+        pipelines.hud_program,
         metal_api.MTLPixelFormat.bgra8unorm_srgb,
         metal_api.MTLPixelFormat.invalid,
         metal_api.MTLPixelFormat.invalid,

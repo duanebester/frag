@@ -1,0 +1,91 @@
+//! What the hunter sees through: their own eyes, night vision or a thermal
+//! sight. The last two repaint the finished scene in one draw before the HUD
+//! (`vision.metal`), in the encoder the scene used.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const objc = @import("../platform/objc.zig");
+const metal_api = @import("../platform/metal_api.zig");
+const pipelines = @import("pipelines.zig");
+
+pub const Vision = enum(u32) {
+    eyes = 0,
+    night = 1,
+    thermal = 2,
+
+    /// What one press of the key changes it to.
+    pub fn next(self: Vision) Vision {
+        return switch (self) {
+            .eyes => .night,
+            .night => .thermal,
+            .thermal => .eyes,
+        };
+    }
+
+    pub fn note(self: Vision) []const u8 {
+        return switch (self) {
+            .eyes => "N: GOGGLES OFF",
+            .night => "N: NIGHT VISION",
+            .thermal => "N: THERMAL",
+        };
+    }
+};
+
+/// Mirrored in `vision.metal`.
+pub const Uniforms = extern struct {
+    mode: Vision,
+    gain: f32,
+    seed: f32,
+    aspect: f32,
+};
+
+comptime {
+    assert(@sizeOf(Uniforms) == 16);
+    assert(@offsetOf(Uniforms, "gain") == 4);
+}
+
+pub const program: pipelines.Program = .{
+    .msl = @embedFile("vision.metal"),
+    .vertex = "vision_vertex",
+    .fragment = "vision_fragment",
+};
+
+pub const Context = struct {
+    pso: *const pipelines.HudPso,
+    uniforms: Uniforms,
+};
+
+/// At night the scene is about a quarter as bright as at dusk. Goggles make up
+/// for it, so they show the field equally well at any hour.
+const NIGHT_GAIN: f32 = 2.9;
+
+pub fn uniformsFor(mode: Vision, options: struct { night: f32, aspect: f32, now_ns: u64 }) Uniforms {
+    assert(mode != .eyes);
+    assert(options.night >= 0);
+    assert(options.night <= 1);
+    assert(options.aspect > 0);
+    // New grain 30 times per second. Faster than that it turns to gray.
+    const step = options.now_ns / (std.time.ns_per_s / 30) % 64;
+    return .{
+        .mode = mode,
+        .gain = std.math.lerp(1, NIGHT_GAIN, options.night),
+        .seed = @floatFromInt(step),
+        .aspect = options.aspect,
+    };
+}
+
+/// The `rg.EncodeFn` of the pass.
+pub fn encode(encoder: objc.Id, ctx: ?*const anyopaque) void {
+    assert(encoder != null);
+    assert(ctx != null);
+    const self: *const Context = @ptrCast(@alignCast(ctx.?));
+    objc.msg(void, encoder, objc.sel("setRenderPipelineState:"), .{self.pso.pipeline_state});
+    objc.msg(void, encoder, objc.sel("setDepthStencilState:"), .{self.pso.depth_stencil});
+    for ([_]objc.Sel{ objc.sel("setVertexBytes:length:atIndex:"), objc.sel("setFragmentBytes:length:atIndex:") }) |set_bytes| {
+        objc.msg(void, encoder, set_bytes, .{ @as(?*const anyopaque, @ptrCast(&self.uniforms)), @as(c_ulong, @sizeOf(Uniforms)), @as(c_ulong, 0) });
+    }
+    objc.msg(void, encoder, objc.sel("drawPrimitives:vertexStart:vertexCount:"), .{
+        @as(c_ulong, @backingInt(metal_api.MTLPrimitiveType.triangle)), @as(c_ulong, 0), @as(c_ulong, 3),
+    });
+}

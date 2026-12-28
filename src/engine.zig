@@ -44,6 +44,8 @@ const advisers = @import("ai/adviser.zig");
 const dispatches = @import("ai/dispatch.zig");
 const drills = @import("ai/drill.zig");
 const squads = @import("ai/squad.zig");
+const boars = @import("ai/boar.zig");
+const respawn = @import("sim/systems/respawn.zig");
 const teams = @import("sim/teams.zig");
 const tactics = @import("ai/tactics.zig");
 const occlusion = @import("geom/ao.zig");
@@ -62,6 +64,9 @@ const gfx_shaders = @import("gfx/shaders.zig");
 const gfx_smoke = @import("gfx/smoke.zig");
 const looks = @import("gfx/look.zig");
 const gfx_sun_map = @import("gfx/sun_map.zig");
+const gfx_crop = @import("gfx/crop.zig");
+const gfx_vision = @import("gfx/vision.zig");
+const hog_field = @import("maps/hog_field.zig");
 const map_bake = @import("geom/bake.zig");
 const accel = @import("core/bvh.zig");
 const geom = @import("geom/comptime.zig");
@@ -107,6 +112,7 @@ const metal_api = @import("platform/metal_api.zig");
 const mouse = @import("platform/mouse.zig");
 const objc = @import("platform/objc.zig");
 const limits = @import("limits.zig");
+const match = @import("game/match.zig");
 const net_cli = @import("net/cli.zig");
 const network = @import("net/net.zig");
 const playback = @import("net/playback.zig");
@@ -317,8 +323,15 @@ pub const Engine = struct {
     // from the snapshot ring).
     mesh: gfx_buffers.StaticMesh,
     opaque_pso: gfx_pipelines.OpaquePso,
-    /// Only the Skyline look has one; plain maps are lit without shadows.
+    /// Plain maps have none; they are lit without shadows.
     sun: ?gfx_sun_map.SunMap,
+    /// The hog field's wheat.
+    crop: ?gfx_crop.Crop,
+    /// How the player sees the field, and when they last changed it. Only the
+    /// field has the pipeline for it, because only boars show their heat.
+    vision: gfx_vision.Vision,
+    vision_changed_ns: u64,
+    vision_pso: ?gfx_pipelines.HudPso,
     camera: gfx_camera.Camera,
 
     /// Render-rate view angle (perf lever 4). Yaw/pitch
@@ -537,6 +550,8 @@ pub const Engine = struct {
     /// exploring a map takes most of a second.
     ground: ?tactics.Ground,
     squad: ?*squads.Squad,
+    /// On a hunt, instead of both.
+    herd: ?*boars.Herd,
     /// Who is on whose side. `sim.teams` points here in a match with teams,
     /// and on a client the server fills it in.
     teams: teams.Teams,
@@ -950,6 +965,11 @@ fn lightMap(
     const t_ao_start = clock.nowNanoseconds();
     defer self.ao_bake_ns = clock.nowNanoseconds() - t_ao_start;
     const moves = director and description.parts.len > 0;
+    if (description.look == .field) {
+        assert(!moves);
+        const drawn = hog_field.finish(self.map_pool, self.ao);
+        return .{ .vertices = drawn.vertices, .indices = drawn.indices, .light = drawn.light };
+    }
     if (!description.look.outdoors()) {
         // Only that shader can draw a piece away from where it was baked.
         if (moves) return error.MovingMapNeedsSkylineLook;
@@ -1181,11 +1201,21 @@ fn initSim(self: *Engine) void {
     tick.simAttachPlayerHistory(&self.sim, self.player_history);
 }
 
-/// The level's own shaders, or null for a map with the plain look.
+/// The level's own shaders, or null for a map that no look can repaint.
 fn outdoorSource(description: *const map_bake.MapDesc) ?[:0]const u8 {
     assert(description.brushes.len > 0);
-    if (!description.look.outdoors()) return null;
-    return if (description.look == .skyline) gfx_shaders.outdoorMap(true) else gfx_shaders.outdoorMap(false);
+    return switch (description.look) {
+        .plain, .field => null,
+        .skyline => gfx_shaders.outdoorMap(true),
+        .rooftop => gfx_shaders.outdoorMap(false),
+    };
+}
+
+/// The shaders of the figures, which a sun map shades if there is one.
+fn figureSource(self: *const Engine) [:0]const u8 {
+    if (self.crop != null) assert(self.sun != null);
+    if (self.crop != null) return gfx_shaders.peer_field_msl;
+    return if (self.sun != null) gfx_shaders.peer_outdoor_msl else gfx_shaders.peer_msl;
 }
 
 fn initLook(self: *Engine, description: *const map_bake.MapDesc, io: std.Io, name: ?[]const u8) !void {
@@ -1201,7 +1231,7 @@ fn initLook(self: *Engine, description: *const map_bake.MapDesc, io: std.Io, nam
             .sample_count = limits.EDGE_SAMPLES,
         },
         .map_msl = outdoorSource(description),
-        .player_msl = if (self.sun != null) gfx_shaders.peer_outdoor_msl else gfx_shaders.peer_msl,
+        .player_msl = figureSource(self),
         .now_ns = clock.nowNanoseconds(),
     });
 }
@@ -1238,13 +1268,17 @@ fn initLevelGraphics(
         self.renderer.depth_format,
         self.renderer.surface_format,
         limits.EDGE_SAMPLES,
-        outdoorSource(description) orelse gfx_shaders.opaque_msl,
+        if (description.look == .field) gfx_shaders.field_msl else outdoorSource(description) orelse gfx_shaders.opaque_msl,
     );
     self.pso_build_ns = clock.nowNanoseconds() - t_pso_start;
     self.opaque_pso.build_ns = self.pso_build_ns;
 
     self.sun = null;
-    if (description.look.outdoors()) {
+    self.crop = null;
+    self.vision = .eyes;
+    self.vision_changed_ns = 0;
+    self.vision_pso = null;
+    if (description.look != .plain) {
         // Typed, so the optional itself is set and only its payload is undefined.
         self.sun = @as(gfx_sun_map.SunMap, undefined);
         try gfx_sun_map.initInPlace(&self.sun.?, &.{
@@ -1256,6 +1290,25 @@ fn initLevelGraphics(
             .bounds_max = maps.active.bounds_max,
             .sun_dir = maps.active.sun_dir,
         });
+    }
+    if (description.look == .field) {
+        self.crop = @as(gfx_crop.Crop, undefined);
+        try gfx_crop.initInPlace(&self.crop.?, self.renderer.device, .{
+            .color = self.renderer.color_format,
+            .depth = self.renderer.depth_format,
+            .surface = self.renderer.surface_format,
+            .sample_count = limits.EDGE_SAMPLES,
+        });
+        self.vision_pso = @as(gfx_pipelines.HudPso, undefined);
+        try gfx_pipelines.hudInitInPlace(
+            &self.vision_pso.?,
+            self.renderer.device,
+            gfx_vision.program,
+            self.renderer.color_format,
+            self.renderer.depth_format,
+            self.renderer.surface_format,
+            limits.EDGE_SAMPLES,
+        );
     }
 }
 
@@ -1269,6 +1322,7 @@ fn initHud(self: *Engine) !void {
     try gfx_pipelines.hudInitInPlace(
         &self.hud_pso,
         self.renderer.device,
+        gfx_pipelines.hud_program,
         self.renderer.color_format,
         self.renderer.depth_format,
         self.renderer.surface_format,
@@ -1325,7 +1379,7 @@ fn initPeerGraphics(self: *Engine) !void {
         &self.peer_pso,
         self.renderer.device,
         .{
-            .msl = if (self.sun != null) gfx_shaders.peer_outdoor_msl else gfx_shaders.peer_msl,
+            .msl = figureSource(self),
             .vertex = gfx_shaders.peer_vertex_fn_name,
             .fragment = gfx_shaders.peer_fragment_fn_name,
         },
@@ -1382,6 +1436,7 @@ fn initCounters(self: *Engine) void {
     // `initBots` fills these in when there are bots.
     self.ground = null;
     self.squad = null;
+    self.herd = null;
     self.explore_ns = 0;
     self.architect = null;
     self.builder = .{};
@@ -1528,6 +1583,7 @@ fn initBots(
 ) !void {
     assert(self.bot_count > 0);
     assert(net_config.mode != .client);
+    if (maps.isHunt(description)) return initHerd(self, gpa);
     const first_slot = net_cli.firstBotSlot(net_config);
     activateBotPeerSlots(self, first_slot);
     try initBotsInPlace(self, gpa, first_slot);
@@ -1541,6 +1597,36 @@ fn initBots(
     // for the rationale.
     // On a server the delay also covers clients, so it stays human.
     if (self.net == null) self.sim.peer_respawn_delay_ticks = vitals.BOT_RESPAWN_DELAY_TICKS;
+}
+
+/// On a hunt the bots are boars. `main` made sure that nobody is online.
+fn initHerd(self: *Engine, gpa: std.mem.Allocator) !void {
+    assert(self.net == null);
+    assert(self.bot_count <= limits.MAX_HOGS);
+    self.sim.hunt = true;
+    // Night has to fall however good the hunter is, so kills end no round.
+    self.sim.match.frag_limit = match.NO_FRAG_LIMIT;
+    self.sim.match.time_limit_ticks = limits.HUNT_TIME_LIMIT_TICKS;
+    self.sim.match.time_left_ticks = limits.HUNT_TIME_LIMIT_TICKS;
+    self.sim.peer_respawn_delay_ticks = vitals.BOT_RESPAWN_DELAY_TICKS;
+    for (0..self.bot_count) |index| {
+        const slot: u32 = @intCast(index);
+        const spot = respawn.huntSpot(slot, 0);
+        peers.peerActivate(self.peer_players, slot, spot.position, spot.yaw);
+        vitals.healthResetSlot(&self.sim.health, slot);
+    }
+    const herd = try gpa.create(boars.Herd);
+    herd.initInPlace(&.{
+        .peer_players = self.peer_players,
+        .health = &self.sim.health,
+        .hunter = &self.sim.player,
+        .weapon = &self.sim.weapon,
+        .bvh = self.bvh,
+        .count = self.bot_count,
+        .seed = BOT_SEED_V1,
+    });
+    self.herd = herd;
+    tick.simAttachPeerPlayers(&self.sim, self.peer_players, @ptrCast(herd), boars.lookup);
 }
 
 fn showAndCapture(self: *Engine) void {
@@ -1659,6 +1745,7 @@ fn deinitBots(self: *Engine) void {
         architect.deinit(self.gpa);
         self.gpa.destroy(architect);
     }
+    if (self.herd) |herd| self.gpa.destroy(herd);
     if (self.squad) |squad| self.gpa.destroy(squad);
     if (self.ground) |*ground| ground.deinit(self.gpa);
     freeStage(self, self.gpa);

@@ -79,6 +79,10 @@ zig build run -Doptimize=ReleaseFast
 # Four against four on Skyline: you and three blue bots against four red
 zig build run -Doptimize=ReleaseFast -- --skyline --windowed
 
+# Hunt a boar in a wheat field, from dusk into the night: N switches between
+# night vision, thermal and your own eyes
+zig build run -Doptimize=ReleaseFast -- --map hog_field
+
 # Explore Skyline alone
 zig build run -Doptimize=ReleaseFast -- --skyline --windowed --bots 0
 
@@ -147,6 +151,10 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
                        kills), lift_yard (a small roof with two lifts), or a
                        map from the scoring test, such as sniper_perch,
                        sky_perch or watched_door
+  --map hog_field      hunt boars in a wheat field, offline: one by default,
+                       up to 8 with --bots N. A round lasts 12 minutes, from
+                       dusk into the night. You hold the honey_badger unless
+                       --gun names another
   --map SEED           play or serve the generated rooftop with that
                        number. The same number always gives the same map;
                        random picks a new one

@@ -4,10 +4,6 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Step off the surface by more than the filter's radius, or slanted walls
-// shadow themselves in stripes.
-constant float SUN_STEP = 0.06;
-
 static float3 sun_place(float4x4 sun_matrix, float3 world, float3 normal) {
     float4 lit = sun_matrix * float4(world + normal * SUN_STEP, 1);
     return float3(lit.xy * float2(0.5, -0.5) + 0.5, lit.z);

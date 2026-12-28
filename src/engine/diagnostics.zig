@@ -122,7 +122,7 @@ pub fn logStartupBanner(self: *const Engine) void {
             "frag phase 7.6: bots={d} places={d} explore_ms={d:.0} aim_cap={d:.0}pts/tick fire_thresh={d:.3}rad seed=0x{x}\n",
             .{
                 self.bot_count,
-                self.ground.?.routes.count,
+                if (self.ground) |*ground| ground.routes.count else 0,
                 @as(f64, @floatFromInt(self.explore_ns)) / 1.0e6,
                 ai_bot.MAX_AIM_DELTA_POINTS_PER_TICK,
                 ai_bot.FIRE_ANGLE_THRESHOLD_RAD,

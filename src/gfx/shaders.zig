@@ -69,6 +69,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const bot_proxy = @import("../geom/bot_proxy.zig");
+const hog = @import("../geom/hog.zig");
+const hog_field = @import("../maps/hog_field.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const rifle = @import("../geom/rifle.zig");
@@ -85,7 +87,8 @@ const rifle = @import("../geom/rifle.zig");
 /// Field meanings:
 ///   * `view_proj`: `proj * view` matrix; transforms world to clip.
 ///   * `sun_dir.xyz`: unit direction *from sun toward world* (Lambert
-///     uses `dot(n, -sun_dir)`). `.w` is unused, must be 0.
+///     uses `dot(n, -sun_dir)`). `.w` is how much of the way to full night
+///     it is on the hog field, and 0 elsewhere.
 ///   * `albedo.xyz`: base linear-space color of the level surfaces.
 ///     `.w` is unused, must be 0.
 ///   * `params.x`: ambient floor in `[0, 1]`. 0 = pitch-black shadow.
@@ -875,7 +878,18 @@ pub const fx_depths_fn_name: [:0]const u8 = "fx_depths";
 pub const smoke_fragment_fn_name: [:0]const u8 = "smoke_fragment";
 
 /// Reads the images of `sun_map.zig`. Goes before any shader that is shaded.
-pub const sunlight_msl = std.fmt.comptimePrint("constant unsigned int FIGURE_CELLS = {d}, FIGURE_MAP_SIZE = {d};\n", .{ limits.FIGURE_CELLS, limits.FIGURE_MAP_SIZE }) ++ @embedFile("sunlight.metal");
+pub const sunlight_msl = sunlightStepping(0.06);
+/// The hog field is twice as wide as a roof, so its shadows' texels are too.
+const field_sunlight_msl = sunlightStepping(0.15);
+
+/// Lookups start `metres` off the surface. That has to be more than the
+/// filter's radius, or slanted walls shadow themselves in stripes.
+fn sunlightStepping(comptime metres: f32) [:0]const u8 {
+    return std.fmt.comptimePrint(
+        "constant unsigned int FIGURE_CELLS = {d}, FIGURE_MAP_SIZE = {d};\nconstant float SUN_STEP = {d};\n",
+        .{ limits.FIGURE_CELLS, limits.FIGURE_MAP_SIZE, metres },
+    ) ++ @embedFile("sunlight.metal");
+}
 
 // =============================================================================
 // Peer pass -- Phase 7 Pass 7.7
@@ -902,7 +916,7 @@ pub const PeerUniforms = extern struct {
     view_proj: math.Mat4,
     /// `xyz` = unit sun direction (toward world). `.w` = ambient floor in [0,1].
     sun_dir: math.Vec4,
-    /// Camera position; `.w` unused.
+    /// Camera position; `.w` is the same night share as in `FrameUniforms`.
     eye: math.Vec4,
 };
 
@@ -919,13 +933,29 @@ pub fn outdoorMap(comptime ramp_marks: bool) [:0]const u8 {
         @embedFile("skyline.metal");
 }
 
+/// The hog field and its wheat. The lanes come from the map, so the paint and
+/// the gaps in the wheat cannot part.
+pub const field_msl: [:0]const u8 = opaque_common ++ field_sunlight_msl ++ field_places ++ @embedFile("harvest.metal") ++ @embedFile("field.metal");
+const field_places = places: {
+    var text: []const u8 = std.fmt.comptimePrint(
+        "constant float LANE_SWAY = {d}, LANE_BEND = {d}, TRACK_HALF = {d};\nconstant float2 CLEARING = float2({d}, {d});\nconstant uint LANE_COUNT = {d};\nconstant float3 LANES[{d}] = {{",
+        .{ hog_field.LANE_SWAY, hog_field.LANE_BEND, hog_field.TRACK_HALF, hog_field.CLEARING.y, hog_field.CLEARING.radius, hog_field.lanes.len, hog_field.lanes.len },
+    );
+    for (hog_field.lanes) |lane| text = text ++ std.fmt.comptimePrint(" float3({d}, {d}, {d}),", .{ lane.y, lane.half, lane.turn });
+    break :places text ++ " };\n";
+};
+
 /// Figures on maps with a sun map, which shades them, and on those without.
-pub const peer_outdoor_msl: [:0]const u8 = "#define OUTDOORS 1\n" ++ sunlight_msl ++ peer_common;
-pub const peer_msl: [:0]const u8 = "#define OUTDOORS 0\n" ++ peer_common;
+pub const peer_outdoor_msl: [:0]const u8 = "#define OUTDOORS 1\n#define FIELD 0\n" ++ sunlight_msl ++ peer_common;
+pub const peer_msl: [:0]const u8 = "#define OUTDOORS 0\n#define FIELD 0\n" ++ peer_common;
+pub const peer_field_msl: [:0]const u8 = "#define OUTDOORS 1\n#define FIELD 1\n" ++ field_sunlight_msl ++ @embedFile("harvest.metal") ++ peer_common;
 /// The figure's joints come from the mesh, so the two cannot disagree.
 const peer_common = std.fmt.comptimePrint(
     "constant float HIP_Z = {d}, KNEE_Z = {d};\nconstant unsigned int PIECE_VERTS = {d};\n",
     .{ bot_proxy.HIP_Z, bot_proxy.KNEE_Z, bot_proxy.PIECE_VERTS },
+) ++ std.fmt.comptimePrint(
+    "constant float2 HOG_FRONT_HIP = float2({d}, {d}), HOG_REAR_HIP = float2({d}, {d}), HOG_NECK = float2({d}, {d});\nconstant float HOG_KNEE_Z = {d};\n",
+    .{ hog.FRONT_HIP[0], hog.FRONT_HIP[1] + hog.GROUND_Z, hog.REAR_HIP[0], hog.REAR_HIP[1] + hog.GROUND_Z, hog.NECK[0], hog.NECK[1] + hog.GROUND_Z, hog.KNEE_Z + hog.GROUND_Z },
 ) ++ @embedFile("peers.metal");
 
 pub const peer_vertex_fn_name: [:0]const u8 = "peer_vertex";

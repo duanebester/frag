@@ -87,6 +87,9 @@ pub const EYE_HEIGHT_FROM_CENTER: f32 = 0.7;
 /// Horizontal run speed in m/s, the speed the wish velocity asks for.
 pub const WALK_SPEED_M_S: f32 = 6.0;
 
+/// A wish shorter than this is a walk at that share of the speed.
+const WALK_SHARE_MAX: f32 = 0.95;
+
 /// Ground acceleration toward the wish velocity, m/s². 60 reaches full
 /// speed, and stops from it, in 0.1 s (13 ticks). That is Halo's
 /// responsive ground feel, but a strafe now ramps instead of snapping,
@@ -554,6 +557,9 @@ fn swingHorizontal(self: *const Player, forward: math.Vec3, wish: math.Vec3, dt_
 /// commands. Diagonal-normalisation lives here so the caller doesn't
 /// have to think about it. Hot-loop-friendly: pure function, all
 /// primitive args (CLAUDE rule 20).
+///
+/// Directions worked out from an angle miss length 1 by a rounding error, so
+/// only what is clearly shorter counts as a slower walk.
 fn horizontalVelocity(forward: math.Vec3, right: math.Vec3, axis_forward: f32, axis_right: f32) math.Vec3 {
     assert(forward.isFinite());
     assert(right.isFinite());
@@ -564,6 +570,8 @@ fn horizontalVelocity(forward: math.Vec3, right: math.Vec3, axis_forward: f32, a
     // Idle case is the common one; early-out keeps the sqrt out of
     // the no-input frame.
     if (len_sq < 1e-6) return math.Vec3.zero;
+    // Keys always ask for full speed. A boar at a walk asks for less.
+    if (len_sq < WALK_SHARE_MAX * WALK_SHARE_MAX) return summed.scale(WALK_SPEED_M_S);
     const inv = 1.0 / std.math.sqrt(len_sq);
     const result = summed.scale(WALK_SPEED_M_S * inv);
     // Post-condition: re-normalised to exactly walk speed, so a

@@ -63,7 +63,8 @@ pub const HitLog = struct {
 ///
 /// The damage amount is keyed off the firer's weapon and the hit region. A
 /// rifle's `.head` hit counts as a `.body` hit until the shield is down,
-/// then kills (`headshotDamage`); a sniper's always kills. Both volumes carry
+/// then kills (`headshotDamage`); a sniper's always kills. Boars wear no
+/// shield, so on a hunt every head hit kills. Both volumes carry
 /// the same target id, so attribution is identical — only the
 /// magnitude differs.
 pub fn applyDamageFromCapsuleHit(
@@ -88,8 +89,8 @@ pub fn applyDamageFromCapsuleHit(
     // future region (e.g. `.limb`) lights up here.
     const spec = weapons.specOf(weaponOf(self, firer_id).kind);
     const damage: u16 = switch (weapon_out.last_shot_region) {
-        .head => if (spec.pierces_shield) vitals.MAX_HP else vitals.headshotDamage(&self.health, target_id),
-        .body => spec.body_damage,
+        .head => if (spec.pierces_shield or self.hunt) vitals.MAX_HP else vitals.headshotDamage(&self.health, target_id),
+        .body => if (self.hunt) @max(spec.body_damage, vitals.HUNT_DAMAGE_PER_HIT) else spec.body_damage,
     };
 
     _ = strike(self, .{

@@ -49,6 +49,7 @@ const audio_event_ring = @import("../audio/event_ring.zig");
 const bodies = @import("../sim/systems/bodies.zig");
 const gfx_peers = @import("../gfx/peers.zig");
 const gfx_sun_map = @import("../gfx/sun_map.zig");
+const gfx_vision = @import("../gfx/vision.zig");
 const gfx_viewmodel = @import("../gfx/viewmodel.zig");
 const looks = @import("../gfx/look.zig");
 const gfx_shaders = @import("../gfx/shaders.zig");
@@ -285,6 +286,11 @@ fn runInputPhase(self: *Engine) u64 {
     builder.press(self, clock.nowNanoseconds());
     if (self.input_state.look_tapped) self.look.worn = !self.look.worn;
     self.input_state.look_tapped = false;
+    if (self.input_state.vision_tapped and self.vision_pso != null) {
+        self.vision = self.vision.next();
+        self.vision_changed_ns = clock.nowNanoseconds();
+    }
+    self.input_state.vision_tapped = false;
     if (self.input_state.sync_tapped) switchSync(self, clock.nowNanoseconds());
     self.input_state.sync_tapped = false;
     assert(self.renderer.in_flight_command_buffer == null);
@@ -558,6 +564,33 @@ fn sensitivityNote(self: *Engine, buffer: *[48]u8, now_ns: u64) ?[]const u8 {
     return std.fmt.bufPrint(buffer, "- + MOUSE SENSITIVITY {d:.2}", .{sensitivity}) catch unreachable;
 }
 
+/// What the player sees through, just after a switch.
+fn visionNote(self: *const Engine, now_ns: u64) ?[]const u8 {
+    assert(self.vision_changed_ns <= now_ns);
+    if (self.vision_changed_ns == 0 or now_ns - self.vision_changed_ns >= SENSITIVITY_NOTE_NS) return null;
+    assert(self.vision_pso != null);
+    return self.vision.note();
+}
+
+/// How much of the way to full night it is. Night falls with the round's clock
+/// and is complete a while before the end, to leave time to hunt in it.
+fn nightShare(self: *const Engine) f32 {
+    if (self.crop == null) return 0;
+    const state = &self.sim.match;
+    assert(state.time_limit_ticks > 0);
+    assert(state.time_left_ticks <= state.time_limit_ticks);
+    const spent: f32 = @floatFromInt(state.time_limit_ticks - state.time_left_ticks);
+    return @min(spent / (FULL_NIGHT_AT * @as(f32, @floatFromInt(state.time_limit_ticks))), 1);
+}
+const FULL_NIGHT_AT: f32 = 0.75;
+
+/// The look's pipeline for `layer`. Goggles show the world as it is, so they
+/// take the place of a look.
+fn lookFor(self: *const Engine, layer: looks.Layer) objc.Id {
+    if (self.vision != .eyes) assert(self.vision_pso != null);
+    return if (self.vision == .eyes) self.look.stateFor(layer) else null;
+}
+
 /// Which way display sync is, just after a switch.
 fn syncNote(self: *const Engine, now_ns: u64) ?[]const u8 {
     assert(self.sync_changed_ns <= now_ns);
@@ -644,7 +677,8 @@ fn runRenderPhase(
     var camera = frameCamera(self, now_ns);
     gfx_viewmodel.moveHead(&self.viewmodel, &camera);
     const aspect: f32 = @floatCast(self.renderer.drawable_pixels.width / self.renderer.drawable_pixels.height);
-    const uniforms = buildFrameUniforms(camera.viewProj(aspect));
+    const night = nightShare(self);
+    const uniforms = buildFrameUniforms(camera.viewProj(aspect), night);
     const opaque_ctx = levelContext(self, &uniforms, now_ns);
 
     // Effects face the eye the frame is drawn from.
@@ -653,20 +687,25 @@ fn runRenderPhase(
     produceFxFrame(self, now_ns, &camera);
     const fx_uniforms: gfx_shaders.FxUniforms = .{
         .view_proj = uniforms.view_proj,
-        .eye = math.Vec4.fromVec3(self.fx_frame.eye, @floatFromInt(@intFromBool(self.look.worn))),
+        .eye = math.Vec4.fromVec3(self.fx_frame.eye, @floatFromInt(@intFromBool(self.look.worn and self.vision == .eyes))),
         .smoke = math.Vec4.init(gfx_fx.placeSmoke(&self.fx_frame, &uniforms.view_proj), 0, 0, 0),
     };
     const fx_ctx = uploadFx(self, &fx_uniforms);
-    const peer_uniforms = peerUniforms(self, uniforms.view_proj);
+    const peer_uniforms = peerUniforms(self, uniforms.view_proj, night);
     const peer_ctx = uploadPeers(self, &peer_uniforms);
     var viewmodel_uniforms = gfx_viewmodel.uniforms(&self.viewmodel, &camera, aspect, maps.active.sun_dir);
     wearSide(self, &viewmodel_uniforms);
+    dimRifle(&viewmodel_uniforms, night);
     const viewmodel_ctx = gfx_frame.ViewmodelContext{
         .pso = &self.viewmodel_pso,
         .mesh = &self.viewmodel_mesh,
         .uniforms = &viewmodel_uniforms,
         .visible = !host_dead and gfx_viewmodel.scopeShare(&self.viewmodel) == 0,
-        .look = self.look.stateFor(.gun),
+        .look = lookFor(self, .gun),
+    };
+    const vision_ctx: ?gfx_vision.Context = if (self.vision == .eyes) null else .{
+        .pso = &self.vision_pso.?,
+        .uniforms = gfx_vision.uniformsFor(self.vision, .{ .night = night, .aspect = aspect, .now_ns = now_ns }),
     };
     const hud_ctx = gfx_frame.HudContext{
         .pso = &self.hud_pso,
@@ -680,6 +719,7 @@ fn runRenderPhase(
         &peer_ctx,
         &viewmodel_ctx,
         &fx_ctx,
+        if (vision_ctx) |*ctx| ctx else null,
         &hud_ctx,
         drawable,
         latency_input_ns,
@@ -692,6 +732,15 @@ fn runRenderPhase(
         // Count it as a dropped frame and keep going.
         self.frames_dropped += 1;
     }
+}
+
+/// At night less light reaches the rifle. The edge that `viewmodel.metal` draws
+/// around it stays, or it would be a hole in the picture.
+fn dimRifle(uniforms: *gfx_shaders.ViewmodelUniforms, night: f32) void {
+    assert(night >= 0);
+    assert(night <= 1);
+    uniforms.sun.v[3] *= 1 - 0.88 * night;
+    uniforms.muzzle.v[3] *= 1 - 0.93 * night;
 }
 
 /// Red players wear red. A gun with an accent of its own keeps it.
@@ -761,7 +810,9 @@ fn levelContext(
         .uniforms = uniforms,
         .sun = if (self.sun) |*sun| sun else null,
         .motions = pieceMotions(self, now_ns),
-        .look = self.look.stateFor(.map),
+        .crop = if (self.crop) |*crop| crop else null,
+        .now_ns = now_ns,
+        .look = lookFor(self, .map),
     };
 }
 
@@ -793,11 +844,11 @@ fn uploadFx(self: *Engine, uniforms: *const gfx_shaders.FxUniforms) gfx_frame.Fx
         .uniforms = uniforms,
         .smoke = &self.smoke,
         .puff_count = self.fx_frame.puff_count,
-        .look = self.look.stateFor(.smoke),
+        .look = lookFor(self, .smoke),
     };
 }
 
-fn peerUniforms(self: *const Engine, view_proj: math.Mat4) gfx_shaders.PeerUniforms {
+fn peerUniforms(self: *const Engine, view_proj: math.Mat4, night: f32) gfx_shaders.PeerUniforms {
     return .{
         .view_proj = view_proj,
         .sun_dir = .{ .v = .{
@@ -806,7 +857,7 @@ fn peerUniforms(self: *const Engine, view_proj: math.Mat4) gfx_shaders.PeerUnifo
             maps.active.sun_dir.z(),
             gfx_shaders.default_ambient,
         } },
-        .eye = math.Vec4.fromVec3(self.fx_frame.eye, 0),
+        .eye = math.Vec4.fromVec3(self.fx_frame.eye, night),
     };
 }
 
@@ -823,13 +874,13 @@ fn uploadPeers(self: *Engine, uniforms: *const gfx_shaders.PeerUniforms) gfx_fra
     if (self.peer_frame.caster_count > 0) assert(peer_buffer != null);
     if (self.sun) |*sun| gfx_sun_map.markFigures(sun, self.peer_frame.instances[0..self.peer_frame.caster_count]);
     return .{
-        .look = self.look.stateFor(.player),
+        .look = lookFor(self, .player),
         .pso = &self.peer_pso,
         .vertex_buffer = self.peer_buffers.vertex_buffer,
         .index_buffer = self.peer_buffers.index_buffer,
         // Null when `caster_count == 0`, and then nothing binds it.
         .instance_buffer = peer_buffer orelse null,
-        .index_count = self.peer_buffers.index_count,
+        .figure = if (self.sim.hunt) gfx_peers.HOG else gfx_peers.RUNNER,
         .instance_count = self.peer_frame.instance_count,
         .caster_count = self.peer_frame.caster_count,
         .uniforms = uniforms,
@@ -964,10 +1015,10 @@ fn noteHits(self: *Engine, now_ns: u64) void {
 /// `params.x` (ambient) and `params.y` (ao_strength) are pulled from
 /// the `gfx_shaders` defaults; a future debug HUD can override them
 /// without touching this function.
-fn buildFrameUniforms(view_proj: math.Mat4) gfx_shaders.FrameUniforms {
+fn buildFrameUniforms(view_proj: math.Mat4, night: f32) gfx_shaders.FrameUniforms {
     return .{
         .view_proj = view_proj,
-        .sun_dir = math.Vec4.fromVec3(maps.active.sun_dir, 0.0),
+        .sun_dir = math.Vec4.fromVec3(maps.active.sun_dir, night),
         .albedo = gfx_shaders.default_albedo,
         .params = math.Vec4.init(
             gfx_shaders.level_ambient,
@@ -1177,6 +1228,7 @@ fn producePeerFrame(self: *Engine, now_ns: u64) void {
         .eye = gfx_camera.fromPlayerSnapshots(&view.prev.players[0], &view.latest.players[0], alpha).eye,
         .body_hp = vitals.BODY_HP,
         .teams = self.sim.teams,
+        .hunt = self.sim.hunt,
     });
 }
 
@@ -1325,7 +1377,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
         .scope = gfx_viewmodel.scopeShare(&self.viewmodel),
         .world = world,
         .show_stats = self.input_state.held_stats,
-        .side_note = syncNote(self, now_ns) orelse sensitivityNote(self, &note, now_ns) orelse sideNote(self, world, now_ns),
+        .side_note = visionNote(self, now_ns) orelse syncNote(self, now_ns) orelse sensitivityNote(self, &note, now_ns) orelse sideNote(self, world, now_ns),
         .notice = if (client) |ns| switch (network.clientLink(ns)) {
             .joining => "CONNECTING TO THE SERVER",
             .playing => null,

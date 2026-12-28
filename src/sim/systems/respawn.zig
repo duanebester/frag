@@ -270,11 +270,21 @@ fn respawnHost(self: *SimState, moment: Moment) void {
 /// The spots `who` may use, in an order that starts at their own seat.
 fn spotInTurn(self: *const SimState, who: u32, turn: u32) teams.Spot {
     assert(who < vitals.HEALTH_TABLE_SIZE);
+    if (self.hunt) return huntSpot(who, turn);
     if (self.teams) |table| return table.spotFor(who, turn);
     // Without sides the host counts as slot 0.
     const spot = peers.peerSpawnForSlot((if (who == vitals.HOST_INDEX) 0 else who) +% turn);
     assert(spot.position.isFinite());
     return spot;
+}
+
+/// The hunter always returns to the stand, the map's first spawn. Boars take
+/// turns at the others.
+pub fn huntSpot(who: u32, turn: u32) teams.Spot {
+    assert(who < vitals.HEALTH_TABLE_SIZE);
+    const herd: u32 = @intCast(maps.active.spawns.len - 1);
+    assert(herd > 0);
+    return peers.peerSpawnForSlot(if (who == vitals.HOST_INDEX) 0 else 1 + (who +% turn) % herd);
 }
 
 /// An enemy at least this far away is no worse than one at the other end.
@@ -287,6 +297,8 @@ fn safestSpot(self: *const SimState, who: u32) teams.Spot {
     const count: u32 = if (self.teams) |table| table.spot_counts[@backingInt(table.sides[who])] else @intCast(maps.active.spawns.len);
     assert(count > 0);
     const first = self.health.respawn_count[who];
+    // How far or hidden a spot is matters to people. A hunt is no duel.
+    if (self.hunt) return huntSpot(who, first +% 1);
     var best = spotInTurn(self, who, first);
     var best_score = spotScore(self, who, best.position);
     for (1..count) |step| {

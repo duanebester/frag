@@ -2588,6 +2588,80 @@ test "sniper: a peer kills with one headshot or two body shots" {
     }
 }
 
+test "hunt: the host hits a boar along its whole length, whichever way it faces, and nothing beside it" {
+    // Eight metres ahead, broadside or end on. Both sides of each end count:
+    // a volume that did not turn with the boar would pass half of these.
+    const Region = @TypeOf(@as(SimState, undefined).host_last_hit_region);
+    const right = std.math.pi / 2.0;
+    const Case = struct { yaw: f32, aside: f32, height: f32, wanted: ?Region };
+    for ([_]Case{
+        .{ .yaw = right, .aside = 0.80, .height = 0.60, .wanted = .head },
+        .{ .yaw = right, .aside = -0.80, .height = 0.60, .wanted = .body },
+        .{ .yaw = -right, .aside = -0.80, .height = 0.60, .wanted = .head },
+        .{ .yaw = -right, .aside = 0.80, .height = 0.60, .wanted = .body },
+        .{ .yaw = right, .aside = 1.15, .height = 0.60, .wanted = null },
+        .{ .yaw = right, .aside = -1.15, .height = 0.60, .wanted = null },
+        .{ .yaw = right, .aside = 0, .height = 1.30, .wanted = null },
+        .{ .yaw = std.math.pi, .aside = 0, .height = 0.60, .wanted = .head },
+        .{ .yaw = std.math.pi, .aside = 0.5, .height = 0.60, .wanted = null },
+        .{ .yaw = 0, .aside = 0, .height = 0.60, .wanted = .body },
+    }) |case| {
+        var rig = try TestRig.init(testing.allocator);
+        defer rig.deinit(testing.allocator);
+        const pp = try allocPeerPlayers(testing.allocator);
+        defer testing.allocator.destroy(pp);
+        var stub: FireWithViewTickStub = .{ .target_slot = 999, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
+        simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), fireWithViewTickLookupFn);
+        rig.sim.hunt = true;
+        peers.peerActivate(pp, 0, math.Vec3.init(8, 0, 1), case.yaw);
+        var cmd = input_state.zero_command;
+        cmd.weapon = .sniper;
+        for (0..32) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+
+        aimLookAt(&rig.sim.player, math.Vec3.init(8, case.aside, case.height));
+        cmd.fire = 1;
+        tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+        try testing.expectEqual(1, rig.sim.weapon.shots_fired);
+        try testing.expectEqual(@intFromBool(case.wanted != null), rig.sim.host_capsule_hits_landed);
+        if (case.wanted) |region| try testing.expectEqual(region, rig.sim.host_last_hit_region);
+        const left: u16 = if (case.wanted) |region| (if (region == .head) 0 else 35) else vitals.MAX_HP;
+        try testing.expectEqual(left, rig.sim.health.hp[0]);
+        if (left != 35) continue;
+        // Its wound stays, long after a player's would have healed.
+        cmd.fire = 0;
+        for (0..2 * vitals.REGEN_DELAY_TICKS) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+        try testing.expectEqual(35, rig.sim.health.hp[0]);
+    }
+}
+
+test "hunt: a rifle kills a boar with one round to the head or five to the body" {
+    // Broadside, eight metres ahead, so the head is on one side of the middle
+    // and the rump on the other. Against a player the head shot would not kill
+    // and the body would take fifteen.
+    const Case = struct { aside: f32, rounds: u32 };
+    for ([_]Case{ .{ .aside = 0.80, .rounds = 1 }, .{ .aside = -0.80, .rounds = 5 } }) |case| {
+        var rig = try TestRig.init(testing.allocator);
+        defer rig.deinit(testing.allocator);
+        const pp = try allocPeerPlayers(testing.allocator);
+        defer testing.allocator.destroy(pp);
+        var stub: FireWithViewTickStub = .{ .target_slot = 999, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
+        simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), fireWithViewTickLookupFn);
+        rig.sim.hunt = true;
+        peers.peerActivate(pp, 0, math.Vec3.init(8, 0, 1), std.math.pi / 2.0);
+        var cmd = input_state.zero_command;
+        for (0..32) |_| tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+
+        cmd.fire = 1;
+        for (0..2 * limits.SIM_HZ) |_| {
+            if (rig.sim.health.hp[0] == 0) break;
+            aimLookAt(&rig.sim.player, math.Vec3.init(8, case.aside, 0.60));
+            tickOnce(&rig.sim, TICK_PERIOD_S, &cmd);
+        }
+        try testing.expectEqual(0, rig.sim.health.hp[0]);
+        try testing.expectEqual(case.rounds, rig.sim.host_capsule_hits_landed);
+    }
+}
+
 test "determinism: offline sim keeps every slot at MAX_HP for the run" {
     // The Phase 4 Pass 3 determinism replay gate: no peer
     // attached, no peer fires, no `.capsule` hits ever — the

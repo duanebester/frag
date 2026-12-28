@@ -1,0 +1,209 @@
+
+// The hog field: one draw for everything solid, the hills and the sky, and an
+// instanced one for the wheat. `harvest.metal` comes first. The lanes, the
+// track and the clearing come from `maps/hog_field.zig`, which also keeps the
+// wheat out of them.
+
+// In the order of `Paint` in `maps/hog_field.zig`.
+constant uint GROUND = 0, HILLS = 9, SKYBOX = 12;
+constant uint PAINTS[12] = {
+    0, 0x1f6b66, 0x2d827a, 0x5b3a35, 0xc8371f, 0x27434a, 0xfdeecb, 0xfadb76, 0x9a6040, 0x4a9a92, 0x9a8fb4, 0xf0a08e,
+};
+constant uint CROP_ROOT = 0xdc8a24, CROP_EAR = 0xf6bd45;
+constant uint MOWN_PALE = 0xf4d28c, MOWN_DARK = 0xebc071, DIRT = 0xd99a5b;
+constant uint SUN_DISC = 0xfff6dc, MOON = 0xe9eefc;
+
+struct FieldOut {
+    float4 position [[position]];
+    float3 world;
+    float3 sun_uvz;
+    float depth;
+    float3 normal [[flat]];
+    uint paint [[flat]];
+};
+
+// The camera is where clip x, y and w are all zero.
+static float3 camera_position(float4x4 m) {
+    float3 a = float3(m[0].x, m[1].x, m[2].x);
+    float3 b = float3(m[0].y, m[1].y, m[2].y);
+    float3 c = float3(m[0].w, m[1].w, m[2].w);
+    return -(m[3].x * cross(b, c) + m[3].y * cross(c, a) + m[3].w * cross(a, b)) / dot(a, cross(b, c));
+}
+
+// The hills and the sky are pushed out of view. Trees outside the map still
+// shade it, so whatever is nearer to the sun than the map is laid flat on the
+// near side instead of being cut off.
+vertex float4 sun_vertex(uint id [[vertex_id]], device const Vertex* vertices [[buffer(0)]],
+    constant float4x4& sun_matrix [[buffer(3)]]) {
+    if (vertices[id].normal.w >= float(HILLS)) return float4(2, 2, 2, 1);
+    float4 place = sun_matrix * float4(vertices[id].position.xyz, 1);
+    place.z = max(place.z, 0.0);
+    return place;
+}
+
+static float pick(float2 cell) { return fract(sin(dot(cell, float2(12.9898, 78.233))) * 43758.5453); }
+
+// One star at most in each cell of a grid whose rows get shorter toward the
+// top, so that they are no closer together there.
+static float stars(float3 ray, float night) {
+    float row = floor(asin(clamp(ray.z, -1.0, 1.0)) * 24.0);
+    float around = floor(2.0 * M_PI_F * 24.0 * cos((row + 0.5) / 24.0)) + 1.0;
+    float turn = (atan2(ray.y, ray.x) / (2.0 * M_PI_F) + 0.5) * around;
+    float2 cell = float2(floor(turn), row);
+    float luck = pick(cell);
+    if (luck > 0.34 || ray.z < 0.0) return 0.0;
+    float up = (row + 0.25 + 0.5 * pick(cell + 7.0)) / 24.0;
+    float side = ((cell.x + 0.25 + 0.5 * pick(cell + 3.0)) / around - 0.5) * 2.0 * M_PI_F;
+    float away = length(ray - float3(cos(side) * cos(up), sin(side) * cos(up), sin(up)));
+    // Never less than a pixel wide, or they flicker as the view turns.
+    float pixel = length(fwidth(ray));
+    float size = max(0.0011 + 0.0060 * luck * luck, 0.6 * pixel);
+    return saturate((size - away) / pixel + 0.5) * smoothstep(0.5 + luck, 0.65 + luck, night);
+}
+
+// Bands instead of a gradient, a flat sun or moon, and clouds cut from paper.
+static float3 field_sky(float3 ray, float3 to_sun, float night) {
+    float up = saturate(ray.z * 1.9);
+    float3 low = through(ink(0xfbdcae), ink(0xf09a90), ink(0x2d3b6b), night);
+    float3 high = through(ink(0xf3a65a), ink(0x6c4f90), ink(0x0a1130), night);
+    float3 color = mix(low, high, floor(pow(up, 0.8) * 7.0 + 0.5) / 7.0);
+    color = mix(color, ink(MOON), stars(ray, night));
+    // The sun sinks. The moon comes out where the light has been from all along.
+    float3 to_disc = night < 0.5 ? normalize(to_sun - float3(0, 0, 1.6 * night)) : to_sun;
+    float there = night < 0.5 ? 1.0 : smoothstep(0.55, 0.75, night);
+    float size = night < 0.5 ? 0.07 : 0.045;
+    float turn = acos(clamp(dot(ray, to_disc), -1.0, 1.0));
+    float3 disc = ink(night < 0.5 ? SUN_DISC : MOON);
+    color = mix(color, disc, 0.28 * there * edge(size * 1.8 - turn));
+    color = mix(color, disc, there * edge(size - turn));
+    float3 cloud = through(ink(0xfdeecb), ink(0xf9b9ac), ink(0x35457a), night);
+    float2 place = float2(atan2(ray.x, ray.y) * 3.2, ray.z * 8.0);
+    for (int i = 0; i < 9; i++) {
+        float f = float(i);
+        float2 off = place - float2(fmod(f * 2.33 + 0.55, 20.1) - 10.05, 2.0 + 1.5 * fract(f * 0.618));
+        off.x -= 20.1 * floor(off.x / 20.1 + 0.5);
+        float size = 0.55 + 0.5 * fract(f * 0.37);
+        float away = 1e3;
+        for (int j = 0; j < 3; j++) {
+            float g = float(j);
+            float2 puff = off - float2((g - 1.0) * 0.55 * size + 0.1, 0.2 * g * (2.0 - g) * size);
+            away = min(away, length(float2(max(abs(puff.x) - 0.5 * size, 0.0), puff.y)) - (0.17 + 0.06 * g) * size);
+        }
+        away = max(away, -(off.y + 0.1 * size)); // Flat undersides.
+        // Behind the viewer the angle jumps, which would draw a line.
+        if (fwidth(away) < 0.3) color = mix(color, cloud, edge(-away));
+    }
+    return color;
+}
+
+// `sun_map.zig` makes a sky image for looks that reflect it. This one draws
+// its sky directly, because an image would blur the edges in the scope.
+vertex float4 sky_vertex(uint id [[vertex_id]]) {
+    return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1);
+}
+
+fragment half4 sky_fragment() { return half4(0); }
+
+vertex FieldOut opaque_vertex(uint id [[vertex_id]], device const Vertex* vertices [[buffer(0)]],
+    constant FrameUniforms& U [[buffer(2)]], constant float4x4& sun_matrix [[buffer(3)]]) {
+    FieldOut out;
+    out.world = vertices[id].position.xyz;
+    out.normal = vertices[id].normal.xyz;
+    out.paint = uint(vertices[id].normal.w);
+    out.sun_uvz = sun_place(sun_matrix, out.world, out.normal);
+    // Remove camera translation for the sky and pin it behind the hills.
+    bool sky = out.paint == SKYBOX;
+    out.position = U.view_proj * float4(out.world, sky ? 0.0 : 1.0);
+    if (sky) out.position.z = out.position.w * 0.99999;
+    out.depth = sky ? 0.0 : out.position.w;
+    return out;
+}
+
+// Mown stripes in the lanes, two ruts along the track, and bare earth in the
+// color of roots under the wheat.
+static float3 ground(float2 p) {
+    float stripe = edge(abs(fract((p.y + 0.12 * p.x) / 3.0) - 0.5) * 3.0 - 0.75);
+    float3 mown = mix(ink(MOWN_PALE), ink(MOWN_DARK), stripe);
+    float open = edge(CLEARING.y - length(p - float2(0, CLEARING.x)));
+    for (uint i = 0; i < LANE_COUNT; i++) {
+        float middle = LANES[i].x + LANE_SWAY * sin(p.x * LANE_BEND + LANES[i].z);
+        open = max(open, edge(LANES[i].y - abs(p.y - middle)));
+    }
+    float3 color = mix(ink(CROP_ROOT) * 0.86, mown, open);
+    float track = abs(p.x - 3.5 * sin(p.y * 0.05 + 0.6) + 2.0);
+    // Past the hedge there is no track.
+    float inside = edge(60.0 - abs(p.y - 20.0));
+    color = mix(color, ink(MOWN_PALE), edge(TRACK_HALF - track) * inside);
+    return mix(color, ink(DIRT), edge(0.34 - abs(track - 0.85)) * inside);
+}
+
+fragment Surface opaque_fragment(FieldOut in [[stage_in]], constant FrameUniforms& U [[buffer(2)]],
+    depth2d<float> sun_map [[texture(0)]], depth2d<float> figures [[texture(2)]], constant uint* near [[buffer(6)]]) {
+    float3 to_sun = -U.sun_dir.xyz;
+    float night = U.sun_dir.w;
+    if (in.paint == SKYBOX) return { float4(to_light(field_sky(normalize(in.world), to_sun, night)), 1), in.depth };
+    // The hills are outside the shadow map.
+    float sun = beam(night) * (in.paint >= HILLS ? 1.0 : sunlight(sun_map, figures, near, in.sun_uvz));
+    float3 color;
+    if (in.paint == GROUND) {
+        // Level ground is always fully lit. By its angle it would be grey.
+        color = ground(in.world.xy) * mix(SHADE_INK * 1.03, float3(1.0), 0.90 * sun);
+    } else {
+        color = print(ink(PAINTS[in.paint]), in.normal, to_sun, sun);
+    }
+    float away = distance(in.world, camera_position(U.view_proj));
+    return { float4(to_light(hazed(color, away, night)), 1), in.depth };
+}
+
+// Mirrors `Tuft` in `maps/hog_field.zig`.
+struct Tuft {
+    float2 place;
+    float size;
+    float turn;
+};
+
+struct CropOut {
+    float4 position [[position]];
+    float3 world;
+    float rise; // 0 at the root, about 1 at the ear
+    float3 sun_uvz [[flat]];
+    float tone [[flat]];
+};
+
+// Six stalks lean out of each tuft, each one triangle. They need no mesh: a
+// stalk's number says where it stands. `time_s` moves them in the wind.
+vertex CropOut crop_vertex(uint id [[vertex_id]], uint which [[instance_id]],
+    device const Tuft* tufts [[buffer(0)]], constant FrameUniforms& U [[buffer(2)]],
+    constant float4x4& sun_matrix [[buffer(3)]], constant float& time_s [[buffer(4)]]) {
+    Tuft tuft = tufts[which];
+    uint stalk = id / 3, corner = id % 3;
+    float angle = float(stalk) * 1.05 + tuft.turn;
+    float2 out_way = float2(cos(angle), sin(angle));
+    float spread = 0.10 + 0.09 * float(stalk % 3);
+    float3 p = float3(out_way * spread, 0);
+    if (corner == 2) p = float3(out_way * spread * 1.9, 0.78 + 0.11 * float(stalk % 3));
+    else p.xy += float2(-out_way.y, out_way.x) * (corner == 0 ? -0.05 : 0.05);
+    p *= tuft.size;
+
+    float wind = sin(time_s * 1.3 + tuft.place.x * 0.22 + tuft.place.y * 0.13) + 0.5 * sin(time_s * 2.7 + tuft.place.y * 0.5);
+    p.xy += float2(0.075, 0.03) * wind * p.z * p.z;
+    CropOut out;
+    out.rise = p.z / tuft.size;
+    out.tone = fract(tuft.turn * 7.13);
+    out.world = p + float3(tuft.place, 0);
+    // One reading for the whole tuft keeps each stalk a single flat shape.
+    out.sun_uvz = sun_place(sun_matrix, float3(tuft.place, 0.7), float3(0));
+    out.position = U.view_proj * float4(out.world, 1.0);
+    return out;
+}
+
+// Three flat colors from root to ear. A negative depth keeps the ground's
+// bullet holes off the wheat, as it does for whatever else moves.
+fragment Surface crop_fragment(CropOut in [[stage_in]], constant FrameUniforms& U [[buffer(2)]],
+    depth2d<float> sun_map [[texture(0)]], depth2d<float> figures [[texture(2)]], constant uint* near [[buffer(6)]]) {
+    float band = floor(clamp(in.rise * 1.15 + in.tone * 0.5 - 0.12, 0.0, 0.99) * 3.0) / 2.0;
+    float sun = beam(U.sun_dir.w) * sunlight(sun_map, figures, near, in.sun_uvz);
+    float3 color = mix(ink(CROP_ROOT), ink(CROP_EAR), band) * mix(SHADE_INK, float3(1.0), 0.25 + 0.75 * sun);
+    float away = distance(in.world, camera_position(U.view_proj));
+    return { float4(to_light(hazed(color, away, U.sun_dir.w)), 1), -1.0 / in.position.w };
+}
