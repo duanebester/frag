@@ -37,7 +37,7 @@ const limits = @import("../limits.zig");
 const metal_api = @import("metal_api.zig");
 
 comptime {
-    assert(builtin.target.os.tag == .macos);
+    assert(builtin.target.os.tag.isDarwin());
 }
 
 // =============================================================================

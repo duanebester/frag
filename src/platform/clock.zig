@@ -21,7 +21,7 @@ const assert = std.debug.assert;
 const builtin = @import("builtin");
 
 comptime {
-    assert(builtin.target.os.tag == .macos);
+    assert(builtin.target.os.tag.isDarwin());
 }
 
 // =============================================================================

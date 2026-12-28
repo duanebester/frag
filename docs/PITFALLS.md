@@ -164,6 +164,11 @@ somebody a bug. Read the part you are about to touch.
   anything moves on a second screen, macOS returns drawables up to 25 ms late: a
   small animated window on the 6K cut the built-in screen from about 235 to 60
   fps. Sync on held 120 through the same test. Pause videos before measuring.
+- On an iPhone, `presentDrawable:atTime:` with the display link's deadline held
+  an iPhone 18 Pro to 60 fps while the link itself ran at 120. The same frames
+  sent with `presentDrawable:` ran at 120.
+- The iOS Simulator cannot run the game: its Metal has no tile shaders and no
+  textures over shared buffers.
 - A ray starting inside a capsule returns `t = 0`; callers treat
   `max_t == 0` as no hit.
 

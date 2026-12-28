@@ -64,7 +64,7 @@ const metal_api = @import("metal_api.zig");
 const objc = @import("objc.zig");
 
 comptime {
-    assert(builtin.target.os.tag == .macos);
+    assert(builtin.target.os.tag.isDarwin());
 }
 
 // =============================================================================

@@ -1,7 +1,8 @@
 //! Build script for frag.
 //!
 //! Locked decisions:
-//!   1. macOS + Apple Silicon only — we do not honour `-Dtarget=...`.
+//!   1. Apple Silicon only — we do not honour `-Dtarget=...`. Everything runs
+//!      on macOS; `build/ios.zig` also builds the game for an iPhone.
 //!   2. Hand-rolled bindings to AppKit / Metal / QuartzCore via
 //!      `objc_msgSend`. There is no `build.zig.zon` `.dependencies` block.
 //!   3. Single executable, single source tree under `src/`.
@@ -15,8 +16,8 @@ const assert = std.debug.assert;
 
 pub fn build(b: *std.Build) void {
     // Force aarch64-macos. We do not call `b.standardTargetOptions(...)`
-    // because cross-compiling this engine is explicitly out of scope —
-    // the engine runs on nothing else. A bad `-Dtarget=...` should never silently
+    // because the engine runs on nothing else but an iPhone, which has a step
+    // of its own (`build/ios.zig`). A bad `-Dtarget=...` should never silently
     // produce a binary that won't run on Apple Silicon.
     const target = b.resolveTargetQuery(.{
         .cpu_arch = .aarch64,
@@ -386,6 +387,7 @@ pub fn build(b: *std.Build) void {
     const game_options = b.addOptions();
     game_options.addOption(bool, "log", wants_log);
     for ([_]*std.Build.Module{ exe.root_module, server_exe.root_module }) |module| module.addOptions("build_options", game_options);
+    @import("build/ios.zig").addSteps(b, optimize, game_options);
     const tool_options = b.addOptions();
     tool_options.addOption(bool, "log", true);
     for ([_]*std.Build.Module{

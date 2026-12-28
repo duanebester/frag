@@ -21,7 +21,7 @@ comptime {
     // arm64 Apple only. x86_64 macOS dispatches struct returns through
     // `objc_msgSend_stret`, which we deliberately do not handle.
     assert(builtin.target.cpu.arch == .aarch64);
-    assert(builtin.target.os.tag == .macos);
+    assert(builtin.target.os.tag.isDarwin());
 }
 
 // =============================================================================

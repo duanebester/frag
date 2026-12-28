@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const builtin = @import("builtin");
 
 const combat_log = @import("../sim/combat_log.zig");
 const glyphs = @import("glyphs.zig");
@@ -208,6 +209,8 @@ pub const View = struct {
     /// About changing sides.
     side_note: ?[]const u8,
     letters: *const glyphs.Letters,
+    /// What a phone's camera and round corners take from each side.
+    side_inset_px: f32 = 0,
 };
 
 /// A frame to draw into, with the screen-relative unit.
@@ -258,7 +261,7 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
     assert(view.width_px > 0);
     assert(view.height_px > 0);
     assert(view.eye.isFinite());
-    const canvas: Canvas = .{ .frame = frame, .letters = view.letters, .unit = view.height_px / 1080.0, .width = view.width_px, .height = view.height_px };
+    const canvas: Canvas = .{ .frame = frame, .letters = view.letters, .unit = limits.HUD_SCALE * view.height_px / 1080.0, .width = view.width_px, .height = view.height_px };
     // First, so that nothing else is darkened by it.
     if (view.scope > 0 and self.health > 0) appendScope(view, &canvas);
     appendHurt(self, &canvas, view);
@@ -317,7 +320,8 @@ fn appendScope(view: *const View, canvas: *const Canvas) void {
     assert(share <= 1);
     const unit = canvas.unit;
     const middle = canvas.width * 0.5;
-    const radius = SCOPE_RADIUS * unit;
+    // It already fills the height of any screen.
+    const radius = SCOPE_RADIUS * unit / limits.HUD_SCALE;
     hud.appendShape(
         canvas.frame,
         .{ .x = 0, .y = 0, .width = canvas.width, .height = canvas.height },
@@ -399,14 +403,15 @@ fn appendGrenades(count: u8, canvas: *const Canvas) void {
     }
 }
 
-/// A white dial in the bottom left corner. The player is in the middle and
-/// ahead is up.
+/// A white dial in the bottom left corner, or on a phone in the top left one,
+/// where no thumb covers it. The player is in the middle and ahead is up.
 fn appendRadar(self: *const CombatHud, canvas: *const Canvas, view: *const View, world: *const snapshot.WorldSnapshot) void {
     assert(world.player_count <= limits.MAX_PLAYERS);
     const unit = canvas.unit;
     const radius = RADAR_RADIUS * unit;
-    const x = RADAR_MARGIN * unit + radius;
-    const y = canvas.height - RADAR_MARGIN * unit - radius;
+    const x = view.side_inset_px + RADAR_MARGIN * unit + radius;
+    const edge = RADAR_MARGIN * unit + radius;
+    const y = if (builtin.target.os.tag == .ios) edge else canvas.height - edge;
     assert(y > radius);
     canvas.disc(x, y, radius + 2 * unit, paint(PLATE, 0.45));
     canvas.disc(x, y, radius, paint(BONE, 0.88));
@@ -451,13 +456,13 @@ fn appendFeed(self: *const CombatHud, canvas: *const Canvas, view: *const View) 
         // Full strength until the last fifth of its time.
         const alpha = @min(1, 5 * fade(kill.at_ns, view.now_ns, FEED_NS));
         if (alpha == 0) continue;
-        appendKill(kill, canvas, view.teams, .{ .top = top, .cap = cap, .alpha = alpha });
+        appendKill(kill, canvas, view.teams, .{ .top = top, .right = canvas.width - view.side_inset_px, .cap = cap, .alpha = alpha });
         top += row_step;
     }
     assert(top < canvas.height);
 }
 
-fn appendKill(kill: *const Kill, canvas: *const Canvas, table: ?*const teams.Teams, row: struct { top: f32, cap: f32, alpha: f32 }) void {
+fn appendKill(kill: *const Kill, canvas: *const Canvas, table: ?*const teams.Teams, row: struct { top: f32, right: f32, cap: f32, alpha: f32 }) void {
     assert(row.cap > 0);
     assert(row.alpha > 0);
     const symbol: []const u8 = switch (kill.kind) {
@@ -476,7 +481,7 @@ fn appendKill(kill: *const Kill, canvas: *const Canvas, table: ?*const teams.Tea
     const height = row.cap * 1.8;
     var width = pad;
     for (&parts) |*part| width += canvas.letters.widthOf(.feed, part.words) + pad;
-    const left = canvas.width - 20 * canvas.unit - width;
+    const left = row.right - 20 * canvas.unit - width;
     assert(left > 0);
     hud.appendRect(canvas.frame, .{ .x = left, .y = row.top, .width = width, .height = height }, paint(PLATE, 0.85 * row.alpha));
     const yours = kill.attacker == vitals.HOST_INDEX or kill.victim == vitals.HOST_INDEX;

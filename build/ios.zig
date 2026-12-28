@@ -1,0 +1,144 @@
+//! `zig build ios-device`: the game as an iPhone app.
+//!
+//! It compiles `src/main.zig` for iOS, wraps it in an app with an Info.plist,
+//! signs it, then installs and starts it with `xcrun`. There is no Xcode
+//! project. The recipe comes from Gooey's `build/ios.zig`.
+//!
+//! There is no step for the iOS Simulator, because its Metal has no tile
+//! shaders, and the effects read the scene's depth with one (`fx_depths` in
+//! `gfx/shaders.zig`).
+
+const std = @import("std");
+
+const BUNDLE_ID = "com.duanebester.frag";
+const NAME = "frag";
+const MINIMUM_IOS: std.SemanticVersion = .{ .major = 18, .minor = 0, .patch = 0 };
+
+const FRAMEWORKS = [_][]const u8{ "UIKit", "Foundation", "QuartzCore", "Metal", "CoreGraphics", "CoreText", "AudioToolbox" };
+
+pub fn addSteps(b: *std.Build, optimize: std.lang.Optimize, build_options: *std.Build.Step.Options) void {
+    const profile = b.option([]const u8, "ios-profile", "The .mobileprovision for ios-device; it must cover " ++ BUNDLE_ID ++ " and the phone");
+    const identity = b.option([]const u8, "ios-identity", "Signing identity for ios-device (default: Apple Development)") orelse "Apple Development";
+    const phone = b.option([]const u8, "ios-device-id", "Phone for ios-device, as `xcrun devicectl list devices` names it");
+
+    const device_step = b.step("ios-device", "Build, sign and start the game on an iPhone (-Dios-profile, -Dios-device-id)");
+
+    const signing_profile = profile orelse return device_step.dependOn(&b.addFail("ios-device: pass -Dios-profile=<file.mobileprovision>").step);
+    const id = phone orelse return device_step.dependOn(&b.addFail("ios-device: pass -Dios-device-id=<id>; `xcrun devicectl list devices` lists them").step);
+    addDevice(b, device_step, optimize, build_options, .{ .profile = signing_profile, .identity = identity, .phone = id });
+}
+
+const Signing = struct { profile: []const u8, identity: []const u8, phone: []const u8 };
+
+fn addDevice(b: *std.Build, step: *std.Build.Step, optimize: std.lang.Optimize, build_options: *std.Build.Step.Options, signing: Signing) void {
+    const files = addBundle(b, optimize, build_options) orelse return step.dependOn(&b.addFail("ios-device: no iPhoneOS SDK").step);
+    _ = files.addCopyFile(.{ .cwd_relative = signing.profile }, "embedded.mobileprovision");
+
+    // A phone refuses an app whose signature claims anything but what its
+    // profile grants, so the entitlements are taken from there.
+    const decode = b.addSystemCommand(&.{ "security", "cms", "-D", "-i", signing.profile, "-o" });
+    const plist = decode.addOutputFileArg("profile.plist");
+    const extract = b.addSystemCommand(&.{ "plutil", "-extract", "Entitlements", "xml1", "-o" });
+    const entitlements = extract.addOutputFileArg("entitlements.plist");
+    extract.addFileArg(plist);
+    const app = addSignedCopy(b, files, signing.identity, entitlements);
+
+    const install = b.addSystemCommand(&.{ "xcrun", "devicectl", "device", "install", "app", "--device", signing.phone });
+    install.addDirectoryArg(app);
+    const launch = b.addSystemCommand(&.{ "xcrun", "devicectl", "device", "process", "launch", "--terminate-existing", "--device", signing.phone, BUNDLE_ID });
+    launch.addPassthruArgs();
+    launch.step.dependOn(&install.step);
+    step.dependOn(&launch.step);
+}
+
+/// The app's files, unsigned. Null without the SDK, so that a Mac that has
+/// only the command line tools still builds everything else.
+fn addBundle(b: *std.Build, optimize: std.lang.Optimize, build_options: *std.Build.Step.Options) ?*std.Build.Step.WriteFile {
+    const target = b.resolveTargetQuery(.{
+        .cpu_arch = .aarch64,
+        .os_tag = .ios,
+        .os_version_min = .{ .semver = MINIMUM_IOS },
+        .abi = .none,
+    });
+    const sdk = std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result) orelse return null;
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    module.addOptions("build_options", build_options);
+    module.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }) });
+    module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/include" }) });
+    module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/lib" }) });
+    module.linkSystemLibrary("objc", .{});
+    for (FRAMEWORKS) |framework| module.linkFramework(framework, .{});
+
+    const files = b.addWriteFiles();
+    _ = files.addCopyFile(link(b, module), NAME);
+    _ = files.add("Info.plist", b.fmt(info_plist, .{
+        .id = BUNDLE_ID,
+        .name = NAME,
+        .minimum = b.fmt("{d}.{d}", .{ MINIMUM_IOS.major, MINIMUM_IOS.minor }),
+    }));
+    return files;
+}
+
+/// The phone's SDK lists libSystem for arm64e only, and Zig's linker then finds
+/// none of it for arm64. Apple's linker accepts it, so it links for the phone.
+fn link(b: *std.Build, module: *std.Build.Module) std.Build.LazyPath {
+    const object = b.addObject(.{ .name = NAME, .root_module = module });
+    object.bundle_compiler_rt = true;
+    const clang = b.addSystemCommand(&.{ "xcrun", "--sdk", "iphoneos", "clang", "-arch", "arm64", "-lobjc" });
+    clang.addArg(b.fmt("-miphoneos-version-min={d}.{d}", .{ MINIMUM_IOS.major, MINIMUM_IOS.minor }));
+    for (FRAMEWORKS) |framework| clang.addArgs(&.{ "-framework", framework });
+    clang.addFileArg(object.getEmittedBin());
+    clang.addArg("-o");
+    return clang.addOutputFileArg(NAME);
+}
+
+/// `codesign` changes the app, so it gets a copy outside the shared cache.
+fn addSignedCopy(b: *std.Build, files: *std.Build.Step.WriteFile, identity: []const u8, entitlements: std.Build.LazyPath) std.Build.LazyPath {
+    const copy = b.addSystemCommand(&.{"ditto"});
+    copy.addDirectoryArg(files.getDirectory());
+    const app = copy.addOutputDirectoryArg(NAME ++ ".app");
+    const sign = b.addSystemCommand(&.{ "codesign", "--force", "--sign", identity, "--entitlements" });
+    sign.addFileArg(entitlements);
+    sign.addDirectoryArg(app);
+    // Whoever takes this waits for the signature as well.
+    const signed = b.addWriteFiles();
+    signed.step.dependOn(&sign.step);
+    return signed.addCopyDirectory(app, NAME ++ ".app", .{});
+}
+
+/// Landscape on an iPhone, at up to 120 Hz, with one scene whose delegate
+/// `platform/uikit.zig` makes.
+const info_plist =
+    \\<?xml version="1.0" encoding="UTF-8"?>
+    \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    \\<plist version="1.0">
+    \\<dict>
+    \\    <key>CFBundleIdentifier</key><string>{[id]s}</string>
+    \\    <key>CFBundleExecutable</key><string>{[name]s}</string>
+    \\    <key>CFBundleName</key><string>{[name]s}</string>
+    \\    <key>CFBundlePackageType</key><string>APPL</string>
+    \\    <key>CFBundleVersion</key><string>1</string>
+    \\    <key>CFBundleShortVersionString</key><string>0.1</string>
+    \\    <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+    \\    <key>LSRequiresIPhoneOS</key><true/>
+    \\    <key>MinimumOSVersion</key><string>{[minimum]s}</string>
+    \\    <key>UIDeviceFamily</key><array><integer>1</integer></array>
+    \\    <key>UILaunchScreen</key><dict/>
+    \\    <key>UIRequiresFullScreen</key><true/>
+    \\    <key>CADisableMinimumFrameDurationOnPhone</key><true/>
+    \\    <key>UISupportedInterfaceOrientations</key>
+    \\    <array>
+    \\        <string>UIInterfaceOrientationLandscapeRight</string>
+    \\        <string>UIInterfaceOrientationLandscapeLeft</string>
+    \\    </array>
+    \\    <key>UIApplicationSceneManifest</key>
+    \\    <dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
+    \\</dict>
+    \\</plist>
+    \\
+;

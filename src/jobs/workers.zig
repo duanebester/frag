@@ -84,7 +84,7 @@ comptime {
     // memory model only works because Apple Silicon's STLR/LDAR
     // pair gives Store→Load ordering. CLAUDE rule 11.
     assert(builtin.target.cpu.arch == .aarch64);
-    assert(builtin.target.os.tag == .macos);
+    assert(builtin.target.os.tag.isDarwin());
 }
 
 // =============================================================================

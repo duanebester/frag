@@ -33,7 +33,7 @@ const builtin = @import("builtin");
 const objc = @import("objc.zig");
 
 comptime {
-    assert(builtin.target.os.tag == .macos);
+    assert(builtin.target.os.tag.isDarwin());
 }
 
 // `NSApplicationTerminateReply` is an `NSUInteger` (`c_ulong` on arm64).

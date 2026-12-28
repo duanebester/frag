@@ -46,9 +46,11 @@ const objc = @import("objc.zig");
 const limits = @import("../limits.zig");
 const metal_api = @import("metal_api.zig");
 
+const on_phone = builtin.target.os.tag == .ios;
+
 comptime {
     assert(builtin.target.cpu.arch == .aarch64);
-    assert(builtin.target.os.tag == .macos);
+    assert(builtin.target.os.tag.isDarwin());
 }
 
 // =============================================================================
@@ -141,11 +143,14 @@ fn screenRefreshHz(ns_view: objc.Id) f64 {
     if (screen == null) return probeDisplayRefreshHz();
     const fps = objc.msg0(i64, screen, objc.sel("maximumFramesPerSecond"));
     if (fps <= 0) return probeDisplayRefreshHz();
+    if (on_phone) assert(fps <= 120);
     assert(fps < 1000);
     return @floatFromInt(fps);
 }
 
 fn probeDisplayRefreshHz() f64 {
+    // iOS has no CVDisplayLink, and every iPhone manages this much.
+    if (on_phone) return 60.0;
     var link: CVDisplayLinkRef = null;
     const rc = CVDisplayLinkCreateWithActiveCGDisplays(&link);
     if (rc != 0 or link == null) return 60.0;
@@ -230,6 +235,8 @@ pub fn setDrawableCount(self: *const Renderer, count: u32) void {
 /// once, even halfway down the picture.
 pub fn setDisplaySync(self: *const Renderer, on: bool) void {
     assert(self.layer != null);
+    // An iPhone always waits, and its layer has no such setting.
+    if (on_phone) return;
     objc.msg(void, self.layer, objc.sel("setDisplaySyncEnabled:"), .{on});
     assert(objc.msg0(bool, self.layer, objc.sel("displaySyncEnabled")) == on);
 }
@@ -248,6 +255,14 @@ fn createCommandQueueAndLayer(
 
     self.command_queue = objc.msg0(objc.Id, self.device, objc.sel("newCommandQueue"));
     assert(self.command_queue != null);
+
+    if (on_phone) {
+        // `FragTouchView` was made with a Metal layer.
+        self.layer = objc.msg0(objc.Id, ns_view, objc.sel("layer"));
+        assert(self.layer != null);
+        configureLayer(self.layer, self.device, content_size, scale_factor);
+        return;
+    }
 
     // `+[CAMetalLayer layer]` returns an autoreleased instance; AppKit
     // retains it when we attach it via `setLayer:`, so we don't manage
@@ -468,8 +483,7 @@ fn configureLayer(
 
     // Vsync on. Phase 1 cadence comes from `nextDrawable` blocking
     // until the system has a drawable to give us. Phase 6 will revisit.
-    const set_display_sync = objc.sel("setDisplaySyncEnabled:");
-    objc.msg(void, layer, set_display_sync, .{@as(bool, true)});
+    if (!on_phone) objc.msg(void, layer, objc.sel("setDisplaySyncEnabled:"), .{@as(bool, true)});
 
     // Drawable-pool depth: start at 2, one under the CAMetalLayer default,
     // so `nextDrawable` blocks near scanout and input is latched late.

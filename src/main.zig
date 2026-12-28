@@ -78,22 +78,14 @@ pub fn main(init: std.process.Init) !void {
     const eng = try gpa.create(engine.Engine);
     defer gpa.destroy(eng);
 
-    try engine.initInPlace(eng, gpa, init.io, net_config, map, &gun);
+    var game: Game = .{ .engine = eng, .sentinel = &sentinel, .io = init.io, .net_config = net_config, .map = map, .gun = &gun, .saved = &saved };
+    // An iPhone has no window yet. UIKit calls back once it does, and this
+    // stack stays underneath, because `launch` never returns.
+    if (engine.on_phone) @import("platform/uikit.zig").launch(.{ .context = &game, .start = startOnPhone });
+    try start(&game);
     // Note: `engine.deinit` is called *after* the disarm below; we
     // can't `defer` it ahead of `sentinel.armed = false` because
     // teardown frees memory and a still-armed sentinel would abort.
-
-    engine.useSettings(eng, &saved);
-
-    // From here on, any alloc/free through `gpa` aborts the process.
-    // The engine's frame loop touches no allocator — `runOneFrame`
-    // only walks pre-allocated pools, the AppKit autorelease pool,
-    // and Metal's command-buffer pool (which is owned by Metal, not
-    // by us). Phase 4 Pass 2's sim runs on the calling thread and
-    // also never reaches `gpa`.
-    sentinel.arm();
-
-    engine.run(eng);
 
     // Disarm before any teardown frees runs. Tearing the engine
     // down is the inverse of init: we *want* to free what we allocated.
@@ -103,6 +95,37 @@ pub fn main(init: std.process.Init) !void {
     if (home.len > 0 and !std.meta.eql(chosen, saved)) {
         settings.save(init.io, home, &chosen) catch |err| std.debug.print("warning: cannot save the settings: {s}\n", .{@errorName(err)});
     }
+}
+
+/// Everything that is settled before there is a window.
+const Game = struct {
+    engine: *engine.Engine,
+    sentinel: *arena.Sentinel,
+    io: std.Io,
+    net_config: net_cli.Config,
+    map: *const map_bake.MapDesc,
+    gun: *const rifle.Gun,
+    saved: *const settings.Settings,
+};
+
+/// Build the engine and run it: on a Mac until the player quits.
+fn start(game: *const Game) !void {
+    try engine.initInPlace(game.engine, game.sentinel.allocator(), game.io, game.net_config, game.map, game.gun);
+    engine.useSettings(game.engine, game.saved);
+
+    // From here on, any alloc/free through the sentinel aborts the process.
+    // The engine's frame loop touches no allocator — `runOneFrame`
+    // only walks pre-allocated pools, the AppKit autorelease pool,
+    // and Metal's command-buffer pool (which is owned by Metal, not
+    // by us). Phase 4 Pass 2's sim runs on the calling thread and
+    // also never reaches it.
+    game.sentinel.arm();
+    engine.run(game.engine);
+}
+
+fn startOnPhone(context: *anyopaque) void {
+    const game: *const Game = @ptrCast(@alignCast(context));
+    start(game) catch |err| std.debug.panic("cannot start: {s}", .{@errorName(err)});
 }
 
 /// Fill in the bots the command line left open, and refuse teams that do
@@ -382,6 +405,7 @@ comptime {
     _ = @import("game/input_state.zig");
     _ = @import("game/player.zig");
     _ = @import("game/settings.zig");
+    _ = @import("game/touch.zig");
 
     // Milestone 1 — frag-limit deathmatch. `game/match.zig` is a pure
     // rank-2 leaf (no `sim/` import): the frag/death table, phase enum,

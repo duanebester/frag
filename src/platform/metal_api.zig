@@ -23,7 +23,7 @@ const builtin = @import("builtin");
 
 comptime {
     assert(builtin.target.cpu.arch == .aarch64);
-    assert(builtin.target.os.tag == .macos);
+    assert(builtin.target.os.tag.isDarwin());
 }
 
 // =============================================================================

@@ -48,7 +48,7 @@ const limits = @import("../limits.zig");
 const audio_mixer = @import("../audio/mixer.zig");
 
 comptime {
-    assert(builtin.target.os.tag == .macos);
+    assert(builtin.target.os.tag.isDarwin());
     assert(builtin.target.cpu.arch == .aarch64);
 }
 
@@ -76,7 +76,8 @@ inline fn fourcc(comptime s: *const [4:0]u8) FourCC {
 }
 
 const kAudioUnitType_Output: FourCC = fourcc("auou");
-const kAudioUnitSubType_DefaultOutput: FourCC = fourcc("def ");
+/// iOS has only `kAudioUnitSubType_RemoteIO`, which plays just the same.
+const kAudioUnitSubType_DefaultOutput: FourCC = if (builtin.target.os.tag == .ios) fourcc("rioc") else fourcc("def ");
 const kAudioUnitManufacturer_Apple: FourCC = fourcc("appl");
 
 const kAudioUnitProperty_StreamFormat: u32 = 8;
@@ -360,6 +361,15 @@ fn startUnit(self: *AudioBackend) bool {
     }
     self.armed = true;
     return true;
+}
+
+/// Fall silent while the app is covered, and play on afterwards. A phone call
+/// stops the unit by itself, so it has to be started again in any case.
+pub fn setPaused(self: *AudioBackend, paused: bool) void {
+    if (!self.armed) return;
+    assert(self.audio_unit != null);
+    self.last_status = if (paused) AudioOutputUnitStop(self.audio_unit) else AudioOutputUnitStart(self.audio_unit);
+    if (self.last_status != noErr) std.debug.print("[audio] {s} failed (status={d})\n", .{ if (paused) "pausing" else "resuming", self.last_status });
 }
 
 /// Stop + dispose the AU. Idempotent through the `armed` flag and

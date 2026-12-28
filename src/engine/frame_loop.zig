@@ -43,6 +43,7 @@ const gfx_frame = @import("../gfx/frame.zig");
 const gfx_fx = @import("../gfx/fx.zig");
 const gfx_hud = @import("../gfx/hud.zig");
 const gfx_combat_hud = @import("../gfx/combat_hud.zig");
+const gfx_touch_hud = @import("../gfx/touch_hud.zig");
 const sounds = @import("../audio/sounds.zig");
 const audio_event_ring = @import("../audio/event_ring.zig");
 const bodies = @import("../sim/systems/bodies.zig");
@@ -147,7 +148,8 @@ pub fn runOneFrame(self: *Engine, target_timestamp_s: f64) bool {
         // frame's. `MAX_LATE_LATCH_EVENTS == 0` makes this a no-op — the
         // A/B escape hatch back to pre-5b draining (CLAUDE rule 19:
         // the cap is passed explicitly at the call site).
-        _ = cocoa.pumpPendingEvents(self.ns_app, limits.MAX_LATE_LATCH_EVENTS);
+        // UIKit has no such queue to look into.
+        if (!engine_root.on_phone) _ = cocoa.pumpPendingEvents(self.ns_app, limits.MAX_LATE_LATCH_EVENTS);
 
         // Phases run in a fixed order; see the doc comment for why the
         // `now_ns` anchor is produced by sim and consumed by render. The
@@ -298,7 +300,7 @@ fn runInputPhase(self: *Engine) u64 {
         // The in-flight gate already waited for the only frame that could
         // still be reading the letters.
         assert(self.renderer.in_flight_command_buffer == null);
-        self.glyph_atlas.resize(@floatCast(self.renderer.drawable_pixels.height));
+        self.glyph_atlas.resize(limits.HUD_SCALE * @as(f32, @floatCast(self.renderer.drawable_pixels.height)));
         log.note(
             "[gfx] resize → {d:.0}x{d:.0} px (count={d})\n",
             .{
@@ -369,6 +371,7 @@ fn showLayout(self: *Engine, beat: *const dispatches.Beat) void {
 /// which Escape clears and a click sets during the drain. Re-arming
 /// warps to the window centre, like the first capture at init.
 fn syncMouseCapture(self: *Engine) void {
+    if (engine_root.on_phone) return;
     const want = self.input_state.look_captured;
     if (want == self.mouse_capture.armed) return;
     if (want) {
@@ -680,7 +683,9 @@ fn runRenderPhase(
         &hud_ctx,
         drawable,
         latency_input_ns,
-        target_timestamp_s,
+        // Shown as soon as it is ready on an iPhone, which would show only 60
+        // frames a second if asked for a time, and 120 if not.
+        if (engine_root.on_phone) 0 else target_timestamp_s,
     )) {
         // The render graph failed to compile — a validation bug, not a
         // runtime event (the nil-drawable drop is handled by the caller).
@@ -1328,7 +1333,9 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
             .wrong_map => "THE SERVER PLAYS ANOTHER MAP. START THE GAME AGAIN",
         } else looks.notice(&self.look, now_ns) orelse builder.notice(&self.builder, now_ns),
         .letters = &self.glyph_atlas.letters,
+        .side_inset_px = if (engine_root.on_phone) self.touch.area.left * @as(f32, @floatCast(self.window.scale_factor)) else 0,
     });
+    if (engine_root.on_phone) gfx_touch_hud.append(&self.touch, &self.hud, &self.glyph_atlas.letters, @floatCast(self.window.scale_factor));
     assert(self.hud.instance_count > 0);
 }
 

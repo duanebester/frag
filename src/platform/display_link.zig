@@ -38,8 +38,10 @@ const builtin = @import("builtin");
 const objc = @import("objc.zig");
 const cocoa = @import("cocoa.zig");
 
+const on_phone = builtin.target.os.tag == .ios;
+
 comptime {
-    assert(builtin.target.os.tag == .macos);
+    assert(builtin.target.os.tag.isDarwin());
 }
 
 // =============================================================================
@@ -151,9 +153,22 @@ pub fn createForView(ns_view: objc.Id, target: objc.Id) objc.Id {
 
     const make = objc.sel("displayLinkWithTarget:selector:");
     const step_sel = objc.sel("step:");
-    const link: objc.Id = objc.msg(objc.Id, ns_view, make, .{ target, step_sel });
+    // On iOS the class makes the link, and a view cannot.
+    const maker = if (on_phone) objc.cls("CADisplayLink") else ns_view;
+    const link: objc.Id = objc.msg(objc.Id, maker, make, .{ target, step_sel });
     assert(link != null);
+    // An iPhone stays at 60 Hz unless asked. Info.plist has to allow it too.
+    if (on_phone) objc.msg(void, link, objc.sel("setPreferredFrameRateRange:"), .{FrameRateRange{ .minimum = 80, .maximum = 120, .preferred = 120 }});
     return link;
+}
+
+/// `CAFrameRateRange`.
+const FrameRateRange = extern struct { minimum: f32, maximum: f32, preferred: f32 };
+
+/// Hold the frames back, or let them go on.
+pub fn setPaused(link: objc.Id, paused: bool) void {
+    assert(link != null);
+    objc.msg(void, link, objc.sel("setPaused:"), .{paused});
 }
 
 /// Add `link` to the current (main) run loop in common modes. The run

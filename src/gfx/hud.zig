@@ -52,6 +52,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const builtin = @import("builtin");
 
 const frame_stats = @import("../telemetry/frame_stats.zig");
 const limits = @import("../limits.zig");
@@ -66,7 +67,10 @@ const glyphs = @import("glyphs.zig");
 /// Total HUD instance cap: this file's own elements plus the room
 /// `gfx/combat_hud.zig` needs for its worst frame.
 pub const HUD_INSTANCE_CAPACITY: u32 = 1 + HUD_BAR_CAPACITY + HUD_FLASH_INSTANCES +
-    HUD_DEATH_INSTANCES + HUD_CROSSHAIR_INSTANCES + HUD_HITMARKER_INSTANCES + HUD_COMBAT_INSTANCES;
+    HUD_DEATH_INSTANCES + HUD_CROSSHAIR_INSTANCES + HUD_HITMARKER_INSTANCES + HUD_COMBAT_INSTANCES + HUD_TOUCH_INSTANCES;
+
+/// Room for a phone's buttons and stick (`touch_hud.zig`).
+pub const HUD_TOUCH_INSTANCES: u32 = if (builtin.target.os.tag == .ios) 48 else 0;
 
 /// Room for the health bar, radar, hit direction and stats, nearly all of
 /// it letters. `combat_hud.zig` proves its worst frame fits.
@@ -554,7 +558,7 @@ fn appendHistogram(
 /// can get and still be seen.
 fn centreScale(viewport_h: f32) f32 {
     assert(viewport_h > 0);
-    const scale = @max(1.0, viewport_h / 1080.0);
+    const scale = limits.HUD_SCALE * @max(1.0, viewport_h / 1080.0);
     assert(std.math.isFinite(scale));
     return scale;
 }

@@ -31,7 +31,7 @@ const builtin = @import("builtin");
 const limits = @import("../limits.zig");
 
 comptime {
-    assert(builtin.target.os.tag == .macos);
+    assert(builtin.target.os.tag.isDarwin());
     assert(builtin.target.cpu.arch == .aarch64);
 }
 

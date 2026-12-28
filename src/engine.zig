@@ -100,6 +100,7 @@ const gfx_rg = @import("gfx/rg.zig");
 const input = @import("platform/input.zig");
 const commands = @import("game/input_state.zig");
 const settings = @import("game/settings.zig");
+const touches = @import("game/touch.zig");
 const math = @import("core/math.zig");
 const metal = @import("platform/metal.zig");
 const metal_api = @import("platform/metal_api.zig");
@@ -127,8 +128,13 @@ const diagnostics = @import("engine/diagnostics.zig");
 const frame_loop = @import("engine/frame_loop.zig");
 
 comptime {
-    assert(builtin.target.os.tag == .macos);
+    assert(builtin.target.os.tag.isDarwin());
 }
+
+/// An iPhone rather than a Mac. The two differ only in who opens the window,
+/// who sends the input and who runs the main loop.
+pub const on_phone = builtin.target.os.tag == .ios;
+const uikit = if (on_phone) @import("platform/uikit.zig") else struct {};
 
 pub const Engine = struct {
     // Platform handles. `objc.Id` is `?*anyopaque`; non-null after init.
@@ -139,6 +145,8 @@ pub const Engine = struct {
     // Input
     input_ring: input.EventRing,
     input_owner: input.Owner,
+    /// Fingers on the glass, which feed the same ring. Unused on a Mac.
+    touch: if (on_phone) touches.Controls else void,
 
     /// Held-state derived from the input ring. Engine drains the
     /// ring each frame, applies events to `input_state`, then
@@ -643,8 +651,12 @@ pub noinline fn initInPlace(
     self.gpa = gpa;
     clock.init();
 
-    initWindow(self, net_config.screen);
-    initView(self, &net_config);
+    if (on_phone) {
+        initPhone(self);
+    } else {
+        initWindow(self, net_config.screen);
+        initView(self, &net_config);
+    }
 
     try initWorld(self, gpa);
     errdefer freeWorld(self, gpa);
@@ -790,6 +802,71 @@ fn initView(self: *Engine, net_config: *const net_cli.Config) void {
     // under a pumping `[NSApp run]`, not here mid-init. `--windowed`
     // skips it.
     self.fullscreen_pending = limits.FULLSCREEN_ON_LAUNCH and !net_config.windowed;
+}
+
+/// `initWindow` and `initView` on an iPhone. UIKit is running by now, and
+/// there is nothing to quit, resize or capture.
+fn initPhone(self: *Engine) void {
+    const screen = uikit.openScreen();
+    self.ns_app = objc.msg0(objc.Id, objc.cls("UIApplication"), objc.sel("sharedApplication"));
+    self.window = .{ .ns_window = screen.window, .scale_factor = screen.scale };
+    self.ns_view = screen.view;
+    self.input_ring = .{};
+    self.input_owner = .{ .ring = &self.input_ring };
+    self.touch.initInPlace(phoneArea(self));
+
+    self.running = true;
+    self.quit_owner = .{ .running = &self.running };
+    self.delegate = null;
+    self.display_link = null;
+    self.display_link_target = null;
+    self.display_link_owner = undefined;
+    self.fullscreen_pending = false;
+
+    metal.initInPlace(&self.renderer, self.ns_view, screen.size, screen.scale);
+    self.display_sync = true;
+    self.sync_changed_ns = 0;
+}
+
+fn phoneArea(self: *const Engine) touches.Area {
+    const size = uikit.viewSize(self.ns_view);
+    const insets = uikit.safeInsets(self.ns_view);
+    assert(size.width > 0);
+    return .{
+        .width = @floatCast(size.width),
+        .height = @floatCast(size.height),
+        .left = @floatCast(insets.left),
+        .right = @floatCast(insets.right),
+        .top = @floatCast(insets.top),
+        .bottom = @floatCast(insets.bottom),
+    };
+}
+
+fn onTouch(context: *anyopaque, touch: uikit.Touch) void {
+    const self: *Engine = @ptrCast(@alignCast(context));
+    const at: touches.Point = .{ .x = touch.x, .y = touch.y };
+    switch (touch.phase) {
+        .began => self.touch.press(&self.input_ring, touch.id, at, touch.timestamp_ns),
+        .moved => self.touch.move(&self.input_ring, touch.id, at, touch.timestamp_ns),
+        .ended => self.touch.lift(&self.input_ring, touch.id, touch.timestamp_ns),
+    }
+}
+
+/// The next frame notices the new size (`metal.ensureDepthTexture`).
+fn onPhoneLayout(context: *anyopaque) void {
+    const self: *Engine = @ptrCast(@alignCast(context));
+    self.touch.area = phoneArea(self);
+    const pixels = metal.syncDrawableSize(&self.renderer, self.ns_view, self.window.scale_factor);
+    assert(pixels.width > 0);
+}
+
+/// The match waits while something else is in front of it.
+fn onPhonePause(context: *anyopaque, paused: bool) void {
+    const self: *Engine = @ptrCast(@alignCast(context));
+    assert(self.display_link != null);
+    if (paused) self.touch.liftAll(&self.input_ring, clock.nowNanoseconds());
+    vsync.setPaused(self.display_link, paused);
+    coreaudio.setPaused(&self.audio, paused);
 }
 
 /// Allocate the ECS world and the snapshot ring.
@@ -1207,7 +1284,7 @@ fn initHud(self: *Engine) !void {
     self.sensitivity_seen = self.input_state.sensitivity;
     self.sensitivity_changed_ns = 0;
     self.steps.initInPlace();
-    try self.glyph_atlas.initInPlace(self.renderer.device, @floatCast(self.renderer.drawable_pixels.height));
+    try self.glyph_atlas.initInPlace(self.renderer.device, limits.HUD_SCALE * @as(f32, @floatCast(self.renderer.drawable_pixels.height)));
     self.resize_count = 0;
 }
 
@@ -1467,6 +1544,11 @@ fn initBots(
 }
 
 fn showAndCapture(self: *Engine) void {
+    if (on_phone) {
+        // The window has been up since `initPhone`, and a finger always aims.
+        self.input_state.look_captured = true;
+        return;
+    }
     // 10. Show the window. Done last so the first user-visible frame is
     // a properly-cleared Metal drawable, not the grey AppKit default.
     cocoa.activateApplication(self.ns_app);
@@ -1890,6 +1972,9 @@ pub fn currentSettings(self: *const Engine) settings.Settings {
 /// flag, calls `stopMainLoop`, and `[NSApp run]` unwinds back here and on
 /// to `main`, which is where in-flight Metal command buffers will be
 /// drained before the device deallocates (still TODO).
+///
+/// On an iPhone UIKit already runs the main loop, so this returns at once and
+/// the frames follow. iOS ends the process; nothing here ever stops.
 pub fn run(self: *Engine) void {
     assert(self.running);
     assert(self.ns_view != null);
@@ -1918,6 +2003,8 @@ pub fn run(self: *Engine) void {
     vsync.addToMainRunLoop(self.display_link);
 
     cocoa.popAutoreleasePool(pool);
+
+    if (on_phone) return uikit.listen(.{ .context = self, .touch = onTouch, .layout = onPhoneLayout, .pause = onPhonePause });
 
     // Hand control to AppKit. Blocks until the quit path (app/window
     // delegate) flips `running` false and `step:` calls `stopMainLoop`.

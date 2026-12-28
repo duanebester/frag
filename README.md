@@ -25,7 +25,8 @@ libraries. The same geometry draws the wall and stops the shot.
 ## Requirements
 
 - **Apple Silicon Mac** (M1 or newer). The build is hard-pinned to
-  `aarch64-macos`; cross-compilation is explicitly out of scope.
+  `aarch64-macos`; `zig build ios-device` also builds the game for an
+  iPhone, and there is no other target.
 - **macOS** with a current **Xcode** (or Command Line Tools) SDK — the
   build resolves Apple frameworks via `xcrun --show-sdk-path`.
 - **Zig 0.17.1** (see `.minimum_zig_version` in `build.zig.zon`).
@@ -104,6 +105,30 @@ zig build run -Doptimize=ReleaseFast -Dlog -- --director --windowed
 # Run the test suite (also enforces the source-tree layer DAG)
 zig build test
 ```
+
+### Play on an iPhone
+
+It needs iOS 18 or newer, full Xcode, and a provisioning profile that covers
+`com.duanebester.frag` and your phone. There is no simulator build, because
+the simulator's Metal has no tile shaders.
+
+1. Turn on Developer Mode on the phone, connect it and unlock it.
+2. Get the profile: sign in under Xcode → Settings → Accounts, then build any
+   iOS app with that bundle ID for the phone with automatic signing. The
+   profile is `embedded.mobileprovision` inside the built app. With a free
+   Apple account it lasts seven days.
+3. Build, install and start the game. `xcrun devicectl list devices` shows the
+   phone's identifier. Flags after `--` work as on the Mac.
+
+```sh
+zig build ios-device -Doptimize=ReleaseFast -Dios-profile=/path/to/embedded.mobileprovision -Dios-device-id=<id>
+```
+
+If iOS refuses to open it the first time, trust the developer on the phone
+under Settings → General → VPN & Device Management.
+
+The left thumb walks: a stick appears where it lands. Any other finger aims,
+also while it holds a button, so the thumb that fires can follow a target.
 
 ### Command-line flags
 
@@ -370,8 +395,8 @@ the engine is armed.
 These are the load-bearing decisions. The engineering rules that govern every
 line live in [`CLAUDE.md`](CLAUDE.md).
 
-- **macOS-only, Apple-Silicon-only.** One platform, ruthless focus. TBDR
-  fits the workload.
+- **Apple Silicon only**, on the Mac and the iPhone. One GPU family, ruthless
+  focus. TBDR fits the workload.
 - **Metal directly**, via hand-rolled `objc_msgSend` glue. No abstraction
   layer.
 - **Zero third-party libraries.** Zig + system frameworks, full stop.
@@ -392,7 +417,7 @@ line live in [`CLAUDE.md`](CLAUDE.md).
 No texture/material/PBR system, no GLTF/OBJ importers, no skeletal animation,
 no virtual texturing or Nanite-style clustering, no GPU-driven culling, no
 GI/probe systems, no bindless argument buffers, no upscaling, no hot-reload
-or scripting or editor, and no cross-platform anything.
+or scripting or editor, and nothing outside Apple's platforms.
 
 ---
 

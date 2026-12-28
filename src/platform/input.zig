@@ -30,7 +30,7 @@ const limits = @import("../limits.zig");
 const metal_api = @import("metal_api.zig");
 
 comptime {
-    assert(builtin.target.os.tag == .macos);
+    assert(builtin.target.os.tag.isDarwin());
 }
 
 // =============================================================================
@@ -44,6 +44,7 @@ pub const EventTag = enum(u8) {
     mouse_button_down,
     mouse_button_up,
     scroll,
+    stick,
 };
 
 pub const KeyEvent = extern struct {
@@ -87,6 +88,13 @@ pub const ScrollEvent = extern struct {
     delta_y: f64,
 };
 
+/// Where a thumb holds the stick (`game/touch.zig`), each way from -1 to 1.
+/// It stays there until the next one of these.
+pub const StickEvent = extern struct {
+    right: f32,
+    forward: f32,
+};
+
 pub const Event = struct {
     tag: EventTag,
     data: extern union {
@@ -94,6 +102,7 @@ pub const Event = struct {
         mouse_move: MouseMoveEvent,
         mouse_button: MouseButtonEvent,
         scroll: ScrollEvent,
+        stick: StickEvent,
     },
     /// `NSEvent.timestamp` converted to nanoseconds (mach scale), stamped
     /// when the event enters the ring. This is the input side of the

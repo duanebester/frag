@@ -59,7 +59,7 @@ const settings = @import("settings.zig");
 const snapshot = @import("../core/snapshot.zig");
 
 comptime {
-    assert(builtin.target.os.tag == .macos);
+    assert(builtin.target.os.tag.isDarwin());
 }
 
 // =============================================================================
@@ -75,20 +75,20 @@ comptime {
 const KEY_A: u16 = 0x00;
 const KEY_S: u16 = 0x01;
 const KEY_D: u16 = 0x02;
-const KEY_F: u16 = 0x03;
-const KEY_G: u16 = 0x05;
+pub const KEY_F: u16 = 0x03;
+pub const KEY_G: u16 = 0x05;
 const KEY_X: u16 = 0x07;
 const KEY_V: u16 = 0x09;
 const KEY_B: u16 = 0x0B;
 const KEY_W: u16 = 0x0D;
-const KEY_R: u16 = 0x0F;
+pub const KEY_R: u16 = 0x0F;
 const KEY_Y: u16 = 0x10;
 const KEY_T: u16 = 0x11;
 const KEY_EQUAL: u16 = 0x18;
 const KEY_L: u16 = 0x25;
 const KEY_MINUS: u16 = 0x1B;
-const KEY_TAB: u16 = 0x30;
-const KEY_SPACE: u16 = 0x31;
+pub const KEY_TAB: u16 = 0x30;
+pub const KEY_SPACE: u16 = 0x31;
 const KEY_ESC: u16 = 0x35;
 
 // =============================================================================
@@ -109,6 +109,9 @@ pub const InputState = struct {
     held_s: bool,
     held_d: bool,
     held_space: bool,
+    /// The thumb stick, which adds to the keys.
+    stick_right: f32,
+    stick_forward: f32,
     /// Like `melee_tapped`, for a quick jump.
     jump_tapped: bool,
     held_melee: bool,
@@ -195,6 +198,8 @@ pub fn initInPlace(self: *InputState) void {
     self.held_s = false;
     self.held_d = false;
     self.held_space = false;
+    self.stick_right = 0;
+    self.stick_forward = 0;
     self.jump_tapped = false;
     self.held_melee = false;
     self.melee_tapped = false;
@@ -248,8 +253,8 @@ pub fn applyEvent(self: *InputState, ev: input.Event) void {
     // `EventTag` domain before we switch on it, so a corrupt or
     // uninitialised event aborts here rather than landing in an
     // unhandled branch. The tags are contiguous from 0 (`key_down`), so
-    // an out-of-range value can only exceed the top member (`scroll`).
-    assert(@backingInt(ev.tag) <= @backingInt(input.EventTag.scroll));
+    // an out-of-range value can only exceed the top member (`stick`).
+    assert(@backingInt(ev.tag) <= @backingInt(input.EventTag.stick));
     switch (ev.tag) {
         .key_down => applyKeyDown(self, ev.data.key),
         .key_up => applyKeyUp(self, ev.data.key),
@@ -291,6 +296,12 @@ pub fn applyEvent(self: *InputState, ev: input.Event) void {
         },
         // Scroll is unused for FPS movement.
         .scroll => {},
+        .stick => {
+            assert(@abs(ev.data.stick.right) <= 1);
+            assert(@abs(ev.data.stick.forward) <= 1);
+            self.stick_right = ev.data.stick.right;
+            self.stick_forward = ev.data.stick.forward;
+        },
     }
 }
 
@@ -479,8 +490,8 @@ pub fn takeFrame(self: *InputState) FrameCommand {
     // requested" sentinel). CLAUDE rule 10: the stamp lives at
     // the smallest scope that knows the answer, not here.
     const cmd: FrameCommand = .{
-        .move_forward = signedHeld(self.held_w, self.held_s),
-        .move_right = signedHeld(self.held_d, self.held_a),
+        .move_forward = std.math.clamp(signedHeld(self.held_w, self.held_s) + self.stick_forward, -1, 1),
+        .move_right = std.math.clamp(signedHeld(self.held_d, self.held_a) + self.stick_right, -1, 1),
         .jump = oneIfHeld(self.held_space or self.jump_tapped),
         .fire = oneIfHeld(self.held_mouse_left),
         .mouse_delta_x = std.math.clamp(self.mouse_delta_x, -limits.MAX_LOOK_POINTS_PER_TICK, limits.MAX_LOOK_POINTS_PER_TICK),

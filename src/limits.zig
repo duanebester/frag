@@ -766,6 +766,14 @@ comptime {
     assert((INPUT_RING_CAPACITY & (INPUT_RING_CAPACITY - 1)) == 0);
 }
 
+/// Fingers followed at once on a phone. An iPhone reports five and an iPad
+/// ten; two thumbs and a stray palm fit easily.
+pub const MAX_TOUCHES: u32 = 10;
+
+/// How much larger the HUD is than its share of a desktop screen. An iPhone
+/// is about as many pixels high, but only 6 cm.
+pub const HUD_SCALE: f32 = if (@import("builtin").target.os.tag == .ios) 1.5 else 1;
+
 /// Most the mouse may turn the view in one tick, in points per axis. Yaw
 /// wraps by one turn at most, so a tick must never turn further than that:
 /// 2048 points is 0.8 of a turn, far beyond any hand. `takeFrame` holds the
