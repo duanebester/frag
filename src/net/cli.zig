@@ -135,8 +135,8 @@ pub const Config = struct {
     gun: ?[]const u8 = null,
     /// `--windowed`. Never enter native fullscreen.
     windowed: bool = false,
-    /// `--no-sync` clears it: draw as fast as the screen takes frames, which
-    /// makes the input fresher and may tear the picture.
+    /// `--no-sync` clears it: draw two frames per refresh and show them at
+    /// once, which makes the input fresher and may tear the picture.
     display_sync: bool = true,
     /// `--screen N`, counted from 1, the one with the menu bar. Null leaves
     /// the window where macOS opens it.

@@ -216,16 +216,14 @@ pub noinline fn initInPlace(
     self.in_flight_command_buffer = null;
 }
 
-/// Give the layer its spare drawable (`limits.MAX_DRAWABLES`). Called once,
-/// on the main thread, when `telemetry/drawable_pacing.zig` sees the display
-/// returning buffers late. Drawables already handed out stay valid; the
-/// pool simply grows by one.
-pub fn raiseDrawableCount(self: *const Renderer) void {
+/// Give the layer its spare drawable (`limits.MAX_DRAWABLES`) or take it back.
+/// Main thread only. Drawables already handed out stay valid.
+pub fn setDrawableCount(self: *const Renderer, count: u32) void {
     assert(self.layer != null);
-    const set_max_drawables = objc.sel("setMaximumDrawableCount:");
-    objc.msg(void, self.layer, set_max_drawables, .{@as(c_ulong, limits.MAX_DRAWABLES)});
-    const count = objc.msg0(c_ulong, self.layer, objc.sel("maximumDrawableCount"));
-    assert(count == limits.MAX_DRAWABLES);
+    assert(count >= limits.DRAWABLES_START);
+    assert(count <= limits.MAX_DRAWABLES);
+    objc.msg(void, self.layer, objc.sel("setMaximumDrawableCount:"), .{@as(c_ulong, count)});
+    assert(objc.msg0(c_ulong, self.layer, objc.sel("maximumDrawableCount")) == count);
 }
 
 /// Wait for the screen's refresh before showing a frame, or show each one at
@@ -475,7 +473,7 @@ fn configureLayer(
 
     // Drawable-pool depth: start at 2, one under the CAMetalLayer default,
     // so `nextDrawable` blocks near scanout and input is latched late.
-    // `raiseDrawableCount` adds the spare if the display returns buffers
+    // `setDrawableCount` adds the spare if the display returns buffers
     // late. See `limits.MAX_DRAWABLES`.
     const set_max_drawables = objc.sel("setMaximumDrawableCount:");
     objc.msg(void, layer, set_max_drawables, .{@as(c_ulong, limits.DRAWABLES_START)});

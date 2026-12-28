@@ -740,10 +740,11 @@ pub const DEFAULT_WINDOW_WIDTH: u32 = 2560;
 pub const DEFAULT_WINDOW_HEIGHT: u32 = 1440;
 /// The most screens to look through for `--screen`.
 pub const MAX_SCREENS: u32 = 16;
-/// Frames to draw without display sync before AppKit gets a turn, which it
-/// also gets at every refresh. More than fit in one at 60 Hz: the fastest
-/// measured took 0.3 ms.
-pub const MAX_FRAMES_PER_REFRESH: u32 = 64;
+/// Frames per refresh without display sync, evenly spaced. Drawing flat out
+/// used up both drawables and then waited up to 9 ms for the screen to return
+/// one: the built-in 120 Hz panel showed 300 fps with gaps of 12 ms. At two
+/// per refresh the worst gap was 9 ms, and the input was as fresh.
+pub const FRAMES_PER_REFRESH: u32 = 2;
 
 /// Capacity of the SPSC `EventRing` between AppKit's native event
 /// dispatch (producer, thread 0) and the per-vsync engine drain

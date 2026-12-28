@@ -1770,18 +1770,25 @@ fn stepThunk(context: *anyopaque, target_timestamp_s: f64) bool {
     }
 }
 
-/// Draw one frame, or without display sync as many as fit before the next
-/// refresh. Returning at each refresh lets AppKit deliver what does not come
-/// as an event, such as the end of the fullscreen switch.
+/// Draw one frame, or without display sync `limits.FRAMES_PER_REFRESH`. Those
+/// share out the time to the next refresh, so the pace follows whatever screen
+/// the window is on, and a GPU too slow for all of them draws fewer. Returning
+/// at each refresh lets AppKit deliver what does not come as an event, such as
+/// the end of the fullscreen switch.
 fn drawThisRefresh(self: *Engine, target_timestamp_s: f64) bool {
     assert(self.running);
     assert(self.frame_in_progress);
     if (self.display_sync) return frame_loop.runOneFrame(self, target_timestamp_s);
-    for (0..limits.MAX_FRAMES_PER_REFRESH) |_| {
+    const start_ns = clock.nowNanoseconds();
+    const target_ns: u64 = @intFromFloat(@max(target_timestamp_s, 0) * std.time.ns_per_s);
+    const step_ns = (target_ns -| start_ns) / limits.FRAMES_PER_REFRESH;
+    for (0..limits.FRAMES_PER_REFRESH) |index| {
+        // The first is always drawn, even when the refresh came late.
+        if (index > 0 and clock.nowNanoseconds() >= target_ns) break;
+        clock.sleepUntil(start_ns + step_ns * index);
         // No present time: show it at once.
         if (!frame_loop.runOneFrame(self, 0)) return false;
         if (self.display_sync) break;
-        if (clock.nowSeconds() >= target_timestamp_s) break;
     }
     return true;
 }

@@ -111,26 +111,14 @@ fn runForever(server: *soak_peer.SoakPeer) noreturn {
     var t: u32 = 1;
     while (true) : (t += 1) {
         deadline_ns += tick.TICK_PERIOD_NS;
-        sleepUntil(deadline_ns);
+        // Waking early is fine; the next deadline absorbs it.
+        clock.sleepUntil(deadline_ns);
         const now_ns = clock.nowNanoseconds();
         const backlog_cap_ns = @as(u64, limits.MAX_SUBSTEPS_PER_FRAME) * tick.TICK_PERIOD_NS;
         if (now_ns > deadline_ns + backlog_cap_ns) deadline_ns = now_ns;
         serverStep(server, t);
         if (t % STATUS_INTERVAL_TICKS == 0) printStatus(server);
     }
-}
-
-fn sleepUntil(deadline_ns: u64) void {
-    const now_ns = clock.nowNanoseconds();
-    if (now_ns >= deadline_ns) return;
-    const wait_ns = deadline_ns - now_ns;
-    assert(wait_ns <= tick.TICK_PERIOD_NS * 2);
-    var request: std.c.timespec = .{
-        .sec = @intCast(wait_ns / std.time.ns_per_s),
-        .nsec = @intCast(wait_ns % std.time.ns_per_s),
-    };
-    // EINTR just wakes us early; the next deadline check absorbs it.
-    _ = std.c.nanosleep(&request, &request);
 }
 
 /// One server tick, in the order the engine, the bot soak, and the

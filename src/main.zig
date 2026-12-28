@@ -234,7 +234,7 @@ fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
             "  --teammates N             N bots on your side (3 offline on Skyline and generated maps, 0 elsewhere)\n" ++
             "  --side blue|red           the side you want, online; T switches in the game\n" ++
             "  --screen N                open on that screen; 1 has the menu bar\n" ++
-            "  --no-sync                 draw as fast as the screen takes frames; may tear; Y switches\n" ++
+            "  --no-sync                 two frames per refresh, shown at once; may tear; Y switches\n" ++
             "  --skyline                 the same as --map skyline\n" ++
             "  --offline                 single-player (default)\n" ++
             "  --server [{d}]            listen on UDP/IPv4 (default port {d})\n" ++

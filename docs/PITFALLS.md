@@ -151,12 +151,15 @@ somebody a bug. Read the part you are about to touch.
   the GPU kept busy and 2 to 3 ms when capped at 120 or 240 fps. A GPU that
   slows its clock when it has time to spare would explain that, but nobody has
   measured the clock.
-- Without display sync (`--no-sync`, `Y`), `drawThisRefresh` draws frame after
-  frame and returns at each refresh, because AppKit needs its run loop to end
-  the fullscreen switch. Present with `presentDrawable:`; `atTime:`, even with
-  0, holds it to 120 fps. The built-in screen then stalls for 24 ms at a time
-  on some runs. `drawable_pacing` adds the spare drawable for that, and leaves
-  the 6K at two, where a third would double the age of the input.
+- Without display sync (`--no-sync`, `Y`), `drawThisRefresh` draws two
+  evenly spaced frames and returns at each refresh, because AppKit needs its run
+  loop to end the fullscreen switch. Drawing flat out looks faster on paper, but
+  uses up both drawables and then waits up to 9 ms for one. Present with
+  `presentDrawable:`; `atTime:`, even with 0, holds it to 120 fps. Never add the
+  spare drawable here: up to a third of the frames were then never shown. When
+  anything moves on a second screen, macOS returns drawables up to 25 ms late: a
+  small animated window on the 6K cut the built-in screen from about 235 to 60
+  fps. Sync on held 120 through the same test. Pause videos before measuring.
 - A ray starting inside a capsule returns `t = 0`; callers treat
   `max_t == 0` as no hit.
 

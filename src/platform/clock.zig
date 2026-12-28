@@ -86,6 +86,22 @@ pub fn nowSeconds() f64 {
     return ns / 1_000_000_000.0;
 }
 
+/// Sleep until `deadline_ns` on this clock, or return at once if it has
+/// passed. May wake a little early or late.
+pub fn sleepUntil(deadline_ns: u64) void {
+    const now_ns = nowNanoseconds();
+    if (now_ns >= deadline_ns) return;
+    const wait_ns = deadline_ns - now_ns;
+    // The callers wait for a tick or a refresh. Longer is a wrong clock.
+    assert(wait_ns <= std.time.ns_per_s);
+    var request: std.c.timespec = .{
+        .sec = @intCast(wait_ns / std.time.ns_per_s),
+        .nsec = @intCast(wait_ns % std.time.ns_per_s),
+    };
+    // EINTR just wakes us early.
+    _ = std.c.nanosleep(&request, &request);
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -95,6 +111,15 @@ test "clock is monotonic" {
     const a = nowNanoseconds();
     const b = nowNanoseconds();
     try std.testing.expect(b >= a);
+}
+
+test "sleepUntil waits for the deadline and ignores one that has passed" {
+    init();
+    const start = nowNanoseconds();
+    sleepUntil(start + 2 * std.time.ns_per_ms);
+    const woke = nowNanoseconds();
+    try std.testing.expect(woke >= start + 1 * std.time.ns_per_ms);
+    sleepUntil(start);
 }
 
 test "clock advances over a small busy loop" {

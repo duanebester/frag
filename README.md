@@ -158,8 +158,8 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
   --windowed           stay in a window instead of going fullscreen
   --screen N           open on that screen. 1 has the menu bar; a number
                        that is not connected lists them all
-  --no-sync            draw frames as fast as the screen takes them, not
-                       once per refresh. Aiming reaches the screen sooner,
+  --no-sync            draw two frames per refresh of the screen and show
+                       them at once. Aiming reaches the screen sooner,
                        but the picture can tear. Y switches in the game
   --look NAME          start in another look: tron (black glass, neon edges)
                        or noir (black and white, but for the teams).
@@ -233,18 +233,21 @@ Display sync is on by default: each frame waits for the screen's next refresh,
 so the picture never tears. Press `Y` in a match to turn it off or on, or start
 with `--no-sync`. The game does not remember the choice.
 
-Without sync, your aim reaches the screen sooner. In 20-second fullscreen
-matches on an M2 Max:
+Without sync, the game draws two evenly spaced frames per refresh and your aim
+reaches the screen sooner. In 12 to 20-second fullscreen matches on an M2 Max,
+with nothing moving on the other screen:
 
 | Screen           | Frames per second, sync on → off | Age of the input in each picture |
 | ---------------- | -------------------------------- | -------------------------------- |
-| Built-in, 120 Hz | 120 → 181–360                    | 8 → 2–3 ms                       |
-| 6K, 60 Hz        | 60 → 122                         | 33 → 3 ms                        |
+| Built-in, 120 Hz | 120 → 230–238                    | 8 → 2 ms                         |
+| 6K, 60 Hz        | 60 → 118                         | 33 → 3 ms                        |
 
 A 60 Hz screen gains the most. The price is possible tearing, a sideways break
-in the picture during fast turns, though it is hard to spot. The built-in screen
-also pauses for up to 25 ms now and then without sync, for a reason nobody has
-found yet. If you notice that, leave sync on.
+in the picture during fast turns, though it is hard to spot.
+
+Leave sync on if something moves on a second screen, such as a video. Without
+sync, a small moving window on the 6K cut the built-in screen from about 235 to
+60 frames per second, with pauses of 25 ms. With sync it stayed at 120.
 
 Key codes are keyed to physical key position (`[NSEvent keyCode]`), so they
 are layout-independent.

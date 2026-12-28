@@ -22,10 +22,10 @@
 //! interval. Long frames with idle hardware can only mean the display held
 //! a buffer. A window with more than `limits.PACING_LONG_FRAMES_MAX` of
 //! them raises once; a window under it resets. The raise is one-way: a
-//! spare drawable never hurts pacing, so there is nothing to flap back to.
+//! spare drawable never hurts pacing under display sync, so there is nothing to flap back to.
 //!
-//! It also runs without display sync, where the built-in panel stalls for
-//! three refreshes at a time on some runs with two drawables.
+//! It only runs with display sync. Without it a spare drawable did not
+//! shorten the pauses, and up to a third of the frames were never shown.
 //!
 //! The module is pure (the caller passes the clock), main-thread only, and
 //! holds a few scalars: no ring, no heap (CLAUDE rule 2).

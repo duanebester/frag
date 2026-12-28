@@ -204,9 +204,10 @@ fn recordFrameWork(self: *Engine, cpu_work_start_ns: u64, gpu_wait_ns: u64, vsyn
 
     // 7-ter. Late-return detector. The GPU wait counts as work here: a
     // frame that slipped because the GPU was slow is ours, and a spare
-    // drawable would not fix it.
-    if (drawable_pacing.recordFrame(&self.pacing, cpu_work_end_ns, cpu_work_ns + gpu_wait_ns)) {
-        metal.raiseDrawableCount(&self.renderer);
+    // drawable would not fix it. Without display sync a spare one makes
+    // pauses no shorter, and up to a third of the frames were never shown.
+    if (self.display_sync and drawable_pacing.recordFrame(&self.pacing, cpu_work_end_ns, cpu_work_ns + gpu_wait_ns)) {
+        metal.setDrawableCount(&self.renderer, limits.MAX_DRAWABLES);
         log.note(
             "[gfx] drawables {d}→{d}: display returned buffers late at {d:.1} Hz\n",
             .{ limits.DRAWABLES_START, limits.MAX_DRAWABLES, self.renderer.display_refresh_hz },
@@ -315,6 +316,8 @@ fn switchSync(self: *Engine, now_ns: u64) void {
     self.display_sync = !self.display_sync;
     self.sync_changed_ns = now_ns;
     metal.setDisplaySync(&self.renderer, self.display_sync);
+    const spare = self.display_sync and self.pacing.raised;
+    metal.setDrawableCount(&self.renderer, if (spare) limits.MAX_DRAWABLES else limits.DRAWABLES_START);
     log.note("[gfx] display sync {s}\n", .{if (self.display_sync) "on" else "off"});
 }
 
