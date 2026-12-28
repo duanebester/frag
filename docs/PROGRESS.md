@@ -412,5 +412,10 @@ Non-obvious rules learned the hard way. Read before touching these areas.
 - The figures' shadow image is only read in the cells `sun_map.markFigures`
   sets. A figure that reaches further than `FIGURE_REACH_M` loses part of its
   shadow.
+- Colour, depth and `surface` have `limits.EDGE_SAMPLES` samples and live only
+  in tile memory, so the whole frame has to stay in one encoder.
+- An effect must never read `surface` as a `[[color(1)]]` input. That runs its
+  shader once per sample, which made smoke four times as expensive. `fx_depths`
+  puts one depth per pixel into tile memory for them.
 - A ray starting inside a capsule returns `t = 0`; callers treat
   `max_t == 0` as no hit.

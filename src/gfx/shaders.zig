@@ -589,9 +589,29 @@ comptime {
 /// shader builds the quad in world space from the per-instance
 /// basis and projects via `view_proj`; the fragment shader emits a
 /// premultiplied source-over color.
-pub const fx_msl: [:0]const u8 =
+pub const fx_msl: [:0]const u8 = std.fmt.comptimePrint(
+    "constant unsigned int TILE_WIDTH = {d}, TILE_HEIGHT = {d};\n",
+    .{ limits.TILE_WIDTH, limits.TILE_HEIGHT },
+) ++
     \\#include <metal_stdlib>
     \\using namespace metal;
+    \\
+    \\struct Pixel {
+    \\    float4 color [[color(0)]];
+    \\    float surface [[color(1)]];
+    \\};
+    \\
+    \\// Runs between the scene and the effects: one depth per pixel, moved to
+    \\// where the effects can read it. If they read the attachment itself, Metal
+    \\// would run them once for each sample, and smoke would cost four times as
+    \\// much. One sample will do, because smoke and light have soft edges.
+    \\kernel void fx_depths(
+    \\    imageblock<Pixel, imageblock_layout_implicit> pixels,
+    \\    threadgroup float* depths [[threadgroup(0)]],
+    \\    ushort2 at [[thread_position_in_threadgroup]])
+    \\{
+    \\    depths[at.y * TILE_WIDTH + at.x] = pixels.read(at, 0, imageblock_data_rate::sample).surface;
+    \\}
     \\
     \\struct FxInstance {
     \\    float4 center;  // xyz = world position, w = shape
@@ -679,7 +699,9 @@ pub const fx_msl: [:0]const u8 =
     \\               mix(fx_hash(i + float2(0, 1)), fx_hash(i + float2(1, 1)), f.x), f.y);
     \\}
     \\
-    \\fragment float4 fx_fragment(VsFxOut in [[stage_in]], float surface [[color(1)]]) {
+    \\fragment float4 fx_fragment(VsFxOut in [[stage_in]], threadgroup const float* depths [[threadgroup(0)]]) {
+    \\    uint2 at = uint2(in.position.xy) % uint2(TILE_WIDTH, TILE_HEIGHT);
+    \\    float surface = depths[at.y * TILE_WIDTH + at.x];
     \\    float3 color = in.color.rgb;
     \\    float alpha = in.color.a;
     \\    float2 p = float2(in.place.x, in.place.y / in.place.z);
@@ -782,6 +804,7 @@ pub const fx_msl: [:0]const u8 =
 
 pub const fx_vertex_fn_name: [:0]const u8 = "fx_vertex";
 pub const fx_fragment_fn_name: [:0]const u8 = "fx_fragment";
+pub const fx_depths_fn_name: [:0]const u8 = "fx_depths";
 
 /// Reads the images of `sun_map.zig`. Goes before any shader that is shaded.
 pub const sunlight_msl = std.fmt.comptimePrint("constant unsigned int FIGURE_CELLS = {d}, FIGURE_MAP_SIZE = {d};\n", .{ limits.FIGURE_CELLS, limits.FIGURE_MAP_SIZE }) ++ @embedFile("sunlight.metal");
@@ -942,11 +965,12 @@ test "FxUniforms layout: 80 B (one mat4 and the eye)" {
     try testing.expectEqual(@as(usize, 16), @alignOf(FxUniforms));
 }
 
-test "fx_msl is non-empty, null-terminated, and contains both entry points" {
+test "fx_msl is non-empty, null-terminated, and contains its entry points" {
     try testing.expect(fx_msl.len > 0);
     try testing.expectEqual(@as(u8, 0), fx_msl.ptr[fx_msl.len]);
     try testing.expect(std.mem.indexOf(u8, fx_msl, fx_vertex_fn_name) != null);
     try testing.expect(std.mem.indexOf(u8, fx_msl, fx_fragment_fn_name) != null);
+    try testing.expect(std.mem.indexOf(u8, fx_msl, fx_depths_fn_name) != null);
 }
 
 test "peer_msl is non-empty, null-terminated, and contains both entry points" {

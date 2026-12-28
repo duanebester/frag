@@ -76,6 +76,10 @@ pub const Renderer = struct {
     /// authoritative source (`renderer.color_format`).
     color_format: metal_api.MTLPixelFormat,
 
+    /// What the frame is drawn into, `EDGE_SAMPLES` colours per pixel. The
+    /// GPU averages them into the drawable when the encoder ends.
+    color_texture: objc.Id,
+
     /// Depth attachment for Phase 6.1's opaque pass.
     /// `depth32float`, `RenderTarget` usage, `Memoryless` storage. Sized to `drawable_pixels`.
     depth_texture: objc.Id,
@@ -311,6 +315,7 @@ pub fn ensureDepthTexture(self: *Renderer) bool {
     // fresh one. The release group is below the alloc group per
     // CLAUDE rule 22 -- but here the release happens *before* the
     // alloc because the new texture replaces the old slot.
+    const old_color = self.color_texture;
     const old_depth = self.depth_texture;
     const old_surface = self.surface_texture;
     defer {
@@ -318,6 +323,7 @@ pub fn ensureDepthTexture(self: *Renderer) bool {
         // crash in the alloc path leaves the renderer with a
         // working (if mismatched) texture rather than a dangling
         // null pointer.
+        objc.msg0(void, old_color, objc.sel("release"));
         objc.msg0(void, old_depth, objc.sel("release"));
         objc.msg0(void, old_surface, objc.sel("release"));
     }
@@ -369,13 +375,14 @@ pub fn syncDrawableSize(
 // Depth texture
 // =============================================================================
 
-/// Depth and its readable copy always match the drawable, so they are
-/// only ever made as a pair.
+/// Colour, depth and its readable copy always match the drawable, so they
+/// are only ever made together.
 fn createTileTextures(self: *Renderer) void {
     assert(self.drawable_pixels.width > 0);
     assert(self.drawable_pixels.height > 0);
     const width: c_ulong = @intFromFloat(self.drawable_pixels.width);
     const height: c_ulong = @intFromFloat(self.drawable_pixels.height);
+    self.color_texture = createTileTexture(self.device, self.color_format, width, height);
     self.depth_texture = createTileTexture(self.device, self.depth_format, width, height);
     self.surface_texture = createTileTexture(self.device, self.surface_format, width, height);
 }
@@ -383,7 +390,7 @@ fn createTileTextures(self: *Renderer) void {
 /// Build a `RenderTarget`-only `Memoryless` 2D texture
 /// sized to `width x height`. The whole frame draws in one encoder
 /// (`gfx/rg.zig`), so it never leaves tile memory: no bandwidth and
-/// no 59 MB allocation at 5120x2880.
+/// no 236 MB allocation at 5120x2880 with four samples a pixel.
 ///
 /// Out-of-line so the call site is one line and the verbose
 /// descriptor wiring stays out of `Renderer.initInPlace`.
@@ -418,13 +425,13 @@ fn createTileTexture(
         @as(c_ulong, @backingInt(metal_api.MTLStorageMode.memoryless)),
     });
 
-    const set_sample_count = objc.sel("setSampleCount:");
-    objc.msg(void, desc, set_sample_count, .{@as(c_ulong, 1)});
-
     const set_texture_type = objc.sel("setTextureType:");
     objc.msg(void, desc, set_texture_type, .{
-        @as(c_ulong, @backingInt(metal_api.MTLTextureType.type_2d)),
+        @as(c_ulong, @backingInt(metal_api.MTLTextureType.type_2d_multisample)),
     });
+
+    const set_sample_count = objc.sel("setSampleCount:");
+    objc.msg(void, desc, set_sample_count, .{@as(c_ulong, limits.EDGE_SAMPLES)});
 
     const new_texture_with_desc = objc.sel("newTextureWithDescriptor:");
     const texture: objc.Id = objc.msg(objc.Id, device, new_texture_with_desc, .{desc});

@@ -164,6 +164,15 @@ pub const SKYLINE_TOWERS: u32 = 80;
 pub const LIGHT_RAYS: u32 = 64;
 pub const LIGHT_WORKERS: u32 = 8;
 pub const MAX_LIGHT_PATCHES: u32 = 8192;
+/// Samples per pixel while a frame is in tile memory. They are averaged on
+/// the way out, so edges are smooth and the memory traffic stays the same.
+pub const EDGE_SAMPLES: u32 = 4;
+/// Pixels the GPU works on at once. Tile memory is 32 KiB, and four samples of
+/// colour and `surface` would fill it at the usual 32x32. This leaves room for
+/// the depths that the effects read (`fx_msl`).
+pub const TILE_WIDTH: u32 = 32;
+pub const TILE_HEIGHT: u32 = 16;
+pub const TILE_DEPTH_BYTES: u32 = TILE_WIDTH * TILE_HEIGHT * @sizeOf(f32);
 /// Sun shadow map edge in texels: under 2 cm each across the 72 m roof
 /// diagonal, for 32 MiB at 16 bits.
 pub const SUN_MAP_SIZE: u32 = 4096;

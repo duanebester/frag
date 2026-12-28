@@ -57,6 +57,7 @@ const clock = @import("../platform/clock.zig");
 const gpu_counters = @import("gpu_counters.zig");
 const gpu_timer = @import("gpu_timer.zig");
 const hud = @import("hud.zig");
+const limits = @import("../limits.zig");
 const metal = @import("../platform/metal.zig");
 const metal_api = @import("../platform/metal_api.zig");
 const objc = @import("../platform/objc.zig");
@@ -257,8 +258,8 @@ pub noinline fn encodeAndPresent(
     // 0 = "present ASAP" sentinel; negative would be a display-link bug.
     assert(present_at_time_s >= 0);
 
-    const color_texture: objc.Id = objc.msg0(objc.Id, drawable, objc.sel("texture"));
-    assert(color_texture != null);
+    const drawable_texture: objc.Id = objc.msg0(objc.Id, drawable, objc.sel("texture"));
+    assert(drawable_texture != null);
 
     // Reset the graph -- a fresh drawable means fresh textures each frame.
     rg.reset(graph);
@@ -271,7 +272,7 @@ pub noinline fn encodeAndPresent(
     // explicit pass state per CLAUDE rule 19; this parent stays the
     // skip-logic skeleton (CLAUDE rule 5). The optional peer/fx passes
     // are skipped when empty, saving a Metal command-encoder allocation.
-    const targets = frameTargets(renderer, color_texture);
+    const targets = frameTargets(renderer, drawable_texture);
     addOpaquePass(graph, opaque_ctx, &targets);
     if (peer_ctx.instance_count > 0) addPeerPass(graph, peer_ctx, &targets);
     if (viewmodel_ctx.visible) addViewmodelPass(graph, viewmodel_ctx, &targets);
@@ -302,8 +303,8 @@ pub noinline fn encodeAndPresent(
     return true;
 }
 
-fn frameTargets(renderer: *const metal.Renderer, color_texture: objc.Id) FrameTargets {
-    assert(color_texture != null);
+fn frameTargets(renderer: *const metal.Renderer, drawable_texture: objc.Id) FrameTargets {
+    assert(drawable_texture != null);
     assert(renderer.drawable_pixels.width > 0);
     // Per-frame viewport, shared by every pass in v1.
     const viewport = metal_api.MTLViewport{
@@ -316,7 +317,8 @@ fn frameTargets(renderer: *const metal.Renderer, color_texture: objc.Id) FrameTa
     };
 
     return .{
-        .color_texture = color_texture,
+        .drawable_texture = drawable_texture,
+        .color_texture = renderer.color_texture,
         .depth_texture = renderer.depth_texture,
         .surface_texture = renderer.surface_texture,
         .clear_color = renderer.clear_color,
@@ -329,11 +331,14 @@ fn frameTargets(renderer: *const metal.Renderer, color_texture: objc.Id) FrameTa
 // =============================================================================
 
 /// The per-frame render targets + shared viewport every pass binds.
-/// Bundled into one struct (CLAUDE rule 9) because `color_texture`
-/// and `depth_texture` are both `objc.Id` and trivially transposable
+/// Bundled into one struct (CLAUDE rule 9) because the textures
+/// are all `objc.Id` and trivially transposable
 /// at a call site, and one struct keeps each `add*Pass` leaf's
 /// signature short.
 const FrameTargets = struct {
+    /// Shown to the player. Each pixel is the average of its samples in
+    /// `color_texture`.
+    drawable_texture: objc.Id,
     color_texture: objc.Id,
     depth_texture: objc.Id,
     surface_texture: objc.Id,
@@ -352,8 +357,9 @@ fn addOpaquePass(graph: *rg.Graph, ctx: *const OpaqueContext, targets: *const Fr
         .name = "opaque",
         .color = .{
             .texture = targets.color_texture,
+            .resolve = targets.drawable_texture,
             .load = metal_api.MTLLoadAction.clear,
-            .store = metal_api.MTLStoreAction.store,
+            .store = metal_api.MTLStoreAction.multisample_resolve,
             .clear = targets.clear_color,
         },
         .depth = .{
@@ -387,8 +393,9 @@ fn addPeerPass(graph: *rg.Graph, ctx: *const PeerContext, targets: *const FrameT
         .name = "peers",
         .color = .{
             .texture = targets.color_texture,
+            .resolve = targets.drawable_texture,
             .load = metal_api.MTLLoadAction.load,
-            .store = metal_api.MTLStoreAction.store,
+            .store = metal_api.MTLStoreAction.multisample_resolve,
             .clear = targets.clear_color,
         },
         .depth = .{
@@ -417,8 +424,9 @@ fn addViewmodelPass(graph: *rg.Graph, ctx: *const ViewmodelContext, targets: *co
         .name = "viewmodel",
         .color = .{
             .texture = targets.color_texture,
+            .resolve = targets.drawable_texture,
             .load = metal_api.MTLLoadAction.load,
-            .store = metal_api.MTLStoreAction.store,
+            .store = metal_api.MTLStoreAction.multisample_resolve,
             .clear = targets.clear_color,
         },
         .depth = .{
@@ -451,8 +459,9 @@ fn addFxPass(graph: *rg.Graph, ctx: *const FxContext, targets: *const FrameTarge
         .name = "fx",
         .color = .{
             .texture = targets.color_texture,
+            .resolve = targets.drawable_texture,
             .load = metal_api.MTLLoadAction.load,
-            .store = metal_api.MTLStoreAction.store,
+            .store = metal_api.MTLStoreAction.multisample_resolve,
             // Unused when load=.load, spelled out per CLAUDE rule 19.
             .clear = targets.clear_color,
         },
@@ -485,8 +494,9 @@ fn addHudPass(graph: *rg.Graph, ctx: *const HudContext, targets: *const FrameTar
         .name = "hud",
         .color = .{
             .texture = targets.color_texture,
+            .resolve = targets.drawable_texture,
             .load = metal_api.MTLLoadAction.load,
-            .store = metal_api.MTLStoreAction.store,
+            .store = metal_api.MTLStoreAction.multisample_resolve,
             // Unused when load=.load, spelled out per CLAUDE rule 19.
             .clear = targets.clear_color,
         },
@@ -812,6 +822,11 @@ fn encodeFx(encoder: objc.Id, ctx: ?*const anyopaque) void {
     assert(fx.instance_buffer != null);
     assert(fx.instance_count > 0);
 
+    const tile: metal_api.MTLSize = .{ .width = limits.TILE_WIDTH, .height = limits.TILE_HEIGHT, .depth = 1 };
+    objc.msg(void, encoder, objc.sel("setRenderPipelineState:"), .{fx.pso.depths_state});
+    objc.msg(void, encoder, objc.sel("setThreadgroupMemoryLength:offset:atIndex:"), .{ @as(c_ulong, limits.TILE_DEPTH_BYTES), @as(c_ulong, 0), @as(c_ulong, 0) });
+    objc.msg(void, encoder, objc.sel("dispatchThreadsPerTile:"), .{tile});
+
     // PSO + depth-stencil. The depth-stencil is `less + write off`
     // so the FX pass tests against the opaque pass's depth without
     // modifying it.
@@ -837,8 +852,7 @@ fn encodeFx(encoder: objc.Id, ctx: ?*const anyopaque) void {
         @as(c_ulong, 1),
     });
 
-    // No fragment-stage bindings -- the fragment shader just reads
-    // the per-instance color forwarded by the vertex stage.
+    // The fragment stage only needs the tile's depths, bound above.
 
     // Draw 6 vertices per instance, instance_count instances. The
     // vertex shader synthesises the unit-quad corners from `vid`.

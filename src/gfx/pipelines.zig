@@ -147,6 +147,8 @@ pub const SolidPso = struct {
 pub const FxPso = struct {
     library: objc.Id,
     pipeline_state: objc.Id,
+    /// Runs once per tile before the effects, to hand them the scene's depth.
+    depths_state: objc.Id,
     /// `MTLDepthStencilState` configured with `less + write off` so
     /// the FX pass tests against the opaque pass's depth without
     /// modifying it.
@@ -404,6 +406,9 @@ pub noinline fn fxInitInPlace(
         sample_count,
     );
     errdefer release(self.pipeline_state);
+
+    self.depths_state = try buildTileState(device, self.library, color_format, surface_format, sample_count);
+    errdefer release(self.depths_state);
 
     self.depth_stencil = try buildReadOnlyDepthState(device, .less);
     errdefer release(self.depth_stencil);
@@ -676,6 +681,42 @@ fn buildBlendedPipelineState(
         return PsoError.PipelineCreationFailed;
     }
     return pso;
+}
+
+/// The pipeline for `fx_depths`. Its attachments must match the encoder's.
+fn buildTileState(
+    device: objc.Id,
+    library: objc.Id,
+    color_format: metal_api.MTLPixelFormat,
+    surface_format: metal_api.MTLPixelFormat,
+    sample_count: u32,
+) PsoError!objc.Id {
+    assert(device != null);
+    assert(surface_format == .r32float);
+    const tile_fn = try newFunction(library, shaders.fx_depths_fn_name);
+    defer release(tile_fn);
+
+    const desc = objc.msg0(objc.Id, objc.msg0(objc.Id, objc.cls("MTLTileRenderPipelineDescriptor"), objc.sel("alloc")), objc.sel("init"));
+    assert(desc != null);
+    defer release(desc);
+
+    objc.msg(void, desc, objc.sel("setTileFunction:"), .{tile_fn});
+    objc.msg(void, desc, objc.sel("setRasterSampleCount:"), .{@as(c_ulong, sample_count)});
+    objc.msg(void, desc, objc.sel("setThreadgroupSizeMatchesTileSize:"), .{true});
+    const attachments = objc.msg0(objc.Id, desc, objc.sel("colorAttachments"));
+    for ([_]metal_api.MTLPixelFormat{ color_format, surface_format }, 0..) |format, index| {
+        const attachment = objc.msg(objc.Id, attachments, objc.sel("objectAtIndexedSubscript:"), .{@as(c_ulong, index)});
+        objc.msg(void, attachment, objc.sel("setPixelFormat:"), .{@as(c_ulong, @backingInt(format))});
+    }
+
+    var ns_error: objc.Id = null;
+    const make = objc.sel("newRenderPipelineStateWithTileDescriptor:options:reflection:error:");
+    const state = objc.msg(objc.Id, device, make, .{ desc, @as(c_ulong, 0), @as(?*anyopaque, null), &ns_error });
+    if (state == null) {
+        logNsError("tile pipeline state", ns_error);
+        return PsoError.PipelineCreationFailed;
+    }
+    return state;
 }
 
 /// Depth state for overlays, which never write depth. FX compares with

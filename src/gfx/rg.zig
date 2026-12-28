@@ -67,6 +67,9 @@ const objc = @import("../platform/objc.zig");
 pub const ColorAction = struct {
     /// Backing `MTLTexture`. Required (non-null).
     texture: objc.Id,
+    /// Where the samples of a multisampled `texture` are averaged into, which
+    /// `store` must then ask for. Null for a plain texture.
+    resolve: objc.Id,
     /// What to do with the existing contents at pass start.
     load: metal_api.MTLLoadAction,
     /// What to do with the new contents at pass end.
@@ -174,6 +177,7 @@ pub fn addPass(self: *Graph, desc: PassDesc) void {
     // already proves non-null. We can't assert against `undefined`
     // -- it's UB by definition.
     if (desc.depth) |d| assert(d.texture != null);
+    assert((desc.color.resolve != null) == (desc.color.store == .multisample_resolve));
     // A timing id is an index into the per-pass window arrays; reject an
     // out-of-range id at insert time (CLAUDE rule 4 / 11) rather than
     // letting it smash `pass_stats.windows` off-thread later.
@@ -245,6 +249,7 @@ fn continues(previous: *const PassDesc, next: *const PassDesc) bool {
     assert(previous.color.texture != null);
     assert(next.color.texture != null);
     if (next.color.texture != previous.color.texture) return false;
+    if (next.color.resolve != previous.color.resolve) return false;
     if (next.color.load != .load) return false;
     const target = next.depth orelse return previous.depth == null;
     const shared = previous.depth orelse return false;
@@ -347,6 +352,7 @@ fn makeRenderPassDescriptor(pass: *const PassDesc) objc.Id {
     assert(color != null);
 
     objc.msg(void, color, objc.sel("setTexture:"), .{pass.color.texture});
+    objc.msg(void, color, objc.sel("setResolveTexture:"), .{pass.color.resolve});
     objc.msg(void, color, objc.sel("setLoadAction:"), .{
         @as(c_ulong, @backingInt(pass.color.load)),
     });
@@ -373,7 +379,12 @@ fn makeRenderPassDescriptor(pass: *const PassDesc) objc.Id {
         objc.msg(void, depth_attachment, objc.sel("setClearDepth:"), .{
             @as(f64, d.clear_value),
         });
-        if (d.surface != null) attachSurface(color_attachments, d.surface);
+        if (d.surface != null) {
+            attachSurface(color_attachments, d.surface);
+            objc.msg(void, desc, objc.sel("setTileWidth:"), .{@as(c_ulong, limits.TILE_WIDTH)});
+            objc.msg(void, desc, objc.sel("setTileHeight:"), .{@as(c_ulong, limits.TILE_HEIGHT)});
+            objc.msg(void, desc, objc.sel("setThreadgroupMemoryLength:"), .{@as(c_ulong, limits.TILE_DEPTH_BYTES)});
+        }
     }
 
     return desc;
@@ -420,6 +431,7 @@ test "addPass bumps the count and stores the description" {
     addPass(&g, .{
         .name = "test_pass",
         .color = .{
+            .resolve = null,
             .texture = tex,
             .load = .clear,
             .store = .store,
@@ -455,6 +467,7 @@ test "compile accepts a single well-formed pass" {
     addPass(&g, .{
         .name = "ok",
         .color = .{
+            .resolve = null,
             .texture = tex,
             .load = .clear,
             .store = .store,
@@ -485,6 +498,7 @@ test "compile rejects a depth attachment that aliases the color attachment" {
     addPass(&g, .{
         .name = "bad_alias",
         .color = .{
+            .resolve = null,
             .texture = tex,
             .load = .clear,
             .store = .store,
@@ -516,6 +530,7 @@ test "reset zeroes the count without touching the slots" {
     addPass(&g, .{
         .name = "first",
         .color = .{
+            .resolve = null,
             .texture = tex,
             .load = .clear,
             .store = .store,
@@ -542,7 +557,7 @@ test "passes share an encoder only when they draw over the same attachments" {
     var pixels: [3]u8 = undefined;
     const scene = PassDesc{
         .name = "scene",
-        .color = .{ .texture = @ptrCast(&pixels[0]), .load = .clear, .store = .store, .clear = .{ .red = 0, .green = 0, .blue = 0, .alpha = 1 } },
+        .color = .{ .resolve = null, .texture = @ptrCast(&pixels[0]), .load = .clear, .store = .store, .clear = .{ .red = 0, .green = 0, .blue = 0, .alpha = 1 } },
         .depth = .{ .texture = @ptrCast(&pixels[1]), .load = .clear, .store = .store, .clear_value = 1, .surface = null },
         .viewport = .{ .x = 0, .y = 0, .width = 100, .height = 100, .znear = 0, .zfar = 1 },
         .cull_mode = .back,

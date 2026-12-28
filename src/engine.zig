@@ -1119,7 +1119,7 @@ fn initLevelGraphics(
         self.renderer.color_format,
         self.renderer.depth_format,
         self.renderer.surface_format,
-        1, // sample_count -- no MSAA in 6.1
+        limits.EDGE_SAMPLES,
         switch (description.look) {
             .plain => gfx_shaders.opaque_msl,
             inline else => |look| gfx_shaders.opaque_common ++ gfx_shaders.sunlight_msl ++
@@ -1159,7 +1159,7 @@ fn initHud(self: *Engine) !void {
         self.renderer.color_format,
         self.renderer.depth_format,
         self.renderer.surface_format,
-        1, // sample_count -- HUD never uses MSAA
+        limits.EDGE_SAMPLES,
     );
     self.hud_pso_build_ns = clock.nowNanoseconds() - t_hud_pso_start;
     self.hud_pso.build_ns = self.hud_pso_build_ns;
@@ -1190,7 +1190,7 @@ fn initFx(self: *Engine) !void {
         self.renderer.color_format,
         self.renderer.depth_format,
         self.renderer.surface_format,
-        1, // sample_count -- no MSAA
+        limits.EDGE_SAMPLES,
     );
     self.fx_pso_build_ns = clock.nowNanoseconds() - t_fx_pso_start;
     self.fx_pso.build_ns = self.fx_pso_build_ns;
@@ -1218,7 +1218,7 @@ fn initPeerGraphics(self: *Engine) !void {
         self.renderer.color_format,
         self.renderer.depth_format,
         self.renderer.surface_format,
-        1, // sample_count -- no MSAA
+        limits.EDGE_SAMPLES,
     );
     self.peer_pso_build_ns = clock.nowNanoseconds() - t_peer_pso_start;
     self.peer_pso.build_ns = self.peer_pso_build_ns;
@@ -1241,7 +1241,7 @@ fn initRifle(self: *Engine, gpa: std.mem.Allocator, gun: *const rifle.Gun) !void
         self.renderer.color_format,
         self.renderer.depth_format,
         self.renderer.surface_format,
-        1, // sample_count -- no MSAA
+        limits.EDGE_SAMPLES,
     );
     try gfx_viewmodel.meshInitInPlace(&self.viewmodel_mesh, self.renderer.device, gpa, gun);
     gfx_viewmodel.initInPlace(&self.viewmodel, &gun.fit);

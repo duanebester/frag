@@ -661,6 +661,7 @@ fn encodeOneFrame(
     rg.addPass(graph, .{
         .name = "stress",
         .color = .{
+            .resolve = null,
             .texture = gpu.color_texture,
             .load = metal_api.MTLLoadAction.clear,
             .store = metal_api.MTLStoreAction.store,

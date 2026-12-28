@@ -71,6 +71,17 @@ pub const MTLClearColor = extern struct {
     }
 };
 
+/// `<https://developer.apple.com/documentation/metal/mtlsize>`.
+pub const MTLSize = extern struct {
+    width: c_ulong,
+    height: c_ulong,
+    depth: c_ulong,
+};
+
+comptime {
+    assert(@sizeOf(MTLSize) == 24);
+}
+
 /// `<https://developer.apple.com/documentation/metal/mtlviewport>`.
 pub const MTLViewport = extern struct {
     x: f64,
