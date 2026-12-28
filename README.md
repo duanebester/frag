@@ -61,6 +61,10 @@ zig build run -Doptimize=ReleaseFast -- --map random --windowed
 # Hold another gun: a built-in one, or your own .zon file. This one is a sniper
 zig build run -Doptimize=ReleaseFast -- --gun fix --windowed
 
+# Host a match on Aerie, then join it. A client asks the server for its map
+zig build server -Doptimize=ReleaseFast -- --map aerie
+zig build run -Doptimize=ReleaseFast -- --client 127.0.0.1:24816
+
 # Run the test suite (also enforces the source-tree layer DAG)
 zig build test
 ```
@@ -75,13 +79,14 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
      [--side blue|red] [--map NAME | --map SEED | --skyline] [--gun NAME | --gun FILE]
      [--director] [--adviser HOST:PORT] [--drill PLACES] [--windowed]
 
-  --map NAME           play another map (offline only): skyline_shifting,
+  --map NAME           play another map, or serve it to the people who join:
+                       skyline_shifting (offline only, because it moves),
                        aerie (three floors over open air, where falling
                        kills), lift_yard (a small roof with two lifts), or a
                        map from the scoring test, such as sniper_perch,
                        sky_perch or watched_door
-  --map SEED           play the generated rooftop with that number (offline
-                       only). The same number always gives the same map;
+  --map SEED           play or serve the generated rooftop with that
+                       number. The same number always gives the same map;
                        random picks a new one
   --skyline            the default map, by name
   --gun NAME           hold battle_rifle (the default), carbine, honey_badger

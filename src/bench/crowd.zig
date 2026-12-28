@@ -311,7 +311,7 @@ const Vandal = struct {
         const kind: packet.PacketType = if (rng.next_u32_below(random, 4) > 0)
             .input
         else
-            @fromBackingInt(@intCast(rng.next_u32_below(random, @backingInt(packet.PacketType.pong) + 1)));
+            @fromBackingInt(@intCast(rng.next_u32_below(random, @backingInt(packet.PacketType.map_response) + 1)));
         var payload: [64]u8 = undefined;
         for (&payload) |*byte| byte.* = @truncate(rng.next_u64(random));
         var length = rng.next_u32_below(random, payload.len + 1);

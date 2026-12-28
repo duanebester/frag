@@ -13,7 +13,7 @@
 //! out the match here (`respawn.benchHost`).
 //!
 //! Usage:
-//!   frag-server [PORT] [--loss FRACTION]
+//!   frag-server [PORT] [--map NAME] [--loss FRACTION]
 //!
 //! Ctrl+C stops it; the OS reclaims the socket and memory.
 
@@ -22,6 +22,7 @@ const assert = std.debug.assert;
 
 const accel = @import("core/bvh.zig");
 const arena = @import("core/arena.zig");
+const choice = @import("map_choice.zig");
 const input_state = @import("game/input_state.zig");
 const geom = @import("geom/comptime.zig");
 const limits = @import("limits.zig");
@@ -40,11 +41,19 @@ const STATUS_INTERVAL_TICKS: u32 = limits.SIM_HZ;
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var config = parseServerArgs(init.arena.allocator(), args) catch |err| {
-        std.debug.print("frag-server: {s}\nusage: frag-server [PORT] [--loss FRACTION]\n", .{@errorName(err)});
+        std.debug.print("frag-server: {s}\nusage: frag-server [PORT] [--map NAME] [--loss FRACTION]\n", .{@errorName(err)});
         std.process.exit(2);
     };
     assert(config.mode == .server);
-    config.has_teams = maps.hasTwoEnds(maps.default_desc);
+    const map = choice.choose(init.gpa, init.arena.allocator(), config.map) catch |err| switch (err) {
+        error.UnknownMap => std.process.exit(2), // It printed the names.
+        else => return err,
+    };
+    if (map.desc.parts.len > 0) {
+        std.debug.print("frag-server: {s} moves during a match, which only works offline so far\n", .{map.name});
+        std.process.exit(2);
+    }
+    config.has_teams = maps.hasTwoEnds(map.desc);
     clock.init();
 
     // Same rule as the game: allocate at init, then prove nothing does
@@ -54,7 +63,9 @@ pub fn main(init: std.process.Init) !void {
     const gpa = sentinel.allocator();
 
     const pool = try gpa.create(map_bake.MapPool);
-    maps.activate(try map_bake.bake(pool, maps.default_desc));
+    maps.activate(try map_bake.bake(pool, map.desc));
+    config.map_card = .{ .id = maps.fingerprint(maps.active) };
+    config.map_card.setName(map.name);
 
     const bvh = try gpa.create(accel.Bvh);
     geom.buildTree(bvh, maps.active);
@@ -63,8 +74,8 @@ pub fn main(init: std.process.Init) !void {
     try soak_peer.soakPeerInitInPlace(server, gpa, bvh, config, 0, 0x5E2_7E2);
     respawn.benchHost(&server.sim);
     std.debug.print(
-        "frag-server: listening on UDP port {d}, {d} Hz, map verts={d}\n",
-        .{ config.listen_endpoint.host_port, limits.SIM_HZ, maps.active.vertices.len },
+        "frag-server: listening on UDP port {d}, {d} Hz, map {s}\n",
+        .{ config.listen_endpoint.host_port, limits.SIM_HZ, map.name },
     );
 
     sentinel.arm();

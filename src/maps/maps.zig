@@ -37,8 +37,7 @@ pub const Map = geom.BakedMap;
 /// with their startup bake (`activate`).
 pub var active: *const Map = &arena.map;
 
-/// The map played when nobody names one. Online play always uses it, because
-/// the handshake does not say which map the server runs.
+/// The map played when nobody names one.
 pub const default_desc: *const map_bake.MapDesc = &skyline.desc;
 
 /// The built-in maps, default first.
@@ -64,6 +63,34 @@ pub fn find(name: []const u8) ?*const map_bake.MapDesc {
 pub fn hasTwoEnds(desc: *const map_bake.MapDesc) bool {
     assert(desc.spawns.len > 0);
     return desc == &skyline.desc or desc == &skyline.shifting or desc.look == .rooftop;
+}
+
+/// The same number on two machines means that people collide with the same
+/// walls, start in the same places, rise in the same lifts and fall to the
+/// same death. Floats are hashed bit by bit, since any difference counts.
+pub fn fingerprint(map: *const Map) u64 {
+    assert(map.vertices.len > 0);
+    assert(map.spawns.len > 0);
+    var hash = std.hash.XxHash3.init(0);
+    hash.update(std.mem.sliceAsBytes(map.vertices));
+    hash.update(std.mem.sliceAsBytes(map.indices));
+    for (map.spawns) |spawn| hashPoint(&hash, spawn);
+    for (map.spawn_yaws) |yaw| hash.update(std.mem.asBytes(&yaw));
+    for (map.updrafts) |*lift| {
+        hashPoint(&hash, lift.min);
+        hashPoint(&hash, lift.max);
+    }
+    const deadly = map.death_below orelse -std.math.inf(f32);
+    hash.update(std.mem.asBytes(&deadly));
+    return hash.final();
+}
+
+/// Lane by lane, because a `Vec3` has a fourth that means nothing.
+fn hashPoint(hash: *std.hash.XxHash3, point: @import("../core/math.zig").Vec3) void {
+    assert(point.isFinite());
+    const lanes = [3]f32{ point.x(), point.y(), point.z() };
+    comptime assert(@sizeOf(@TypeOf(lanes)) == 12);
+    hash.update(std.mem.asBytes(&lanes));
 }
 
 var activated: bool = false;

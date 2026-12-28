@@ -785,6 +785,22 @@ pub fn transportSendTo(
     c.last_send_tick = sim_tick;
 }
 
+/// Answer somebody who has no connection. They ask again if it gets lost, so
+/// synthetic loss applies here too.
+pub fn transportAnswer(self: *Transport, target: socket.Endpoint, kind: packet.PacketType, payload: []const u8) SendError!void {
+    assert(isBound(self));
+    assert(payload.len <= limits.MAX_PACKET_PAYLOAD_BYTES);
+    var wire_buf: [limits.MAX_PACKET_BYTES]u8 = undefined;
+    const wire_len = packet.serializeHeader(packet.looseHeader(kind, @intCast(payload.len)), payload, &wire_buf);
+    if (lossRollDrop(&self.loss_rng, self.loss_config.send_drop_u16)) {
+        self.synthetic_send_drops_total += 1;
+        return;
+    }
+    const wire = wire_buf[0..wire_len];
+    if (self.simulated) |network| return sim_network.send(network, self.sim_endpoint, target, wire);
+    return socket.send(&self.socket, wire, target);
+}
+
 // =============================================================================
 // Timeout
 // =============================================================================

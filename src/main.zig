@@ -19,17 +19,17 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const arena = @import("core/arena.zig");
-const broken_maps = @import("bench/broken_maps.zig");
-const clock = @import("platform/clock.zig");
-const drafts = @import("ai/drafts.zig");
+const choice = @import("map_choice.zig");
 const engine = @import("engine.zig");
 const guns = @import("guns/guns.zig");
 const limits = @import("limits.zig");
 const map_bake = @import("geom/bake.zig");
+const map_card = @import("net/map_card.zig");
 const maps = @import("maps/maps.zig");
 const net_cli = @import("net/cli.zig");
 const rifle = @import("geom/rifle.zig");
 const settings = @import("game/settings.zig");
+const socket = @import("platform/socket.zig");
 
 /// Default AI bot population for a plain offline launch (no `--bots`
 /// flag). Matches PLAN §7's Phase 7 done-when — "a player + 4 bots
@@ -56,10 +56,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (net_config.director and net_config.mode == .offline and net_config.map == null) net_config.map = "skyline_shifting";
-    const map = findMap(net_config.map) orelse try generatedMap(init.gpa, net_config.map.?) orelse {
-        printMapNames(net_config.map.?);
-        return error.UnknownMap;
-    };
+    const map = (try chooseMap(init.gpa, init.arena.allocator(), &net_config)).desc;
 
     const gun = try loadGun(init.io, init.gpa, init.arena.allocator(), net_config.gun orelse guns.named[0].name);
 
@@ -142,25 +139,37 @@ fn fillTeams(net_config: *net_cli.Config, map: *const map_bake.MapDesc) !void {
     }
 }
 
-/// The map called `name`, or the default one. The scoring's broken maps
-/// count too: only a person can tell whether some of them really are broken.
-fn findMap(name: ?[]const u8) ?*const map_bake.MapDesc {
-    comptime assert(maps.named.len > 0);
-    const wanted = name orelse return maps.default_desc;
-    const found = maps.find(wanted) orelse broken_maps.find(wanted) orelse return null;
-    assert(found.brushes.len > 0);
-    return found;
+/// Long enough to start a server after its clients: ten minutes.
+const MAP_ASK_ROUNDS: u32 = 600;
+
+/// The map named on the command line or, for a client, by its server.
+fn chooseMap(gpa: std.mem.Allocator, init_arena: std.mem.Allocator, net_config: *net_cli.Config) !choice.Choice {
+    if (net_config.mode == .client) {
+        const card = try askServer(net_config.connect_endpoint);
+        std.debug.print("the server plays {s}\n", .{card.text()});
+        net_config.map = try init_arena.dupe(u8, card.text());
+    }
+    const map = try choice.choose(gpa, init_arena, net_config.map);
+    if (net_config.mode == .offline) return map;
+    if (map.desc.parts.len > 0) {
+        std.debug.print("error: {s} moves during a match, which only works offline so far\n", .{map.name});
+        return error.MovingMapOnline;
+    }
+    net_config.map_card.setName(map.name);
+    return map;
 }
 
-/// The map a seed stands for, or null when `name` is not one. It is made
-/// before the allocator is sealed and lives as long as the process.
-fn generatedMap(gpa: std.mem.Allocator, name: []const u8) !?*const map_bake.MapDesc {
-    if (name.len == 0) return null;
-    assert(findMap(name) == null);
-    clock.init();
-    const draft = try drafts.fromName(gpa, name) orelse return null;
-    assert(draft.desc.look == .rooftop);
-    return &draft.desc;
+fn askServer(server: socket.Endpoint) !map_card.MapCard {
+    assert(server.host_port != 0);
+    for (0..MAP_ASK_ROUNDS) |round| {
+        return map_card.ask(server, 4) catch |err| {
+            if (err != error.NoAnswer) return err;
+            if (round == 0) std.debug.print("no answer from the server yet; still asking (Ctrl+C stops)\n", .{});
+            continue;
+        };
+    }
+    std.debug.print("error: the server never answered\n", .{});
+    return error.NoAnswer;
 }
 
 /// The gun called `name`, or the one in the file `name` if it ends in
@@ -190,16 +199,6 @@ fn loadGun(io: std.Io, gpa: std.mem.Allocator, gun_arena: std.mem.Allocator, nam
     };
 }
 
-fn printMapNames(unknown: []const u8) void {
-    assert(findMap(unknown) == null);
-    assert(maps.named.len > 0);
-    std.debug.print("error: no map named {s}\nmaps: random, any number (a seed),", .{unknown});
-    inline for (.{ &maps.named, &broken_maps.all, &broken_maps.unseen, &broken_maps.harmless }) |list| {
-        for (list) |entry| std.debug.print(" {s}", .{entry.name});
-    }
-    std.debug.print("\n", .{});
-}
-
 /// One-shot usage hint printed when argv parsing fails. Kept tiny
 /// — the binary's `--help` surface lives in this comment block
 /// rather than a dedicated flag, because we'd otherwise have to
@@ -212,14 +211,14 @@ fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
             "  --director                offline or server: bots are led; offline, Skyline splits its bridge\n" ++
             "  --drill PLACES            bots only walk this path, such as bridge,tunnel,plaza; nobody shoots\n" ++
             "  --gun NAME                hold another gun: battle_rifle, carbine, honey_badger, fix (10x scope) or your own .zon file\n" ++
-            "  --map NAME                play another map offline; a wrong name lists them all\n" ++
-            "  --map SEED                play the generated map with that number; random picks one\n" ++
+            "  --map NAME                play or serve another map; a wrong name lists them all\n" ++
+            "  --map SEED                play or serve the generated map with that number; random picks one\n" ++
             "  --teammates N             N bots on your side (3 offline on Skyline and generated maps, 0 elsewhere)\n" ++
             "  --side blue|red           the side you want, online; T switches in the game\n" ++
             "  --skyline                 the same as --map skyline\n" ++
             "  --offline                 single-player (default)\n" ++
             "  --server [{d}]            listen on UDP/IPv4 (default port {d})\n" ++
-            "  --client HOST:PORT        connect to a server (IPv4 dotted-decimal)\n" ++
+            "  --client HOST:PORT        connect to a server (IPv4 dotted-decimal) and play its map\n" ++
             "  --loss FRACTION           synthetic send-side packet loss in [0.0, 1.0]\n" ++
             "                            (e.g. 0.05 = 5% drop — PLAN Phase 8 target)\n" ++
             "  --bots N                  spawn N AI bots, offline or on a server\n" ++
@@ -323,6 +322,8 @@ comptime {
     _ = @import("core/updraft.zig");
     _ = @import("geom/ao.zig");
     _ = @import("maps/box_map.zig");
+    _ = @import("map_choice.zig");
+    _ = @import("net/map_card.zig");
 
     // Maps milestone (docs/MILESTONE_MAPS.md §6.1, §6.2) — the
     // `maps.active` indirection every other production site now reads

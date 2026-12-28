@@ -27,11 +27,11 @@ Skyline is four against four: you and three blue bots start in the west, four re
 
 With `--director`, the red bots play as one team. They gather, then push through one lane or pin you from the front while others come round, and they fall back together after losses. Settle in one place and you get the pincer. Stay longer and the map itself drives you out: Skyline has ten parts that rise, sink or slide, in any combination. Before the map moves, the game tries the new layout out on a private copy and refuses it if anyone could get out or get stuck. You can change the map too: `B` adds a cover, wall, steps, ramp or bridge where you look, `V` picks which, and `X` takes an added piece away. With `--adviser`, a language model on this machine commands them: it picks the plays and which parts change, and it can add or remove pieces of its own.
 
-Online matches have two teams as well. Whoever joins gets the smaller side or the one they ask for, and every player sees the same score, kills, deaths and result as the server.
+Online matches have two teams as well. Whoever joins gets the smaller side or the one they ask for, and every player sees the same score, kills, deaths and result as the server. A server can run any map that stands still, such as Aerie or a generated rooftop, and whoever joins gets its map without asking for it.
 
 Players cast shadows on the map, on each other and on themselves, and edges are smoothed.
 
-Two gaps matter most. Online play has only Skyline, because the server does not yet tell clients which map it runs. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
+Two gaps matter most. A map that moves works only offline. The game can carve tunnels, doorways and windows out of a solid wall, but it cannot yet blend one shape into another.
 
 ## Build order
 
@@ -71,8 +71,9 @@ Online match state (stage 2) can proceed alongside these. Avatars (stage 9) can 
 ### One map, everywhere
 
 - [x] Run VOPR on Skyline. All 200 seeds passed.
-- [x] Load maps from ZON files, the data format Zig already parses, and select them by name. VOPR does this today (`--map`); the game and server still use built-in maps.
-- [ ] Feed the game, dedicated server and VOPR the same versioned `MapDesc`. Verify map identity before play and keep the result immutable during the match. Allow Skyline online once this works.
+- [x] Load maps from ZON files, the data format Zig already parses, and select them by name. VOPR does this today (`--map`); the game and server take built-in maps and seeds.
+- [x] Play every still map online (`net/map_card.zig`). A client asks the server for its map before it joins, builds the same one, and both compare a hash of the finished map. If the two differ, the client stays out and says so.
+- [ ] Change the map between matches without a restart. A process installs one map when it starts, so a client whose server comes back with another map has to be started again. Files from `--map` do not reach the game or its clients yet either.
 - [x] Honour each spawn's height. A map gives a spawn one metre above the floor it belongs to, on any storey.
 
 ### The map explorer
@@ -154,7 +155,7 @@ Reject openings that change who can see or shoot whom. Compare GPU splats with i
 
 - [x] Run the director on its own thread (`--director`). Twice a second the game hands it a copy of the match and carries out the orders from the last one. It reads how long each person stays in each zone and gives orders that expire. The bots keep their aim, reactions and eyesight. If it is late, the game plays on. A slower thinker, such as a decision model, can take its place.
 - [x] Run the bots and the director on the server (`--server --bots 4 --director`). Clients only receive the results.
-- [ ] Move the map on a server. Clients need the pieces' position in each snapshot to predict against them, and the handshake must first agree on the map (stage 3).
+- [ ] Move the map on a server. Clients need the pieces' position in each snapshot to predict against them.
 - [x] Run the bots as one team (`ai/plays.zig`): push, pincer, hold, hunt and regroup. In simulated matches against a player who camps the bridge, the red team went from 0.62 to 0.85 kills per death. Against equal bots it stayed even, partly because only two bots may shoot at one player.
 - [x] Move the map during play. An alarm warns for 1.5 seconds, then the pieces slide for 2.5. People and bullet holes ride along, and a move waits rather than crush anyone.
 - [x] Make all of Skyline dynamic, offline (`skyline_shifting`). Ten parts, made of 24 pieces, change on their own: the bridge, its barricades, two lifts, a pier, the plaza, the underpass, the tunnel, the service run, the north lane and the screens. The landmark, the ramps and the block around the tunnel stay, so people can still find their way. The director picks among equally good changes at random, anew in every match.

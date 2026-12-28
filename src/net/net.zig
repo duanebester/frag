@@ -624,17 +624,19 @@ fn initHandshake(self: *NetState, config: cli.Config, now_tick: u32) InitError!v
     self.peer_wishes = @splat(.{ .side = null, .tick = 0 });
     self.peer_seen_ticks = @splat(0);
     assert(config.mode != .offline);
+    var terms = handshake.DEFAULT_CONFIG;
+    terms.map = config.map_card;
     switch (config.mode) {
         .server => handshake.serverInit(
             &self.server_handshake,
             &self.transport,
-            handshake.DEFAULT_CONFIG,
+            terms,
         ),
         .client => handshake.clientInit(
             &self.client_handshake,
             &self.transport,
             config.connect_endpoint,
-            handshake.DEFAULT_CONFIG,
+            terms,
             now_tick,
         ) catch return InitError.ClientSlotAllocFailed,
         .offline => unreachable,

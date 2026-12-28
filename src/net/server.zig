@@ -98,6 +98,7 @@ pub fn serverHandler(
                 }
             }
         },
+        .map_request => handshake.serverAnswerMap(&self.server_handshake, source, payload),
         .ping, .pong => {
             // Heartbeat / latency probe. The transport has already
             // bumped `last_recv_tick` and absorbed the ack pair —

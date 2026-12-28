@@ -473,8 +473,12 @@ predate the direction change and are unchanged by it (§1).
    the live map moves to init. Verify cold start still fits 200 ms (§4).
 5. ⬜ **Seeded procedural generator + `--seed`** (§6.4). The infinite-variations
    unlock. Simplest interesting generator first; iterate on fun later.
-6. ⬜ **Map seed + blob hash in the handshake** (§6.6). Networked play over
-   generated maps, with version-skew rejection.
+6. ✅ **Map name + blob hash in the handshake** (§6.6). Networked play over
+   every still map, with version-skew rejection.
+   Shipped 2026-12-27, with one change to §6.6: the client has to know the map
+   before it can bake it, so it asks first (`map_request`, `net/map_card.zig`).
+   The answer is a name, which for a generated map is its seed, and the hash.
+   The handshake response then carries only the hash: 8 → 16 bytes.
 7. ⬜ _(Later)_ **Brush lists as external data** — file-fed, `@embedFile`-baked,
    or LLM-emitted — riding the same validator, plus blob transfer for clients
    that don't have the source.

@@ -137,6 +137,13 @@ pub const PacketType = enum(u8) {
 
     /// Either direction, latency response. Payload: empty.
     pong = 7,
+
+    /// Anyone → server, "which map do you play?". Payload: `CARD_BYTES` of
+    /// padding. Asking does not join (`map_card.zig`).
+    map_request = 8,
+
+    /// Server → whoever asked. Payload: a `map_card.MapCard`.
+    map_response = 9,
 };
 
 // =============================================================================
@@ -180,6 +187,22 @@ pub const Header = extern struct {
 };
 
 pub const HEADER_BYTES: u32 = @sizeOf(Header);
+
+/// The header of a packet that belongs to no connection, so there is nothing
+/// to count or acknowledge.
+pub fn looseHeader(kind: PacketType, payload_bytes: u16) Header {
+    assert(kind == .map_request or kind == .map_response);
+    return .{
+        .protocol_id = PROTOCOL_ID,
+        .sequence = 0,
+        .ack = 0,
+        .ack_bits = 0,
+        .tick = 0,
+        .packet_type = @backingInt(kind),
+        ._pad0 = 0,
+        .payload_size = payload_bytes,
+    };
+}
 
 comptime {
     // Pinned size — Phase 8.2 ties payload-size budgeting to this
@@ -312,6 +335,8 @@ pub fn deserializeHeader(buffer: []const u8) DeserializeError!ParsedPacket {
         @backingInt(PacketType.snapshot),
         @backingInt(PacketType.ping),
         @backingInt(PacketType.pong),
+        @backingInt(PacketType.map_request),
+        @backingInt(PacketType.map_response),
         => true,
         else => false,
     };
@@ -336,8 +361,8 @@ pub fn typeOf(header: Header) PacketType {
     // the byte maps cleanly onto the enum. Assert it here to pair
     // that validation (CLAUDE rule 3/11) — an unchecked
     // `@enumFromInt` on an out-of-range byte is illegal behaviour
-    // under ReleaseFast. `pong` is the highest variant.
-    assert(header.packet_type <= @backingInt(PacketType.pong));
+    // under ReleaseFast. `map_response` is the highest variant.
+    assert(header.packet_type <= @backingInt(PacketType.map_response));
     return @fromBackingInt(@intCast(header.packet_type));
 }
 

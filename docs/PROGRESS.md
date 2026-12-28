@@ -409,6 +409,9 @@ Non-obvious rules learned the hard way. Read before touching these areas.
   shown player's `shots_fired` rises. It must never hurt anyone.
 - On a client `HOST_INDEX` means its own player, and on the wire the
   server's. Hits and shown players both swap the two slots.
+- A client bakes the server's map before it joins, and joins only if both
+  hashes match (`maps.fingerprint`). Anything new that changes where people
+  can walk, start or die belongs in that hash.
 - The figures' shadow image is only read in the cells `sun_map.markFigures`
   sets. A figure that reaches further than `FIGURE_REACH_M` loses part of its
   shadow.

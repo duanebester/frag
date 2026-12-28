@@ -37,6 +37,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const limits = @import("../limits.zig");
+const map_card = @import("map_card.zig");
 const socket = @import("../platform/socket.zig");
 const teams = @import("../sim/teams.zig");
 
@@ -127,6 +128,9 @@ pub const Config = struct {
     side: ?teams.Side = null,
     /// `--map NAME`, or null for the default map. `main` looks it up.
     map: ?[]const u8 = null,
+    /// Online only, and not from the command line: the map in play, for the
+    /// handshake. `main` fills in the name and the baked map gives the id.
+    map_card: map_card.MapCard = .{},
     /// `--gun NAME` or `--gun FILE`, or null for the battle rifle. Any mode
     /// may have one, because it never leaves this machine.
     gun: ?[]const u8 = null,
@@ -412,8 +416,8 @@ fn checkConfig(cfg: *const Config) ParseError!void {
     if (cfg.drill != null and (cfg.mode != .offline or cfg.adviser != null or cfg.teammate_count > 0)) return ParseError.ConflictingModes;
     // Offline the bots of both sides are set up around a blue player.
     if (cfg.side != null and cfg.mode == .offline) return ParseError.ConflictingModes;
-    // Until the handshake includes map identity, peers must use the default map.
-    if (cfg.map != null and cfg.mode != .offline) return ParseError.ConflictingModes;
+    // The server picks the map, and a client asks it which.
+    if (cfg.map != null and cfg.mode == .client) return ParseError.ConflictingModes;
 }
 
 /// Parse `--loss FRACTION`'s argument. Accepts a decimal float
@@ -672,8 +676,7 @@ test "parseArgs: --offline --bots 4 explicit" {
     try testing.expectEqual(@as(u32, 4), cfg.bot_count);
 }
 
-test "a chosen map is offline only and permits an empty inspection run" {
-    // Reject mismatched collision maps in either argument order.
+test "a client cannot choose the map, and an empty inspection run is allowed" {
     const config = try parseArgs(&.{ "frag", "--skyline", "--bots", "0" });
     try testing.expectEqualStrings("skyline", config.map.?);
     try testing.expect(config.bots_explicit);
@@ -686,8 +689,9 @@ test "a chosen map is offline only and permits an empty inspection run" {
     // A gun is only a look, so a client may bring one.
     const armed = try parseArgs(&.{ "frag", "--client", "127.0.0.1:9000", "--gun", "my.zon" });
     try testing.expectEqualStrings("my.zon", armed.gun.?);
-    try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--server", "--map", "sky_perch" }));
-    try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--skyline", "--server" }));
+    const hosted = try parseArgs(&.{ "frag", "--server", "--map", "aerie" });
+    try testing.expectEqualStrings("aerie", hosted.map.?);
+    try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--map", "aerie", "--client", "127.0.0.1:1234" }));
     try testing.expectError(ParseError.ConflictingModes, parseArgs(&.{ "frag", "--client", "127.0.0.1:1234", "--skyline" }));
 }
 

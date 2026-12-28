@@ -1350,12 +1350,13 @@ fn initNet(self: *Engine, gpa: std.mem.Allocator, net_config: net_cli.Config) !v
     // stays useful for the rest of its run rather than aborting
     // because of a missing network stack. CLAUDE rule 17.
     self.net_config = net_config;
+    self.net_config.map_card.id = maps.fingerprint(maps.active);
     self.net = null;
     if (net_config.mode != .offline) {
         const ns = try gpa.create(network.NetState);
         errdefer gpa.destroy(ns);
         const start_tick: u32 = @intCast(self.sim.tick_index);
-        network.initInPlace(ns, gpa, net_config, start_tick) catch |err| {
+        network.initInPlace(ns, gpa, self.net_config, start_tick) catch |err| {
             std.debug.print(
                 "[net] init failed: {s}; falling back to offline\n",
                 .{@errorName(err)},

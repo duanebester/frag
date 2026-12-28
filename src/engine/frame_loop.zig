@@ -1283,6 +1283,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
             .joining => "CONNECTING TO THE SERVER",
             .playing => null,
             .rejoining => "CONNECTION LOST. RECONNECTING",
+            .wrong_map => "THE SERVER PLAYS ANOTHER MAP. START THE GAME AGAIN",
         } else builder.notice(&self.builder, now_ns),
         .letters = &self.glyph_atlas.letters,
     });
