@@ -472,6 +472,7 @@ comptime {
     _ = @import("gfx/peers.zig");
 
     // The first-person rifle: its mesh, and the recoil and sway that move it.
+    _ = @import("geom/plates.zig");
     _ = @import("geom/rifle.zig");
     _ = @import("guns/guns.zig");
     _ = @import("gfx/viewmodel.zig");

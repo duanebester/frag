@@ -59,12 +59,12 @@
         .{ .box = .{ .from = .{ 0.54, -0.009, -0.006 }, .to = .{ 0.58, -0.009, -0.006 }, .from_half = .{ 0.0045, 0.0035 }, .to_half = .{ 0.0035, 0.0025 } } },
         // Eyepiece, tube and front bell, held by two rings. The display's hood
         // carries the rear ring and a leg on the arch carries the front one.
-        .{ .rod = .{ .from = .{ 0.062, 0, 0.1 }, .to = .{ 0.092, 0, 0.1 }, .from_radius = 0.0175, .to_radius = 0.0165 } },
-        .{ .rod = .{ .from = .{ 0.061, 0, 0.1 }, .to = .{ 0.063, 0, 0.1 }, .from_radius = 0.0135, .to_radius = 0.0135, .material = .glass } },
-        .{ .rod = .{ .from = .{ 0.09, 0, 0.1 }, .to = .{ 0.2, 0, 0.1 }, .from_radius = 0.012, .to_radius = 0.012 } },
-        .{ .rod = .{ .from = .{ 0.108, 0, 0.1 }, .to = .{ 0.12, 0, 0.1 }, .from_radius = 0.015, .to_radius = 0.015, .material = .steel } },
-        .{ .rod = .{ .from = .{ 0.172, 0, 0.1 }, .to = .{ 0.184, 0, 0.1 }, .from_radius = 0.015, .to_radius = 0.015, .material = .steel } },
-        .{ .rod = .{ .from = .{ 0.195, 0, 0.1 }, .to = .{ 0.262, 0, 0.1 }, .from_radius = 0.013, .to_radius = 0.02 } },
+        .{ .rod = .{ .from = .{ 0.062, 0, 0.1 }, .to = .{ 0.092, 0, 0.1 }, .from_radius = 0.0175, .to_radius = 0.0165, .round = true } },
+        .{ .rod = .{ .from = .{ 0.061, 0, 0.1 }, .to = .{ 0.063, 0, 0.1 }, .from_radius = 0.0135, .to_radius = 0.0135, .round = true, .material = .glass } },
+        .{ .rod = .{ .from = .{ 0.09, 0, 0.1 }, .to = .{ 0.2, 0, 0.1 }, .from_radius = 0.012, .to_radius = 0.012, .round = true } },
+        .{ .rod = .{ .from = .{ 0.108, 0, 0.1 }, .to = .{ 0.12, 0, 0.1 }, .from_radius = 0.015, .to_radius = 0.015, .round = true, .material = .steel } },
+        .{ .rod = .{ .from = .{ 0.172, 0, 0.1 }, .to = .{ 0.184, 0, 0.1 }, .from_radius = 0.015, .to_radius = 0.015, .round = true, .material = .steel } },
+        .{ .rod = .{ .from = .{ 0.195, 0, 0.1 }, .to = .{ 0.262, 0, 0.1 }, .from_radius = 0.013, .to_radius = 0.02, .round = true } },
         .{ .box = .{ .from = .{ 0.146, 0, 0.108 }, .to = .{ 0.146, 0, 0.12 }, .from_half = .{ 0.009, 0.009 }, .to_half = .{ 0.007, 0.007 } } },
         .{ .box = .{ .from = .{ 0.137, 0.015, 0.1 }, .to = .{ 0.155, 0.015, 0.1 }, .from_half = .{ 0.007, 0.006 }, .to_half = .{ 0.007, 0.006 } } },
         .{ .box = .{ .from = .{ 0.114, 0, 0.044 }, .to = .{ 0.114, 0, 0.092 }, .from_half = .{ 0.01, 0.01 }, .to_half = .{ 0.006, 0.008 }, .material = .steel } },

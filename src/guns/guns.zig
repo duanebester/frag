@@ -24,10 +24,11 @@
 //!
 //! A box runs from `from` to `to`. Its halves are half its height and half
 //! its width at each end, so different ones make it taper, and
-//! `roll_degrees` turns it about its length. A rod has eight sides. Parts are
-//! `.metal` unless `material` says otherwise. `.moves = .bolt` slides a part
-//! back with each shot, and `.moves = .magazine` drops it during a
-//! reload, before the front hand brings it back.
+//! `roll_degrees` turns it about its length. A rod has eight sides, or is a
+//! smooth cylinder with `.round = true`. Parts are `.metal` unless `material`
+//! says otherwise. `.moves = .bolt` slides a part back with each shot, and
+//! `.moves = .magazine` drops it during a reload, before the front hand brings
+//! it back.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -71,7 +72,7 @@ const Part = union(enum) {
         material: Paint = .metal,
         moves: Moves = .none,
     },
-    rod: struct { from: Point, to: Point, from_radius: f32, to_radius: f32, material: Paint = .metal, moves: Moves = .none },
+    rod: struct { from: Point, to: Point, from_radius: f32, to_radius: f32, round: bool = false, material: Paint = .metal, moves: Moves = .none },
 };
 
 const Text = struct {
@@ -149,9 +150,15 @@ fn wholeFault(text: *const Text) ?[]const u8 {
     return null;
 }
 
+/// Boxes in a rod with eight sides.
+const FLAT_BOXES: u32 = 4;
+/// And in a round one. With 24 sides the corners of a scope still showed on a
+/// 5K screen. With 40 they stand out by half a pixel there.
+const ROUND_BOXES: u32 = 20;
+
 /// Add one part, or say why it does not fit.
 fn appendPart(pieces: *std.ArrayList(rifle.Piece), part: Part) !?[]const u8 {
-    var rod_boxes: [4]rifle.Piece = undefined;
+    var rod_boxes: [ROUND_BOXES]rifle.Piece = undefined;
     var box: rifle.Piece = undefined;
     const added: []const rifle.Piece = switch (part) {
         .box => |b| added: {
@@ -167,23 +174,29 @@ fn appendPart(pieces: *std.ArrayList(rifle.Piece), part: Part) !?[]const u8 {
             break :added (&box)[0..1];
         },
         .rod => |r| added: {
-            // The four boxes compare equal radii, which NaN never is.
+            // The boxes compare equal radii, which NaN never is.
             if (!std.math.isFinite(r.from_radius) or !std.math.isFinite(r.to_radius)) return "has a radius that is not a number";
-            rod_boxes = plates.rod(rifle.Piece{
+            const core: rifle.Piece = .{
                 .from = r.from,
                 .to = r.to,
                 .from_half = @splat(r.from_radius),
                 .to_half = @splat(r.to_radius),
+                .round = r.round,
                 .material = materialOf(r.material),
                 .joint = jointOf(r.moves),
-            });
-            break :added &rod_boxes;
+            };
+            if (r.round) {
+                rod_boxes = plates.rod(ROUND_BOXES, core);
+                break :added &rod_boxes;
+            }
+            rod_boxes[0..FLAT_BOXES].* = plates.rod(FLAT_BOXES, core);
+            break :added rod_boxes[0..FLAT_BOXES];
         },
     };
     assert(added.len > 0);
     for (added) |*piece| if (rifle.fault(piece)) |reason| return reason;
     if (pieces.items.len + added.len > limits.MAX_GUN_PIECES) {
-        return std.fmt.comptimePrint("is one too many: a gun may have {d} boxes, and a rod counts as four", .{limits.MAX_GUN_PIECES});
+        return std.fmt.comptimePrint("is one too many: a gun may have {d} boxes, a rod counts as {d} and a round one as {d}", .{ limits.MAX_GUN_PIECES, FLAT_BOXES, ROUND_BOXES });
     }
     pieces.appendSliceAssumeCapacity(added);
     return null;

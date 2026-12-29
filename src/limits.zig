@@ -208,9 +208,9 @@ pub const SCORE_WORKERS: u32 = 8;
 /// (24 verts each) stay far under it.
 pub const MAX_MAP_BRUSHES: u32 = 1024;
 pub const MAX_MAP_SPAWNS: u32 = 32;
-/// Boxes in one gun file. A rod is four. The battle rifle has 70, and each
-/// box is 24 vertices drawn once a frame.
-pub const MAX_GUN_PIECES: u32 = 256;
+/// Boxes in one gun file. A rod is four, and a round one twenty. The `fix` has
+/// the most, 355, and each box is 24 vertices drawn once a frame.
+pub const MAX_GUN_PIECES: u32 = 384;
 /// Largest gun file read. One line per box comes to about 60 KB.
 pub const MAX_GUN_FILE_BYTES: u32 = 256 * 1024;
 /// Largest look file read (`gfx/look.zig`). Tron is 6 KB.

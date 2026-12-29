@@ -34,23 +34,27 @@ pub fn Piece(comptime Material: type, comptime Joint: type) type {
         to_half: [2]f32,
         /// Turns the box about its own length.
         roll: f32 = 0,
+        /// Shades the two faces across from each other as parts of a cylinder,
+        /// so the edges between the boxes of a round rod do not show.
+        round: bool = false,
         material: Material = @fromBackingInt(0),
         joint: Joint = @fromBackingInt(0),
     };
 }
 
-/// An eight-sided rod in the place of `core`, whose halves are the radii
-/// to its flat sides. Four boxes through one axis, each as wide as one
-/// side, fill the octagon exactly, so round parts need no new shape.
-pub fn rod(core: anytype) [4]@TypeOf(core) {
+/// A rod in the place of `core`, whose halves are the radii to its flat
+/// sides. Boxes through one axis, each as wide as one side, fill a polygon
+/// with twice as many sides exactly, so rods need no new shape.
+pub fn rod(comptime box_count: u32, core: anytype) [box_count]@TypeOf(core) {
+    comptime assert(box_count >= 2);
     assert(core.from_half[0] == core.from_half[1]);
     assert(core.to_half[0] == core.to_half[1]);
-    const side = @tan(std.math.pi / 8.0);
-    var boxes: [4]@TypeOf(core) = @splat(core);
+    const side = @tan(std.math.pi / @as(f32, 2 * box_count));
+    var boxes: [box_count]@TypeOf(core) = @splat(core);
     for (&boxes, 0..) |*box, index| {
         box.from_half[1] *= side;
         box.to_half[1] *= side;
-        box.roll = @as(f32, @floatFromInt(index)) * std.math.pi / 4.0;
+        box.roll = @as(f32, @floatFromInt(index)) * std.math.pi / @as(f32, box_count);
     }
     return boxes;
 }
@@ -117,8 +121,24 @@ pub fn boxVertices(piece: anytype) [PIECE_VERTS]mesh.Vertex {
             var position = corner;
             position.v[3] = @floatFromInt(@backingInt(piece.joint));
             out[index * 4 + k] = .{ .position = position, .normal = normal };
+            // Faces 3 and 5 are the outer ones of a rod's box. Their first two
+            // corners are at `from`.
+            if (piece.round and (index == 3 or index == 5)) {
+                out[index * 4 + k].normal = roundNormal(normal, along, corner.sub(if (k < 2) from else to));
+            }
         }
     }
+    return out;
+}
+
+/// The normal of a cone at a corner `spoke` away from its axis. It leans along
+/// the axis as much as the flat face does, and keeps the material in `w`.
+fn roundNormal(flat: math.Vec3, along: math.Vec3, spoke: math.Vec3) math.Vec3 {
+    const lean = flat.dot(along);
+    assert(@abs(lean) < 1);
+    assert(spoke.length() > 0);
+    var out = spoke.normalize().scale(@sqrt(1 - lean * lean)).add(along.scale(lean));
+    out.v[3] = flat.v[3];
     return out;
 }
 
@@ -134,4 +154,40 @@ fn ring(centre: math.Vec3, across: math.Vec3, sideways: math.Vec3, half: [2]f32)
         centre.add(u).add(v),
         centre.sub(u).add(v),
     };
+}
+
+test "a round rod is a cylinder to the eye: its sides meet without an edge" {
+    // Checks a cone, because a straight tube would hide a normal that forgets
+    // the slope. Its radius grows by 1 over a length of 2.
+    const Paint = enum(u8) { plain = 0, other = 1 };
+    const boxes = rod(12, Piece(Paint, Paint){
+        .from = .{ 0, 0, 0 },
+        .to = .{ 2, 0, 0 },
+        .from_half = @splat(1),
+        .to_half = @splat(2),
+        .round = true,
+        .material = .other,
+    });
+    var sides: u32 = 0;
+    for (boxes) |box| {
+        const vertices = boxVertices(box);
+        for (0..6) |face| {
+            const corners = vertices[face * 4 ..][0..4];
+            // The other two long faces lie inside the rod.
+            const middle = corners[0].position.add(corners[2].position).scale(0.5);
+            if (@abs(middle.x() - 1) > 0.01 or @abs(@sqrt(middle.y() * middle.y() + middle.z() * middle.z()) - 1.5) > 0.01) continue;
+            sides += 1;
+            for (corners) |corner| {
+                const at = corner.position;
+                const radius = @sqrt(at.y() * at.y() + at.z() * at.z());
+                try std.testing.expectApproxEqRel(1 + at.x() / 2, radius, 0.01);
+                const across = 2.0 / @sqrt(5.0);
+                try std.testing.expectApproxEqAbs(-1.0 / @sqrt(5.0), corner.normal.x(), 1e-3);
+                try std.testing.expectApproxEqAbs(at.y() / radius * across, corner.normal.y(), 1e-3);
+                try std.testing.expectApproxEqAbs(at.z() / radius * across, corner.normal.z(), 1e-3);
+                try std.testing.expectEqual(1, corner.normal.v[3]);
+            }
+        }
+    }
+    try std.testing.expectEqual(24, sides);
 }
