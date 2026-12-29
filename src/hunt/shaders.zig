@@ -18,6 +18,9 @@ const places = std.fmt.comptimePrint(
     .{ plans.LANE_SWAY, plans.LANE_BEND, hog_field.TRACK_HALF, hog_field.CLEARING.y, hog_field.CLEARING.radius },
 );
 
+/// The rain.
+pub const rain_msl: [:0]const u8 = shaders.opaque_common ++ @embedFile("harvest.metal") ++ @embedFile("rain.metal");
+
 /// The hogs, and the hunter's shadow. The hog's joints come from its mesh,
 /// so the two cannot disagree.
 pub const figure_msl: [:0]const u8 = "#define OUTDOORS 1\n#define SPECIES 1\n" ++ sunlight ++ @embedFile("harvest.metal") ++ shaders.peer_common ++ joints ++ @embedFile("hog.metal");

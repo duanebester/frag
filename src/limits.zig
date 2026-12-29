@@ -208,6 +208,10 @@ pub const MAX_NEWS_BYTES: u32 = 27;
 /// 18 vertices each. A field with more would be drawn slower than all else.
 pub const MAX_CROP_TUFTS: u32 = 44_000;
 
+/// Drops of rain in the air around the eye (`hunt/rain.zig`), at three vertices
+/// each. All of them are fewer triangles than a tenth of the wheat.
+pub const MAX_RAIN_DROPS: u32 = 3_000;
+
 /// Threads that play duels while scoring a map (`bench/score.zig`).
 pub const SCORE_WORKERS: u32 = 8;
 
@@ -704,7 +708,7 @@ pub const MAX_SOUND_DURATION_SAMPLES: u32 = 96000;
 /// Index 0 is reserved for silence so a stray `sound_id = 0` event is a
 /// no-op rather than a buffer-OOB read; indices 1..N hold the palette
 /// (`SOUND_ID_FIRE`, `SOUND_ID_IMPACT`, …). Every slot is in use.
-pub const MAX_SOUND_IDS: u32 = 21;
+pub const MAX_SOUND_IDS: u32 = 22;
 
 // =============================================================================
 // Window / platform (Phase 1)

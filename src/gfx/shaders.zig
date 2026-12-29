@@ -100,6 +100,8 @@ const rifle = @import("../geom/rifle.zig");
 ///     fog density per metre (exponential fog).
 ///   * `ground.xyz`: ambient tint from below (warm floor bounce). `.w`:
 ///     how bright the player's flashlight is, 0 in a game without one.
+///   * `air.x`: how clouded the sky is, and `air.y` how thick the mist, both
+///     in `[0, 1]`. Only a game's own map shader reads them.
 pub const FrameUniforms = extern struct {
     view_proj: math.Mat4,
     sun_dir: math.Vec4,
@@ -107,14 +109,15 @@ pub const FrameUniforms = extern struct {
     params: math.Vec4,
     sky: math.Vec4,
     ground: math.Vec4,
+    air: math.Vec4,
 };
 
 comptime {
     // Pinned size + offsets so a future field addition has to update
     // both Zig and MSL at the same time, not silently drift. CLAUDE
     // rule 3 -- split assertions for precise failure info.
-    assert(@sizeOf(FrameUniforms) == 64 + 16 * 5);
-    assert(@sizeOf(FrameUniforms) == 144);
+    assert(@sizeOf(FrameUniforms) == 64 + 16 * 6);
+    assert(@sizeOf(FrameUniforms) == 160);
     assert(@alignOf(FrameUniforms) == 16);
     assert(@offsetOf(FrameUniforms, "view_proj") == 0);
     assert(@offsetOf(FrameUniforms, "sun_dir") == 64);
@@ -122,6 +125,7 @@ comptime {
     assert(@offsetOf(FrameUniforms, "params") == 96);
     assert(@offsetOf(FrameUniforms, "sky") == 112);
     assert(@offsetOf(FrameUniforms, "ground") == 128);
+    assert(@offsetOf(FrameUniforms, "air") == 144);
 }
 
 // =============================================================================
@@ -200,6 +204,7 @@ pub const opaque_common =
     \\    float4   params; // x=ambient, y=ao_strength, z=floor_scale, w=ceiling_glow
     \\    float4   sky;    // xyz=ambient from above + fog color, w=fog density
     \\    float4   ground; // xyz=ambient from below
+    \\    float4   air;    // x=clouds, y=mist
     \\};
     \\
     \\// Linear albedo per `geom/bake.zig` `Material`, indexed by the id the
@@ -916,7 +921,8 @@ pub const PeerUniforms = extern struct {
     sun_dir: math.Vec4,
     /// Camera position; `.w` is the same night share as in `FrameUniforms`.
     eye: math.Vec4,
-    /// `x` is how bright the player's flashlight is. The rest is 0.
+    /// `x` is how bright the player's flashlight is, `y` how clouded the sky
+    /// and `z` how thick the mist. `w` is 0.
     lamp: math.Vec4,
 };
 
@@ -999,7 +1005,7 @@ test "FrameUniforms layout is 144 B with field offsets at 0/64/80/96/112/128" {
     // The MSL side asserts the same offsets via its own struct
     // declaration; this test catches Zig-side drift. If either side
     // changes we want a *test* failure, not a runtime crash.
-    try testing.expectEqual(@as(usize, 144), @sizeOf(FrameUniforms));
+    try testing.expectEqual(@as(usize, 160), @sizeOf(FrameUniforms));
     try testing.expectEqual(@as(usize, 16), @alignOf(FrameUniforms));
     try testing.expectEqual(@as(usize, 0), @offsetOf(FrameUniforms, "view_proj"));
     try testing.expectEqual(@as(usize, 64), @offsetOf(FrameUniforms, "sun_dir"));

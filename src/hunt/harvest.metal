@@ -27,9 +27,25 @@ static float3 through(float3 day, float3 dusk, float3 sunset, float3 dark, float
     return night < 0.5 ? mix(dusk, sunset, night * 2.0) : mix(sunset, dark, night * 2.0 - 1.0);
 }
 
-// How strong the sun or the moon is. In between there are no shadows.
-static float beam(float night) {
-    return 1.0 - smoothstep(0.15, 0.5, night) + 0.6 * smoothstep(0.55, 0.9, night);
+// The camera is where clip x, y and w are all zero.
+static float3 camera_position(float4x4 m) {
+    float3 a = float3(m[0].x, m[1].x, m[2].x);
+    float3 b = float3(m[0].y, m[1].y, m[2].y);
+    float3 c = float3(m[0].w, m[1].w, m[2].w);
+    return -(m[3].x * cross(b, c) + m[3].y * cross(c, a) + m[3].w * cross(a, b)) / dot(a, cross(b, c));
+}
+
+// How much of the sun or the moon falls on something, where `open` is how much
+// of the way to it is free. In between them there are no shadows, and neither
+// are there under clouds, through which everything gets about half.
+static float beam(float night, float open, float cloud) {
+    return (1.0 - smoothstep(0.15, 0.5, night) + 0.6 * smoothstep(0.55, 0.9, night)) * mix(open, 0.55, cloud);
+}
+
+// What the distance fades into. Clouds take most of its color.
+static float3 haze_ink(float night, float cloud) {
+    float3 haze = through(ink(0xd3e9ec), ink(0xf9d3a4), ink(0xe08f9c), ink(0x27345f), night);
+    return mix(haze, dot(haze, float3(0.30, 0.59, 0.11)) * float3(0.86, 0.91, 0.95), 0.75 * cloud);
 }
 
 // One tone for each facet. Sides that face different ways differ in the shade
@@ -58,12 +74,15 @@ static float lamplight(float3 world, float3 eye, float4x4 view_proj, float on) {
     return on * disc * (1.0 - smoothstep(14.0, 48.0, away));
 }
 
-// The time of day, the flashlight and the distance, over a color that is lit
-// already. By day the flashlight adds nothing.
-static float3 hazed(float3 color, float distance, float night, float lamp) {
-    float3 haze = through(ink(0xd3e9ec), ink(0xf9d3a4), ink(0xe08f9c), ink(0x27345f), night);
-    // Moonlight takes most of the color out of things.
-    color = mix(color, float3(dot(color, float3(0.30, 0.59, 0.11))), 0.6 * smoothstep(0.5, 1.0, night) * (1.0 - lamp));
+// The time of day, the weather, the flashlight and the distance, over a color
+// that is lit already. By day the flashlight adds nothing. `air` is how clouded
+// it is and how thick the mist.
+static float3 hazed(float3 color, float distance, float night, float lamp, float2 air) {
+    float3 haze = haze_ink(night, air.x);
+    // Moonlight takes most of the color out of things, and clouds some.
+    float pale = max(0.6 * smoothstep(0.5, 1.0, night), 0.25 * air.x);
+    color = mix(color, float3(dot(color, float3(0.30, 0.59, 0.11))), pale * (1.0 - lamp));
     color *= max(lamp * float3(1.0, 0.96, 0.84), through(float3(1.0, 1.04, 1.06), float3(1.0), float3(0.80, 0.62, 0.80), float3(0.23, 0.31, 0.50), night));
-    return mix(haze, color, exp(-0.0042 * max(distance - 14.0, 0.0)));
+    // In the thickest mist a third is left of a hog 60 m away.
+    return mix(haze, color, exp(-mix(0.0042, 0.020, air.y) * max(distance - mix(14.0, 5.0, air.y), 0.0)));
 }

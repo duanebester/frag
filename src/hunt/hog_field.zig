@@ -10,8 +10,8 @@
 //! so the two agree. Leaves, the barn, the wind pump and the hills are only drawn. All
 //! of those are above reach or behind the hedge.
 //!
-//! The wheat hides but does not stop anything. `plant` places it, and
-//! `crop.zig` draws it.
+//! The wheat and the brush hide but do not stop anything. `plant` places the
+//! wheat, and `crop.zig` draws it.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -61,6 +61,10 @@ fn box(low: Vec3, high: Vec3, paint: Paint) Solid {
 
 const BALE_RADIUS: f32 = 0.8;
 const BALE_HIGH: f32 = 1.2;
+const TRUNK_RADIUS: f32 = 0.5;
+/// Where a fir's branches start: above the eye of a hunter on the stand, so
+/// that no tree, however wide, hides what is on the ground behind it.
+const BRANCHES_Z: f32 = 4.6;
 
 /// The same on every field: the ground, the hedge and the stand.
 const fixed = [_]Solid{
@@ -103,7 +107,7 @@ pub const Level = struct {
         for (self.solids[fixed.len + plans.BALES ..][0..plans.TREES], &plan.trees) |*solid, at| {
             // Up into the leaves. This is also the top of the map, which has
             // to be above the head of a hunter on the stand.
-            solid.* = .{ .brush = .{ .cylinder = .{ .center = v(at.x, at.y, 0), .radius = 0.34, .height = 4.4, .segments = 7 } }, .paint = .trunk };
+            solid.* = .{ .brush = .{ .cylinder = .{ .center = v(at.x, at.y, 0), .radius = TRUNK_RADIUS, .height = BRANCHES_Z + 0.8, .segments = 7 } }, .paint = .trunk };
         }
         for (self.solids[FIRST_GOOD..], &plan.goods) |*solid, *good| {
             const half = shapeOf(good.ware);
@@ -253,7 +257,7 @@ const Ring = struct {
 
 /// How many vertices every field is drawn with. The rest is filled up with
 /// triangles that show nothing, so one level fits into another's buffers.
-pub const FIELD_VERTICES: u32 = 150_000;
+pub const FIELD_VERTICES: u32 = 171_000;
 
 /// Draw the field into what is left of the map's pool.
 pub fn finish(level: *Level, pool: *bake.MapPool, ambient: *occlusion.AoPool) outdoor.Surface {
@@ -272,7 +276,11 @@ pub fn finish(level: *Level, pool: *bake.MapPool, ambient: *occlusion.AoPool) ou
         easel.fill(first + GOOD_VERTICES);
     }
     drawHedgeTop(&easel);
-    for (&plan.trees, 0..) |at, index| drawFir(&easel, v(at.x, at.y, 0), .{ .low = 2.7, .high = 11, .radius = 2.9, .seed = @floatFromInt(index), .paint = .leaf_light });
+    for (&plan.trees, 0..) |at, index| {
+        const seed: f32 = @floatFromInt(index);
+        drawFir(&easel, v(at.x, at.y, 0), .{ .low = BRANCHES_Z, .high = 17 + 2.5 * @sin(seed * 2.1), .radius = 4.3 + 0.5 * @sin(seed * 1.3), .seed = seed, .paint = .leaf_light });
+    }
+    for (&plan.shrubs, 0..) |*shrub, index| drawShrub(&easel, shrub, @floatFromInt(index));
     drawWoods(&easel);
     drawHills(&easel);
     drawBarn(&easel, v(27, 86, 0));
@@ -411,6 +419,36 @@ fn drawCrown(easel: *Easel, at: Vec3, radius: f32, high: f32, seed: f32, paint: 
     easel.stack(at, 7, &rings, paint);
 }
 
+/// A heap of small rounds of leaves, light on dark, all within its radius. One
+/// large round would look like a rock.
+fn drawShrub(easel: *Easel, shrub: *const plans.Shrub, seed: f32) void {
+    assert(shrub.radius > 0);
+    assert(@abs(shrub.x) < EAST);
+    const r = shrub.radius;
+    const at = v(shrub.x, shrub.y, 0);
+    drawLeaves(easel, at.add(v(0, 0, 0.62 * r)), 0.52 * r, 0.58 * r, seed, .leaf_light);
+    for (0..6) |index| {
+        const f: f32 = @floatFromInt(index);
+        const around = std.math.tau * f / 6 + seed * 2.4;
+        const uneven = @sin(f * 2.3 + seed);
+        const size = (0.36 + 0.07 * uneven) * r;
+        const middle = v(0.55 * r * @cos(around), 0.55 * r * @sin(around), (0.38 + 0.16 * uneven) * r);
+        drawLeaves(easel, at.add(middle), size, size * 1.15, f * 1.7 + seed, if (index % 2 == 0) .leaf_dark else .leaf_light);
+    }
+}
+
+/// Fewer sides than `drawCrown`, because there are hundreds of these.
+fn drawLeaves(easel: *Easel, at: Vec3, radius: f32, high: f32, seed: f32, paint: Paint) void {
+    assert(radius > 0);
+    assert(high > 0);
+    easel.stack(at, 6, &.{
+        .{ .z = -0.9 * high, .radius = 0.6 * radius, .turn = seed },
+        .{ .z = -0.1 * high, .radius = radius, .turn = seed + 0.3, .lump = 0.15, .seed = seed },
+        .{ .z = 0.6 * high, .radius = 0.66 * radius, .turn = seed + 0.7, .lump = 0.15, .seed = seed + 2 },
+        .{ .z = high, .radius = 0.05 * radius, .turn = seed },
+    }, paint);
+}
+
 /// Bushes along the hedge, so that it does not look like a wall. They only
 /// add to its top, where nobody gets.
 fn drawHedgeTop(easel: *Easel) void {
@@ -443,7 +481,7 @@ fn drawWoods(easel: *Easel) void {
         const angle = 2 * std.math.pi * @as(f32, @floatFromInt(index)) / @as(f32, WOODS) + rng.next_range_f32(&random, -0.03, 0.03);
         const out = rng.next_range_f32(&random, 0, 14);
         const at = v((58 + out) * @cos(angle) * 1.08, 30 + (52 + out) * @sin(angle) * 1.08, 0);
-        const size = rng.next_range_f32(&random, 0.8, 1.35);
+        const size = rng.next_range_f32(&random, 1.15, 1.9);
         const seed = rng.next_range_f32(&random, 0, 9);
         const paint: Paint = if (rng.next_f32(&random) < 0.5) .leaf_dark else .leaf_light;
         const fir = rng.next_f32(&random) < 0.8;
@@ -585,6 +623,8 @@ fn sown(plan: *const plans.Plan, x: f32, y: f32) bool {
     if (@abs(x - trackX(y)) < TRACK_HALF) return false;
     if (@abs(x) < 4 and y < 3) return false;
     for (&plan.bales) |*bale| if (@abs(x - bale.x) < BALE_RADIUS and @abs(y - bale.y) < BALE_RADIUS) return false;
+    // A stalk would stick out of a bush.
+    for (&plan.shrubs) |*shrub| if (plans.distance(.{ .x = x, .y = y }, .{ .x = shrub.x, .y = shrub.y }) < 0.8 * shrub.radius) return false;
     const north = y - CLEARING.y;
     return x * x + north * north > CLEARING.radius * CLEARING.radius;
 }

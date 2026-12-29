@@ -653,7 +653,7 @@ fn runRenderPhase(
     var camera = frameCamera(self, now_ns);
     gfx_viewmodel.moveHead(&self.viewmodel, &camera);
     const aspect: f32 = @floatCast(self.renderer.drawable_pixels.width / self.renderer.drawable_pixels.height);
-    const light = if (self.game.light) |light| light(self.game.context) else gameplay.Light{ .night = 0, .lamp = 0 };
+    const light = if (self.game.light) |light| light(self.game.context) else gameplay.Light{ .night = 0, .lamp = 0, .cloud = 0, .mist = 0 };
     self.overlay = if (self.game.overlay) |overlay| overlay(self.game.context, .{ .night = light.night, .aspect = aspect, .now_ns = now_ns, .scene = self.renderer.scene_texture }) else null;
     const uniforms = buildFrameUniforms(camera.viewProj(aspect), light);
     // Some of it floats over things in the world, so it needs the camera.
@@ -833,7 +833,7 @@ fn peerUniforms(self: *const Engine, view_proj: math.Mat4, light: gameplay.Light
             gfx_shaders.default_ambient,
         } },
         .eye = math.Vec4.fromVec3(self.fx_frame.eye, light.night),
-        .lamp = math.Vec4.init(light.lamp, 0, 0, 0),
+        .lamp = math.Vec4.init(light.lamp, light.cloud, light.mist, 0),
     };
 }
 
@@ -1006,6 +1006,7 @@ fn buildFrameUniforms(view_proj: math.Mat4, light: gameplay.Light) gfx_shaders.F
         ),
         .sky = gfx_shaders.default_sky,
         .ground = math.Vec4.fromVec3(gfx_shaders.default_ground.xyz(), light.lamp),
+        .air = math.Vec4.init(light.cloud, light.mist, 0, 0),
     };
 }
 

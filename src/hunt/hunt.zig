@@ -9,6 +9,7 @@ const farms = @import("farm.zig");
 const anatomy = @import("hog.zig");
 const hog_field = @import("hog_field.zig");
 const newspaper = @import("news.zig");
+const rain = @import("rain.zig");
 const rounds = @import("round.zig");
 const rules = @import("rules.zig");
 const memories = @import("memory.zig");
@@ -20,6 +21,7 @@ const combat_hud = @import("../gfx/combat_hud.zig");
 const commands = @import("../game/input_state.zig");
 const damage = @import("../sim/systems/damage.zig");
 const decal = @import("../sim/decal_ring.zig");
+const driver = @import("../sim/tick.zig");
 const engine = @import("../engine.zig");
 const figures = @import("../gfx/peers.zig");
 const frame = @import("../gfx/frame.zig");
@@ -44,6 +46,11 @@ const MARK_Z: f32 = 1.8;
 const SQUEAL_FAR_M: f32 = 10;
 /// How long the screen says which goggles are on.
 const NOTE_NS: u64 = 1500 * std.time.ns_per_ms;
+/// The sound of rain starts again this often. It lasts longer, and its slow
+/// edges overlap into one.
+const PATTER_NS: u64 = 1100 * std.time.ns_per_ms;
+/// How far off a drizzle sounds. A full rain is right at the ear.
+const PATTER_FAR_M: f32 = 30;
 
 /// Short steps at a walk and long ones at a gallop. What flies off is straw,
 /// not blood.
@@ -73,8 +80,11 @@ pub const Hunt = struct {
     shared: bool,
     /// Whether the server has said anything yet, on a client.
     informed: bool,
-    /// These three set by `initGraphics`.
+    /// When the sound of rain last started.
+    pattered_ns: u64,
+    /// These four set by `initGraphics`.
     wheat: crop.Crop,
+    drops: pipelines.SolidPso,
     night_vision: pipelines.HudPso,
     thermal: pipelines.HudPso,
     /// What the hunter sees through, and when they last changed it.
@@ -94,6 +104,7 @@ pub const Hunt = struct {
         self.informed = false;
         self.seeing = .eyes;
         self.changed_ns = 0;
+        self.pattered_ns = 0;
     }
 
     /// Ends the counsel's thread, which uses this memory.
@@ -120,7 +131,7 @@ pub const Hunt = struct {
             .think = null,
             .press = press,
             .light = lightOf,
-            .scenery = .{ .ctx = &self.wheat, .draw = crop.draw },
+            .scenery = .{ .ctx = self, .draw = drawScenery },
             .overlay = overlay,
             .note = note,
             .notice = notice,
@@ -140,8 +151,18 @@ fn initGraphics(context: *anyopaque, device: objc.Id, formats: pipelines.Formats
     assert(device != null);
     assert(formats.sample_count > 0);
     try crop.initInPlace(&self.wheat, device, formats, &self.round.level.plan);
+    try rain.initInPlace(&self.drops, device, formats);
     try pipelines.hudInitInPlace(&self.night_vision, device, vision.night_program, formats.color, formats.depth, formats.surface, formats.sample_count);
     try pipelines.hudInitInPlace(&self.thermal, device, vision.thermal_program, formats.color, formats.depth, formats.surface, formats.sample_count);
+}
+
+/// The wheat, and the rain over it.
+fn drawScenery(context: *const anyopaque, encoder: objc.Id, now_ns: u64) void {
+    const self: *const Hunt = @ptrCast(@alignCast(context));
+    assert(encoder != null);
+    assert(self.round.weather.rain >= 0);
+    crop.draw(&self.wheat, encoder, now_ns);
+    rain.draw(&self.drops, encoder, self.round.weather.rain, now_ns);
 }
 
 /// The bots are hogs. Offline and for a host they run here.
@@ -224,6 +245,18 @@ fn show(self: *Hunt, shooter: *engine.Engine, now_ns: u64) void {
         const from = whereIs(shooter, @intCast(index)) orelse continue;
         damage.play(sim, sounds.SOUND_ID_SQUEAL, sounds.HURT_VOICE_PRIORITY, heardAt(sim.player.position, from));
     }
+    patter(self, sim, now_ns);
+}
+
+/// Let the rain be heard, from straight above, so that it is on both ears.
+fn patter(self: *Hunt, sim: *driver.SimState, now_ns: u64) void {
+    const ear = sim.player.position;
+    const strength = self.round.weather.rain;
+    assert(strength >= 0);
+    assert(ear.isFinite());
+    if (strength == 0 or now_ns -| self.pattered_ns < PATTER_NS) return;
+    self.pattered_ns = now_ns;
+    damage.play(sim, sounds.SOUND_ID_RAIN, sounds.RAIN_VOICE_PRIORITY, ear.add(math.Vec3.init(0, 0, PATTER_FAR_M * (1 - strength))));
 }
 
 /// Where a hog is, by the simulation that runs it.
@@ -306,7 +339,8 @@ fn lightOf(context: *const anyopaque) gameplay.Light {
     const self: *const Hunt = @ptrCast(@alignCast(context));
     assert(self.round.night >= -1);
     assert(self.round.night <= 1);
-    return .{ .night = self.round.night, .lamp = if (self.seeing == .lamp) 1 else 0 };
+    const weather = &self.round.weather;
+    return .{ .night = self.round.night, .lamp = if (self.seeing == .lamp) 1 else 0, .cloud = weather.cloud, .mist = weather.mist };
 }
 
 fn overlay(context: *anyopaque, view: gameplay.View) ?frame.Overlay {

@@ -25,7 +25,7 @@ struct PeerUniforms {
     float4x4 view_proj;
     float4 sun_dir; // xyz = unit direction from the sun, w = ambient floor
     float4 eye;
-    float4 lamp;    // x = how bright the player's flashlight is
+    float4 lamp;    // x = how bright the player's flashlight is, y = clouds, z = mist
 };
 
 struct Surface {

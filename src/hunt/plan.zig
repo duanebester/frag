@@ -1,5 +1,5 @@
-//! Where everything on a field stands: its lanes, bales, trees and the farm's
-//! goods that the herd wants to wreck.
+//! Where everything on a field stands: its lanes, bales, trees, brush and the
+//! farm's goods that the herd wants to wreck.
 //!
 //! The first level is always the same field, `harvest`. Every later one comes
 //! from a seed, so a level can be made on the fly and made again. What the
@@ -44,6 +44,8 @@ pub const Ware = enum { crates, trough, hives, pumpkins };
 pub const Good = struct { x: f32, y: f32, ware: Ware };
 
 pub const Spot = struct { x: f32, y: f32 };
+/// A bush in the wheat. It hides a hog, and stops neither it nor a shot.
+pub const Shrub = struct { x: f32, y: f32, radius: f32 };
 /// The lane a hog comes from, and how far along. The first and the last graze
 /// in plain view. The others come in from the ends of a lane.
 const Entry = struct { lane: u32, x: f32 };
@@ -62,7 +64,8 @@ pub const LANES: u32 = 3;
 pub const ROW: u32 = 3;
 const LOOSE: u32 = 6;
 pub const BALES: u32 = LOOSE + 2 * ROW;
-pub const TREES: u32 = 4;
+pub const TREES: u32 = 6;
+pub const SHRUBS: u32 = 40;
 pub const GOODS: u32 = 8;
 
 /// Where the hunter's eye is.
@@ -76,6 +79,10 @@ const APART_M: f32 = 7;
 /// How far the line of sight to a good stays clear of the middle of whatever
 /// stands before it. Bales and crates are the widest, at 0.8.
 const SIGHT_M: f32 = 1.2;
+/// The same for a bush, past its leaves. A good is up to a metre wide each way.
+const SHRUB_SIGHT_M: f32 = 1;
+/// Between the middles of two bushes, or they would grow into a wall.
+const SHRUB_APART_M: f32 = 2.6;
 /// Between two bales of a row. A hog behind them shows in no gap.
 const ROW_STEP_M: f32 = 1.72;
 /// Tries for a single thing, and for a whole field.
@@ -88,6 +95,7 @@ pub const Plan = struct {
     bales: [BALES]Bale,
     trees: [TREES]Spot,
     goods: [GOODS]Good,
+    shrubs: [SHRUBS]Shrub,
 
     pub fn entry(self: *const Plan, index: usize) Spot {
         assert(index < entries.len);
@@ -115,7 +123,7 @@ pub fn harvest() Plan {
     }) |*bale, at| bale.* = .{ .x = at.x, .y = laneY(&plan.lanes[at.lane], at.x) + at.aside, .row = null };
     setRow(&plan, .west, .{ .x = -20, .y = 14 });
     setRow(&plan, .east, .{ .x = 20, .y = 18 });
-    plan.trees = .{ .{ .x = -17, .y = 45 }, .{ .x = 21, .y = 25 }, .{ .x = -24, .y = 22 }, .{ .x = 33, .y = 47 } };
+    plan.trees = .{ .{ .x = -17, .y = 45 }, .{ .x = 21, .y = 25 }, .{ .x = -24, .y = 22 }, .{ .x = 33, .y = 47 }, .{ .x = -37, .y = 26 }, .{ .x = 13, .y = 68 } };
     for (&plan.goods, [GOODS]Place{
         .{ .lane = 0, .x = -30, .aside = 0 },
         .{ .lane = 0, .x = 9, .aside = 0 },
@@ -126,8 +134,14 @@ pub fn harvest() Plan {
         .{ .lane = 2, .x = -9, .aside = 0 },
         .{ .lane = 2, .x = 30, .aside = 0 },
     }, 0..) |*good, at, index| good.* = .{ .x = at.x, .y = laneY(&plan.lanes[at.lane], at.x) + at.aside, .ware = wareOf(index) };
+    var random = rng.init(HARVEST_BRUSH);
+    // Always the same bushes, so a test sees that they fit.
+    if (!growShrubs(&plan, &random)) unreachable;
     return plan;
 }
+
+/// Where the first field's brush stands comes from this.
+const HARVEST_BRUSH: u64 = 0xB2054;
 
 /// The field that belongs to `seed`.
 pub fn fromSeed(seed: u64) Plan {
@@ -165,7 +179,33 @@ fn attempt(random: *rng.Rng) ?Plan {
         const at = findPlace(&plan, random, .{ .loose = LOOSE, .trees = TREES, .goods = @intCast(index) }, .good) orelse return null;
         good.* = .{ .x = at.x, .y = at.y, .ware = wareOf(index) };
     }
-    return plan;
+    return if (growShrubs(&plan, random)) plan else null;
+}
+
+/// Bushes go where everything else has left room. Returns whether all did.
+fn growShrubs(plan: *Plan, random: *rng.Rng) bool {
+    for (0..SHRUBS) |index| {
+        plan.shrubs[index] = for (0..PLACE_TRIES) |_| {
+            const side: f32 = if (rng.next_f32(random) < 0.5) -1 else 1;
+            // The cart track winds through the middle.
+            const shrub: Shrub = .{ .x = side * rng.next_range_f32(random, 8, 46), .y = rng.next_range_f32(random, 12, 71), .radius = rng.next_range_f32(random, 1.0, 1.7) };
+            if (growsAt(plan, plan.shrubs[0..index], &shrub)) break shrub;
+        } else return false;
+    }
+    return true;
+}
+
+/// Whether a bush here leaves the lanes open, and hides neither a good nor the
+/// two hogs that graze in plain view.
+fn growsAt(plan: *const Plan, others: []const Shrub, shrub: *const Shrub) bool {
+    assert(shrub.radius > 0);
+    assert(others.len < SHRUBS);
+    const at: Spot = .{ .x = shrub.x, .y = shrub.y };
+    for (&plan.lanes) |*lane| if (@abs(at.y - laneY(lane, at.x)) < lane.half + shrub.radius) return false;
+    for (others) |other| if (distance(at, .{ .x = other.x, .y = other.y }) < SHRUB_APART_M) return false;
+    for (&plan.goods) |good| if (besideSight(at, .{ .x = good.x, .y = good.y }) < shrub.radius + SHRUB_SIGHT_M) return false;
+    for ([_]usize{ 0, entries.len - 1 }) |index| if (besideSight(at, plan.entry(index)) < shrub.radius + SHRUB_SIGHT_M) return false;
+    return true;
 }
 
 /// Two of each kind.
@@ -277,7 +317,13 @@ fn expectPlayable(plan: *const Plan) !void {
         for (plan.goods[index + 1 ..]) |other| try testing.expect(distance(at, .{ .x = other.x, .y = other.y }) >= 7);
         for (plan.bales) |bale| try testing.expect(distance(at, .{ .x = bale.x, .y = bale.y }) >= 3.9);
         for (plan.trees) |tree| try testing.expect(besideSight(tree, at) >= 1);
+        // Clear of the good's own width as well.
+        for (plan.shrubs) |shrub| try testing.expect(besideSight(.{ .x = shrub.x, .y = shrub.y }, at) >= shrub.radius + 1);
     }
+    // Hogs in a lane can be seen whole, and brush does not grow over it.
+    for (plan.shrubs) |shrub| for (&plan.lanes) |*lane| {
+        try testing.expect(@abs(shrub.y - laneY(lane, shrub.x)) >= lane.half + shrub.radius);
+    };
     var rows = [2]u32{ 0, 0 };
     for (plan.bales) |bale| if (bale.row) |flank| {
         rows[@backingInt(flank)] += 1;

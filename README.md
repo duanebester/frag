@@ -196,7 +196,14 @@ hunt is offline. It is always on its own field. It starts with eight hogs, or fe
 lasts up to 12 minutes. The first starts by day, the second in the
 afternoon, the third at sunset and the fourth at night. The fifth is the next
 morning. The flashlight shows things in their own colors, but only ahead of you
-and up to about 40 m, and nobody else sees it. You hold the `honey_badger`
+and up to about 40 m, and nobody else sees it.
+
+From the second level on the weather changes too: a level may stay clear, cloud
+over, turn foggy or rain, and that may start or pass while you play. It is the
+same for everybody in a game. Fog hides the far lanes from your eyes, but not
+from thermal. Bushes in the wheat hide hogs from you and stop no shots.
+
+You hold the `honey_badger`
 unless `--gun` names another. It fires for as long as you hold the trigger, and
 36 rounds last about three seconds. There are no grenades and no radar. `--look`,
 `--screen`, `--windowed` and `--no-sync` work as below.

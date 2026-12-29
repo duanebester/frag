@@ -26,14 +26,6 @@ struct FieldOut {
     float3 lane_far [[flat]];
 };
 
-// The camera is where clip x, y and w are all zero.
-static float3 camera_position(float4x4 m) {
-    float3 a = float3(m[0].x, m[1].x, m[2].x);
-    float3 b = float3(m[0].y, m[1].y, m[2].y);
-    float3 c = float3(m[0].w, m[1].w, m[2].w);
-    return -(m[3].x * cross(b, c) + m[3].y * cross(c, a) + m[3].w * cross(a, b)) / dot(a, cross(b, c));
-}
-
 // The hills and the sky are pushed out of view. Trees outside the map still
 // shade it, so whatever is nearer to the sun than the map is laid flat on the
 // near side instead of being cut off.
@@ -73,7 +65,7 @@ static float3 before_dusk(float3 day, float3 afternoon, float3 dusk, float night
 }
 
 // Bands instead of a gradient, a flat sun or moon, and clouds cut from paper.
-static float3 field_sky(float3 ray, float3 to_sun, float night) {
+static float3 field_sky(float3 ray, float3 to_sun, float night, float2 air) {
     float up = saturate(ray.z * 1.9);
     float3 low = through(ink(0xdff1ee), ink(0xfbdcae), ink(0xf09a90), ink(0x2d3b6b), night);
     float3 high = through(ink(0x63b4cf), ink(0xf3a65a), ink(0x6c4f90), ink(0x0a1130), night);
@@ -82,16 +74,19 @@ static float3 field_sky(float3 ray, float3 to_sun, float night) {
         high = before_dusk(ink(0x63b4cf), ink(0x8fc3cf), ink(0xf3a65a), night);
     }
     float3 color = mix(low, high, floor(pow(up, 0.8) * 7.0 + 0.5) / 7.0);
-    color = mix(color, ink(MOON), stars(ray, night));
+    color = mix(color, ink(MOON), stars(ray, night) * (1.0 - air.x));
     // The sun sinks. The moon comes out where the light has been from all along.
     float3 to_disc = night < 0.5 ? normalize(to_sun - float3(0, 0, 1.6 * max(night, 0.0))) : to_sun;
-    float there = night < 0.5 ? 1.0 : smoothstep(0.55, 0.75, night);
+    float there = (1.0 - air.x) * (night < 0.5 ? 1.0 : smoothstep(0.55, 0.75, night));
     float size = night < 0.5 ? 0.07 : 0.045;
     float turn = acos(clamp(dot(ray, to_disc), -1.0, 1.0));
     float3 disc = ink(night < 0.5 ? SUN_DISC : MOON);
     color = mix(color, disc, 0.28 * there * edge(size * 1.8 - turn));
     color = mix(color, disc, there * edge(size - turn));
-    float3 cloud = through(ink(0xffffff), ink(0xfdeecb), ink(0xf9b9ac), ink(0x35457a), night);
+    // An overcast sky is all one cloud, with darker ones cut out before it.
+    float3 haze = haze_ink(night, air.x);
+    color = mix(color, haze * (1.0 - 0.16 * floor(up * 4.0 + 0.5) / 4.0), air.x);
+    float3 cloud = mix(through(ink(0xffffff), ink(0xfdeecb), ink(0xf9b9ac), ink(0x35457a), night), haze * 0.80, air.x);
     float2 place = float2(atan2(ray.x, ray.y) * 3.2, ray.z * 8.0);
     for (int i = 0; i < 9; i++) {
         float f = float(i);
@@ -108,7 +103,8 @@ static float3 field_sky(float3 ray, float3 to_sun, float night) {
         // Behind the viewer the angle jumps, which would draw a line.
         if (fwidth(away) < 0.3) color = mix(color, cloud, edge(-away));
     }
-    return color;
+    // Mist lies on the ground, and is thinner overhead.
+    return mix(color, haze, air.y * (1.0 - 0.4 * up));
 }
 
 // `sun_map.zig` makes a sky image for looks that reflect it. This one draws
@@ -162,9 +158,9 @@ fragment Surface opaque_fragment(FieldOut in [[stage_in]], constant FrameUniform
     depth2d<float> sun_map [[texture(0)]], depth2d<float> figures [[texture(2)]], constant uint* near [[buffer(6)]]) {
     float3 to_sun = -U.sun_dir.xyz;
     float night = U.sun_dir.w;
-    if (in.paint == SKYBOX) return { float4(to_light(field_sky(normalize(in.world), to_sun, night)), 1), in.depth };
+    if (in.paint == SKYBOX) return { float4(to_light(field_sky(normalize(in.world), to_sun, night, U.air.xy)), 1), in.depth };
     // The hills are outside the shadow map.
-    float sun = beam(night) * (in.paint >= HILLS ? 1.0 : sunlight(sun_map, figures, near, in.sun_uvz));
+    float sun = beam(night, in.paint >= HILLS ? 1.0 : sunlight(sun_map, figures, near, in.sun_uvz), U.air.x);
     float3 color;
     if (in.paint == GROUND) {
         // Level ground is always fully lit. By its angle it would be grey.
@@ -174,7 +170,7 @@ fragment Surface opaque_fragment(FieldOut in [[stage_in]], constant FrameUniform
     }
     float3 eye = camera_position(U.view_proj);
     float lamp = lamplight(in.world, eye, U.view_proj, U.ground.w);
-    return { float4(to_light(hazed(color, distance(in.world, eye), night, lamp)), 1), in.depth };
+    return { float4(to_light(hazed(color, distance(in.world, eye), night, lamp, U.air.xy)), 1), in.depth };
 }
 
 // Mirrors `Tuft` in `hog_field.zig`.
@@ -224,9 +220,9 @@ vertex CropOut crop_vertex(uint id [[vertex_id]], uint which [[instance_id]],
 fragment Surface crop_fragment(CropOut in [[stage_in]], constant FrameUniforms& U [[buffer(2)]],
     depth2d<float> sun_map [[texture(0)]], depth2d<float> figures [[texture(2)]], constant uint* near [[buffer(6)]]) {
     float band = floor(clamp(in.rise * 1.15 + in.tone * 0.5 - 0.12, 0.0, 0.99) * 3.0) / 2.0;
-    float sun = beam(U.sun_dir.w) * sunlight(sun_map, figures, near, in.sun_uvz);
+    float sun = beam(U.sun_dir.w, sunlight(sun_map, figures, near, in.sun_uvz), U.air.x);
     float3 color = mix(ink(CROP_ROOT), ink(CROP_EAR), band) * mix(SHADE_INK, float3(1.0), 0.25 + 0.75 * sun);
     float3 eye = camera_position(U.view_proj);
     float lamp = lamplight(in.world, eye, U.view_proj, U.ground.w);
-    return { float4(to_light(hazed(color, distance(in.world, eye), U.sun_dir.w, lamp)), 1), -1.0 / in.position.w };
+    return { float4(to_light(hazed(color, distance(in.world, eye), U.sun_dir.w, lamp, U.air.xy)), 1), -1.0 / in.position.w };
 }

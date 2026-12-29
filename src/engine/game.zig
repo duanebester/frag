@@ -76,6 +76,10 @@ pub const Light = struct {
     /// How bright the player's own flashlight is, from 0 for off to 1. Only a
     /// game's own shaders know about it.
     lamp: f32,
+    /// How clouded the sky is, and how thick the mist, each from 0 to 1. These
+    /// too are only for a game's own shaders.
+    cloud: f32,
+    mist: f32,
 };
 
 pub const View = struct {

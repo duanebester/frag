@@ -200,7 +200,7 @@ pub fn envelope(comptime samples: anytype, comptime opts: EnvelopeOpts) [samples
     }
     const n: u32 = samples.len;
     var out: [n]i16 = @splat(0);
-    @setEvalBranchQuota(1_000_000);
+    @setEvalBranchQuota(4_000_000);
 
     const fs: u32 = comptime limits.AUDIO_SAMPLE_RATE;
     var attack_frames: u32 = comptime (opts.attack_ms * fs) / 1000;

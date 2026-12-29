@@ -23,6 +23,7 @@
 //!  18 — `SOUND_ID_SNIPER`   (one heavy shot).
 //!  19 — `SOUND_ID_LIFT`     (somebody steps into a lift).
 //!  20 — `SOUND_ID_SQUEAL`   (a hog is about to charge).
+//!  21 — `SOUND_ID_RAIN`     (repeated while it rains).
 //!
 //! Enemy-hit confirm (hitsound) note
 //! ---------------------------------
@@ -272,6 +273,17 @@ pub const SOUND_ID_SQUEAL: u8 = 20;
 
 const squeal_pcm = synth.squeal(0x5351_4C4C, 0.60); // seed "SQLL"
 
+pub const SOUND_ID_RAIN: u8 = 21;
+/// Below everything, because nobody misses a second of rain.
+pub const RAIN_VOICE_PRIORITY: u8 = 60;
+
+/// Drops on leaves: a hiss without a beginning. It starts again before it ends
+/// (`hunt/hunt.zig`), so its slow edges overlap.
+const rain_pcm: [synth.samplesFor(1.600)]i16 = synth.envelope(
+    synth.noise(0x5241_494E, 1.600, 0.5), // seed "RAIN"
+    .{ .attack_ms = 500, .decay_ms = 500, .peak_gain = 1.0, .sustain_gain = 1.0 },
+);
+
 /// How far each playing may stray from the recorded pitch, as a share. The
 /// same recording twice in a row is what makes a burst sound like a machine.
 /// Tones that carry a meaning, such as a headshot, always sound the same.
@@ -361,6 +373,7 @@ const sounds: [limits.MAX_SOUND_IDS]Sound = .{
     .{ .pcm_ptr = &sniper_pcm, .pcm_len = sniper_pcm.len, .gain = 1.0 }, // 18 sniper
     .{ .pcm_ptr = &lift_pcm, .pcm_len = lift_pcm.len, .gain = 0.7 }, // 19 lift
     .{ .pcm_ptr = &squeal_pcm, .pcm_len = squeal_pcm.len, .gain = 0.8 }, // 20 squeal
+    .{ .pcm_ptr = &rain_pcm, .pcm_len = rain_pcm.len, .gain = 0.10 }, // 21 rain
 };
 
 /// Look up a sound by `sound_id`. Returns the silence sentinel for
@@ -478,7 +491,8 @@ test "totalBytes: sums all PCM lengths" {
         @as(u32, land_pcm.len * @sizeOf(i16)) + // slot 17
         @as(u32, sniper_pcm.len * @sizeOf(i16)) + // slot 18
         @as(u32, lift_pcm.len * @sizeOf(i16)) + // slot 19
-        @as(u32, squeal_pcm.len * @sizeOf(i16)); // slot 20
+        @as(u32, squeal_pcm.len * @sizeOf(i16)) + // slot 20
+        @as(u32, rain_pcm.len * @sizeOf(i16)); // slot 21
     try testing.expectEqual(expected, totalBytes());
 }
 

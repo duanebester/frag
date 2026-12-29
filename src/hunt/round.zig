@@ -30,6 +30,7 @@ const snapshot = @import("../core/snapshot.zig");
 const socket = @import("../platform/socket.zig");
 const tick = @import("../sim/tick.zig");
 const vitals = @import("../sim/health.zig");
+const skies = @import("weather.zig");
 
 /// A day is this many levels long. The first starts by day and the last is
 /// played at night, and then a new day begins.
@@ -75,6 +76,8 @@ pub const Round = struct {
     squeals: [limits.MAX_HOGS]u8,
     /// -1 by day, 0 at dusk and 1 at night (`darken`).
     night: f32,
+    /// What the sky does on this level (`darken`).
+    weather: skies.Weather,
     /// Hogs that live. None comes back before the next level.
     living: u32,
     /// Whether the field for the next level stands already.
@@ -109,6 +112,7 @@ pub const Round = struct {
         self.cleared = @splat(false);
         self.squeals = @splat(0);
         self.night = nightOn(1, 0);
+        self.weather = skies.over(0, 0);
         self.living = 0;
         self.ready = false;
         self.astray = false;
@@ -323,15 +327,17 @@ fn nightOn(level_number: u32, spent: f32) f32 {
     return @min(-1 + LEVEL_NIGHT * (past + spent), 1);
 }
 
-/// Read the clock. A server and those who joined it know the same level and
-/// time, so it is as dark for all of them.
+/// Read the clock. A server and those who joined it know the same level, seed
+/// and time, so it is as dark for all of them, and rains on all.
 fn darken(self: *Round) void {
     const state = &self.ground.?.sim.match;
     assert(state.time_limit_ticks > 0);
     assert(state.time_left_ticks <= state.time_limit_ticks);
-    const spent: f32 = @floatFromInt(state.time_limit_ticks - state.time_left_ticks);
+    const past: f32 = @floatFromInt(state.time_limit_ticks - state.time_left_ticks);
     // The next field stands already while the last round's clock is still up.
-    self.night = nightOn(self.level_number, if (self.ready) 0 else spent / @as(f32, @floatFromInt(state.time_limit_ticks)));
+    const spent = if (self.ready) 0 else past / @as(f32, @floatFromInt(state.time_limit_ticks));
+    self.night = nightOn(self.level_number, spent);
+    self.weather = skies.over(self.seed, spent);
 }
 
 const testing = std.testing;
