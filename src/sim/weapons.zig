@@ -107,6 +107,20 @@ const SNIPER: Spec = .{
     .tracer_radius_m = 2 * TRACER_RADIUS_M,
 };
 
+/// The rifle with one round for each pull. The pause is only as long as
+/// between the rounds of a burst, which is faster than anyone can tap.
+const SINGLE: Spec = single: {
+    var spec = RIFLE;
+    spec.burst_rounds = 1;
+    spec.round_interval_ticks = 0;
+    spec.recovery_ticks = BURST_ROUND_INTERVAL_TICKS;
+    break :single spec;
+};
+
+/// What the trigger does. `burst` fires for as long as it is held. A game with
+/// single shots uses the other two: `spent` until it is let go.
+pub const Trigger = enum(u8) { burst, ready, spent };
+
 comptime {
     // A body shot breaks a full shield and does not kill; the second does.
     assert(SNIPER.body_damage > vitals.SHIELD_HP);
@@ -117,8 +131,6 @@ comptime {
         assert(spec.magazine_rounds % spec.burst_rounds == 0);
         assert(spec.magazine_rounds <= snapshot.PLAYER_ROUNDS_MAX);
         assert(spec.low_rounds < spec.magazine_rounds);
-        // `willFire` takes no gun to wait longer than after its own shots.
-        assert(TRADE_TICKS <= spec.recovery_ticks);
     }
 }
 
@@ -310,7 +322,8 @@ pub const Weapon = extern struct {
     /// Rounds missing from the gun that is put away (`trade`). Counted this way
     /// round, a fresh weapon needs no word about its other gun.
     spare_spent: u8 = 0,
-    _pad: [1]u8 = @splat(0),
+    /// Set by `pullOnce`.
+    trigger: Trigger = .burst,
 };
 
 /// Twelve whole bursts, enough for two kills with some misses.
@@ -363,7 +376,7 @@ pub fn initInPlace(self: *Weapon) void {
     self.reload_ticks = 0;
     self.kind = .rifle;
     self.spare_spent = 0;
-    self._pad = @splat(0);
+    self.trigger = .burst;
     assert(self.fire_cooldown_ticks == 0);
     assert(self.shots_fired == 0);
 }
@@ -987,7 +1000,7 @@ pub fn update(
     out.last_shot_distance_m = 0;
 
     if (!fires) return stepReload(weapon, inputs, out);
-    if (weapon.burst_remaining == 0) weapon.burst_remaining = specOf(weapon.kind).burst_rounds;
+    if (weapon.burst_remaining == 0) weapon.burst_remaining = firingSpec(weapon).burst_rounds;
     // `willFire` refuses an empty magazine, so neither count can wrap.
     assert(weapon.burst_remaining > 0);
     assert(weapon.rounds > 0);
@@ -999,10 +1012,35 @@ pub fn update(
     tryFireShot(weapon, inputs, rings, out);
 }
 
+/// How the gun fires, which for the rifle depends on its trigger.
+fn firingSpec(weapon: *const Weapon) *const Spec {
+    const spec = if (weapon.kind == .rifle and weapon.trigger != .burst) &SINGLE else specOf(weapon.kind);
+    assert(spec.burst_rounds > 0);
+    assert(spec.magazine_rounds == specOf(weapon.kind).magazine_rounds);
+    return spec;
+}
+
+/// Let one pull of the trigger fire the rifle once. A pull that comes too
+/// early still counts while it is held, so a quick finger loses no shot.
+pub fn pullOnce(weapon: *Weapon, cmd: *input_state.FrameCommand) void {
+    assert(weapon.burst_remaining == 0);
+    if (weapon.trigger == .burst or cmd.fire <= 0.5) weapon.trigger = .ready;
+    if (weapon.trigger == .spent) {
+        // The sniper's bolt is slow enough by itself.
+        if (weapon.kind == .rifle) cmd.fire = 0;
+    } else if (willFire(weapon, cmd.fire)) {
+        weapon.trigger = .spent;
+        return;
+    }
+    assert(weapon.kind != .rifle or !willFire(weapon, cmd.fire));
+}
+
 /// Share the pre-decrement fire gate with the sim's hitbox builders.
 pub fn willFire(weapon: *const Weapon, trigger: f32) bool {
-    assert(weapon.burst_remaining < specOf(weapon.kind).burst_rounds);
-    assert(weapon.fire_cooldown_ticks <= specOf(weapon.kind).recovery_ticks);
+    const spec = firingSpec(weapon);
+    assert(weapon.burst_remaining < spec.burst_rounds);
+    // After a shot, or after changing guns.
+    assert(weapon.fire_cooldown_ticks <= @max(spec.recovery_ticks, TRADE_TICKS));
     if (weapon.rounds == 0 or reloadAge(weapon) != null) return false;
     return weapon.fire_cooldown_ticks <= 1 and (weapon.burst_remaining > 0 or trigger > 0.5);
 }
@@ -1086,7 +1124,7 @@ pub fn tryFireShot(
     assert(weapon.fire_cooldown_ticks == 0);
     assert(out.audio_event_count == 0);
 
-    const spec = specOf(weapon.kind);
+    const spec = firingSpec(weapon);
     weapon.fire_cooldown_ticks = if (weapon.burst_remaining == 0) spec.recovery_ticks else spec.round_interval_ticks;
     weapon.shots_fired += 1;
     weapon.event_flags |= EVENT_FIRED_THIS_TICK;
@@ -1299,7 +1337,7 @@ pub fn throwAge(weapon: *const Weapon) ?u8 {
 /// Take the trigger away while the rifle is being swung. A burst does not
 /// resume after the swing.
 pub fn holsterForSwing(weapon: *Weapon, cmd: *input_state.FrameCommand, player: *const pawn.Player) void {
-    assert(weapon.burst_remaining < specOf(weapon.kind).burst_rounds);
+    assert(weapon.burst_remaining < firingSpec(weapon).burst_rounds);
     if (!pawn.swingBlocksFire(player)) return;
     cmd.fire = 0;
     weapon.burst_remaining = 0;

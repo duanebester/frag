@@ -20,6 +20,12 @@ pub const Rules = struct {
     /// Whether the host carries two guns and may change between them at any
     /// time. Otherwise the choice is made before the first shot of a life.
     host_has_two_guns: bool = false,
+    /// Whether the host's rifle fires one round for each pull of the trigger,
+    /// as fast as they can pull it, and not bursts.
+    host_single_shots: bool = false,
+    /// What a peer's swing takes from the host. Null is a whole shield, or
+    /// everything once it is down, as between people.
+    peer_melee_damage: ?u16 = null,
     /// Whether peers recover from wounds. The host always does.
     peers_heal: bool = true,
     /// Whether a peer's swing passes over other peers. Teams would do that

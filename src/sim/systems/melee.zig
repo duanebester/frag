@@ -118,8 +118,10 @@ fn land(self: *SimState, landing: Landing) void {
     attacker.melee_spent = true;
     const hp = self.health.hp[vitals.healthIndexForId(landing.target)];
     if (hp == 0) return; // Another swing got there first this tick.
-    const outcome = damage.strike(self, .{ .attacker = landing.attacker, .target = landing.target, .damage = damageTo(hp), .kind = .melee, .from = attacker.position });
+    const by_host = landing.attacker == snapshot.PLAYER_ID_HOST;
+    const amount = if (by_host) damageTo(hp) else self.rules.peer_melee_damage orelse damageTo(hp);
+    const outcome = damage.strike(self, .{ .attacker = landing.attacker, .target = landing.target, .damage = amount, .kind = .melee, .from = attacker.position });
     assert(outcome != .already_dead);
     damage.play(self, sounds.SOUND_ID_PUNCH, weapons.FIRE_VOICE_PRIORITY, damage.playerOf(self, landing.target).position);
-    if (landing.attacker == snapshot.PLAYER_ID_HOST) damage.confirmHostHit(self, outcome == .killed);
+    if (by_host) damage.confirmHostHit(self, outcome == .killed);
 }

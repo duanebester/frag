@@ -480,6 +480,8 @@ fn returnUnusedInput(state: *commands.InputState, frame_cmd: *const commands.Fra
     state.mouse_delta_x += frame_cmd.mouse_delta_x;
     state.mouse_delta_y += frame_cmd.mouse_delta_y;
     if (frame_cmd.melee != 0) state.melee_tapped = true;
+    // A trigger still held needs no reminder, and one would outlast it.
+    if (frame_cmd.fire > 0.5 and !state.held_mouse_left) state.fire_tapped = true;
     if (frame_cmd.grenade != 0) state.grenade_tapped = true;
     if (frame_cmd.reload != 0) state.reload_tapped = true;
     if (frame_cmd.jump != 0) state.jump_tapped = true;

@@ -151,6 +151,8 @@ pub const InputState = struct {
     // `takeFrame` maps it onto `FrameCommand.fire`, which the weapon
     // sim reads as the trigger-pull each tick.
     held_mouse_left: bool,
+    /// Like `melee_tapped`, for a quick shot.
+    fire_tapped: bool,
     /// Looking through the scope. A click of the wheel turns it on or off,
     /// and the engine turns it off when the rifle leaves the shoulder. The
     /// sim never sees it, because zooming only changes the view and how far
@@ -222,6 +224,7 @@ pub fn initInPlace(self: *InputState) void {
     self.sync_tapped = false;
     self.build_tapped = null;
     self.held_mouse_left = false;
+    self.fire_tapped = false;
     self.zoomed = false;
     self.weapon = .rifle;
     self.mouse_delta_x = 0;
@@ -289,6 +292,7 @@ pub fn applyEvent(self: *InputState, ev: input.Event) void {
             // The click that recaptures the mouse is not a shot.
             .left => if (self.look_captured) {
                 self.held_mouse_left = true;
+                self.fire_tapped = true;
             } else {
                 self.look_captured = true;
             },
@@ -371,6 +375,7 @@ fn applyEscape(self: *InputState) void {
     if (self.look_captured) {
         self.look_captured = false;
         self.held_mouse_left = false;
+        self.fire_tapped = false;
         self.zoomed = false;
     } else {
         self.quit_requested = true;
@@ -505,7 +510,7 @@ pub fn takeFrame(self: *InputState) FrameCommand {
         .move_forward = std.math.clamp(signedHeld(self.held_w, self.held_s) + self.stick_forward, -1, 1),
         .move_right = std.math.clamp(signedHeld(self.held_d, self.held_a) + self.stick_right, -1, 1),
         .jump = oneIfHeld(self.held_space or self.jump_tapped),
-        .fire = oneIfHeld(self.held_mouse_left),
+        .fire = oneIfHeld(self.held_mouse_left or self.fire_tapped),
         .mouse_delta_x = std.math.clamp(self.mouse_delta_x, -limits.MAX_LOOK_POINTS_PER_TICK, limits.MAX_LOOK_POINTS_PER_TICK),
         .mouse_delta_y = std.math.clamp(self.mouse_delta_y, -limits.MAX_LOOK_POINTS_PER_TICK, limits.MAX_LOOK_POINTS_PER_TICK),
         .melee = @intFromBool(self.held_melee or self.melee_tapped),
@@ -514,6 +519,7 @@ pub fn takeFrame(self: *InputState) FrameCommand {
         .reload = @intFromBool(self.held_reload or self.reload_tapped),
     };
     self.melee_tapped = false;
+    self.fire_tapped = false;
     self.grenade_tapped = false;
     self.reload_tapped = false;
     self.jump_tapped = false;
@@ -813,7 +819,7 @@ test "left mouse button down/up flips held_mouse_left" {
     try testing.expectEqual(@as(f32, 0.0), cmd_b.fire);
 }
 
-test "a melee or jump tap between two frames is sent once" {
+test "a shot, melee or jump tapped between two frames is sent once" {
     var s: InputState = undefined;
     initInPlace(&s);
     applyEvent(&s, keyDown(KEY_F));
@@ -824,6 +830,12 @@ test "a melee or jump tap between two frames is sent once" {
     applyEvent(&s, keyUp(KEY_SPACE));
     try testing.expectEqual(1, takeFrame(&s).jump);
     try testing.expectEqual(0, takeFrame(&s).jump);
+    s.look_captured = true;
+    for ([_]input.EventTag{ .mouse_button_down, .mouse_button_up }) |tag| {
+        applyEvent(&s, .{ .tag = tag, .timestamp_ns = 0, .data = .{ .mouse_button = .{ .button = .left, .x = 0, .y = 0, .click_count = 1 } } });
+    }
+    try testing.expectEqual(1, takeFrame(&s).fire);
+    try testing.expectEqual(0, takeFrame(&s).fire);
 }
 
 test "holding the grenade key throws once" {
