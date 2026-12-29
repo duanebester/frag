@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const builtin = @import("builtin");
 
 const accel = @import("../core/bvh.zig");
 const counsels = @import("counsel.zig");
@@ -34,6 +35,9 @@ const vitals = @import("../sim/health.zig");
 const weapons = @import("../sim/weapons.zig");
 
 const HZ = limits.SIM_HZ;
+/// Turning and aiming take longer with a phone in the hands than with a mouse.
+/// The numbers that depend on it make an attack on a phone easier to stop.
+const ON_PHONE = builtin.target.os.tag == .ios;
 /// Shares of a player's run.
 const AMBLE: f32 = 0.22;
 const TROT: f32 = 0.45;
@@ -57,7 +61,7 @@ const FIGHT_JOIN_M: f32 = 35;
 /// It gives up when he got this far away.
 const FIGHT_LOST_M: f32 = 45;
 /// Share of a player's run. Nobody gets away from it by walking backwards.
-const FIGHT_PACE: f32 = 1.45;
+const FIGHT_PACE: f32 = if (ON_PHONE) 1.1 else 1.45;
 /// Before it goes for him, a hog squeals and lowers its head for this long, so
 /// that he can turn around. The nod is quick, or he would not see it.
 const WARN_TICKS: u32 = 3 * HZ / 4;
@@ -113,7 +117,7 @@ const RAMP_FOOT_Y: f32 = hog_field.RAMP.foot_y - 1.2;
 const RAIDERS: u32 = 4;
 /// No more than this many charge or fight at once. The others stay in cover
 /// or run, so the hunter never meets the whole herd.
-const CHARGERS_MAX: u32 = 3;
+const CHARGERS_MAX: u32 = if (ON_PHONE) 2 else 3;
 /// Hogs that charge keep this far apart where they have the room, and one
 /// that follows another stops at the shorter distance. A line of them up the
 /// ramp then gives the hunter a target at a time.
