@@ -16,7 +16,7 @@ struct Vertex {
 
 struct PeerInstance {
     float4 centre; // xyz = capsule centre, w = seconds since death, 0 alive
-    float4 facing; // cos yaw, sin yaw, stride angle, stride size
+    float4 facing; // cos and sin of yaw times its size, stride angle, stride size
     float4 color;  // rgb = team tint, a = hit flash
     float4 push;   // xyz = velocity a kill gives the pieces, w = 1 if shielded, or a species' dip
 };

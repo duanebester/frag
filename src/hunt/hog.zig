@@ -14,6 +14,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const figure = @import("../geom/figure.zig");
+const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const plates = @import("../geom/plates.zig");
 
@@ -134,7 +135,29 @@ pub fn isBraced(pitch: f32) bool {
     return pitch < (BRACED_PITCH - DIP_MAX) / 2;
 }
 
-/// How close the middles of two hogs may come. Behind one another, the
+/// How large the hog in each slot is, where 1 is the mesh as it is baked. The
+/// slot decides, because the server, everybody who joined and the rewinding of
+/// shots all know it, so none of them can take a hog for another size. The
+/// average is 1, and any first few are a mixed lot.
+///
+/// The largest still fits behind a bale. Its snout just reaches the hay, and
+/// only its ridge shows over the top.
+const SIZES = [limits.MAX_HOGS]f32{ 1.0, 0.75, 1.2, 0.9, 1.1, 0.8, 1.0, 1.25 };
+
+pub fn sizeOf(slot: u32) f32 {
+    assert(slot < limits.MAX_HOGS);
+    const size = SIZES[slot];
+    assert(size > 0.5);
+    return size;
+}
+
+comptime {
+    var sum: f32 = 0;
+    for (SIZES) |size| sum += size;
+    assert(@abs(sum / limits.MAX_HOGS - 1) < 0.01);
+}
+
+/// How close the middles of two hogs may come, whatever their size. Behind one another, the
 /// snout of one then brushes the tail of the next. More would be too much: the
 /// bales of a row stand 1.72 m apart, and a hog has to fit behind each.
 pub const TOUCH_M: f32 = 1.7;
@@ -147,8 +170,21 @@ pub const Volume = struct { x: f32, low: f32, high: f32, radius: f32, head: bool
 /// feet, which a gallop throws out under the chin.
 pub const VOLUME_COUNT: u32 = 7;
 
-/// Where bullets hit a hog whose head is turned down by `dip` radians.
-pub fn volumes(dip: f32) [VOLUME_COUNT]Volume {
+/// Where bullets hit a hog of this size whose head is turned down by `dip`
+/// radians. It grows from the ground up, so its feet stay there.
+pub fn volumes(dip: f32, size: f32) [VOLUME_COUNT]Volume {
+    assert(size > 0);
+    var all = usualVolumes(dip);
+    for (&all) |*volume| {
+        volume.x *= size;
+        volume.low *= size;
+        volume.high *= size;
+        volume.radius *= size;
+    }
+    return all;
+}
+
+fn usualVolumes(dip: f32) [VOLUME_COUNT]Volume {
     assert(dip >= 0);
     assert(dip <= DIP_MAX);
     // The middle of the head, turned about the neck like the plates.
@@ -181,7 +217,7 @@ test "every plate of a hog can be hit, head up or down" {
     // The tail is the one exception: it is as thin as a finger.
     const mesh = comptime bake();
     for ([_]f32{ 0, 0.3, DIP_MAX }) |dip| {
-        const all = volumes(dip);
+        const all = volumes(dip, 1);
         for (mesh.vertices, 0..) |*vertex, index| {
             const place = vertex.position;
             const level = math.Vec3.init(place.x(), place.y(), place.z() - GROUND_Z);
@@ -210,7 +246,7 @@ test "a hog stands on the ground and its volumes are not much larger than it" {
         high = high.max(vertex.position);
     }
     try testing.expectApproxEqAbs(GROUND_Z, low.z(), 0.02);
-    for (volumes(0)) |volume| {
+    for (volumes(0, 1)) |volume| {
         try testing.expect(volume.x + volume.radius < high.x() + 0.1);
         try testing.expect(volume.x - volume.radius > low.x() - 0.1);
         try testing.expect(volume.radius < high.y() + 0.1);

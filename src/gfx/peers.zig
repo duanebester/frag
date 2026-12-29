@@ -120,6 +120,8 @@ const Reaction = struct {
     death_ns: u64,
     stride_angle: f32,
     stride_size: f32,
+    /// Always 1 for people.
+    size: f32,
     /// How far a species' head is down. Null for people.
     dip: ?f32,
 };
@@ -139,6 +141,7 @@ pub fn peerFrameInitInPlace(self: *PeerFrame) void {
         .death_ns = 0,
         .stride_angle = 0,
         .stride_size = 0,
+        .size = 1,
         .dip = null,
     };
     self.reactions = @splat(self.own);
@@ -196,6 +199,8 @@ pub const Species = struct {
     /// Ground covered by one full stride at a walk and at a full run.
     step_m: f32,
     bound_m: f32,
+    /// How large the one in `slot` is drawn, where 1 is the mesh as it is.
+    sizeOf: *const fn (slot: u32) f32,
     /// How far down the head is of one that looks along `pitch`.
     dipOf: *const fn (pitch: f32) f32,
 };
@@ -400,9 +405,13 @@ fn appendPeers(frame: *PeerFrame, inputs: *const ProduceInputs, species: ?*const
         observe(reaction, player, inputs);
         if (player.health > 0) {
             reaction.pose = blendedPose(inputs.prev, player, id, inputs.alpha);
-            const stride_m = if (species) |own| std.math.lerp(own.step_m, own.bound_m, @min(reaction.stride_size, 1)) else STRIDE_LENGTH_M;
+            if (species) |own| {
+                reaction.size = own.sizeOf(id);
+                reaction.dip = own.dipOf(player.look_pitch);
+            }
+            // Longer legs take longer steps, or their feet would slide.
+            const stride_m = if (species) |own| reaction.size * std.math.lerp(own.step_m, own.bound_m, @min(reaction.stride_size, 1)) else STRIDE_LENGTH_M;
             run(reaction, player.velocity.linear, step_s, stride_m);
-            if (species) |own| reaction.dip = own.dipOf(player.look_pitch);
         } else {
             if (reaction.death_ns == 0) continue;
             if (secondsSince(reaction.death_ns, inputs.now_ns) >= WRECK_SECONDS) continue;
@@ -528,9 +537,10 @@ fn appendPeer(frame: *PeerFrame, reaction: *const Reaction, tint: [3]f32, now_ns
 }
 
 /// Encode one player. Yaw's `cos`/`sin` are worked out here so the vertex
-/// shader rotates without trig.
+/// shader rotates without trig. Times the size, they also scale.
 fn instanceOf(reaction: *const Reaction, tint: [3]f32, now_ns: u64) shaders.PeerInstance {
     assert(reaction.stride_size >= 0);
+    assert(reaction.size > 0);
     const pose = reaction.pose;
     assert(pose.position.isFinite());
     const fade = 1.0 - @min(secondsSince(reaction.hit_ns, now_ns) / HIT_FLASH_SECONDS, 1.0);
@@ -540,7 +550,7 @@ fn instanceOf(reaction: *const Reaction, tint: [3]f32, now_ns: u64) shaders.Peer
 
     return .{
         .centre = math.Vec4.fromVec3(pose.position, dead_s),
-        .facing = math.Vec4.init(@cos(pose.yaw), @sin(pose.yaw), reaction.stride_angle, reaction.stride_size),
+        .facing = math.Vec4.init(reaction.size * @cos(pose.yaw), reaction.size * @sin(pose.yaw), reaction.stride_angle, reaction.stride_size),
         .color = math.Vec4.init(tint[0], tint[1], tint[2], flash),
         .push = math.Vec4.fromVec3(reaction.push, reaction.dip orelse if (reaction.shielded) 1.0 else 0.0),
     };

@@ -22,6 +22,6 @@ const places = std.fmt.comptimePrint(
 /// so the two cannot disagree.
 pub const figure_msl: [:0]const u8 = "#define OUTDOORS 1\n#define SPECIES 1\n" ++ sunlight ++ @embedFile("harvest.metal") ++ shaders.peer_common ++ joints ++ @embedFile("hog.metal");
 const joints = std.fmt.comptimePrint(
-    "constant float2 HOG_FRONT_HIP = float2({d}, {d}), HOG_REAR_HIP = float2({d}, {d}), HOG_NECK = float2({d}, {d});\nconstant float HOG_KNEE_Z = {d};\n",
-    .{ anatomy.FRONT_HIP[0], anatomy.FRONT_HIP[1] + anatomy.GROUND_Z, anatomy.REAR_HIP[0], anatomy.REAR_HIP[1] + anatomy.GROUND_Z, anatomy.NECK[0], anatomy.NECK[1] + anatomy.GROUND_Z, anatomy.KNEE_Z + anatomy.GROUND_Z },
+    "constant float2 HOG_FRONT_HIP = float2({d}, {d}), HOG_REAR_HIP = float2({d}, {d}), HOG_NECK = float2({d}, {d});\nconstant float HOG_KNEE_Z = {d}, HOG_GROUND_Z = {d};\n",
+    .{ anatomy.FRONT_HIP[0], anatomy.FRONT_HIP[1] + anatomy.GROUND_Z, anatomy.REAR_HIP[0], anatomy.REAR_HIP[1] + anatomy.GROUND_Z, anatomy.NECK[0], anatomy.NECK[1] + anatomy.GROUND_Z, anatomy.KNEE_Z + anatomy.GROUND_Z, anatomy.GROUND_Z },
 );

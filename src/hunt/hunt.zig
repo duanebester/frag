@@ -53,6 +53,7 @@ const hog: figures.Species = .{
     .tint = .{ 1.0, 0.62, 0.18 },
     .step_m = 1.25,
     .bound_m = 2.8,
+    .sizeOf = anatomy.sizeOf,
     .dipOf = anatomy.dipOf,
 };
 

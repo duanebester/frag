@@ -199,6 +199,8 @@ unless `--gun` names another. It fires for as long as you hold the trigger, and
 Hogs are pests. Eight things stand in the lanes: crates, troughs, beehives and
 pumpkins. The herd wins the level when it has wrecked five of them. You win
 when you have shot every hog, or if the farm still stands when time runs out.
+No two hogs need be the same size. The largest takes eleven rounds to the
+body and the smallest seven, and one to the head kills any of them.
 A hog you shoot stays dead until the next level, and the last one comes for
 you instead of hiding. Every level after the first is a new field, made up
 while the scoreboard is showing.
@@ -213,7 +215,7 @@ their tusks kill you, and then nobody guards the farm.
 On foot you are the prey. A hog that you walk up to turns on you, faster than
 you can back away, and up to two more come to help it. On an iPhone it is only
 one more, and they are slower. On the Mac its skull
-stops a round while it charges, so that takes nine hits. Before any charge a
+stops a round while it charges, so that takes seven to eleven hits. Before any charge a
 hog squeals and stands with its head down for a moment, so turn to the side you
 hear it on. While you are
 off the stand the others go for the farm.

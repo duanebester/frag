@@ -34,6 +34,9 @@ static float3 gait(float3 p, float joint, PeerInstance peer) {
     }
     // A gallop bounces and rocks.
     p.z += run * (0.06 * abs(sin(angle)) + 0.07 * sin(angle + 0.8) * p.x);
+    // `pose` turns it with `facing`, which also scales what is level. The rest
+    // grows from the ground up, so that every hog stands on it.
+    p.z = HOG_GROUND_Z + (p.z - HOG_GROUND_Z) * length(peer.facing.xy);
     return p;
 }
 

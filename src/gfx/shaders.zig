@@ -895,7 +895,8 @@ pub fn sunlightStepping(comptime metres: f32) [:0]const u8 {
 pub const PeerInstance = extern struct {
     /// Capsule centre; `.w` is seconds since death, 0 while alive.
     centre: math.Vec4,
-    /// Cos and sin of yaw, then the stride's angle and size in `[0, 1]`.
+    /// Cos and sin of yaw, both times how large it is drawn (1 for people),
+    /// then the stride's angle and size in `[0, 1]`.
     facing: math.Vec4,
     /// Linear team tint; `.w` is the hit flash in `[0, 1]`.
     color: math.Vec4,

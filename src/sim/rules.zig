@@ -21,8 +21,9 @@ const weapons = @import("weapons.zig");
 pub const Rules = struct {
     /// Whether any gun kills with one hit to the head, shield or not.
     head_kills: bool = false,
-    /// What a hit to the body does at least, whatever the gun says.
-    body_damage_min: u16 = 0,
+    /// What a hit to the body of `target`, a slot in the health table, does at
+    /// least, whatever the gun says. Null leaves it to the gun.
+    bodyDamageMin: ?*const fn (target: u32) u16 = null,
     /// Whether anyone has grenades to throw.
     grenades: bool = true,
     /// Whether everybody carries two guns and may change between them at any

@@ -18,11 +18,12 @@ const vitals = @import("../sim/health.zig");
 const weapons = @import("../sim/weapons.zig");
 
 /// A round to the head kills a hog, except where `HARD_SKULL` says otherwise.
-/// Nine rounds into a hog's body kill it, which is 0.6 s of steady fire. With a
-/// player's numbers it would take fifteen, and it bolts at the first. When the
-/// rifle fired once for each pull it was five, and with that a rifle that
-/// fires on and on made the herd harmless.
-const DAMAGE_PER_HIT: u16 = 13;
+/// So many rounds into the body kill a hog of the usual size, which is 0.6 s of
+/// steady fire. A larger one takes more and a smaller one fewer. With a player's
+/// numbers it would take fifteen, and it bolts at the first. When the rifle
+/// fired once for each pull it was five, and with that a rifle that fires on
+/// and on made the herd harmless.
+const ROUNDS_TO_KILL: f32 = 9;
 /// Eight gores kill the hunter. With a player's numbers it would be two, and a
 /// charge was over before he could turn around.
 const DAMAGE_PER_GORE: u16 = 15;
@@ -37,8 +38,6 @@ const HARD_SKULL = builtin.target.os.tag != .ios;
 
 comptime {
     assert(RUN_M_S < pawn.WALK_SPEED_M_S);
-    assert(8 * @as(u32, DAMAGE_PER_HIT) < vitals.MAX_HP);
-    assert(9 * @as(u32, DAMAGE_PER_HIT) >= vitals.MAX_HP);
     assert(7 * @as(u32, DAMAGE_PER_GORE) < vitals.MAX_HP);
     assert(8 * @as(u32, DAMAGE_PER_GORE) >= vitals.MAX_HP);
     assert(limits.MAX_HOGS * anatomy.VOLUME_COUNT <= limits.MAX_HIT_CAPSULES);
@@ -47,7 +46,7 @@ comptime {
 pub const rules: rulebook.Rules = .{
     // Hogs wear no shield.
     .head_kills = true,
-    .body_damage_min = DAMAGE_PER_HIT,
+    .bodyDamageMin = bodyDamageMin,
     .full_auto = true,
     .two_guns = true,
     .grenades = false,
@@ -93,6 +92,15 @@ comptime {
     }
 }
 
+/// Every hog has the same health, so its size changes what a round takes of it.
+fn bodyDamageMin(target: u32) u16 {
+    // Hogs do not shoot, and hunters cannot hurt one another.
+    assert(target < limits.MAX_HOGS);
+    const rounds: u16 = @intFromFloat(@round(ROUNDS_TO_KILL * anatomy.sizeOf(target)));
+    assert(rounds > 0);
+    return std.math.divCeil(u16, vitals.MAX_HP, rounds) catch unreachable; // `rounds` is not 0
+}
+
 fn volumesWith(comptime hard_skull: bool) *const fn (*[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, *u32, *const rulebook.Stance, u32) void {
     return struct {
         fn append(out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u32, hog: *const rulebook.Stance, id: u32) void {
@@ -110,7 +118,7 @@ fn appendVolumes(out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u
     const speed = @sqrt(hog.velocity.x() * hog.velocity.x() + hog.velocity.y() * hog.velocity.y());
     // One that lowers its head to charge shows him the same bone.
     const skull = hard_skull and (speed > RUN_M_S or anatomy.isBraced(hog.pitch));
-    for (anatomy.volumes(anatomy.dipOf(hog.pitch))) |volume| {
+    for (anatomy.volumes(anatomy.dipOf(hog.pitch), anatomy.sizeOf(id))) |volume| {
         out[count.*] = .{
             .centre = math.Vec3.init(
                 hog.position.x() + volume.x * @cos(hog.yaw),
@@ -244,6 +252,30 @@ test "hunt: a rifle kills a hog with one round to the head or nine to the body" 
         }
         try testing.expectEqual(0, rig.sim.health.hp[0]);
         try testing.expectEqual(case.rounds, rig.sim.host_capsule_hits_landed);
+    }
+}
+
+test "hunt: a hog can be hit as far as it reaches, and the larger it is the more rounds it takes" {
+    // The usual hog reaches 0.99 m forward and 1.10 m up. The others are
+    // measured against that, with their feet on the same ground.
+    for ([_]struct { slot: u32, size: f32, rounds: u32 }{ .{ .slot = 1, .size = 0.75, .rounds = 7 }, .{ .slot = 0, .size = 1, .rounds = 9 }, .{ .slot = 7, .size = 1.25, .rounds = 11 } }) |hog| {
+        const stance: rulebook.Stance = .{ .position = math.Vec3.init(8, 0, -anatomy.GROUND_Z), .velocity = math.Vec3.zero, .yaw = std.math.pi / 2.0, .pitch = 0 };
+        var volumes: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
+        var count: u32 = 0;
+        rules.appendVolumes.?(&volumes, &count, &stance, hog.slot);
+        var front: f32 = 0;
+        var top: f32 = 0;
+        for (volumes[0..count]) |*volume| {
+            front = @max(front, volume.centre.y() + volume.radius);
+            top = @max(top, volume.centre.z() + volume.height / 2);
+            // Nothing sinks into the ground or floats when it grows.
+            try testing.expect(volume.centre.z() - volume.height / 2 >= -1e-4);
+        }
+        try testing.expectApproxEqAbs(0.99 * hog.size, front, 0.02);
+        try testing.expectApproxEqAbs(1.10 * hog.size, top, 0.02);
+        const damage = rules.bodyDamageMin.?(hog.slot);
+        try testing.expect(damage * hog.rounds >= vitals.MAX_HP);
+        try testing.expect(damage * (hog.rounds - 1) < vitals.MAX_HP);
     }
 }
 

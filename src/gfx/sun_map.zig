@@ -118,7 +118,8 @@ pub fn markFigures(self: *SunMap, casters: []const shaders.PeerInstance) void {
         // Pieces fly up to half again as fast as the push and get some speed
         // of their own. See `fly` in `peers.metal`.
         const push = math.Vec3.init(caster.push.x(), caster.push.y(), caster.push.z());
-        const reach = FIGURE_REACH_M + caster.centre.w() * (1.5 * push.length() + 6);
+        const size = std.math.hypot(caster.facing.x(), caster.facing.y());
+        const reach = FIGURE_REACH_M * size + caster.centre.w() * (1.5 * push.length() + 6);
         const across = cellSpan(middle.x() * 0.5 + 0.5, 0.5 * reach * rowLength(&self.matrix, 0)) orelse continue;
         const down = cellSpan(0.5 - middle.y() * 0.5, 0.5 * reach * rowLength(&self.matrix, 1)) orelse continue;
         for (down.first..down.last + 1) |row| for (across.first..across.last + 1) |column| {

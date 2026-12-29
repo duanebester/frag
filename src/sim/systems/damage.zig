@@ -90,7 +90,7 @@ pub fn applyDamageFromCapsuleHit(
     const spec = weapons.specOf(weaponOf(self, firer_id).kind);
     const damage: u16 = switch (weapon_out.last_shot_region) {
         .head => if (spec.pierces_shield or self.rules.head_kills) vitals.MAX_HP else vitals.headshotDamage(&self.health, target_id),
-        .body => @max(spec.body_damage, self.rules.body_damage_min),
+        .body => if (self.rules.bodyDamageMin) |least| @max(spec.body_damage, least(vitals.healthIndexForId(target_id))) else spec.body_damage,
     };
 
     _ = strike(self, .{
