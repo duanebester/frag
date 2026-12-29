@@ -30,7 +30,7 @@ const ORDERS = "Orders:\n" ++
     "hide: each hog stands still behind a bale of hay, out of sight. Good under fire, but it wins nothing.\n" ++
     "raid: four hogs, or six once the herd is experienced, run to the goods on 'side' and ram them, while the others stay hidden. A raid ends after two wrecks or three losses. The way to win. Pick the side the hunter does not look at, or where raids cost the fewest hogs. Best while the hunter is down.\n" ++
     "gather: the herd bands together unseen behind the rows of bales on 'side'. Every charge starts with it.\n" ++
-    "charge: up to three of the hogs in cover rush up the stand and gore the hunter, and the others stay hidden. It takes many gores to bring him down, but then he cannot guard the farm for a while. The last hog always charges. Possible after gather, once three are in cover. Give it as soon as most are in cover.\n";
+    "charge: up to three of the hogs in cover rush up the stand and gore the hunter, and the others stay hidden. It takes many gores to bring him down, but then he cannot guard the farm for a while. The last hog always charges. A hog that the hunter walks up to on the ground turns on him without an order, and while he is down there nobody watches the rest of the farm. Possible after gather, once three are in cover. Give it as soon as most are in cover.\n";
 const RULES = SETTING ++ ORDERS ++
     "Use what earlier levels taught you, and follow your plan unless it fails. Pick one of the orders that are possible now. Give the reason in at most ten words.";
 const REVIEW = SETTING ++ ORDERS ++

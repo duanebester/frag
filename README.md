@@ -186,6 +186,15 @@ and charges up the stand's ramp. Three hogs charge at a time and four raid, or
 up to six once the herd is experienced. The others stay hidden. Eight hits from
 their tusks kill you, and then nobody guards the farm.
 
+On foot you are the prey. A hog that you walk up to turns on you, faster than
+you can back away, and up to two more come to help it. On the Mac its skull
+stops a round while it runs, so a charging hog takes five hits. While you are
+off the stand the others go for the farm.
+
+The row of bars at the bottom is the farm, from west to east. A bar turns orange
+while hogs ram that good, and red once it is wrecked. The good itself then has a
+bar over it, or an orange arc says where to turn.
+
 It takes what it learned into the next level: what it knows how to do, and what
 raids and charges on each side gained and cost. That is kept in
 `~/Library/Application Support/frag/herd.zon`. Delete the file for a naive herd.

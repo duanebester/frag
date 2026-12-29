@@ -86,6 +86,8 @@ pub const EYE_HEIGHT_FROM_CENTER: f32 = 0.7;
 
 /// Horizontal run speed in m/s, the speed the wish velocity asks for.
 pub const WALK_SPEED_M_S: f32 = 6.0;
+/// The most that a command may ask for, as a share of that. No key does.
+pub const SPRINT_MAX: f32 = 1.5;
 
 /// A wish shorter than this is a walk at that share of the speed.
 const WALK_SHARE_MAX: f32 = 0.95;
@@ -570,13 +572,16 @@ fn horizontalVelocity(forward: math.Vec3, right: math.Vec3, axis_forward: f32, a
     // Idle case is the common one; early-out keeps the sqrt out of
     // the no-input frame.
     if (len_sq < 1e-6) return math.Vec3.zero;
-    // Keys always ask for full speed. A hog at a walk asks for less.
+    // Keys always ask for full speed. A hog at a walk asks for less, and one
+    // that attacks for more. A packet that did would not be read.
+    const sprint = @max(axis_forward, 1);
+    assert(sprint <= SPRINT_MAX);
     if (len_sq < WALK_SHARE_MAX * WALK_SHARE_MAX) return summed.scale(WALK_SPEED_M_S);
     const inv = 1.0 / std.math.sqrt(len_sq);
-    const result = summed.scale(WALK_SPEED_M_S * inv);
-    // Post-condition: re-normalised to exactly walk speed, so a
+    const result = summed.scale(WALK_SPEED_M_S * inv * sprint);
+    // Post-condition: re-normalised to exactly that speed, so a
     // diagonal never outruns a cardinal move.
-    assert(@abs(result.length() - WALK_SPEED_M_S) < 1e-2);
+    assert(@abs(result.length() - WALK_SPEED_M_S * sprint) < 1e-2);
     return result;
 }
 

@@ -39,6 +39,9 @@ const RAID_TICKS: u32 = 35 * HZ;
 const CHARGE_TICKS: u32 = 25 * HZ;
 /// Between two attacks the hunter gets time to reload and heal.
 const REST_TICKS: u32 = 20 * HZ;
+/// On foot the hunter sees little of the farm, so a raid follows this soon
+/// after he has left the stand and the herd has rested.
+const ABSENT_TICKS: u32 = 4 * HZ;
 /// How long a band waits for its last hogs, and how long for enough.
 const LATE_TICKS: u32 = 15 * HZ;
 const GATHER_TICKS: u32 = 45 * HZ;
@@ -244,6 +247,11 @@ pub const Leader = struct {
         const gathers = kinds.contains(.gather);
         if (!raids and !gathers) return null;
         assert(sight.tick >= self.rested);
+        // Nor is there anybody on the stand to charge.
+        if (raids and !sight.hunter_on_stand) {
+            if (sight.tick - self.rested < ABSENT_TICKS) return null;
+            return .{ .kind = .raid, .side = chooseSide(sight, &sight.memory.raids) };
+        }
         const charges = gathers and (!raids or (self.last == .raid and !sight.memory.chargesFail()));
         // A charge follows a raid sooner than a raid follows a charge, while
         // enough hogs live for one.
@@ -362,6 +370,23 @@ test "herd: raids and charges take turns, and a raid breaks off after three loss
     sight.tick += 1 + 50 * HZ;
     try testing.expect(leader.decide(&sight, null));
     try testing.expectEqual(.gather, leader.order.kind);
+}
+
+test "herd: it raids at once while the hunter is off the stand, and does not gather to charge it" {
+    for ([_]bool{ true, false }) |on_stand| {
+        var leader: Leader = undefined;
+        leader.initInPlace(100 * HZ);
+        leader.last = .raid;
+        var sight = quiet_sight;
+        sight.lessons = 6;
+        sight.hunter_on_stand = on_stand;
+        sight.tick += ABSENT_TICKS - 1;
+        _ = leader.decide(&sight, null);
+        try testing.expectEqual(.hide, leader.order.kind);
+        sight.tick += 1;
+        _ = leader.decide(&sight, null);
+        try testing.expectEqual(@as(Kind, if (on_stand) .hide else .raid), leader.order.kind);
+    }
 }
 
 test "herd: a raid makes off after two wrecks, but not while nobody guards the farm" {

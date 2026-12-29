@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const builtin = @import("builtin");
 
 const anatomy = @import("hog.zig");
 const limits = @import("../limits.zig");
@@ -16,6 +17,7 @@ const teams = @import("../sim/teams.zig");
 const vitals = @import("../sim/health.zig");
 const weapons = @import("../sim/weapons.zig");
 
+/// A round to the head kills a hog, except where `HARD_SKULL` says otherwise.
 /// Five rounds into a hog's body kill it. With a player's numbers it would
 /// take fifteen, and it bolts at the first.
 const DAMAGE_PER_HIT: u16 = 24;
@@ -23,7 +25,16 @@ const DAMAGE_PER_HIT: u16 = 24;
 /// charge was over before he could turn around.
 const DAMAGE_PER_GORE: u16 = 15;
 
+/// Faster than this a hog runs, with its skull in front. A trotting one is
+/// slower.
+const RUN_M_S: f32 = 4;
+/// Whether that skull stops a round, so that a head hit counts as one to the
+/// body. A hog that charges shows nothing but its head, and with a mouse every
+/// charge ended at the first shot. Aiming with a phone is hard enough.
+const HARD_SKULL = builtin.target.os.tag != .ios;
+
 comptime {
+    assert(RUN_M_S < pawn.WALK_SPEED_M_S);
     assert(4 * @as(u32, DAMAGE_PER_HIT) < vitals.MAX_HP);
     assert(5 * @as(u32, DAMAGE_PER_HIT) >= vitals.MAX_HP);
     assert(7 * @as(u32, DAMAGE_PER_GORE) < vitals.MAX_HP);
@@ -62,6 +73,8 @@ fn appendVolumes(out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u
     assert(count.* + anatomy.VOLUME_COUNT <= out.len);
     assert(id < snapshot.PLAYER_ID_HOST);
     const ground = hog.position.z() + anatomy.GROUND_Z;
+    const speed = @sqrt(hog.velocity.x() * hog.velocity.x() + hog.velocity.y() * hog.velocity.y());
+    const skull = HARD_SKULL and speed > RUN_M_S;
     for (anatomy.volumes(anatomy.dipOf(hog.pitch))) |volume| {
         out[count.*] = .{
             .centre = math.Vec3.init(
@@ -72,7 +85,7 @@ fn appendVolumes(out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u
             .height = volume.high - volume.low,
             .radius = volume.radius,
             .id = id,
-            .region = if (volume.head) .head else .body,
+            .region = if (volume.head and !skull) .head else .body,
             .shape = .cylinder,
         };
         count.* += 1;
@@ -157,6 +170,28 @@ test "hunt: a rifle kills a hog with one round to the head or five to the body" 
         }
         try testing.expectEqual(0, rig.sim.health.hp[0]);
         try testing.expectEqual(case.rounds, rig.sim.host_capsule_hits_landed);
+    }
+}
+
+test "hunt: the skull of a hog that runs stops a round, and that of any other does not" {
+    // Whichever way it runs. A trot is 45 percent of a run.
+    var hog: pawn.Player = undefined;
+    pawn.initInPlace(&hog, math.Vec3.init(8, 0, 1), 0);
+    const Case = struct { velocity: math.Vec3, heads: u32 };
+    for ([_]Case{
+        .{ .velocity = math.Vec3.zero, .heads = 1 },
+        .{ .velocity = math.Vec3.init(0.45 * pawn.WALK_SPEED_M_S, 0, 0), .heads = 1 },
+        .{ .velocity = math.Vec3.init(0, 0, -pawn.WALK_SPEED_M_S), .heads = 1 },
+        .{ .velocity = math.Vec3.init(0, -pawn.WALK_SPEED_M_S, 0), .heads = 0 },
+    }) |case| {
+        hog.velocity = case.velocity;
+        var volumes: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
+        var count: u32 = 0;
+        rules.appendVolumes.?(&volumes, &count, &hog, 3);
+        try testing.expectEqual(anatomy.VOLUME_COUNT, count);
+        var heads: u32 = 0;
+        for (volumes[0..count]) |*volume| heads += @intFromBool(volume.region == .head);
+        try testing.expectEqual(case.heads > 0, heads > 0);
     }
 }
 
