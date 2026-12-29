@@ -69,9 +69,10 @@ const WARN_NOD_RAD_S: f32 = 5;
 /// It throws itself at him from here. The dash covers the last metre.
 const FIGHT_DASH_M: f32 = 2.7;
 /// It swerves on its way to him, by this angle and this often, and runs
-/// straight for the last part.
-const SWERVE_RAD: f32 = 0.6;
-const SWERVE_TICKS: u32 = 7 * HZ / 8;
+/// straight for the last part. Only a little: a hog that darted from side to
+/// side did not look like one, and was no fun to shoot at.
+const SWERVE_RAD: f32 = 0.2;
+const SWERVE_TICKS: u32 = 5 * HZ / 4;
 const SWERVE_FROM_M: f32 = 4;
 /// A hog runs at least this far before it calms down.
 const BOLT_M: f32 = 20;
