@@ -3,8 +3,8 @@
 // `geom/bot_proxy.zig`. Legs run, hits flare, and a killed figure flies
 // apart here, so the CPU sends only 64 bytes per peer.
 // `OUTDOORS` is 1 on maps with a sun map; `sunlight.metal` comes first there.
-// `FIELD` is 1 on the hog field, where `harvest.metal` comes first as well and
-// everyone but the hunter is a boar (`geom/hog.zig`).
+// `SPECIES` is 1 in a game whose peers are not people (`peers.zig`). Its own
+// shaders follow this file and define the functions declared under it here.
 
 #include <metal_stdlib>
 using namespace metal;
@@ -18,7 +18,7 @@ struct PeerInstance {
     float4 centre; // xyz = capsule centre, w = seconds since death, 0 alive
     float4 facing; // cos yaw, sin yaw, stride angle, stride size
     float4 color;  // rgb = team tint, a = hit flash
-    float4 push;   // xyz = velocity a kill gives the pieces, w = 1 if shielded, or a boar's dip
+    float4 push;   // xyz = velocity a kill gives the pieces, w = 1 if shielded, or a species' dip
 };
 
 struct PeerUniforms {
@@ -43,10 +43,22 @@ struct VsPeerOut {
     float flash [[flat]];
     float shielded [[flat]];
     float glow [[flat]];
-#if FIELD
-    float heat [[flat]];
+#if SPECIES
+    float heat [[flat]]; // read by `peer_alpha` alone
 #endif
 };
+
+#if SPECIES
+// Its materials start after the runner's, who still casts the player's shadow.
+constant float SPECIES_MATERIAL = 3.0;
+// Where a point of the standing figure is while it moves.
+static float3 gait(float3 p, float joint, PeerInstance peer);
+// Sets the tint, the heat and the glow of a vertex.
+static void wear(thread VsPeerOut& out, float material, float dead);
+static float3 light_figure(VsPeerOut in, constant PeerUniforms& U, float direct);
+// What the frame's alpha says about it, for an overlay to read.
+static float peer_alpha(VsPeerOut in);
+#endif
 
 constant float GRAVITY = 14.0;
 
@@ -68,57 +80,18 @@ static float3 stride(float3 p, float joint, float4 facing) {
     return swing(p, HIP_Z, 0.42 * facing.w * sin(phase));
 }
 
-// A boar's materials start after the runner's.
-constant float HOG_HIDE = 3.0, HOG_EYE = 7.0, HOG_HEAD_JOINT = 11.0;
-// When each leg swings: front left, front right, rear left, rear right.
-// Walking, opposite corners go together. Galloping, front and rear take turns.
-constant float WALK[4] = { 0.0, M_PI_F, M_PI_F, 0.0 };
-constant float GALLOP[4] = { 0.0, 0.6, 2.9, 3.5 };
-
-// `swing`, about an axis that is not in the middle of the body.
-static float3 hinge(float3 p, float2 pivot, float angle) {
-    p.x -= pivot.x;
-    p = swing(p, pivot.y, angle);
-    p.x += pivot.x;
-    return p;
-}
-
-// `push.w` is how far the head is turned down to graze.
-static float3 gait(float3 p, float joint, PeerInstance peer) {
-    float angle = peer.facing.z;
-    float run = smoothstep(0.35, 0.75, peer.facing.w);
-    if (joint == HOG_HEAD_JOINT) {
-        p = hinge(p, HOG_NECK, -peer.push.w);
-    } else if (joint > 0.0) {
-        uint part = uint(joint) - 3, leg = part / 2;
-        float2 hip = leg < 2 ? HOG_FRONT_HIP : HOG_REAR_HIP;
-        float phase = angle + mix(WALK[leg], GALLOP[leg], run);
-        float reach = 0.8 * sqrt(peer.facing.w);
-        // The knee folds while its leg travels forward.
-        if (part & 1) p = hinge(p, float2(hip.x, HOG_KNEE_Z), -1.3 * reach * max(cos(phase), 0.0));
-        p = hinge(p, hip, reach * sin(phase));
-    }
-    // A gallop bounces and rocks.
-    p.z += run * (0.06 * abs(sin(angle)) + 0.07 * sin(angle + 0.8) * p.x);
-    return p;
-}
-
 // Where a point of the standing figure is while it moves.
 static float3 limb(float3 p, Vertex v, PeerInstance peer) {
-    return v.normal.w >= HOG_HIDE ? gait(p, v.position.w, peer) : stride(p, v.position.w, peer.facing);
+#if SPECIES
+    if (v.normal.w >= SPECIES_MATERIAL) return gait(p, v.position.w, peer);
+#endif
+    return stride(p, v.position.w, peer.facing);
 }
 
 static float3 spin(float3 p, float3 axis, float angle) {
     float c = cos(angle);
     return p * c + cross(axis, p) * sin(angle) + axis * dot(axis, p) * (1.0 - c);
 }
-
-#if FIELD
-// Hide, bristle, snout, tusk, eye and hoof.
-constant uint HOG_INKS[6] = { 0x34454f, 0xd9391e, 0xd98b84, 0xfff6e2, 0xffc83d, 0x1d1d22 };
-// How warm each of them is to a thermal sight (`vision.metal`).
-constant float HOG_HEAT[6] = { 0.72, 0.50, 0.95, 0.45, 1.00, 0.55 };
-#endif
 
 struct Flight { float3 offset; float turn; };
 
@@ -198,12 +171,8 @@ vertex VsPeerOut peer_vertex(
 #if OUTDOORS
     out.sun_uvz = sun_place(sun_matrix, posed.world, normalize(posed.normal));
 #endif
-#if FIELD
-    // The hunter is only drawn as a shadow, so what gets here is a boar.
-    uint part = uint(max(v.normal.w - HOG_HIDE, 0.0));
-    out.tint = ink(HOG_INKS[part]);
-    out.heat = HOG_HEAT[part];
-    out.glow = dead > 0.0 ? 0.9 * exp(-9.0 * dead) : v.normal.w == HOG_EYE ? 1.0 : 0.0;
+#if SPECIES
+    wear(out, v.normal.w, dead);
 #else
     // Charcoal suit, team-coloured armour, bright visor.
     bool visor = v.normal.w == 2.0;
@@ -220,18 +189,7 @@ vertex VsPeerOut peer_vertex(
     return out;
 }
 
-#if FIELD
-// Flat inks in the sun or out of it. Eyes keep their color in the shade and
-// shine at night, and a hit turns the whole boar to paper for a moment.
-static float3 light_figure(VsPeerOut in, constant PeerUniforms& U, float direct) {
-    float sun = direct > 0.0 ? saturate(direct / max(dot(normalize(in.normal), -U.sun_dir.xyz), 1e-3)) : 0.0;
-    float night = U.eye.w;
-    float3 color = print(in.tint, normalize(in.normal), -U.sun_dir.xyz, sun * beam(night));
-    color = hazed(mix(color, in.tint, in.glow), distance(in.world, U.eye.xyz), night);
-    color = mix(color, in.tint, in.glow * night);
-    return to_light(mix(color, float3(1.0, 0.96, 0.84), 0.85 * in.flash));
-}
-#else
+#if !SPECIES
 static float3 light_figure(VsPeerOut in, constant PeerUniforms& U, float direct) {
     float3 n = normalize(in.normal);
     float3 view = normalize(U.eye.xyz - in.world);
@@ -261,9 +219,8 @@ fragment Surface peer_fragment(VsPeerOut in [[stage_in]], constant PeerUniforms&
 #endif
     // A negative depth keeps holes in the wall from painting a passing player,
     // and still tells the smoke how far away they are.
-#if FIELD
-    // The belly is warmer than the back.
-    float alpha = 1.0 - in.heat * (0.92 - 0.10 * normalize(in.normal).z);
+#if SPECIES
+    float alpha = peer_alpha(in);
 #else
     float alpha = 1.0;
 #endif

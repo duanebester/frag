@@ -190,11 +190,11 @@ pub const FIGURE_CELLS: u32 = 128;
 /// sphere without visible texels, for 8 MiB at 16 bits per channel.
 pub const SKY_IMAGE_SIZE: u32 = 1024;
 
-/// Boars on the hog field. Each takes seven hit volumes (`geom/hog.zig`) out
+/// Boars on the hog field. Each takes seven hit volumes (`hunt/hog.zig`) out
 /// of `MAX_HIT_CAPSULES`.
 pub const MAX_HOGS: u32 = 8;
 
-/// Clumps of wheat on the hog field (`maps/hog_field.zig`), at 16 bytes and
+/// Clumps of wheat on the hog field (`hunt/hog_field.zig`), at 16 bytes and
 /// 18 vertices each. A field with more would be drawn slower than all else.
 pub const MAX_CROP_TUFTS: u32 = 44_000;
 

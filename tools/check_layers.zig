@@ -145,6 +145,8 @@ fn rankForRootFile(name: []const u8) ?u8 {
         .{ .name = "limits.zig", .rank = 0 }, // pure caps, imported everywhere
         .{ .name = "engine.zig", .rank = 5 },
         .{ .name = "main.zig", .rank = 5 },
+        .{ .name = "hunt.zig", .rank = 5 },
+        .{ .name = "launch.zig", .rank = 5 },
         .{ .name = "map_choice.zig", .rank = 5 },
         .{ .name = "bot_soak.zig", .rank = 5 },
         .{ .name = "vopr.zig", .rank = 5 },

@@ -1,7 +1,7 @@
 //! `zig build ios-device`: the game as an iPhone app. `zig build ios-hunt` is
 //! the boar hunt, as an app beside it.
 //!
-//! It compiles `src/main.zig` for iOS, wraps it in an app with an Info.plist,
+//! It compiles a game's entry point for iOS, wraps it in an app with an Info.plist,
 //! signs it, then installs and starts it with `xcrun`. There is no Xcode
 //! project. The recipe comes from Gooey's `build/ios.zig`.
 //!
@@ -21,8 +21,8 @@ const App = struct {
     name: []const u8,
     /// Under its icon.
     title: []const u8,
-    /// Played without `--map`. Null is the game's own choice.
-    map: ?[]const u8,
+    /// Its entry point.
+    root: []const u8,
 };
 
 const APPS = [_]App{
@@ -32,7 +32,7 @@ const APPS = [_]App{
         .id = "com.duanebester.frag",
         .name = "frag",
         .title = "frag",
-        .map = null,
+        .root = "src/main.zig",
     },
     .{
         .step = "ios-hunt",
@@ -40,7 +40,7 @@ const APPS = [_]App{
         .id = "com.duanebester.fraghunt",
         .name = "fraghunt",
         .title = "Boar Hunt",
-        .map = "hog_field",
+        .root = "src/hunt.zig",
     },
 };
 const MINIMUM_IOS: std.SemanticVersion = .{ .major = 18, .minor = 0, .patch = 0 };
@@ -64,7 +64,6 @@ pub fn addSteps(b: *std.Build, optimize: std.lang.Optimize, wants_log: bool) voi
         };
         const options = b.addOptions();
         options.addOption(bool, "log", wants_log);
-        options.addOption(?[]const u8, "map", app.map);
         addDevice(b, step, app, optimize, options, .{ .profile = signing_profile, .identity = identity, .phone = id });
     }
 }
@@ -103,7 +102,7 @@ fn addBundle(b: *std.Build, app: *const App, optimize: std.lang.Optimize, build_
     });
     const sdk = std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result) orelse return null;
     const module = b.createModule(.{
-        .root_source_file = b.path("src/main.zig"),
+        .root_source_file = b.path(app.root),
         .target = target,
         .optimize = optimize,
         .link_libc = true,

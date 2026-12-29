@@ -7,7 +7,7 @@ const assert = std.debug.assert;
 
 const objc = @import("../platform/objc.zig");
 const metal_api = @import("../platform/metal_api.zig");
-const pipelines = @import("pipelines.zig");
+const pipelines = @import("../gfx/pipelines.zig");
 
 pub const Vision = enum(u32) {
     eyes = 0,

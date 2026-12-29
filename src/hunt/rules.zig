@@ -4,7 +4,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const hog = @import("../geom/hog.zig");
+const hog = @import("hog.zig");
 const limits = @import("../limits.zig");
 const maps = @import("../maps/maps.zig");
 const math = @import("../core/math.zig");

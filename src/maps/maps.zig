@@ -22,7 +22,6 @@ const geom = @import("../geom/comptime.zig");
 const map_bake = @import("../geom/bake.zig");
 const aerie = @import("aerie.zig");
 const arena = @import("arena.zig");
-const hog_field = @import("hog_field.zig");
 const lift_yard = @import("lift_yard.zig");
 const skyline = @import("skyline.zig");
 
@@ -47,7 +46,6 @@ pub const named = [_]struct { name: []const u8, desc: *const map_bake.MapDesc }{
     .{ .name = "skyline_shifting", .desc = &skyline.shifting },
     .{ .name = "aerie", .desc = &aerie.desc },
     .{ .name = "lift_yard", .desc = &lift_yard.desc },
-    .{ .name = "hog_field", .desc = &hog_field.desc },
 };
 
 /// The built-in map called `name`.
@@ -65,15 +63,6 @@ pub fn find(name: []const u8) ?*const map_bake.MapDesc {
 pub fn hasTwoEnds(desc: *const map_bake.MapDesc) bool {
     assert(desc.spawns.len > 0);
     return desc == &skyline.desc or desc == &skyline.shifting or desc.look == .rooftop;
-}
-
-/// Whether `desc` is a hunt: the bots are boars, the first spawn is the
-/// hunter's and the rest are theirs.
-pub fn isHunt(desc: *const map_bake.MapDesc) bool {
-    assert(desc.spawns.len > 0);
-    if (desc.look != .field) return false;
-    assert(desc.spawns.len > 1);
-    return true;
 }
 
 /// The same number on two machines means that people collide with the same

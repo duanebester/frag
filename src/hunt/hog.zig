@@ -13,9 +13,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const figure = @import("figure.zig");
+const figure = @import("../geom/figure.zig");
 const math = @import("../core/math.zig");
-const plates = @import("plates.zig");
+const plates = @import("../geom/plates.zig");
 
 /// Joints that `peers.metal` turns things about, as x and height.
 pub const FRONT_HIP: [2]f32 = .{ 0.24, 0.52 };

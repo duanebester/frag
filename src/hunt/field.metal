@@ -1,10 +1,10 @@
 
 // The hog field: one draw for everything solid, the hills and the sky, and an
 // instanced one for the wheat. `harvest.metal` comes first. The lanes, the
-// track and the clearing come from `maps/hog_field.zig`, which also keeps the
+// track and the clearing come from `hog_field.zig`, which also keeps the
 // wheat out of them.
 
-// In the order of `Paint` in `maps/hog_field.zig`.
+// In the order of `Paint` in `hog_field.zig`.
 constant uint GROUND = 0, HILLS = 9, SKYBOX = 12;
 constant uint PAINTS[12] = {
     0, 0x1f6b66, 0x2d827a, 0x5b3a35, 0xc8371f, 0x27434a, 0xfdeecb, 0xfadb76, 0x9a6040, 0x4a9a92, 0x9a8fb4, 0xf0a08e,
@@ -155,7 +155,7 @@ fragment Surface opaque_fragment(FieldOut in [[stage_in]], constant FrameUniform
     return { float4(to_light(hazed(color, away, night)), 1), in.depth };
 }
 
-// Mirrors `Tuft` in `maps/hog_field.zig`.
+// Mirrors `Tuft` in `hog_field.zig`.
 struct Tuft {
     float2 place;
     float size;

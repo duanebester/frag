@@ -36,6 +36,21 @@ block, by design.
 
 ---
 
+## One engine, two games
+
+This repository holds two games on one engine:
+
+| Game | Mac | iPhone | Entry point | Its own code |
+| --- | --- | --- | --- | --- |
+| frag | `zig build run` | `zig build ios-device` | `src/main.zig` | the engine plays it by default |
+| Boar Hunt | `zig build hunt` | `zig build ios-hunt` | `src/hunt.zig` | `src/hunt/` |
+
+A game tells the engine what its characters, its world and its matches are like
+(`src/engine/game.zig`). The engine never imports a game, and `zig build test`
+checks that.
+
+---
+
 ## Build & run
 
 ### Play 4v4 on a LAN
@@ -81,7 +96,7 @@ zig build run -Doptimize=ReleaseFast -- --skyline --windowed
 
 # Hunt a boar in a wheat field, from dusk into the night: N switches between
 # night vision, thermal and your own eyes
-zig build run -Doptimize=ReleaseFast -- --map hog_field
+zig build hunt -Doptimize=ReleaseFast
 
 # Explore Skyline alone
 zig build run -Doptimize=ReleaseFast -- --skyline --windowed --bots 0
@@ -144,9 +159,17 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
 - A thumb on FIRE does not stop the phone from aiming.
 - EYES switches between bare eyes, night vision and thermal.
 
+### Boar Hunt's flags
+
+`zig build hunt` forwards what follows `--`. The hunt is offline and always on
+its own field. It starts with one boar and takes up to 8 with `--bots N`. A
+round lasts 12 minutes, from dusk into the night. You hold the `honey_badger`
+unless `--gun` names another. `--look`, `--screen`, `--windowed` and `--no-sync`
+work as below.
+
 ### Command-line flags
 
-The binary accepts a small set of flags (everything after `--` is forwarded
+frag accepts a small set of flags (everything after `--` is forwarded
 by `zig build run`):
 
 ```
@@ -161,10 +184,6 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
                        kills), lift_yard (a small roof with two lifts), or a
                        map from the scoring test, such as sniper_perch,
                        sky_perch or watched_door
-  --map hog_field      hunt boars in a wheat field, offline: one by default,
-                       up to 8 with --bots N. A round lasts 12 minutes, from
-                       dusk into the night. You hold the honey_badger unless
-                       --gun names another
   --map SEED           play or serve the generated rooftop with that
                        number. The same number always gives the same map;
                        random picks a new one

@@ -49,7 +49,6 @@ const audio_event_ring = @import("../audio/event_ring.zig");
 const bodies = @import("../sim/systems/bodies.zig");
 const gfx_peers = @import("../gfx/peers.zig");
 const gfx_sun_map = @import("../gfx/sun_map.zig");
-const gfx_vision = @import("../gfx/vision.zig");
 const gfx_viewmodel = @import("../gfx/viewmodel.zig");
 const looks = @import("../gfx/look.zig");
 const gfx_shaders = @import("../gfx/shaders.zig");
@@ -287,10 +286,7 @@ fn runInputPhase(self: *Engine) u64 {
     builder.press(self, clock.nowNanoseconds());
     if (self.input_state.look_tapped) self.look.worn = !self.look.worn;
     self.input_state.look_tapped = false;
-    if (self.input_state.vision_tapped and self.vision_pso != null) {
-        self.vision = self.vision.next();
-        self.vision_changed_ns = clock.nowNanoseconds();
-    }
+    if (self.game) |game| game.press(game.context, &self.input_state, clock.nowNanoseconds());
     self.input_state.vision_tapped = false;
     if (self.input_state.sync_tapped) switchSync(self, clock.nowNanoseconds());
     self.input_state.sync_tapped = false;
@@ -565,31 +561,11 @@ fn sensitivityNote(self: *Engine, buffer: *[48]u8, now_ns: u64) ?[]const u8 {
     return std.fmt.bufPrint(buffer, "- + MOUSE SENSITIVITY {d:.2}", .{sensitivity}) catch unreachable;
 }
 
-/// What the player sees through, just after a switch.
-fn visionNote(self: *const Engine, now_ns: u64) ?[]const u8 {
-    assert(self.vision_changed_ns <= now_ns);
-    if (self.vision_changed_ns == 0 or now_ns - self.vision_changed_ns >= SENSITIVITY_NOTE_NS) return null;
-    assert(self.vision_pso != null);
-    return self.vision.note();
-}
-
-/// How much of the way to full night it is. Night falls with the round's clock
-/// and is complete a while before the end, to leave time to hunt in it.
-fn nightShare(self: *const Engine) f32 {
-    if (self.crop == null) return 0;
-    const state = &self.sim.match;
-    assert(state.time_limit_ticks > 0);
-    assert(state.time_left_ticks <= state.time_limit_ticks);
-    const spent: f32 = @floatFromInt(state.time_limit_ticks - state.time_left_ticks);
-    return @min(spent / (FULL_NIGHT_AT * @as(f32, @floatFromInt(state.time_limit_ticks))), 1);
-}
-const FULL_NIGHT_AT: f32 = 0.75;
-
-/// The look's pipeline for `layer`. Goggles show the world as it is, so they
-/// take the place of a look.
+/// The look's pipeline for `layer`. An overlay is made for the usual colors,
+/// so it takes the place of a look.
 fn lookFor(self: *const Engine, layer: looks.Layer) objc.Id {
-    if (self.vision != .eyes) assert(self.vision_pso != null);
-    return if (self.vision == .eyes) self.look.stateFor(layer) else null;
+    if (self.overlay != null) assert(self.game != null);
+    return if (self.overlay == null) self.look.stateFor(layer) else null;
 }
 
 /// Which way display sync is, just after a switch.
@@ -678,7 +654,8 @@ fn runRenderPhase(
     var camera = frameCamera(self, now_ns);
     gfx_viewmodel.moveHead(&self.viewmodel, &camera);
     const aspect: f32 = @floatCast(self.renderer.drawable_pixels.width / self.renderer.drawable_pixels.height);
-    const night = nightShare(self);
+    const night = if (self.game) |game| game.nightShare(&self.sim.match) else 0;
+    self.overlay = if (self.game) |game| game.overlay(game.context, .{ .night = night, .aspect = aspect, .now_ns = now_ns }) else null;
     const uniforms = buildFrameUniforms(camera.viewProj(aspect), night);
     const opaque_ctx = levelContext(self, &uniforms, now_ns);
 
@@ -688,7 +665,7 @@ fn runRenderPhase(
     produceFxFrame(self, now_ns, &camera);
     const fx_uniforms: gfx_shaders.FxUniforms = .{
         .view_proj = uniforms.view_proj,
-        .eye = math.Vec4.fromVec3(self.fx_frame.eye, @floatFromInt(@intFromBool(self.look.worn and self.vision == .eyes))),
+        .eye = math.Vec4.fromVec3(self.fx_frame.eye, @floatFromInt(@intFromBool(self.look.worn and self.overlay == null))),
         .smoke = math.Vec4.init(gfx_fx.placeSmoke(&self.fx_frame, &uniforms.view_proj), 0, 0, 0),
     };
     const fx_ctx = uploadFx(self, &fx_uniforms);
@@ -704,10 +681,6 @@ fn runRenderPhase(
         .visible = !host_dead and gfx_viewmodel.scopeShare(&self.viewmodel) == 0,
         .look = lookFor(self, .gun),
     };
-    const vision_ctx: ?gfx_vision.Context = if (self.vision == .eyes) null else .{
-        .pso = &self.vision_pso.?,
-        .uniforms = gfx_vision.uniformsFor(self.vision, .{ .night = night, .aspect = aspect, .now_ns = now_ns }),
-    };
     const hud_ctx = gfx_frame.HudContext{
         .pso = &self.hud_pso,
         .frame = &self.hud,
@@ -720,7 +693,7 @@ fn runRenderPhase(
         &peer_ctx,
         &viewmodel_ctx,
         &fx_ctx,
-        if (vision_ctx) |*ctx| ctx else null,
+        self.overlay,
         &hud_ctx,
         drawable,
         latency_input_ns,
@@ -811,7 +784,7 @@ fn levelContext(
         .uniforms = uniforms,
         .sun = if (self.sun) |*sun| sun else null,
         .motions = pieceMotions(self, now_ns),
-        .crop = if (self.crop) |*crop| crop else null,
+        .scenery = if (self.game) |game| game.scenery else null,
         .now_ns = now_ns,
         .look = lookFor(self, .map),
     };
@@ -881,7 +854,7 @@ fn uploadPeers(self: *Engine, uniforms: *const gfx_shaders.PeerUniforms) gfx_fra
         .index_buffer = self.peer_buffers.index_buffer,
         // Null when `caster_count == 0`, and then nothing binds it.
         .instance_buffer = peer_buffer orelse null,
-        .figure = if (self.herd != null) gfx_peers.HOG else gfx_peers.RUNNER,
+        .figure = self.peer_buffers.figure,
         .instance_count = self.peer_frame.instance_count,
         .caster_count = self.peer_frame.caster_count,
         .uniforms = uniforms,
@@ -1229,7 +1202,7 @@ fn producePeerFrame(self: *Engine, now_ns: u64) void {
         .eye = gfx_camera.fromPlayerSnapshots(&view.prev.players[0], &view.latest.players[0], alpha).eye,
         .body_hp = vitals.BODY_HP,
         .teams = self.sim.teams,
-        .hunt = self.herd != null,
+        .species = if (self.game) |game| game.species else null,
     });
 }
 
@@ -1378,7 +1351,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
         .scope = gfx_viewmodel.scopeShare(&self.viewmodel),
         .world = world,
         .show_stats = self.input_state.held_stats,
-        .side_note = visionNote(self, now_ns) orelse syncNote(self, now_ns) orelse sensitivityNote(self, &note, now_ns) orelse sideNote(self, world, now_ns),
+        .side_note = (if (self.game) |game| game.note(game.context, now_ns) else null) orelse syncNote(self, now_ns) orelse sensitivityNote(self, &note, now_ns) orelse sideNote(self, world, now_ns),
         .notice = if (client) |ns| switch (network.clientLink(ns)) {
             .joining => "CONNECTING TO THE SERVER",
             .playing => null,

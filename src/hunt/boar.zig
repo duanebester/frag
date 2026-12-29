@@ -12,8 +12,8 @@ const assert = std.debug.assert;
 
 const accel = @import("../core/bvh.zig");
 const bodies = @import("../sim/systems/bodies.zig");
-const hog = @import("../geom/hog.zig");
-const hog_field = @import("../maps/hog_field.zig");
+const hog = @import("hog.zig");
+const hog_field = @import("hog_field.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");

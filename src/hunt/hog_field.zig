@@ -9,7 +9,7 @@
 //! of those are above reach or behind the hedge.
 //!
 //! The wheat hides but does not stop anything. `plant` places it, and
-//! `gfx/crop.zig` draws it.
+//! `crop.zig` draws it.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -20,6 +20,7 @@ const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const occlusion = @import("../geom/ao.zig");
 const rng = @import("../core/rng.zig");
+const skyline = @import("../maps/skyline.zig");
 
 const Vec3 = math.Vec3;
 const v = Vec3.init;
@@ -132,7 +133,7 @@ pub const desc = bake.MapDesc{
     // Low, over the hunter's left shoulder. With the sun behind them, boars
     // would be black shapes.
     .sun_dir = v(0.7346, 0.4452, -0.5120),
-    .look = .field,
+    .look = .own,
     .death_below = -6,
 };
 
@@ -241,7 +242,7 @@ const Ring = struct {
 };
 
 /// Draw the field into what is left of the map's pool.
-pub fn finish(pool: *bake.MapPool, ambient: *occlusion.AoPool) struct { vertices: []const geom.Vertex, indices: []const u32, light: []const f32 } {
+pub fn finish(pool: *bake.MapPool, ambient: *occlusion.AoPool) skyline.Surface {
     assert(pool.map.vertices.len > 0);
     assert(pool.map.spawns.len == desc.spawns.len);
     var easel = Easel{ .vertices = pool.vertices[pool.map.vertices.len..], .indices = pool.indices[pool.map.indices.len..] };

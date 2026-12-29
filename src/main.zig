@@ -17,18 +17,14 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const arena = @import("core/arena.zig");
 const choice = @import("map_choice.zig");
-const engine = @import("engine.zig");
 const guns = @import("guns/guns.zig");
+const launch = @import("launch.zig");
 const limits = @import("limits.zig");
-const looks = @import("gfx/look.zig");
 const map_bake = @import("geom/bake.zig");
 const map_card = @import("net/map_card.zig");
 const maps = @import("maps/maps.zig");
 const net_cli = @import("net/cli.zig");
-const rifle = @import("geom/rifle.zig");
-const settings = @import("game/settings.zig");
 const socket = @import("platform/socket.zig");
 
 /// Default AI bot population for a plain offline launch (no `--bots`
@@ -55,104 +51,9 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (net_config.director and net_config.mode == .offline and net_config.map == null) net_config.map = "skyline_shifting";
-    // Nobody can pass a flag to an app they open from the home screen.
-    if (net_config.map == null) net_config.map = @import("build_options").map;
     const map = (try chooseMap(init.gpa, init.arena.allocator(), &net_config)).desc;
-
-    if (maps.isHunt(map)) try fillHunt(&net_config);
-
-    const gun = try loadGun(init.io, init.gpa, init.arena.allocator(), net_config.gun orelse guns.named[0].name);
-
-    if (net_config.look) |name| try checkLook(init.io, name);
-
     try fillTeams(&net_config, map);
-
-    const home = init.environ_map.get("HOME") orelse "";
-    const saved: settings.Settings = if (home.len > 0) try settings.load(init.io, init.gpa, init.arena.allocator(), home) else .{};
-
-    // Wrap `init.gpa` in a sentinel that traps post-init allocations.
-    // We don't store the sentinel inside `Engine` because the engine
-    // is itself heap-allocated *through* the sentinel's allocator —
-    // the wrapper has to outlive every allocation made through it,
-    // and `main`'s stack is the most natural owner.
-    var sentinel: arena.Sentinel = undefined;
-    sentinel.initInPlace(init.gpa);
-    const gpa = sentinel.allocator();
-
-    const eng = try gpa.create(engine.Engine);
-    defer gpa.destroy(eng);
-
-    var game: Game = .{ .engine = eng, .sentinel = &sentinel, .io = init.io, .net_config = net_config, .map = map, .gun = &gun, .saved = &saved };
-    // An iPhone has no window yet. UIKit calls back once it does, and this
-    // stack stays underneath, because `launch` never returns.
-    if (engine.on_phone) @import("platform/uikit.zig").launch(.{ .context = &game, .start = startOnPhone });
-    try start(&game);
-    // Note: `engine.deinit` is called *after* the disarm below; we
-    // can't `defer` it ahead of `sentinel.armed = false` because
-    // teardown frees memory and a still-armed sentinel would abort.
-
-    // Disarm before any teardown frees runs. Tearing the engine
-    // down is the inverse of init: we *want* to free what we allocated.
-    sentinel.armed = false;
-    const chosen = engine.currentSettings(eng);
-    engine.deinit(eng);
-    if (home.len > 0 and !std.meta.eql(chosen, saved)) {
-        settings.save(init.io, home, &chosen) catch |err| std.debug.print("warning: cannot save the settings: {s}\n", .{@errorName(err)});
-    }
-}
-
-/// A hunt starts with one boar and the honey badger, and is offline only:
-/// clients would draw and hit people instead of boars.
-fn fillHunt(net_config: *net_cli.Config) !void {
-    if (net_config.mode != .offline) {
-        std.debug.print("error: the hog field only works offline so far\n", .{});
-        return error.HuntOnline;
-    }
-    if (net_config.director or net_config.teammate_count > 0) {
-        std.debug.print("error: boars take no orders and no sides; leave out --director, --drill, --adviser and --teammates\n", .{});
-        return error.HuntWithTeams;
-    }
-    if (net_config.bot_count > limits.MAX_HOGS) {
-        std.debug.print("error: at most {d} boars on the hog field\n", .{limits.MAX_HOGS});
-        return error.TooManyBots;
-    }
-    if (!net_config.bots_explicit) net_config.bot_count = 1;
-    net_config.bots_explicit = true;
-    if (net_config.gun == null) net_config.gun = "honey_badger";
-    net_config.phone = @import("game/touch.zig").HUNT;
-    assert(net_config.bot_count <= limits.MAX_HOGS);
-    assert(net_config.gun != null);
-}
-
-/// Everything that is settled before there is a window.
-const Game = struct {
-    engine: *engine.Engine,
-    sentinel: *arena.Sentinel,
-    io: std.Io,
-    net_config: net_cli.Config,
-    map: *const map_bake.MapDesc,
-    gun: *const rifle.Gun,
-    saved: *const settings.Settings,
-};
-
-/// Build the engine and run it: on a Mac until the player quits.
-fn start(game: *const Game) !void {
-    try engine.initInPlace(game.engine, game.sentinel.allocator(), game.io, game.net_config, game.map, game.gun);
-    engine.useSettings(game.engine, game.saved);
-
-    // From here on, any alloc/free through the sentinel aborts the process.
-    // The engine's frame loop touches no allocator — `runOneFrame`
-    // only walks pre-allocated pools, the AppKit autorelease pool,
-    // and Metal's command-buffer pool (which is owned by Metal, not
-    // by us). Phase 4 Pass 2's sim runs on the calling thread and
-    // also never reaches it.
-    game.sentinel.arm();
-    engine.run(game.engine);
-}
-
-fn startOnPhone(context: *anyopaque) void {
-    const game: *const Game = @ptrCast(@alignCast(context));
-    start(game) catch |err| std.debug.panic("cannot start: {s}", .{@errorName(err)});
+    return launch.run(init, &.{ .net_config = net_config, .map = map, .gun = guns.named[0].name, .game = null });
 }
 
 /// Fill in the bots the command line left open, and refuse teams that do
@@ -223,49 +124,6 @@ fn askServer(server: socket.Endpoint) !map_card.MapCard {
     return error.NoAnswer;
 }
 
-/// The gun called `name`, or the one in the file `name` if it ends in
-/// `.zon`. Prints what is wrong before it returns an error.
-fn loadGun(io: std.Io, gpa: std.mem.Allocator, gun_arena: std.mem.Allocator, name: []const u8) !rifle.Gun {
-    const source = guns.find(name) orelse source: {
-        if (!std.mem.endsWith(u8, name, ".zon")) {
-            std.debug.print("error: no gun named {s}\nguns: any .zon file,", .{name});
-            for (guns.named) |entry| std.debug.print(" {s}", .{entry.name});
-            std.debug.print("\n", .{});
-            return error.UnknownGun;
-        }
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, name, gun_arena, .limited(limits.MAX_GUN_FILE_BYTES)) catch |err| {
-            std.debug.print("error: cannot read {s}\n", .{name});
-            return err;
-        };
-        break :source try gun_arena.dupeSentinel(u8, bytes, 0);
-    };
-    assert(source.len == 0 or source[source.len] == 0);
-    var diagnostics: std.zon.parse.Diagnostics = undefined;
-    var fault: guns.Fault = undefined;
-    return guns.parse(gpa, gun_arena, source, &diagnostics, &fault) catch |err| {
-        if (err == error.ParseZon) diagnostics.log(name);
-        if (err == error.UnfitGun and fault.part == 0) std.debug.print("error: {s}: the gun {s}\n", .{ name, fault.reason });
-        if (err == error.UnfitGun and fault.part > 0) std.debug.print("error: {s}: part {d} {s}\n", .{ name, fault.part, fault.reason });
-        return err;
-    };
-}
-
-/// Refuse a look that is neither built in nor a file. A mistake inside the
-/// file is for the running game to report, where it can still be mended.
-fn checkLook(io: std.Io, name: []const u8) !void {
-    if (looks.find(name) != null) return;
-    if (name.len == 0 or !looks.isFile(name)) {
-        std.debug.print("error: no look named {s}\nlooks: any .metal file,", .{name});
-        for (looks.named) |entry| std.debug.print(" {s}", .{entry.name});
-        std.debug.print("\n", .{});
-        return error.UnknownLook;
-    }
-    std.Io.Dir.cwd().access(io, name, .{}) catch |err| {
-        std.debug.print("error: cannot read {s}\n", .{name});
-        return err;
-    };
-}
-
 /// One-shot usage hint printed when argv parsing fails. Kept tiny
 /// — the binary's `--help` surface lives in this comment block
 /// rather than a dedicated flag, because we'd otherwise have to
@@ -280,7 +138,6 @@ fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
             "  --gun NAME                hold another gun: battle_rifle, carbine, honey_badger, fix (10x scope) or your own .zon file\n" ++
             "  --look NAME               start in another look: tron, noir or your own .metal file; L switches\n" ++
             "  --map NAME                play or serve another map; a wrong name lists them all\n" ++
-            "  --map hog_field           hunt a boar from dusk into the night; --bots N for up to 8, N for night vision and thermal\n" ++
             "  --map SEED                play or serve the generated map with that number; random picks one\n" ++
             "  --teammates N             N bots on your side (3 offline on Skyline and generated maps, 0 elsewhere)\n" ++
             "  --side blue|red           the side you want, online; T switches in the game\n" ++
@@ -405,7 +262,6 @@ comptime {
     _ = @import("maps/test_arena.zig");
     _ = @import("maps/arena.zig");
     _ = @import("maps/skyline.zig");
-    _ = @import("maps/hog_field.zig");
     _ = @import("maps/generate.zig");
     _ = @import("gfx/sun_map.zig");
 
@@ -613,7 +469,6 @@ comptime {
     // The PSO + render-graph pass live in `gfx/pipelines.zig` and
     // `gfx/frame.zig` (already imported above).
     _ = @import("geom/bot_proxy.zig");
-    _ = @import("geom/hog.zig");
     _ = @import("gfx/peers.zig");
 
     // The first-person rifle: its mesh, and the recoil and sway that move it.
@@ -634,8 +489,6 @@ comptime {
     _ = @import("ai/dispatch.zig");
     _ = @import("ai/plays.zig");
     _ = @import("ai/squad.zig");
-    _ = @import("ai/boar.zig");
-    _ = @import("hunt/rules.zig");
     _ = @import("sim/teams.zig");
     _ = @import("sim/combat_log.zig");
     _ = @import("sim/systems/bodies.zig");

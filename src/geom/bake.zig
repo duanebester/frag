@@ -200,13 +200,13 @@ pub const Look = enum {
     rooftop,
     /// The same, with the lamps and floor markings of that one map.
     skyline,
-    /// Flat inks under a low sun, with wheat (`maps/hog_field.zig`).
-    field,
+    /// The game draws it itself (`engine/game.zig`), with sun shadows.
+    own,
 
     /// Whether the map is drawn as a roof in the city.
     pub fn outdoors(self: Look) bool {
         return switch (self) {
-            .plain, .field => false,
+            .plain, .own => false,
             .rooftop, .skyline => true,
         };
     }

@@ -26,7 +26,7 @@
 //!      over premultiplied alpha, depth read-only (test on, write
 //!      off), no cull (so wall decals work from either side).
 //!      Skipped entirely when `FxFrame.instance_count == 0`.
-//!   5. **vision** -- repaints all of that as night vision or a thermal sight
+//!   5. **overlay** -- a game may repaint all of that, such as with a thermal sight
 //!      would show it. Skipped while the player uses their own eyes.
 //!   6. **hud**    -- loads the FX output (no clear), draws the
 //!      frame-time histogram + crosshair with the `HudPso`. Source-
@@ -56,7 +56,6 @@ const assert = std.debug.assert;
 
 const buffers = @import("buffers.zig");
 const clock = @import("../platform/clock.zig");
-const crop = @import("crop.zig");
 const gpu_counters = @import("gpu_counters.zig");
 const gpu_timer = @import("gpu_timer.zig");
 const hud = @import("hud.zig");
@@ -72,7 +71,6 @@ const rg = @import("rg.zig");
 const shaders = @import("shaders.zig");
 const smoke = @import("smoke.zig");
 const sun_map = @import("sun_map.zig");
-const vision = @import("vision.zig");
 
 // =============================================================================
 // Pass contexts
@@ -88,11 +86,24 @@ pub const OpaqueContext = struct {
     sun: ?*sun_map.SunMap,
     /// Where the map's pieces are.
     motions: buffers.Motions,
-    /// Wheat, on the map that has it, and the time by which it sways.
-    crop: ?*const crop.Crop,
+    /// What a game draws beside the map, and the time by which it moves.
+    scenery: ?Scenery,
     now_ns: u64,
     /// Drawn with instead of the usual pipeline, unless null (`look.zig`).
     look: objc.Id,
+};
+
+/// A game's own draw calls in the opaque pass. They come right after the map
+/// and find its uniforms and its sun still bound.
+pub const Scenery = struct {
+    ctx: *const anyopaque,
+    draw: *const fn (ctx: *const anyopaque, encoder: objc.Id, now_ns: u64) void,
+};
+
+/// A game's own paint over the finished scene, which the HUD goes on top of.
+pub const Overlay = struct {
+    ctx: *const anyopaque,
+    encode: rg.EncodeFn,
 };
 
 /// Inputs to the HUD pass's encode callback. `frame` carries the
@@ -270,7 +281,7 @@ pub noinline fn encodeAndPresent(
     peer_ctx: *const PeerContext,
     viewmodel_ctx: *const ViewmodelContext,
     fx_ctx: *const FxContext,
-    vision_ctx: ?*const vision.Context,
+    overlay: ?Overlay,
     hud_ctx: *const HudContext,
     drawable: objc.Id,
     latency_input_ns: u64,
@@ -303,7 +314,7 @@ pub noinline fn encodeAndPresent(
     if (peer_ctx.instance_count > 0) addPeerPass(graph, peer_ctx, &targets);
     if (viewmodel_ctx.visible) addViewmodelPass(graph, viewmodel_ctx, &targets);
     if (fx_ctx.instance_count > 0) addFxPass(graph, fx_ctx, &targets);
-    if (vision_ctx) |ctx| addOverlayPass(graph, &targets, .{ .name = "vision", .timing_id = null, .encode = vision.encode, .ctx = @ptrCast(ctx) });
+    if (overlay) |over| addOverlayPass(graph, &targets, .{ .name = "overlay", .timing_id = null, .encode = over.encode, .ctx = over.ctx });
     assert(hud_ctx.pso.pipeline_state != null);
     addOverlayPass(graph, &targets, .{ .name = "hud", .timing_id = pass_stats.PASS_HUD, .encode = encodeHud, .ctx = @ptrCast(hud_ctx) });
 
@@ -511,7 +522,7 @@ fn addFxPass(graph: *rg.Graph, ctx: *const FxContext, targets: *const FrameTarge
     });
 }
 
-/// Append the vision or the HUD pass: load the prior pass's colour (don't
+/// Append a game's overlay or the HUD pass: load the prior pass's colour (don't
 /// clear — a `.clear` here would obliterate the scene) and draw over it. Their
 /// screen-aligned shapes need no depth test and no cull (the
 /// pixel-space winding flips to CW after the y-flip into NDC, so
@@ -721,10 +732,10 @@ fn encodeOpaque(encoder: objc.Id, ctx: ?*const anyopaque) void {
     if (op.sun) |sun| sun_map.bind(sun, encoder);
     if (op.mesh.lights[0] == null) {
         drawStaticMesh(encoder, op.mesh);
-        if (op.crop) |wheat| crop.draw(wheat, encoder, op.now_ns);
+        if (op.scenery) |scenery| scenery.draw(scenery.ctx, encoder, op.now_ns);
         return;
     }
-    assert(op.crop == null);
+    assert(op.scenery == null);
     objc.msg(void, encoder, objc.sel("setVertexBuffer:offset:atIndex:"), .{ op.mesh.lights[op.mesh.light_target], @as(c_ulong, 0), @as(c_ulong, 4) });
     buffers.drawPieces(op.mesh, encoder, &op.motions);
 }

@@ -1,4 +1,4 @@
-//! The wheat of `maps/hog_field.zig`: one instanced draw after the level, in
+//! The wheat of `hog_field.zig`: one instanced draw after the level, in
 //! the same encoder. Each tuft is 16 bytes and 18 vertices made in the vertex
 //! shader (`field.metal`), so the whole field is about 0.7 MB and never
 //! changes after init. Only the wind's clock goes up each frame.
@@ -6,11 +6,11 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const hog_field = @import("../maps/hog_field.zig");
+const hog_field = @import("hog_field.zig");
 const limits = @import("../limits.zig");
 const metal_api = @import("../platform/metal_api.zig");
 const objc = @import("../platform/objc.zig");
-const pipelines = @import("pipelines.zig");
+const pipelines = @import("../gfx/pipelines.zig");
 const shaders = @import("shaders.zig");
 
 /// Six stalks of three corners.
@@ -44,7 +44,8 @@ pub noinline fn initInPlace(self: *Crop, device: objc.Id, formats: pipelines.For
 
 /// Draw the wheat with what the level left bound: the frame's uniforms, the
 /// sun's matrix and its shadows.
-pub fn draw(self: *const Crop, encoder: objc.Id, now_ns: u64) void {
+pub fn draw(context: *const anyopaque, encoder: objc.Id, now_ns: u64) void {
+    const self: *const Crop = @ptrCast(@alignCast(context));
     assert(encoder != null);
     assert(self.tuft_count > 0);
     const time_s: f32 = @floatCast(@as(f64, @floatFromInt(now_ns % WIND_PERIOD_NS)) / std.time.ns_per_s);

@@ -2,10 +2,11 @@
 //!
 //! Locked decisions:
 //!   1. Apple Silicon only — we do not honour `-Dtarget=...`. Everything runs
-//!      on macOS; `build/ios.zig` also builds the game for an iPhone.
+//!      on macOS; `build/ios.zig` also builds the games for an iPhone.
 //!   2. Hand-rolled bindings to AppKit / Metal / QuartzCore via
 //!      `objc_msgSend`. There is no `build.zig.zon` `.dependencies` block.
-//!   3. Single executable, single source tree under `src/`.
+//!   3. One engine and one executable per game, `frag` and `fraghunt`, from a
+//!      single source tree under `src/`.
 //!
 //! The frameworks list is intentionally minimal — every link line is a
 //! supply chain risk in spirit (CLAUDE.md rule 12 + 23). We only add
@@ -41,51 +42,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    // Apple system frameworks. Phase 1 needs:
-    //   - Cocoa:       NSApplication, NSWindow, NSEvent, autorelease pool
-    //   - Foundation:  NSString, NSDate, NSDefaultRunLoopMode
-    //   - QuartzCore:  CAMetalLayer
-    //   - Metal:       MTLDevice, MTLCommandQueue, MTLRenderPassDescriptor
-    //   - CoreGraphics:CGMainDisplayID, CGSize / CGRect (via Foundation)
-    //   - CoreVideo:   CVDisplayLink (Phase 6 will use it; harmless to link)
-    //   - IOKit:       IOHIDManager (NOT used in Phase 1, deferred to §10
-    //                  until it is needed). Excluded from the link line for now.
-    //   - AppKit:      pulled in transitively by Cocoa, listed for clarity
-    //
-    // libc gives us libSystem and the macOS dynamic linker. Without it
-    // we can't resolve any Apple framework symbols.
-    exe.root_module.link_libc = true;
-
-    // The Zig compiler ships frameworks/headers stubs only for libc;
-    // anything else (libobjc, the AppKit/Metal frameworks) lives in
-    // the active Xcode SDK. Resolve it via `xcrun --show-sdk-path` and
-    // hand the framework / library / include search paths to the
-    // module. This is the same trick `zig_objc/build.zig` uses; we
-    // inline a copy here per CLAUDE rule 12 (zero dependencies).
-    addAppleSdkPaths(b, exe.root_module) catch |err| {
-        std.debug.panic("failed to locate Xcode SDK: {s}", .{@errorName(err)});
-    };
-
-    // ObjC runtime (`-lobjc`) is required for `objc_msgSend`,
-    // `sel_registerName`, and friends.
-    exe.root_module.linkSystemLibrary("objc", .{});
-    exe.root_module.linkFramework("Cocoa", .{});
-    exe.root_module.linkFramework("AppKit", .{});
-    exe.root_module.linkFramework("Foundation", .{});
-    exe.root_module.linkFramework("QuartzCore", .{});
-    exe.root_module.linkFramework("Metal", .{});
-    exe.root_module.linkFramework("CoreGraphics", .{});
-    exe.root_module.linkFramework("CoreText", .{});
-    exe.root_module.linkFramework("CoreVideo", .{});
-    // Phase 7 Pass 7.5 — audio. AudioToolbox is the umbrella
-    // framework that exports the AU C API (AudioComponentFindNext,
-    // AudioUnitSetProperty, AudioOutputUnitStart, ...). CoreAudio
-    // is needed for AudioStreamBasicDescription's struct types and
-    // the OSStatus error codes. AudioUnit.framework is a symlink to
-    // AudioToolbox on modern macOS so we don't link it separately.
-    exe.root_module.linkFramework("AudioToolbox", .{});
-    exe.root_module.linkFramework("CoreAudio", .{});
-
+    linkGame(b, exe.root_module);
     b.installArtifact(exe);
 
     // `zig build run`
@@ -94,6 +51,22 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     const run_step = b.step("run", "Run the frag executable");
     run_step.dependOn(&run_cmd.step);
+
+    // `zig build hunt`: the boar hunt, a second game on the same engine.
+    const hunt_exe = b.addExecutable(.{
+        .name = "fraghunt",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hunt.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    linkGame(b, hunt_exe.root_module);
+    b.installArtifact(hunt_exe);
+    const run_hunt = b.addRunArtifact(hunt_exe);
+    run_hunt.step.dependOn(b.getInstallStep());
+    run_hunt.addPassthruArgs();
+    b.step("hunt", "Run the boar hunt").dependOn(&run_hunt.step);
 
     // `zig build test` — only the executable's root module has tests in
     // Phase 1. Future phases will add test-only modules under `src/core/`
@@ -105,6 +78,8 @@ pub fn build(b: *std.Build) void {
     const run_exe_tests = b.addRunArtifact(exe_tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_exe_tests.step);
+    const hunt_tests = b.addTest(.{ .root_module = hunt_exe.root_module, .filters = test_filters });
+    test_step.dependOn(&b.addRunArtifact(hunt_tests).step);
 
     // `zig build bench` — the Phase 3 `parallel_for` benchmark.
     // Lives as its own executable because it (1) needs no AppKit /
@@ -382,12 +357,11 @@ pub fn build(b: *std.Build) void {
         for ([_]*std.Build.Step{ &pg_bench.step, &pg_bot_soak.step, &pg_stress.step, &pg_latency.step }) |timed| played.dependOn(timed);
     }
 
-    // The game and its server follow `-Dlog`. The rest are tools that people
+    // The games and the server follow `-Dlog`. The rest are tools that people
     // run to read what they print, so they always print all of it.
     const game_options = b.addOptions();
     game_options.addOption(bool, "log", wants_log);
-    game_options.addOption(?[]const u8, "map", null);
-    for ([_]*std.Build.Module{ exe.root_module, server_exe.root_module }) |module| module.addOptions("build_options", game_options);
+    for ([_]*std.Build.Module{ exe.root_module, hunt_exe.root_module, server_exe.root_module }) |module| module.addOptions("build_options", game_options);
     @import("build/ios.zig").addSteps(b, optimize, wants_log);
     const tool_options = b.addOptions();
     tool_options.addOption(bool, "log", true);
@@ -423,6 +397,54 @@ pub fn build(b: *std.Build) void {
     // Fold the check into `zig build test` so CI enforces it for free — the
     // guardrail is worthless if nobody remembers to run it (CLAUDE rule 8).
     test_step.dependOn(check_layers);
+}
+
+/// Link what every game needs from macOS.
+fn linkGame(b: *std.Build, mod: *std.Build.Module) void {
+    // Apple system frameworks. Phase 1 needs:
+    //   - Cocoa:       NSApplication, NSWindow, NSEvent, autorelease pool
+    //   - Foundation:  NSString, NSDate, NSDefaultRunLoopMode
+    //   - QuartzCore:  CAMetalLayer
+    //   - Metal:       MTLDevice, MTLCommandQueue, MTLRenderPassDescriptor
+    //   - CoreGraphics:CGMainDisplayID, CGSize / CGRect (via Foundation)
+    //   - CoreVideo:   CVDisplayLink (Phase 6 will use it; harmless to link)
+    //   - IOKit:       IOHIDManager (NOT used in Phase 1, deferred to §10
+    //                  until it is needed). Excluded from the link line for now.
+    //   - AppKit:      pulled in transitively by Cocoa, listed for clarity
+    //
+    // libc gives us libSystem and the macOS dynamic linker. Without it
+    // we can't resolve any Apple framework symbols.
+    mod.link_libc = true;
+
+    // The Zig compiler ships frameworks/headers stubs only for libc;
+    // anything else (libobjc, the AppKit/Metal frameworks) lives in
+    // the active Xcode SDK. Resolve it via `xcrun --show-sdk-path` and
+    // hand the framework / library / include search paths to the
+    // module. This is the same trick `zig_objc/build.zig` uses; we
+    // inline a copy here per CLAUDE rule 12 (zero dependencies).
+    addAppleSdkPaths(b, mod) catch |err| {
+        std.debug.panic("failed to locate Xcode SDK: {s}", .{@errorName(err)});
+    };
+
+    // ObjC runtime (`-lobjc`) is required for `objc_msgSend`,
+    // `sel_registerName`, and friends.
+    mod.linkSystemLibrary("objc", .{});
+    mod.linkFramework("Cocoa", .{});
+    mod.linkFramework("AppKit", .{});
+    mod.linkFramework("Foundation", .{});
+    mod.linkFramework("QuartzCore", .{});
+    mod.linkFramework("Metal", .{});
+    mod.linkFramework("CoreGraphics", .{});
+    mod.linkFramework("CoreText", .{});
+    mod.linkFramework("CoreVideo", .{});
+    // Phase 7 Pass 7.5 — audio. AudioToolbox is the umbrella
+    // framework that exports the AU C API (AudioComponentFindNext,
+    // AudioUnitSetProperty, AudioOutputUnitStart, ...). CoreAudio
+    // is needed for AudioStreamBasicDescription's struct types and
+    // the OSStatus error codes. AudioUnit.framework is a symlink to
+    // AudioToolbox on modern macOS so we don't link it separately.
+    mod.linkFramework("AudioToolbox", .{});
+    mod.linkFramework("CoreAudio", .{});
 }
 
 /// Resolve the active Xcode SDK via `xcrun` and add its framework /

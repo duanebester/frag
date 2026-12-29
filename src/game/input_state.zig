@@ -134,7 +134,7 @@ pub const InputState = struct {
     side_tapped: bool,
     /// The player wants the other look (`gfx/look.zig`). Handled the same way.
     look_tapped: bool,
-    /// The player wants the next way of seeing (`gfx/vision.zig`). Handled the
+    /// The player wants the next way of seeing (`hunt/vision.zig`). Handled the
     /// same way.
     vision_tapped: bool,
     /// The player wants display sync the other way. Handled the same way.
