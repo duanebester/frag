@@ -94,8 +94,8 @@ zig build run -Doptimize=ReleaseFast
 # Four against four on Skyline: you and three blue bots against four red
 zig build run -Doptimize=ReleaseFast -- --skyline --windowed
 
-# Hunt a herd of hogs in a wheat field, from dusk into the night: N switches between
-# night vision, thermal and your own eyes
+# Hunt a herd of hogs in a wheat field, from day into the night: N switches between
+# a flashlight, night vision, thermal and your own eyes
 zig build hunt -Doptimize=ReleaseFast
 
 # The same, and up to eight people on your network can join
@@ -163,7 +163,7 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
 - LOAD reloads early. An empty gun does it by itself.
 - A thumb on FIRE does not stop the phone from aiming.
 - A hard tap on the left or right side of the phone switches between bare eyes,
-  night vision and thermal.
+  a flashlight, night vision and thermal.
 - A hard tap on its upper or lower edge changes between the honey badger and
   the sniper. On a Mac, Q does.
 - Flicking the phone's right side away from you swings the gun, like F on a Mac.
@@ -191,7 +191,10 @@ A Mac hosts with `--server`, and iPhones see it like any other game. It joins wi
 
 `zig build hunt` forwards what follows `--`. Without `--server` or `--client` the
 hunt is offline. It is always on its own field. It starts with eight hogs, or fewer with `--bots N`. A level
-lasts up to 12 minutes, from dusk into the night. You hold the `honey_badger`
+lasts up to 12 minutes. The first starts by day, the second in the
+afternoon, the third at sunset and the fourth at night. The fifth is the next
+morning. The flashlight shows things in their own colors, but only ahead of you
+and up to about 40 m, and nobody else sees it. You hold the `honey_badger`
 unless `--gun` names another. It fires for as long as you hold the trigger, and
 36 rounds last about three seconds. There are no grenades and no radar. `--look`,
 `--screen`, `--windowed` and `--no-sync` work as below.

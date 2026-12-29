@@ -92,8 +92,8 @@ fn fill(net_config: *net_cli.Config) !?socket.Endpoint {
 fn printUsage(err: anyerror) void {
     std.debug.print(
         "error: {s}\nusage: fraghunt [--server [PORT] | --client HOST:PORT] [--bots N] [--adviser HOST:PORT] [--gun NAME] [--look NAME] [--screen N] [--windowed] [--no-sync]\n" ++
-            "  Hunt hogs in a wheat field from dusk into the night. N switches between\n" ++
-            "  your eyes, night vision and a thermal sight, and Q between your two guns.\n" ++
+            "  Hunt hogs in a wheat field by day, at dusk and at night. N switches between\n" ++
+            "  your eyes, a flashlight, night vision and a thermal sight, and Q between your two guns.\n" ++
             "  Hogs wreck what stands in the lanes, and win with five of the eight. The\n" ++
             "  herd learns from every hog you shoot: it hides behind the bales, raids and\n" ++
             "  charges. It remembers, and every level is a new field. To make it forget,\n" ++

@@ -14,7 +14,6 @@ const commands = @import("../game/input_state.zig");
 const engine = @import("../engine.zig");
 const frame = @import("../gfx/frame.zig");
 const map_bake = @import("../geom/bake.zig");
-const match = @import("../game/match.zig");
 const objc = @import("../platform/objc.zig");
 const outdoor = @import("../maps/outdoor.zig");
 const occlusion = @import("../geom/ao.zig");
@@ -52,8 +51,8 @@ pub const Game = struct {
     press: *const fn (context: *anyopaque, state: *commands.InputState, now_ns: u64) void,
     /// Runs before every tick, in which the map and the bots stand still.
     think: ?*const fn (context: *anyopaque, now_ns: u64) void,
-    /// How much of the way to full night it is, from 0 to 1. Null is day.
-    nightShare: ?*const fn (state: *const match.MatchState) f32,
+    /// How the scene is lit, or null in a game that has no time of day.
+    light: ?*const fn (context: *const anyopaque) Light,
     /// Drawn right after the map, with everything the map left bound.
     scenery: ?frame.Scenery,
     /// Painted over the finished scene and under the HUD, or null. What it
@@ -68,6 +67,15 @@ pub const Game = struct {
     /// Why the round that just ended was won or lost, under the result. Null
     /// names its best player.
     verdict: ?*const fn (context: *const anyopaque) ?[]const u8,
+};
+
+pub const Light = struct {
+    /// -1 by day, 0 at dusk and 1 at night. What the engine draws itself, like
+    /// the gun, only gets darker from dusk on.
+    night: f32,
+    /// How bright the player's own flashlight is, from 0 for off to 1. Only a
+    /// game's own shaders know about it.
+    lamp: f32,
 };
 
 pub const View = struct { night: f32, aspect: f32, now_ns: u64 };

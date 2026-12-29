@@ -98,8 +98,8 @@ const rifle = @import("../geom/rifle.zig");
 ///     down-facing surfaces, which the sun never reaches.
 ///   * `sky.xyz`: ambient tint from above, and the fog color. `.w`:
 ///     fog density per metre (exponential fog).
-///   * `ground.xyz`: ambient tint from below (warm floor bounce). `.w`
-///     unused, must be 0.
+///   * `ground.xyz`: ambient tint from below (warm floor bounce). `.w`:
+///     how bright the player's flashlight is, 0 in a game without one.
 pub const FrameUniforms = extern struct {
     view_proj: math.Mat4,
     sun_dir: math.Vec4,
@@ -916,10 +916,12 @@ pub const PeerUniforms = extern struct {
     sun_dir: math.Vec4,
     /// Camera position; `.w` is the same night share as in `FrameUniforms`.
     eye: math.Vec4,
+    /// `x` is how bright the player's flashlight is. The rest is 0.
+    lamp: math.Vec4,
 };
 
 comptime {
-    assert(@sizeOf(PeerUniforms) == 96);
+    assert(@sizeOf(PeerUniforms) == 112);
     assert(@alignOf(PeerUniforms) == 16);
 }
 

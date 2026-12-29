@@ -23,7 +23,7 @@ const socket = @import("../platform/socket.zig");
 const TOKENS: u32 = 90;
 const REASON_CHARS: u32 = 80;
 
-const SETTING = "You lead a herd of wild hogs, a pest in a farmer's wheat field at nightfall. A hunter with a rifle guards it from a wooden stand at the south end. " ++
+const SETTING = "You lead a herd of wild hogs, a pest in a farmer's wheat field. A hunter with a rifle guards it from a wooden stand at the south end. " ++
     std.fmt.comptimePrint("The herd wins a level when it has wrecked {d} of the {d} farm goods that stand in the lanes. It loses when time runs out or the last hog is dead, and a hog that was shot does not come back on this level, so do not waste lives. ", .{ farms.WRECKS_TO_WIN, plans.GOODS });
 const ORDERS = "Orders:\n" ++
     "forage: graze in the open and calm down. A stray hog may still break something.\n" ++

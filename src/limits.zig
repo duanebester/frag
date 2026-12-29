@@ -393,7 +393,7 @@ pub const MATCH_OVER_TICKS: u32 = SIM_HZ * 8;
 /// to fight (`sim/systems/match.zig`).
 pub const MATCH_TIME_LIMIT_TICKS: u32 = 10 * 60 * SIM_HZ;
 
-/// A hunt lasts from dusk into the night.
+/// A level of the hunt. Four of them last from day into the night.
 pub const HUNT_TIME_LIMIT_TICKS: u32 = 12 * 60 * SIM_HZ;
 
 comptime {

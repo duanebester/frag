@@ -220,7 +220,8 @@ pub const Options = struct {
     farm: *farms.Farm,
     memory: *memories.Memory,
     match: *const match.MatchState,
-    nightShare: *const fn (state: *const match.MatchState) f32,
+    /// How dark it is, from -1 by day to 1 at night.
+    night: *const f32,
     /// Null when the herd leads itself.
     counsel: ?*counsels.Counsel,
     count: u32,
@@ -899,7 +900,7 @@ fn look(self: *const Herd, t: u32) orders.Sight {
         .hunter_hp = hunter.hp,
         .hunter_on_stand = hunter.position.z() > ALOFT_Z,
         .hunter_yaw = hunter.yaw,
-        .night = self.options.nightShare(self.options.match),
+        .night = self.options.night.*,
     };
     for (&self.options.plan.goods, 0..) |*good, index| sight.standing[@backingInt(flankOf(good))] += @intFromBool(self.options.farm.stands(index));
     for (self.hogs[0..self.options.count]) |*hog| {
@@ -1225,6 +1226,7 @@ fn flatDistance(a: math.Vec3, b: math.Vec3) f32 {
 }
 
 const testing = std.testing;
+const DUSK: f32 = 0;
 
 /// The field, a hunter on the stand, and hogs moved by the real player code.
 const Meadow = struct {
@@ -1262,15 +1264,11 @@ const Meadow = struct {
         self.match.initInPlace(match.NO_FRAG_LIMIT, 0);
         self.farm.initInPlace();
         self.memory = .{};
-        self.herd.initInPlace(&.{ .match = &self.match, .farm = &self.farm, .memory = &self.memory, .nightShare = dusk, .counsel = null, .peer_players = &self.peer_players, .health = &self.health, .host = .{ .player = &self.hunter, .weapon = &self.weapon }, .bvh = &self.bvh, .plan = &self.level.plan, .count = count, .seed = seed });
+        self.herd.initInPlace(&.{ .match = &self.match, .farm = &self.farm, .memory = &self.memory, .night = &DUSK, .counsel = null, .peer_players = &self.peer_players, .health = &self.health, .host = .{ .player = &self.hunter, .weapon = &self.weapon }, .bvh = &self.bvh, .plan = &self.level.plan, .count = count, .seed = seed });
         self.tick = 0;
         return self;
     }
 
-    fn dusk(state: *const match.MatchState) f32 {
-        assert(state.frag_limit == match.NO_FRAG_LIMIT);
-        return 0;
-    }
 
     fn step(self: *Meadow) void {
         for (0..self.herd.options.count) |slot| {

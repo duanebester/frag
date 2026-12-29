@@ -27,6 +27,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const gfx_buffers = @import("../gfx/buffers.zig");
+const gameplay = @import("game.zig");
 const accel = @import("../core/bvh.zig");
 const maps = @import("../maps/maps.zig");
 const clock = @import("../platform/clock.zig");
@@ -652,9 +653,9 @@ fn runRenderPhase(
     var camera = frameCamera(self, now_ns);
     gfx_viewmodel.moveHead(&self.viewmodel, &camera);
     const aspect: f32 = @floatCast(self.renderer.drawable_pixels.width / self.renderer.drawable_pixels.height);
-    const night = if (self.game.nightShare) |nightShare| nightShare(&self.sim.match) else 0;
-    self.overlay = if (self.game.overlay) |overlay| overlay(self.game.context, .{ .night = night, .aspect = aspect, .now_ns = now_ns }) else null;
-    const uniforms = buildFrameUniforms(camera.viewProj(aspect), night);
+    const light = if (self.game.light) |light| light(self.game.context) else gameplay.Light{ .night = 0, .lamp = 0 };
+    self.overlay = if (self.game.overlay) |overlay| overlay(self.game.context, .{ .night = light.night, .aspect = aspect, .now_ns = now_ns }) else null;
+    const uniforms = buildFrameUniforms(camera.viewProj(aspect), light);
     // Some of it floats over things in the world, so it needs the camera.
     updateCombatHud(self, now_ns, &uniforms.view_proj);
     const opaque_ctx = levelContext(self, &uniforms, now_ns);
@@ -669,11 +670,11 @@ fn runRenderPhase(
         .smoke = math.Vec4.init(gfx_fx.placeSmoke(&self.fx_frame, &uniforms.view_proj), 0, 0, 0),
     };
     const fx_ctx = uploadFx(self, &fx_uniforms);
-    const peer_uniforms = peerUniforms(self, uniforms.view_proj, night);
+    const peer_uniforms = peerUniforms(self, uniforms.view_proj, light);
     const peer_ctx = uploadPeers(self, &peer_uniforms);
     var viewmodel_uniforms = gfx_viewmodel.uniforms(&self.viewmodel, &camera, aspect, maps.active.sun_dir);
     wearSide(self, &viewmodel_uniforms);
-    dimRifle(&viewmodel_uniforms, night);
+    dimRifle(&viewmodel_uniforms, @max(light.night, 0));
     const viewmodel_ctx = gfx_frame.ViewmodelContext{
         .pso = &self.viewmodel_pso,
         .mesh = &self.gun_meshes[@backingInt(self.gun_held)],
@@ -822,7 +823,7 @@ fn uploadFx(self: *Engine, uniforms: *const gfx_shaders.FxUniforms) gfx_frame.Fx
     };
 }
 
-fn peerUniforms(self: *const Engine, view_proj: math.Mat4, night: f32) gfx_shaders.PeerUniforms {
+fn peerUniforms(self: *const Engine, view_proj: math.Mat4, light: gameplay.Light) gfx_shaders.PeerUniforms {
     return .{
         .view_proj = view_proj,
         .sun_dir = .{ .v = .{
@@ -831,7 +832,8 @@ fn peerUniforms(self: *const Engine, view_proj: math.Mat4, night: f32) gfx_shade
             maps.active.sun_dir.z(),
             gfx_shaders.default_ambient,
         } },
-        .eye = math.Vec4.fromVec3(self.fx_frame.eye, night),
+        .eye = math.Vec4.fromVec3(self.fx_frame.eye, light.night),
+        .lamp = math.Vec4.init(light.lamp, 0, 0, 0),
     };
 }
 
@@ -991,10 +993,10 @@ fn noteHits(self: *Engine, now_ns: u64) void {
 /// `params.x` (ambient) and `params.y` (ao_strength) are pulled from
 /// the `gfx_shaders` defaults; a future debug HUD can override them
 /// without touching this function.
-fn buildFrameUniforms(view_proj: math.Mat4, night: f32) gfx_shaders.FrameUniforms {
+fn buildFrameUniforms(view_proj: math.Mat4, light: gameplay.Light) gfx_shaders.FrameUniforms {
     return .{
         .view_proj = view_proj,
-        .sun_dir = math.Vec4.fromVec3(maps.active.sun_dir, night),
+        .sun_dir = math.Vec4.fromVec3(maps.active.sun_dir, light.night),
         .albedo = gfx_shaders.default_albedo,
         .params = math.Vec4.init(
             gfx_shaders.level_ambient,
@@ -1003,7 +1005,7 @@ fn buildFrameUniforms(view_proj: math.Mat4, night: f32) gfx_shaders.FrameUniform
             gfx_shaders.default_ceiling_glow,
         ),
         .sky = gfx_shaders.default_sky,
-        .ground = gfx_shaders.default_ground,
+        .ground = math.Vec4.fromVec3(gfx_shaders.default_ground.xyz(), light.lamp),
     };
 }
 

@@ -65,22 +65,33 @@ static float stars(float3 ray, float night) {
     return saturate((size - away) / pixel + 0.5) * smoothstep(0.5 + luck, 0.65 + luck, night);
 }
 
+// A sky before dusk. Blue mixed with orange is mud, so the afternoon, when the
+// second level starts, has colors of its own.
+static float3 before_dusk(float3 day, float3 afternoon, float3 dusk, float night) {
+    float early = saturate(-night) * 3.0;
+    return early < 1.0 ? mix(dusk, afternoon, early) : mix(afternoon, day, (early - 1.0) * 0.5);
+}
+
 // Bands instead of a gradient, a flat sun or moon, and clouds cut from paper.
 static float3 field_sky(float3 ray, float3 to_sun, float night) {
     float up = saturate(ray.z * 1.9);
-    float3 low = through(ink(0xfbdcae), ink(0xf09a90), ink(0x2d3b6b), night);
-    float3 high = through(ink(0xf3a65a), ink(0x6c4f90), ink(0x0a1130), night);
+    float3 low = through(ink(0xdff1ee), ink(0xfbdcae), ink(0xf09a90), ink(0x2d3b6b), night);
+    float3 high = through(ink(0x63b4cf), ink(0xf3a65a), ink(0x6c4f90), ink(0x0a1130), night);
+    if (night < 0.0) {
+        low = before_dusk(ink(0xdff1ee), ink(0xfdebc8), ink(0xfbdcae), night);
+        high = before_dusk(ink(0x63b4cf), ink(0x8fc3cf), ink(0xf3a65a), night);
+    }
     float3 color = mix(low, high, floor(pow(up, 0.8) * 7.0 + 0.5) / 7.0);
     color = mix(color, ink(MOON), stars(ray, night));
     // The sun sinks. The moon comes out where the light has been from all along.
-    float3 to_disc = night < 0.5 ? normalize(to_sun - float3(0, 0, 1.6 * night)) : to_sun;
+    float3 to_disc = night < 0.5 ? normalize(to_sun - float3(0, 0, 1.6 * max(night, 0.0))) : to_sun;
     float there = night < 0.5 ? 1.0 : smoothstep(0.55, 0.75, night);
     float size = night < 0.5 ? 0.07 : 0.045;
     float turn = acos(clamp(dot(ray, to_disc), -1.0, 1.0));
     float3 disc = ink(night < 0.5 ? SUN_DISC : MOON);
     color = mix(color, disc, 0.28 * there * edge(size * 1.8 - turn));
     color = mix(color, disc, there * edge(size - turn));
-    float3 cloud = through(ink(0xfdeecb), ink(0xf9b9ac), ink(0x35457a), night);
+    float3 cloud = through(ink(0xffffff), ink(0xfdeecb), ink(0xf9b9ac), ink(0x35457a), night);
     float2 place = float2(atan2(ray.x, ray.y) * 3.2, ray.z * 8.0);
     for (int i = 0; i < 9; i++) {
         float f = float(i);
@@ -161,8 +172,9 @@ fragment Surface opaque_fragment(FieldOut in [[stage_in]], constant FrameUniform
     } else {
         color = print(ink(PAINTS[in.paint]), in.normal, to_sun, sun);
     }
-    float away = distance(in.world, camera_position(U.view_proj));
-    return { float4(to_light(hazed(color, away, night)), 1), in.depth };
+    float3 eye = camera_position(U.view_proj);
+    float lamp = lamplight(in.world, eye, U.view_proj, U.ground.w);
+    return { float4(to_light(hazed(color, distance(in.world, eye), night, lamp)), 1), in.depth };
 }
 
 // Mirrors `Tuft` in `hog_field.zig`.
@@ -214,6 +226,7 @@ fragment Surface crop_fragment(CropOut in [[stage_in]], constant FrameUniforms& 
     float band = floor(clamp(in.rise * 1.15 + in.tone * 0.5 - 0.12, 0.0, 0.99) * 3.0) / 2.0;
     float sun = beam(U.sun_dir.w) * sunlight(sun_map, figures, near, in.sun_uvz);
     float3 color = mix(ink(CROP_ROOT), ink(CROP_EAR), band) * mix(SHADE_INK, float3(1.0), 0.25 + 0.75 * sun);
-    float away = distance(in.world, camera_position(U.view_proj));
-    return { float4(to_light(hazed(color, away, U.sun_dir.w)), 1), -1.0 / in.position.w };
+    float3 eye = camera_position(U.view_proj);
+    float lamp = lamplight(in.world, eye, U.view_proj, U.ground.w);
+    return { float4(to_light(hazed(color, distance(in.world, eye), U.sun_dir.w, lamp)), 1), -1.0 / in.position.w };
 }

@@ -1,5 +1,6 @@
-//! What the hunter sees through: their own eyes, night vision or a thermal
-//! sight. The last two repaint the finished scene in one draw before the HUD
+//! What the hunter sees through: their own eyes, with or without a flashlight,
+//! night vision or a thermal sight. The flashlight lights the scene where it is
+//! drawn (`harvest.metal`). The last two repaint the finished scene in one draw before the HUD
 //! (`vision.metal`), in the encoder the scene used.
 
 const std = @import("std");
@@ -13,19 +14,27 @@ pub const Vision = enum(u32) {
     eyes = 0,
     night = 1,
     thermal = 2,
+    lamp = 3,
 
     /// What one press of the key changes it to.
     pub fn next(self: Vision) Vision {
         return switch (self) {
-            .eyes => .night,
+            .eyes => .lamp,
+            .lamp => .night,
             .night => .thermal,
             .thermal => .eyes,
         };
     }
 
+    /// Whether the finished scene is painted over.
+    pub fn repaints(self: Vision) bool {
+        return self == .night or self == .thermal;
+    }
+
     pub fn note(self: Vision) []const u8 {
         return switch (self) {
-            .eyes => KEY_HINT ++ "GOGGLES OFF",
+            .eyes => KEY_HINT ++ "LIGHT AND GOGGLES OFF",
+            .lamp => KEY_HINT ++ "FLASHLIGHT",
             .night => KEY_HINT ++ "NIGHT VISION",
             .thermal => KEY_HINT ++ "THERMAL",
         };
@@ -64,15 +73,15 @@ pub const Context = struct {
 const NIGHT_GAIN: f32 = 2.9;
 
 pub fn uniformsFor(mode: Vision, options: struct { night: f32, aspect: f32, now_ns: u64 }) Uniforms {
-    assert(mode != .eyes);
-    assert(options.night >= 0);
+    assert(mode.repaints());
+    assert(options.night >= -1);
     assert(options.night <= 1);
     assert(options.aspect > 0);
     // New grain 30 times per second. Faster than that it turns to gray.
     const step = options.now_ns / (std.time.ns_per_s / 30) % 64;
     return .{
         .mode = mode,
-        .gain = std.math.lerp(1, NIGHT_GAIN, options.night),
+        .gain = std.math.lerp(1, NIGHT_GAIN, @max(options.night, 0)),
         .seed = @floatFromInt(step),
         .aspect = options.aspect,
     };

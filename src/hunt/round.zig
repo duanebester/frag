@@ -31,8 +31,12 @@ const socket = @import("../platform/socket.zig");
 const tick = @import("../sim/tick.zig");
 const vitals = @import("../sim/health.zig");
 
-/// Night is complete this far into a round, to leave time to hunt in it.
-const FULL_NIGHT_AT: f32 = 0.75;
+/// A day is this many levels long. The first starts by day and the last is
+/// played at night, and then a new day begins.
+const DAY_LEVELS: u32 = 4;
+/// How far the night comes on during a level that takes all its time. The next
+/// one starts there, however soon this one is over.
+const LEVEL_NIGHT: f32 = 2.0 / @as(f32, DAY_LEVELS - 1);
 /// The next field is built this long before the scoreboard goes, so that
 /// everybody comes to life on it. Longer than any frame takes ticks.
 const BUILD_AHEAD_TICKS: u32 = 4 * limits.MAX_SUBSTEPS_PER_FRAME;
@@ -69,6 +73,8 @@ pub const Round = struct {
     cleared: [plans.GOODS]bool,
     /// How often each hog has squealed.
     squeals: [limits.MAX_HOGS]u8,
+    /// -1 by day, 0 at dusk and 1 at night (`darken`).
+    night: f32,
     /// Hogs that live. None comes back before the next level.
     living: u32,
     /// Whether the field for the next level stands already.
@@ -102,6 +108,7 @@ pub const Round = struct {
         self.farm.initInPlace();
         self.cleared = @splat(false);
         self.squeals = @splat(0);
+        self.night = nightOn(1, 0);
         self.living = 0;
         self.ready = false;
         self.astray = false;
@@ -157,6 +164,7 @@ pub const Round = struct {
         const sim = self.ground.?.sim;
         assert(sim.match.frag_limit == match.NO_FRAG_LIMIT);
         assert(self.hogs > 0);
+        defer darken(self);
         for (0..limits.MAX_HOGS) |_| self.squeals[self.herd.nextSqueal() orelse break] +%= 1;
         clearWrecks(self);
         self.living = 0;
@@ -186,6 +194,7 @@ pub const Round = struct {
     pub fn hear(self: *Round, news: *const newspaper.News, world: *const snapshot.WorldSnapshot) void {
         assert(self.hogs == 0);
         assert(world.player_count <= limits.MAX_PLAYERS);
+        defer darken(self);
         const over = self.ground.?.sim.match.phase == .over;
         // A server that started over has the first field again, and whole.
         var mended = false;
@@ -238,7 +247,7 @@ fn gatherHerd(self: *Round) void {
         .farm = &self.farm,
         .memory = &self.memory,
         .match = &ground.sim.match,
-        .nightShare = nightShare,
+        .night = &self.night,
         .counsel = if (self.counselled) &self.counsel else null,
         .count = self.hogs,
         .seed = HERD_SEED,
@@ -305,25 +314,42 @@ fn keep(self: *Round) void {
     memories.save(shelf.io, shelf.home, &self.memory) catch |err| std.debug.print("warning: the herd forgets this level: {s}\n", .{@errorName(err)});
 }
 
-/// Night falls with the round's clock.
-pub fn nightShare(state: *const match.MatchState) f32 {
+/// How dark it is on this level: -1 by day, 0 at dusk and 1 at night.
+fn nightOn(level_number: u32, spent: f32) f32 {
+    assert(level_number > 0);
+    assert(spent >= 0);
+    assert(spent <= 1);
+    const past: f32 = @floatFromInt((level_number - 1) % DAY_LEVELS);
+    return @min(-1 + LEVEL_NIGHT * (past + spent), 1);
+}
+
+/// Read the clock. A server and those who joined it know the same level and
+/// time, so it is as dark for all of them.
+fn darken(self: *Round) void {
+    const state = &self.ground.?.sim.match;
     assert(state.time_limit_ticks > 0);
     assert(state.time_left_ticks <= state.time_limit_ticks);
     const spent: f32 = @floatFromInt(state.time_limit_ticks - state.time_left_ticks);
-    return @min(spent / (FULL_NIGHT_AT * @as(f32, @floatFromInt(state.time_limit_ticks))), 1);
+    // The next field stands already while the last round's clock is still up.
+    self.night = nightOn(self.level_number, if (self.ready) 0 else spent / @as(f32, @floatFromInt(state.time_limit_ticks)));
 }
 
 const testing = std.testing;
 
-test "hunt: night falls with the clock, and the last quarter is all night" {
-    var state: match.MatchState = undefined;
-    state.initInPlace(match.NO_FRAG_LIMIT, 0);
-    state.time_limit_ticks = 1000;
-    const Case = struct { left: u32, night: f32 };
-    for ([_]Case{ .{ .left = 1000, .night = 0 }, .{ .left = 700, .night = 0.4 }, .{ .left = 250, .night = 1 }, .{ .left = 0, .night = 1 } }) |case| {
-        state.time_left_ticks = case.left;
-        try testing.expectApproxEqAbs(case.night, nightShare(&state), 1e-6);
-    }
+test "hunt: the first level starts by day, the fourth at night, and none is lighter than the one before" {
+    const Case = struct { level: u32, spent: f32 = 0, night: f32 };
+    for ([_]Case{
+        .{ .level = 1, .night = -1 },
+        .{ .level = 1, .spent = 0.5, .night = -2.0 / 3.0 },
+        .{ .level = 2, .night = -1.0 / 3.0 },
+        .{ .level = 3, .night = 1.0 / 3.0 },
+        .{ .level = 3, .spent = 1, .night = 1 },
+        .{ .level = 4, .night = 1 },
+        .{ .level = 4, .spent = 1, .night = 1 },
+        // The next morning.
+        .{ .level = 5, .night = -1 },
+        .{ .level = 8, .night = 1 },
+    }) |case| try testing.expectApproxEqAbs(case.night, nightOn(case.level, case.spent), 1e-5);
 }
 
 test "hunt: the herd wins with the farm, the hunters with the last hog or the clock" {

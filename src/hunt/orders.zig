@@ -294,7 +294,7 @@ fn blindSide(sight: *const Sight) Side {
 /// Tell the model how things stand.
 pub fn describe(self: *const Leader, sight: *const Sight, writer: *std.Io.Writer) !void {
     assert(sight.ready <= sight.living);
-    assert(sight.night >= 0);
+    assert(sight.night >= -1);
     try remember(sight.memory, writer);
     try writer.print("Now: {d} hogs live, {d} of them in cover. The hunter has killed {d} on this level, and those stay dead. ", .{ sight.living, sight.ready, sight.kills });
     try writer.print("You have wrecked {d} of the {d} farm goods you need. Still standing: {d} in the west, {d} in the east. ", .{ sight.wrecked, farms.WRECKS_TO_WIN, sight.standing[0], sight.standing[1] });
@@ -304,7 +304,7 @@ pub fn describe(self: *const Leader, sight: *const Sight, writer: *std.Io.Writer
     const turn: i32 = @intFromFloat(@round(sight.hunter_yaw / (std.math.pi / 4.0)));
     try writer.print("The hunter is {s}, looks {s}, ", .{ if (sight.hunter_on_stand) "up on the stand" else "down in the field", compass[@intCast(@mod(turn, 8))] });
     try writer.print("{s} and last shot {d:.0} seconds ago. ", .{ if (sight.hunter_hp == 0) "is down" else if (sight.hunter_hp == vitals.MAX_HP) "is unhurt" else "is wounded", @min(sight.quiet_s, 999) });
-    try writer.print("It is {s}.", .{if (sight.night < 0.3) "dusk" else if (sight.night < 0.9) "getting dark" else "night"});
+    try writer.print("It is {s}.", .{if (sight.night < -0.3) "day" else if (sight.night < 0.3) "dusk" else if (sight.night < 0.9) "getting dark" else "night"});
     // The schema holds the model to these, but it cannot read the schema.
     try writer.writeAll(" Possible now:");
     var kinds = self.allowed(sight).iterator();

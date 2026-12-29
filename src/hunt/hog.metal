@@ -69,8 +69,8 @@ static float3 light_figure(VsPeerOut in, constant PeerUniforms& U, float direct)
     float sun = direct > 0.0 ? saturate(direct / max(dot(normalize(in.normal), -U.sun_dir.xyz), 1e-3)) : 0.0;
     float night = U.eye.w;
     float3 color = print(in.tint, normalize(in.normal), -U.sun_dir.xyz, sun * beam(night));
-    color = hazed(mix(color, in.tint, in.glow), distance(in.world, U.eye.xyz), night);
-    color = mix(color, in.tint, in.glow * night);
+    color = hazed(mix(color, in.tint, in.glow), distance(in.world, U.eye.xyz), night, lamplight(in.world, U.eye.xyz, U.view_proj, U.lamp.x));
+    color = mix(color, in.tint, in.glow * max(night, 0.0));
     return to_light(mix(color, float3(1.0, 0.96, 0.84), 0.85 * in.flash));
 }
 

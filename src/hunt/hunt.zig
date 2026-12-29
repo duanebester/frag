@@ -118,7 +118,7 @@ pub const Hunt = struct {
             .stop = null,
             .think = null,
             .press = press,
-            .nightShare = rounds.nightShare,
+            .light = lightOf,
             .scenery = .{ .ctx = &self.wheat, .draw = crop.draw },
             .overlay = overlay,
             .note = note,
@@ -300,11 +300,18 @@ fn verdict(context: *const anyopaque) ?[]const u8 {
     return if (self.round.living == 0) "YOU SHOT THE WHOLE HERD" else "THE FARM STILL STANDS";
 }
 
+fn lightOf(context: *const anyopaque) gameplay.Light {
+    const self: *const Hunt = @ptrCast(@alignCast(context));
+    assert(self.round.night >= -1);
+    assert(self.round.night <= 1);
+    return .{ .night = self.round.night, .lamp = if (self.seeing == .lamp) 1 else 0 };
+}
+
 fn overlay(context: *anyopaque, view: gameplay.View) ?frame.Overlay {
     const self: *Hunt = @ptrCast(@alignCast(context));
-    assert(view.night >= 0);
+    assert(view.night >= -1);
     assert(view.aspect > 0);
-    if (self.seeing == .eyes) return null;
+    if (!self.seeing.repaints()) return null;
     self.painted = .{
         .pso = &self.goggles,
         .uniforms = vision.uniformsFor(self.seeing, .{ .night = view.night, .aspect = view.aspect, .now_ns = view.now_ns }),
@@ -345,7 +352,7 @@ test "hunt: a squeal comes from where the hog is, and from nearer if that is far
     try testing.expectApproxEqAbs(-8, heard.y(), 1e-3);
 }
 
-test "hunt: one press changes the goggles once, says so for a moment, and three come back" {
+test "hunt: one press changes the light or the goggles once, says so for a moment, and four come back" {
     var self: Hunt = undefined;
     self.initInPlace(null, &.{}, null, false);
     var state: commands.InputState = undefined;
@@ -355,11 +362,19 @@ test "hunt: one press changes the goggles once, says so for a moment, and three 
     try testing.expect(overlay(&self, view) == null);
     try testing.expect(note(&self, 5) == null);
     state.vision_tapped = true;
+    try testing.expectEqual(0, lightOf(&self).lamp);
     press(&self, &state, 10);
-    try testing.expect(overlay(&self, view) != null);
+    // The flashlight comes first, and paints nothing over.
+    try testing.expectEqual(1, lightOf(&self).lamp);
+    try testing.expect(overlay(&self, view) == null);
     try testing.expect(note(&self, 10) != null);
     try testing.expect(note(&self, 10 + NOTE_NS) == null);
-    press(&self, &state, 20);
-    press(&self, &state, 30);
+    for ([_]u64{ 20, 30 }) |now_ns| {
+        press(&self, &state, now_ns);
+        try testing.expect(overlay(&self, view) != null);
+        try testing.expectEqual(0, lightOf(&self).lamp);
+    }
+    press(&self, &state, 40);
     try testing.expect(overlay(&self, view) == null);
+    try testing.expectEqual(0, lightOf(&self).lamp);
 }
