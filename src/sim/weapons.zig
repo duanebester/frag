@@ -1308,9 +1308,8 @@ fn pushHitSpark(sparks: *hit_spark.HitSparkRing, shot: ShotHit, tick_u32: u32) v
 }
 
 /// Build one `AudioEvent` from the unquantised world position.
-/// Quantisation (i16 fixed-point at 1/1024 m) saturates at ±32 m,
-/// which is exactly the arena half-size — a shot at the far corner
-/// rounds to the boundary, which is good enough for spatial cues.
+/// Quantisation (i16 fixed-point at 1/256 m) saturates at ±128 m, which
+/// is past the edge of every map.
 pub fn makeAudioEvent(
     sound_id: u8,
     voice_priority: u8,

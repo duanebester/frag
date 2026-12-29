@@ -84,11 +84,11 @@ const transform = @import("transform.zig");
 
 /// 12-byte fixed-layout audio event written by sim, drained by the
 /// CoreAudio callback. Quantised positions use a signed 16-bit
-/// Q5.10 fixed point (scale 1024 = 2^10, i.e. 10 fractional bits):
-/// ±32 m world coverage at ~1 mm precision.
+/// Q7.8 fixed point (scale 256 = 2^8, i.e. 8 fractional bits):
+/// ±128 m world coverage at ~4 mm precision.
 ///
 /// Field-name caveat: the `position_*_q15` fields are a *misnomer* —
-/// the scale is 2^10, not 2^15, so they are really `_q10`. Renaming
+/// the scale is 2^8, not 2^15, so they are really `_q8`. Renaming
 /// the fields is a cross-layer change (consumers in `audio/mixer.zig`,
 /// `audio/event_ring.zig`, `sim/weapons.zig`); it is deferred to a
 /// dedicated rename so this audit stays scoped to `core/`. The scale
@@ -115,15 +115,15 @@ comptime {
     assert(@alignOf(AudioEvent) == 4);
 }
 
-/// World-position fixed-point scale: 2^10 = 1024 LSB per metre (Q5.10
+/// World-position fixed-point scale: 2^8 = 256 LSB per metre (Q7.8
 /// in a signed 16-bit field). Single source of truth for the
 /// quantiser pair below — see the `AudioEvent` doc for the `_q15`
 /// field-name caveat.
-const POS_SCALE: f32 = 1024.0;
+const POS_SCALE: f32 = 256.0;
 
 /// Decode the 16-bit fixed-point world position back to f32 metres.
-/// Range: ±32 m at ~1 mm precision — enough for the v1 box map. Phase
-/// 7 may widen if a larger map needs more headroom.
+/// Range: ±128 m at ~4 mm precision. A map wider than that would play the
+/// sounds beyond it from the wrong side.
 pub inline fn unquantizePos(q: i16) f32 {
     const metres = @as(f32, @floatFromInt(q)) * (1.0 / POS_SCALE);
     // Post-condition (rule 3/11): an `i16` over a finite scale is
@@ -134,7 +134,7 @@ pub inline fn unquantizePos(q: i16) f32 {
 }
 
 /// Encode an f32 world position into i16 fixed-point. Saturates
-/// at ±32 m. Out-of-range positions are clamped, not wrapped.
+/// at ±128 m. Out-of-range positions are clamped, not wrapped.
 pub fn quantizePos(p: f32) i16 {
     // Pre-condition (rule 3): finite input. A NaN compares false to
     // both bounds below and would reach `@intFromFloat(NaN)` — UB.
@@ -870,9 +870,11 @@ test "computeAlpha lerps between prev.tick and latest.tick" {
 }
 
 test "AudioEvent quantize/unquantize round-trips within ±1 LSB" {
-    // 1.5m → 1536 q15 ticks; round-trip back to 1.5m exactly.
-    try testing.expectEqual(@as(i16, 1536), quantizePos(1.5));
-    try testing.expectApproxEqAbs(@as(f32, 1.5), unquantizePos(1536), 0.001);
+    // 1.5m → 384 steps; round-trip back to 1.5m exactly.
+    try testing.expectEqual(@as(i16, 384), quantizePos(1.5));
+    try testing.expectApproxEqAbs(@as(f32, 1.5), unquantizePos(384), 0.001);
+    // The far end of the largest field, which has to stay where it is.
+    try testing.expectApproxEqAbs(@as(f32, 72), unquantizePos(quantizePos(72)), 0.004);
     // Saturation: very large values clip, not wrap.
     try testing.expectEqual(@as(i16, std.math.maxInt(i16)), quantizePos(1000.0));
     try testing.expectEqual(@as(i16, std.math.minInt(i16)), quantizePos(-1000.0));
