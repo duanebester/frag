@@ -35,6 +35,8 @@ const NORTH: f32 = 74;
 const HEDGE_HIGH: f32 = 3;
 const HEDGE_DEEP: f32 = 1.6;
 const DECK: f32 = 2.75;
+/// The ramp up to the stand: half its width, and where it starts and ends.
+pub const RAMP: struct { half: f32, foot_y: f32, top_y: f32 } = .{ .half = 1, .foot_y = -10, .top_y = -3 };
 
 /// Where a lane's middle runs, and half its width. It winds, so that nobody
 /// sees all of one from its end.
@@ -69,11 +71,40 @@ fn box(low: Vec3, high: Vec3, paint: Paint) Solid {
     return .{ .brush = .{ .box = .{ .min = low, .max = high } }, .paint = paint };
 }
 
-/// A round bale on its end. Low enough to shoot over.
-fn bale(x: f32, lane: usize, aside: f32) Solid {
+/// A round bale on its end. Low enough to shoot over, and high enough to hide
+/// a boar from the stand.
+pub const Bale = struct {
+    x: f32,
+    y: f32,
+    /// The row it belongs to, or null if it stands alone.
+    row: ?Flank,
+};
+/// As seen from the stand, which looks north.
+pub const Flank = enum { west, east };
+const BALE_RADIUS: f32 = 0.8;
+const BALE_HIGH: f32 = 1.2;
+
+fn loose(x: f32, lane: usize, aside: f32) Bale {
     // `laneY` in comptime floats would differ from the painted lane.
-    return .{ .brush = .{ .cylinder = .{ .center = v(x, laneY(&lanes[lane], x) + aside, 0), .radius = 0.8, .height = 1.2, .segments = 12 } }, .paint = .hay };
+    return .{ .x = x, .y = laneY(&lanes[lane], x) + aside, .row = null };
 }
+
+/// Two rows of three stand in the first lane, broadside to the stand, so a
+/// band of boars can gather behind each without being seen.
+pub const bales = [_]Bale{
+    loose(-10, 0, 0.9),
+    loose(10.5, 1, -1.2),
+    loose(-13, 1, 1.4),
+    loose(17, 2, 0.5),
+    loose(-22, 2, -1),
+    loose(4.2, 2, 2.2),
+    .{ .x = -21.0, .y = 12.6, .row = .west },
+    .{ .x = -20.0, .y = 14.0, .row = .west },
+    .{ .x = -19.0, .y = 15.4, .row = .west },
+    .{ .x = 21.2, .y = 16.7, .row = .east },
+    .{ .x = 20.0, .y = 18.0, .row = .east },
+    .{ .x = 18.8, .y = 19.3, .row = .east },
+};
 
 const TREES = [_][2]f32{ .{ -17, 45 }, .{ 21, 25 }, .{ -24, 22 }, .{ 33, 47 } };
 
@@ -87,7 +118,7 @@ const solids = solids: {
         box(v(EAST - HEDGE_DEEP, SOUTH + HEDGE_DEEP, 0), v(EAST, NORTH - HEDGE_DEEP, HEDGE_HIGH), .leaf_dark),
         // The stand: a deck, the ramp up to it from behind, and rails.
         box(v(-2.6, -3, DECK - 0.2), v(2.6, 0.9, DECK), .timber),
-        .{ .brush = .{ .wedge = .{ .min = v(-1, -10, 0), .max = v(1, -3, DECK), .rising_axis = .y } }, .paint = .timber },
+        .{ .brush = .{ .wedge = .{ .min = v(-RAMP.half, RAMP.foot_y, 0), .max = v(RAMP.half, RAMP.top_y, DECK), .rising_axis = .y } }, .paint = .timber },
         box(v(-2.6, 0.72, DECK + 0.76), v(2.6, 0.84, DECK + 0.88), .timber),
         box(v(-2.6, -3, DECK + 0.76), v(-2.48, 0.72, DECK + 0.88), .timber),
         box(v(2.48, -3, DECK + 0.76), v(2.6, 0.72, DECK + 0.88), .timber),
@@ -95,13 +126,10 @@ const solids = solids: {
         box(v(2.44, 0.70, 0), v(2.6, 0.86, DECK + 0.76), .timber),
         box(v(-2.6, -3, 0), v(-2.44, -2.84, DECK + 0.76), .timber),
         box(v(2.44, -3, 0), v(2.6, -2.84, DECK + 0.76), .timber),
-        bale(-10, 0, 0.9),
-        bale(10.5, 1, -1.2),
-        bale(-13, 1, 1.4),
-        bale(17, 2, 0.5),
-        bale(-22, 2, -1),
-        bale(4.2, 2, 2.2),
-    } ++ @as([TREES.len]Solid, undefined);
+    } ++ @as([bales.len + TREES.len]Solid, undefined);
+    for (bales, out[out.len - TREES.len - bales.len ..][0..bales.len]) |at, *bale| {
+        bale.* = .{ .brush = .{ .cylinder = .{ .center = v(at.x, at.y, 0), .radius = BALE_RADIUS, .height = BALE_HIGH, .segments = 12 } }, .paint = .hay };
+    }
     for (TREES, out[out.len - TREES.len ..]) |at, *tree| {
         // Up into the leaves. This is also the top of the map, which has to
         // be above the head of a hunter on the stand.
@@ -463,6 +491,7 @@ fn sown(x: f32, y: f32) bool {
     for (&lanes) |*lane| if (@abs(y - laneY(lane, x)) < lane.half) return false;
     if (@abs(x - trackX(y)) < TRACK_HALF) return false;
     if (@abs(x) < 4 and y < 3) return false;
+    for (&bales) |*bale| if (@abs(x - bale.x) < BALE_RADIUS and @abs(y - bale.y) < BALE_RADIUS) return false;
     const north = y - CLEARING.y;
     return x * x + north * north > CLEARING.radius * CLEARING.radius;
 }

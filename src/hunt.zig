@@ -9,6 +9,7 @@ const hunts = @import("hunt/hunt.zig");
 const launch = @import("launch.zig");
 const limits = @import("limits.zig");
 const net_cli = @import("net/cli.zig");
+const socket = @import("platform/socket.zig");
 const touches = @import("game/touch.zig");
 
 pub fn main(init: std.process.Init) !void {
@@ -17,57 +18,74 @@ pub fn main(init: std.process.Init) !void {
         printUsage(err);
         return err;
     };
-    fill(&net_config) catch |err| {
+    const adviser = fill(&net_config) catch |err| {
         printUsage(err);
         return err;
     };
 
     const hunt = try init.arena.allocator().create(hunts.Hunt);
-    hunt.initInPlace();
+    hunt.initInPlace(adviser);
+    defer hunt.deinit();
     const game = hunt.game();
     return launch.run(init, &.{ .net_config = net_config, .map = &hog_field.desc, .gun = "honey_badger", .spare_gun = "fix", .game = &game });
 }
 
-/// A hunt starts with one boar, and is offline only: clients would draw and
-/// hit people instead of boars.
-fn fill(net_config: *net_cli.Config) !void {
+/// Enough for a band and two more, so that a kill does not end a charge.
+const BOARS_DEFAULT: u32 = 5;
+
+/// A hunt is offline only: clients would draw and hit people instead of boars.
+/// Returns where the herd's language model listens, if it has one. The engine
+/// must not see it, or it would lead a team of people with it.
+fn fill(net_config: *net_cli.Config) !?socket.Endpoint {
     if (net_config.mode != .offline) return error.HuntOnline;
     if (net_config.map != null) return error.HuntElsewhere;
-    // Boars take no orders and no sides.
+    const adviser = net_config.adviser;
+    // `--adviser` turns the director on as well.
+    if (adviser != null) net_config.director = false;
+    net_config.adviser = null;
+    // Boars take no sides, and the herd needs no director of its own.
     if (net_config.director or net_config.teammate_count > 0) return error.HuntWithTeams;
     if (net_config.bot_count > limits.MAX_HOGS) return error.TooManyBoars;
-    if (!net_config.bots_explicit) net_config.bot_count = 1;
+    if (!net_config.bots_explicit) net_config.bot_count = BOARS_DEFAULT;
     net_config.phone = touches.HUNT;
     assert(net_config.bot_count <= limits.MAX_HOGS);
     assert(net_config.phone.motion);
+    return adviser;
 }
 
 fn printUsage(err: anyerror) void {
     std.debug.print(
-        "error: {s}\nusage: fraghunt [--bots N] [--gun NAME] [--look NAME] [--screen N] [--windowed] [--no-sync]\n" ++
+        "error: {s}\nusage: fraghunt [--bots N] [--adviser HOST:PORT] [--gun NAME] [--look NAME] [--screen N] [--windowed] [--no-sync]\n" ++
             "  Hunt boars in a wheat field from dusk into the night. N switches between\n" ++
             "  your eyes, night vision and a thermal sight, and Q between your two guns.\n" ++
-            "  --bots N      N boars, up to {d} (default 1)\n" ++
+            "  The herd learns from every boar you shoot: it hides behind the bales, then\n" ++
+            "  bands together and charges.\n" ++
+            "  --bots N      N boars, up to {d} (default {d})\n" ++
+            "  --adviser HOST:PORT  let a local language model lead the herd (llama-server)\n" ++
             "  --gun NAME    hold another gun: battle_rifle, carbine, honey_badger, fix or your own .zon file\n" ++
             "  --look NAME   start in another look: tron, noir or your own .metal file; L switches\n" ++
             "  --screen N    open on that screen; 1 has the menu bar\n" ++
             "  --no-sync     two frames per refresh, shown at once; may tear; Y switches\n",
-        .{ @errorName(err), limits.MAX_HOGS },
+        .{ @errorName(err), limits.MAX_HOGS, BOARS_DEFAULT },
     );
 }
 
-test "hunt: one boar unless told otherwise, and never online, elsewhere or in teams" {
+test "hunt: a herd unless told otherwise, and never online, elsewhere or in teams" {
     const testing = std.testing;
     var plain = try net_cli.parseArgs(&.{"fraghunt"});
-    try fill(&plain);
-    try testing.expectEqual(1, plain.bot_count);
+    try testing.expectEqual(null, try fill(&plain));
+    try testing.expectEqual(BOARS_DEFAULT, plain.bot_count);
     var empty = try net_cli.parseArgs(&.{ "fraghunt", "--bots", "0" });
-    try fill(&empty);
+    _ = try fill(&empty);
     try testing.expectEqual(0, empty.bot_count);
+    var led = try net_cli.parseArgs(&.{ "fraghunt", "--adviser", "127.0.0.1:8001" });
+    try testing.expectEqual(8001, (try fill(&led)).?.host_port);
+    try testing.expect(!led.director);
     const Case = struct { args: []const []const u8, wanted: anyerror };
     for ([_]Case{
         .{ .args = &.{ "fraghunt", "--server" }, .wanted = error.HuntOnline },
         .{ .args = &.{ "fraghunt", "--map", "aerie" }, .wanted = error.HuntElsewhere },
+        .{ .args = &.{ "fraghunt", "--director" }, .wanted = error.HuntWithTeams },
         .{ .args = &.{ "fraghunt", "--teammates", "1" }, .wanted = error.HuntWithTeams },
         .{ .args = &.{ "fraghunt", "--bots", "9" }, .wanted = error.TooManyBoars },
     }) |case| {
@@ -80,8 +98,10 @@ test "hunt: one boar unless told otherwise, and never online, elsewhere or in te
 // frag's (`main.zig`).
 comptime {
     _ = @import("hunt/boar.zig");
+    _ = @import("hunt/counsel.zig");
     _ = @import("hunt/hog.zig");
     _ = @import("hunt/hog_field.zig");
     _ = @import("hunt/hunt.zig");
+    _ = @import("hunt/orders.zig");
     _ = @import("hunt/rules.zig");
 }

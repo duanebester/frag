@@ -5,6 +5,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const boars = @import("boar.zig");
+const counsels = @import("counsel.zig");
 const crop = @import("crop.zig");
 const hog = @import("hog.zig");
 const hog_field = @import("hog_field.zig");
@@ -22,6 +23,7 @@ const match = @import("../game/match.zig");
 const objc = @import("../platform/objc.zig");
 const peers = @import("../sim/peer_players.zig");
 const pipelines = @import("../gfx/pipelines.zig");
+const socket = @import("../platform/socket.zig");
 const tick = @import("../sim/tick.zig");
 const vitals = @import("../sim/health.zig");
 
@@ -43,6 +45,11 @@ const boar: figures.Species = .{
 pub const Hunt = struct {
     /// Set by `startBots`.
     herd: boars.Herd,
+    /// Where a language model listens that may lead the herd, or null.
+    adviser: ?socket.Endpoint,
+    counsel: counsels.Counsel,
+    /// Whether `counsel` runs, and so has to be stopped.
+    counselled: bool,
     /// Both set by `initGraphics`.
     wheat: crop.Crop,
     goggles: pipelines.HudPso,
@@ -52,9 +59,17 @@ pub const Hunt = struct {
     /// What the goggles paint this frame with.
     painted: vision.Context,
 
-    pub fn initInPlace(self: *Hunt) void {
+    pub fn initInPlace(self: *Hunt, adviser: ?socket.Endpoint) void {
+        self.adviser = adviser;
+        self.counselled = false;
         self.seeing = .eyes;
         self.changed_ns = 0;
+    }
+
+    /// Ends the counsel's thread, which uses this memory.
+    pub fn deinit(self: *Hunt) void {
+        if (self.counselled) self.counsel.courier.stop();
+        self.counselled = false;
     }
 
     pub fn game(self: *Hunt) gameplay.Game {
@@ -104,12 +119,21 @@ fn startBots(context: *anyopaque, shooter: *engine.Engine) void {
         peers.peerActivate(shooter.peer_players, slot, spot.position, spot.yaw);
         vitals.healthResetSlot(&sim.health, slot);
     }
+    if (self.adviser) |endpoint| {
+        self.counselled = if (self.counsel.start(endpoint)) true else |err| none: {
+            std.debug.print("warning: the herd leads itself: {s}\n", .{@errorName(err)});
+            break :none false;
+        };
+    }
     self.herd.initInPlace(&.{
         .peer_players = shooter.peer_players,
         .health = &sim.health,
         .hunter = &sim.player,
         .weapon = &sim.weapon,
         .bvh = shooter.bvh,
+        .match = &sim.match,
+        .nightShare = nightShare,
+        .counsel = if (self.counselled) &self.counsel else null,
         .count = shooter.bot_count,
         .seed = engine.BOT_SEED_V1,
     });
@@ -169,7 +193,7 @@ test "hunt: night falls with the clock, and the last quarter is all night" {
 
 test "hunt: one press changes the goggles once, says so for a moment, and three come back" {
     var self: Hunt = undefined;
-    self.initInPlace();
+    self.initInPlace(null);
     var state: commands.InputState = undefined;
     commands.initInPlace(&state);
     const view: gameplay.View = .{ .night = 0, .aspect = 1.6, .now_ns = 1 };

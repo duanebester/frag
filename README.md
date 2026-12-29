@@ -94,7 +94,7 @@ zig build run -Doptimize=ReleaseFast
 # Four against four on Skyline: you and three blue bots against four red
 zig build run -Doptimize=ReleaseFast -- --skyline --windowed
 
-# Hunt a boar in a wheat field, from dusk into the night: N switches between
+# Hunt a herd of boars in a wheat field, from dusk into the night: N switches between
 # night vision, thermal and your own eyes
 zig build hunt -Doptimize=ReleaseFast
 
@@ -165,10 +165,25 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
 ### Boar Hunt's flags
 
 `zig build hunt` forwards what follows `--`. The hunt is offline and always on
-its own field. It starts with one boar and takes up to 8 with `--bots N`. A
+its own field. It starts with five boars and takes up to 8 with `--bots N`. A
 round lasts 12 minutes, from dusk into the night. You hold the `honey_badger`
 unless `--gun` names another. There are no grenades and no radar. `--look`,
 `--screen`, `--windowed` and `--no-sync` work as below.
+
+The herd learns from the boars you shoot. After the first it hides behind the
+bales while you fire. After the third, any three that live gather out of your
+sight behind a row of bales, then charge up the stand's ramp together. Two hits
+from their tusks kill you. A new round brings a naive herd.
+
+`--adviser HOST:PORT` lets a local language model lead the herd, over the chat
+protocol `llama-server` speaks. It picks when to hide, gather and charge, and
+from which side, but only among what the herd has learned. When it is slow or
+missing, the herd leads itself, as it always does on an iPhone. Build with
+`-Dlog` to see each order and the model's reason.
+
+```sh
+zig build hunt -Doptimize=ReleaseFast -Dlog -- --adviser 127.0.0.1:8001
+```
 
 ### Command-line flags
 

@@ -32,6 +32,8 @@ pub const rules: rulebook.Rules = .{
     .body_damage_min = DAMAGE_PER_HIT,
     .grenades = false,
     .peers_heal = false,
+    // A herd charges shoulder to shoulder.
+    .peers_spare_peers = true,
     .host_has_two_guns = true,
     .spotFor = spotFor,
     .appendVolumes = appendVolumes,
@@ -189,4 +191,30 @@ test "hunt: the grenade key throws nothing" {
     rig.sim.rules = &.{};
     for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
     try testing.expect(rig.sim.grenades.throws.total > 0);
+}
+
+/// Every peer holds the melee button.
+fn alwaysSwing(_: *anyopaque, _: u32, _: u64) ?input_state.FrameCommand {
+    var cmd = input_state.zero_command;
+    cmd.melee = 1;
+    return cmd;
+}
+
+test "hunt: boars that charge side by side gore the hunter and not one another" {
+    // One boar right in front of the other, both facing the hunter. In a match
+    // the rear one would hit the one ahead of it.
+    var rig = try stand.TestRig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    const pp = try stand.allocPeerPlayers(testing.allocator);
+    defer testing.allocator.destroy(pp);
+    driver.simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&rig.sim), alwaysSwing);
+    rig.sim.rules = &rules;
+    const host = rig.sim.player.position;
+    peers.peerActivate(pp, 0, host.add(math.Vec3.init(1.2, 0, 0)), std.math.pi);
+    peers.peerActivate(pp, 1, host.add(math.Vec3.init(2.4, 0, 0)), std.math.pi);
+    const cmd = input_state.zero_command;
+    for (0..2 * limits.SIM_HZ) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+    try testing.expectEqual(0, rig.sim.health.hp[vitals.HOST_INDEX]);
+    try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[0]);
+    try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[1]);
 }

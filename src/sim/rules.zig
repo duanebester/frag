@@ -22,6 +22,9 @@ pub const Rules = struct {
     host_has_two_guns: bool = false,
     /// Whether peers recover from wounds. The host always does.
     peers_heal: bool = true,
+    /// Whether a peer's swing passes over other peers. Teams would do that
+    /// too, but teammates also walk through one another.
+    peers_spare_peers: bool = false,
     /// Where `who` starts their life number `turn`. Null picks the safest of
     /// the map's spots, or of their team's.
     spotFor: ?*const fn (who: u32, turn: u32) teams.Spot = null,

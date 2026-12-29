@@ -101,6 +101,7 @@ fn nearestInReach(self: *SimState, attacker: u8) ?u8 {
     for (0..vitals.HEALTH_TABLE_SIZE) |index| {
         const other: u32 = @intCast(index);
         if (other == slot or teams.allied(self.teams, slot, other)) continue;
+        if (self.rules.peers_spare_peers and slot != vitals.HOST_INDEX and other != vitals.HOST_INDEX) continue;
         const target = damage.fighterId(self, other) orelse continue;
         const distance = reaches(player, damage.playerOf(self, target), self.bvh) orelse continue;
         if (distance >= nearest) continue;
