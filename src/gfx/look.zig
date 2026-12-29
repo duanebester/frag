@@ -28,12 +28,22 @@ const pipelines = @import("pipelines.zig");
 const shaders = @import("shaders.zig");
 const smoke = @import("smoke.zig");
 
-pub const Named = struct { name: []const u8, text: []const u8 };
+pub const Named = struct {
+    name: []const u8,
+    text: []const u8,
+    /// Dark bullet holes would vanish on Tron's black glass, so looks show
+    /// them as embers unless they are as bright as day.
+    holes_glow: bool = true,
+};
 
 /// The built-in looks. `L` puts on the first one if nobody asked for another.
 pub const named = [_]Named{
     .{ .name = "tron", .text = @embedFile("../looks/tron.metal") },
     .{ .name = "noir", .text = @embedFile("../looks/noir.metal") },
+    .{ .name = "zenith", .text = @embedFile("../looks/zenith.metal") },
+    .{ .name = "sumi", .text = @embedFile("../looks/sumi.metal") },
+    .{ .name = "sumi-harvest", .text = @embedFile("../looks/sumi_harvest.metal") },
+    .{ .name = "day+", .text = @embedFile("../looks/day_plus.metal"), .holes_glow = false },
 };
 
 pub fn find(name: []const u8) ?[]const u8 {
@@ -95,6 +105,16 @@ pub const Look = struct {
     pub fn stateFor(self: *const Look, layer: Layer) objc.Id {
         assert(self.options.device != null);
         return if (self.worn) self.states.get(layer) else null;
+    }
+
+    pub fn holesGlow(self: *const Look) bool {
+        assert(self.options.name.len > 0);
+        comptime assert(named.len > 0);
+        if (!self.worn) return false;
+        for (named) |entry| {
+            if (std.mem.eql(u8, entry.name, self.options.name)) return entry.holes_glow;
+        }
+        return true;
     }
 };
 

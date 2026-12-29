@@ -19,6 +19,9 @@ struct MapPoint {
     uint material;
     float seed;      // differs from tower to tower in the city
     float3 day;
+    float3 to_sun;   // direction before the surface angle and shadows
+    float arrow;     // coverage of a route marking on the floor
+    float3 rest;     // `world` before the piece slid, so a pattern moves with it
 };
 
 struct SkyPoint {
@@ -38,6 +41,8 @@ struct PlayerPoint {
     float hit;       // 1 when just hit, fading to 0
     bool shielded;
     float3 day;
+    float3 view;     // from the eye to here, of length 1
+    float3 to_sun;
 };
 
 struct GunPoint {
@@ -51,6 +56,9 @@ struct GunPoint {
     bool flash;      // the flash itself, in front of the muzzle
     float to_muzzle; // metres
     float3 day;
+    float3 view;     // from the eye to here, of length 1
+    float3 to_sun;
+    float open;      // how much sun reaches the gun, whichever way it faces
 };
 
 // One round puff of a blast. Many overlap. Alpha 0 leaves a pixel out.

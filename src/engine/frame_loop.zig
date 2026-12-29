@@ -683,7 +683,7 @@ fn runRenderPhase(
     produceFxFrame(self, now_ns, &camera);
     const fx_uniforms: gfx_shaders.FxUniforms = .{
         .view_proj = uniforms.view_proj,
-        .eye = math.Vec4.fromVec3(self.fx_frame.eye, @floatFromInt(@intFromBool(self.look.worn and self.overlay == null))),
+        .eye = math.Vec4.fromVec3(self.fx_frame.eye, @floatFromInt(@intFromBool(self.look.holesGlow() and self.overlay == null))),
         .smoke = math.Vec4.init(gfx_fx.placeSmoke(&self.fx_frame, &uniforms.view_proj), 0, 0, 0),
     };
     const fx_ctx = uploadFx(self, &fx_uniforms);

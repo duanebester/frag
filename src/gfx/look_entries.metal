@@ -36,6 +36,9 @@ fragment Surface look_map_fragment(SkylineOut in [[stage_in]], constant FrameUni
     point.material = in.material;
     point.seed = in.seed;
     point.day = DAY(float3(shade(in, U, direct, sky).rgb));
+    point.to_sun = -U.sun_dir.xyz;
+    point.arrow = in.material == ROOF ? float(ramp_marks(in.world, fwidth(in.world.xy * 0.5))) : 0.0;
+    point.rest = in.rest;
 #if PAINTS_CITY
     if (city) return { float4(look::paint_city(point), 1), in.depth };
 #endif
@@ -55,7 +58,9 @@ fragment Surface look_player_fragment(VsPeerOut in [[stage_in]], constant PeerUn
     look::PlayerPoint point;
     point.world = in.world;
     point.normal = normalize(in.normal);
-    point.edge = 1.0 - saturate(dot(point.normal, normalize(U.eye.xyz - in.world)));
+    point.view = normalize(in.world - U.eye.xyz);
+    point.to_sun = -U.sun_dir.xyz;
+    point.edge = 1.0 - saturate(-dot(point.normal, point.view));
     point.sun = saturate(dot(point.normal, -U.sun_dir.xyz));
 #if OUTDOORS
     if (point.sun > 0.0) point.sun *= sunlight(level, figures, near, in.sun_uvz);
@@ -76,7 +81,10 @@ fragment Surface look_gun_fragment(VsRifleOut in [[stage_in]], constant Viewmode
     look::GunPoint point;
     point.local = in.local;
     point.normal = normalize(in.normal);
-    point.edge = 1.0 - saturate(dot(point.normal, normalize(U.eye.xyz - in.local)));
+    point.view = normalize(in.local - U.eye.xyz);
+    point.to_sun = -U.sun.xyz;
+    point.open = U.muzzle.w;
+    point.edge = 1.0 - saturate(-dot(point.normal, point.view));
     point.up = dot(point.normal, U.up.xyz);
     point.sun = U.muzzle.w * saturate(dot(point.normal, -U.sun.xyz));
     point.tint = in.tint;

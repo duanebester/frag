@@ -257,8 +257,12 @@ frag [--offline | --server [PORT] | --client HOST:PORT] [--loss FRACTION] [--bot
   --no-sync            draw two frames per refresh of the screen and show
                        them at once. Aiming reaches the screen sooner,
                        but the picture can tear. Y switches in the game
-  --look NAME          start in another look: tron (black glass, neon edges)
-                       or noir (black and white, but for the teams).
+  --look NAME          start in another look: tron (black glass, neon edges),
+                       noir (black and white, but for the teams), zenith
+                       (white concrete and blue shadows), sumi (ink and
+                       winter mist), sumi-harvest (flat facets and a
+                       cut-paper sky in Sumi's colors) or day+ (the usual
+                       day with real surfaces, air and highlights).
                        L switches looks while playing. Only you see it
   --look FILE          start in the look described in a .metal file. Copy
                        src/looks/noir.metal to start one. Save it while

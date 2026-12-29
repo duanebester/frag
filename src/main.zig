@@ -136,7 +136,7 @@ fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
             "  --director                offline or server: bots are led; offline, Skyline splits its bridge\n" ++
             "  --drill PLACES            bots only walk this path, such as bridge,tunnel,plaza; nobody shoots\n" ++
             "  --gun NAME                hold another gun: battle_rifle, carbine, honey_badger, fix (10x scope) or your own .zon file\n" ++
-            "  --look NAME               start in another look: tron, noir or your own .metal file; L switches\n" ++
+            "  --look NAME               tron, noir, zenith, sumi, sumi-harvest, day+ or your own .metal file; L switches\n" ++
             "  --map NAME                play or serve another map; a wrong name lists them all\n" ++
             "  --map SEED                play or serve the generated map with that number; random picks one\n" ++
             "  --teammates N             N bots on your side (3 offline on Skyline and generated maps, 0 elsewhere)\n" ++

@@ -68,7 +68,7 @@ fn printUsage(err: anyerror) void {
             "  --bots N      N boars, up to {d} (default {d})\n" ++
             "  --adviser HOST:PORT  let a local language model lead the herd (llama-server)\n" ++
             "  --gun NAME    hold another gun: battle_rifle, carbine, honey_badger, fix or your own .zon file\n" ++
-            "  --look NAME   start in another look: tron, noir or your own .metal file; L switches\n" ++
+            "  --look NAME   start in another look: tron, noir, sumi or your own .metal file; L switches\n" ++
             "  --screen N    open on that screen; 1 has the menu bar\n" ++
             "  --no-sync     two frames per refresh, shown at once; may tear; Y switches\n",
         .{ @errorName(err), limits.MAX_HOGS, BOARS_DEFAULT },

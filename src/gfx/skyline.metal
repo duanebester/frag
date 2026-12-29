@@ -25,6 +25,9 @@ struct SkylineOut {
     float depth;
     float seed [[flat]];
     uint material [[flat]];
+#if LOOK_LAYER
+    float3 rest; // where it was built, before any slide
+#endif
 };
 
 // The camera is where clip x, y and w are all zero.
@@ -157,6 +160,9 @@ vertex SkylineOut opaque_vertex(uint id [[vertex_id]],
     SkylineOut out;
     float4 packed = vertices[id].position;
     out.world = packed.xyz + motion.xyz;
+#if LOOK_LAYER
+    out.rest = packed.xyz;
+#endif
     float3 normal = vertices[id].normal.xyz;
     out.normal = half3(normal);
     out.material = uint(vertices[id].normal.w);
@@ -205,19 +211,23 @@ static half3 city(SkylineOut in, float3 normal, float3 sun, float3 eye, texture2
     return color * in.veil.a + in.veil.rgb;
 }
 
-// Paving slabs, and the yellow chevrons that point runners at each ramp.
+// Keep the route markings available even when a look leaves out the slabs.
+static half ramp_marks(float3 world, float2 width) {
+    float across = abs(abs(world.x) - 12.5);
+    // Only Skyline has them, on two short lanes. Set by `engine.zig`.
+    if (!RAMP_MARKS || across > 1.0 || world.y > -4.9 || world.y < -9.5) return 0;
+    float pixel = max(2.0 * (width.x + width.y), 1e-4);
+    float lane = saturate((0.9 - across) / pixel) * saturate((world.y + 9.4) / pixel) * saturate((-5.0 - world.y) / pixel);
+    float chevron = bars((world.y + across) * 1.1, 0.42, 1.1 * pixel);
+    return half(lane * chevron);
+}
+
 static half3 paving(float3 world) {
     float2 cell = world.xy / 2.0;
     float2 width = fwidth(cell);
     float joint = max(bars(cell.x, 0.008, width.x), bars(cell.y, 0.008, width.y));
     half3 color = PAVING * half(1.0 - 0.45 * joint);
-    float across = abs(abs(world.x) - 12.5);
-    // Only Skyline has them, on two short lanes. Set by `engine.zig`.
-    if (!RAMP_MARKS || across > 1.0 || world.y > -4.9 || world.y < -9.5) return color;
-    float pixel = max(2.0 * (width.x + width.y), 1e-4);
-    float lane = saturate((0.9 - across) / pixel) * saturate((world.y + 9.4) / pixel) * saturate((-5.0 - world.y) / pixel);
-    float chevron = bars((world.y + across) * 1.1, 0.42, 1.1 * pixel);
-    return mix(color, half3(MATERIAL_ALBEDO[1]), half(lane * chevron));
+    return mix(color, half3(MATERIAL_ALBEDO[1]), ramp_marks(world, width));
 }
 
 // Shadow gaps between cast panels, on flat walls only.
