@@ -104,6 +104,9 @@ pub const Scenery = struct {
 pub const Overlay = struct {
     ctx: *const anyopaque,
     encode: rg.EncodeFn,
+    /// `View.scene` if it reads the scene from there, or null if each pixel only
+    /// needs itself. Null is cheaper, because the image then stays in tile memory.
+    scene: objc.Id,
 };
 
 /// Inputs to the HUD pass's encode callback. `frame` carries the
@@ -312,13 +315,26 @@ pub noinline fn encodeAndPresent(
     // skip-logic skeleton (CLAUDE rule 5). The optional peer/fx passes
     // are skipped when empty, saving a Metal command-encoder allocation.
     const targets = frameTargets(renderer, drawable_texture);
-    addOpaquePass(graph, opaque_ctx, &targets);
-    if (peer_ctx.instance_count > 0) addPeerPass(graph, peer_ctx, &targets);
-    if (viewmodel_ctx.visible) addViewmodelPass(graph, viewmodel_ctx, &targets);
-    if (fx_ctx.instance_count > 0) addFxPass(graph, fx_ctx, &targets);
-    if (overlay) |over| addOverlayPass(graph, &targets, .{ .name = "overlay", .timing_id = null, .encode = over.encode, .ctx = over.ctx });
+    const scene = if (overlay) |over| over.scene else null;
+    const world = frameTargets(renderer, scene orelse drawable_texture);
+    addOpaquePass(graph, opaque_ctx, &world);
+    if (peer_ctx.instance_count > 0) addPeerPass(graph, peer_ctx, &world);
+    if (viewmodel_ctx.visible) addViewmodelPass(graph, viewmodel_ctx, &world);
+    if (fx_ctx.instance_count > 0) addFxPass(graph, fx_ctx, &world);
+    if (overlay) |over| {
+        // With a scene the encoder ends here, and memoryless depth cannot be kept.
+        if (scene != null) graph.passes[graph.pass_count - 1].depth.?.store = metal_api.MTLStoreAction.dont_care;
+        addOverlayPass(graph, &targets, .{
+            .name = "overlay",
+            // It then begins the run that the HUD ends, which is timed as the HUD.
+            .timing_id = if (scene != null) pass_stats.PASS_HUD else null,
+            .load = if (scene != null) .clear else .load,
+            .encode = over.encode,
+            .ctx = over.ctx,
+        });
+    }
     assert(hud_ctx.pso.pipeline_state != null);
-    addOverlayPass(graph, &targets, .{ .name = "hud", .timing_id = pass_stats.PASS_HUD, .encode = encodeHud, .ctx = @ptrCast(hud_ctx) });
+    addOverlayPass(graph, &targets, .{ .name = "hud", .timing_id = pass_stats.PASS_HUD, .load = .load, .encode = encodeHud, .ctx = @ptrCast(hud_ctx) });
 
     // 4. Validate before allocating the command buffer.
     if (!rg.compile(graph)) {
@@ -378,8 +394,8 @@ fn frameTargets(renderer: *const metal.Renderer, drawable_texture: objc.Id) Fram
 /// at a call site, and one struct keeps each `add*Pass` leaf's
 /// signature short.
 const FrameTargets = struct {
-    /// Shown to the player. Each pixel is the average of its samples in
-    /// `color_texture`.
+    /// Shown to the player, or read by an overlay that is. Each pixel is the
+    /// average of its samples in `color_texture`.
     drawable_texture: objc.Id,
     color_texture: objc.Id,
     depth_texture: objc.Id,
@@ -524,12 +540,13 @@ fn addFxPass(graph: *rg.Graph, ctx: *const FxContext, targets: *const FrameTarge
     });
 }
 
-/// Append a game's overlay or the HUD pass: load the prior pass's colour (don't
-/// clear — a `.clear` here would obliterate the scene) and draw over it. Their
+/// Append a game's overlay or the HUD pass. `load` keeps the prior pass's colour
+/// to draw over. Only an overlay that has the scene as a texture, and covers
+/// every pixel, may `clear`. Their
 /// screen-aligned shapes need no depth test and no cull (the
 /// pixel-space winding flips to CW after the y-flip into NDC, so
 /// disabling cull means we don't have to reason about it).
-fn addOverlayPass(graph: *rg.Graph, targets: *const FrameTargets, overlay: struct { name: [:0]const u8, timing_id: ?u32, encode: rg.EncodeFn, ctx: *const anyopaque }) void {
+fn addOverlayPass(graph: *rg.Graph, targets: *const FrameTargets, overlay: struct { name: [:0]const u8, timing_id: ?u32, load: metal_api.MTLLoadAction, encode: rg.EncodeFn, ctx: *const anyopaque }) void {
     assert(targets.color_texture != null);
     assert(targets.depth_texture != null);
     rg.addPass(graph, .{
@@ -537,7 +554,7 @@ fn addOverlayPass(graph: *rg.Graph, targets: *const FrameTargets, overlay: struc
         .color = .{
             .texture = targets.color_texture,
             .resolve = targets.drawable_texture,
-            .load = metal_api.MTLLoadAction.load,
+            .load = overlay.load,
             .store = metal_api.MTLStoreAction.multisample_resolve,
             // Unused when load=.load, spelled out per CLAUDE rule 19.
             .clear = targets.clear_color,
@@ -547,7 +564,7 @@ fn addOverlayPass(graph: *rg.Graph, targets: *const FrameTargets, overlay: struc
         // allows the depth texture to be memoryless.
         .depth = .{
             .texture = targets.depth_texture,
-            .load = metal_api.MTLLoadAction.load,
+            .load = overlay.load,
             .store = metal_api.MTLStoreAction.dont_care,
             .clear_value = 1.0,
             .surface = targets.surface_texture,

@@ -654,7 +654,7 @@ fn runRenderPhase(
     gfx_viewmodel.moveHead(&self.viewmodel, &camera);
     const aspect: f32 = @floatCast(self.renderer.drawable_pixels.width / self.renderer.drawable_pixels.height);
     const light = if (self.game.light) |light| light(self.game.context) else gameplay.Light{ .night = 0, .lamp = 0 };
-    self.overlay = if (self.game.overlay) |overlay| overlay(self.game.context, .{ .night = light.night, .aspect = aspect, .now_ns = now_ns }) else null;
+    self.overlay = if (self.game.overlay) |overlay| overlay(self.game.context, .{ .night = light.night, .aspect = aspect, .now_ns = now_ns, .scene = self.renderer.scene_texture }) else null;
     const uniforms = buildFrameUniforms(camera.viewProj(aspect), light);
     // Some of it floats over things in the world, so it needs the camera.
     updateCombatHud(self, now_ns, &uniforms.view_proj);

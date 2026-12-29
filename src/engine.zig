@@ -1373,6 +1373,7 @@ fn initLevelGraphics(
             .sun_dir = maps.active.sun_dir,
         });
     }
+    if (self.game.overlay != null) metal.keepScene(&self.renderer);
     if (self.game.initGraphics) |initGraphics| {
         try initGraphics(self.game.context, self.renderer.device, .{
             .color = self.renderer.color_format,

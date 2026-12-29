@@ -92,6 +92,11 @@ pub const Renderer = struct {
     surface_texture: objc.Id,
     surface_format: metal_api.MTLPixelFormat,
 
+    /// The scene without the HUD, for an overlay that has to look around a
+    /// pixel (`gfx/frame.zig`). It is real memory, so it is null unless the game
+    /// asked for it with `keepScene`.
+    scene_texture: objc.Id,
+
     /// Nominal refresh rate of the main display in Hz, queried once
     /// at init via CVDisplayLink. ProMotion = 120, vanilla = 60.
     /// Logged at startup so the dev knows whether the engine is
@@ -210,6 +215,7 @@ pub noinline fn initInPlace(
 
     self.surface_format = metal_api.MTLPixelFormat.r32float;
     createTileTextures(self);
+    self.scene_texture = null;
 
     // Probed once so the startup banner can distinguish ProMotion
     // (120 Hz) from vanilla (60 Hz). Phase 6 graduates this to a live
@@ -350,6 +356,11 @@ pub fn ensureDepthTexture(self: *Renderer) bool {
 
     self.drawable_pixels = drawable_size;
     createTileTextures(self);
+    if (self.scene_texture) |old_scene| {
+        self.scene_texture = null;
+        keepScene(self);
+        objc.msg0(void, old_scene, objc.sel("release"));
+    }
     return true;
 }
 
@@ -405,6 +416,25 @@ fn createTileTextures(self: *Renderer) void {
     self.color_texture = createTileTexture(self.device, self.color_format, width, height);
     self.depth_texture = createTileTexture(self.device, self.depth_format, width, height);
     self.surface_texture = createTileTexture(self.device, self.surface_format, width, height);
+}
+
+/// Make `scene_texture`, one colour a pixel and as large as the drawable, with
+/// smaller copies of itself that `gfx/rg.zig` fills in.
+pub fn keepScene(self: *Renderer) void {
+    assert(self.device != null);
+    assert(self.scene_texture == null);
+    const desc = objc.msg(objc.Id, objc.cls("MTLTextureDescriptor"), objc.sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), .{
+        @as(c_ulong, @backingInt(self.color_format)),
+        @as(c_ulong, @intFromFloat(self.drawable_pixels.width)),
+        @as(c_ulong, @intFromFloat(self.drawable_pixels.height)),
+        @as(bool, true),
+    });
+    assert(desc != null);
+    const usage = @backingInt(metal_api.MTLTextureUsage.render_target) | @backingInt(metal_api.MTLTextureUsage.shader_read);
+    objc.msg(void, desc, objc.sel("setUsage:"), .{@as(c_ulong, usage)});
+    objc.msg(void, desc, objc.sel("setStorageMode:"), .{@as(c_ulong, @backingInt(metal_api.MTLStorageMode.private))});
+    self.scene_texture = objc.msg(objc.Id, self.device, objc.sel("newTextureWithDescriptor:"), .{desc});
+    assert(self.scene_texture != null);
 }
 
 /// Build a `RenderTarget`-only `Memoryless` 2D texture

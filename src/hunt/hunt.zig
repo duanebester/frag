@@ -73,9 +73,10 @@ pub const Hunt = struct {
     shared: bool,
     /// Whether the server has said anything yet, on a client.
     informed: bool,
-    /// Both set by `initGraphics`.
+    /// These three set by `initGraphics`.
     wheat: crop.Crop,
-    goggles: pipelines.HudPso,
+    night_vision: pipelines.HudPso,
+    thermal: pipelines.HudPso,
     /// What the hunter sees through, and when they last changed it.
     seeing: vision.Vision,
     changed_ns: u64,
@@ -139,7 +140,8 @@ fn initGraphics(context: *anyopaque, device: objc.Id, formats: pipelines.Formats
     assert(device != null);
     assert(formats.sample_count > 0);
     try crop.initInPlace(&self.wheat, device, formats, &self.round.level.plan);
-    try pipelines.hudInitInPlace(&self.goggles, device, vision.program, formats.color, formats.depth, formats.surface, formats.sample_count);
+    try pipelines.hudInitInPlace(&self.night_vision, device, vision.night_program, formats.color, formats.depth, formats.surface, formats.sample_count);
+    try pipelines.hudInitInPlace(&self.thermal, device, vision.thermal_program, formats.color, formats.depth, formats.surface, formats.sample_count);
 }
 
 /// The bots are hogs. Offline and for a host they run here.
@@ -313,10 +315,11 @@ fn overlay(context: *anyopaque, view: gameplay.View) ?frame.Overlay {
     assert(view.aspect > 0);
     if (!self.seeing.repaints()) return null;
     self.painted = .{
-        .pso = &self.goggles,
-        .uniforms = vision.uniformsFor(self.seeing, .{ .night = view.night, .aspect = view.aspect, .now_ns = view.now_ns }),
+        .pso = if (self.seeing == .thermal) &self.thermal else &self.night_vision,
+        .scene = if (self.seeing == .thermal) view.scene else null,
+        .uniforms = vision.uniformsFor(.{ .night = view.night, .aspect = view.aspect, .now_ns = view.now_ns }),
     };
-    return .{ .ctx = &self.painted, .encode = vision.encode };
+    return .{ .ctx = &self.painted, .encode = vision.encode, .scene = self.painted.scene };
 }
 
 /// What the hunter sees through, just after a switch, and otherwise how the
@@ -357,7 +360,7 @@ test "hunt: one press changes the light or the goggles once, says so for a momen
     self.initInPlace(null, &.{}, null, false);
     var state: commands.InputState = undefined;
     commands.initInPlace(&state);
-    const view: gameplay.View = .{ .night = 0, .aspect = 1.6, .now_ns = 1 };
+    const view: gameplay.View = .{ .night = 0, .aspect = 1.6, .now_ns = 1, .scene = null };
     press(&self, &state, 5);
     try testing.expect(overlay(&self, view) == null);
     try testing.expect(note(&self, 5) == null);

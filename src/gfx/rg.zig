@@ -289,6 +289,21 @@ fn executeRun(passes: []const PassDesc, command_buffer: objc.Id) void {
 
     for (passes) |*each| encodePass(each, encoder);
     objc.msg0(void, encoder, objc.sel("endEncoding"));
+    if (pass.color.resolve) |image| shrink(image, command_buffer);
+}
+
+/// Fill in the smaller copies of an image that has any, for a later pass that
+/// blurs it. A drawable has none.
+fn shrink(image: objc.Id, command_buffer: objc.Id) void {
+    assert(image != null);
+    assert(command_buffer != null);
+    if (objc.msg0(c_ulong, image, objc.sel("mipmapLevelCount")) == 1) return;
+
+    const encoder = objc.msg0(objc.Id, command_buffer, objc.sel("blitCommandEncoder"));
+    assert(encoder != null);
+    defer objc.msg0(void, encoder, objc.sel("endEncoding"));
+
+    objc.msg(void, encoder, objc.sel("generateMipmapsForTexture:"), .{image});
 }
 
 fn encodePass(pass: *const PassDesc, encoder: objc.Id) void {

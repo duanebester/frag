@@ -1,7 +1,8 @@
 //! What the hunter sees through: their own eyes, with or without a flashlight,
 //! night vision or a thermal sight. The flashlight lights the scene where it is
-//! drawn (`harvest.metal`). The last two repaint the finished scene in one draw before the HUD
-//! (`vision.metal`), in the encoder the scene used.
+//! drawn (`harvest.metal`). The last two repaint the finished scene in one draw
+//! before the HUD (`vision.metal`): night vision in the encoder the scene used, and
+//! the thermal sight from a texture, because a blur needs a pixel's neighbours.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -46,25 +47,28 @@ const KEY_HINT = if (@import("builtin").target.os.tag == .ios) "" else "N: ";
 
 /// Mirrored in `vision.metal`.
 pub const Uniforms = extern struct {
-    mode: Vision,
     gain: f32,
     seed: f32,
     aspect: f32,
 };
 
 comptime {
-    assert(@sizeOf(Uniforms) == 16);
-    assert(@offsetOf(Uniforms, "gain") == 4);
+    assert(@sizeOf(Uniforms) == 12);
+    assert(@offsetOf(Uniforms, "aspect") == 8);
 }
 
-pub const program: pipelines.Program = .{
-    .msl = @embedFile("vision.metal"),
-    .vertex = "vision_vertex",
-    .fragment = "vision_fragment",
-};
+pub const night_program = programOf("night_fragment");
+pub const thermal_program = programOf("thermal_fragment");
+
+fn programOf(fragment: [:0]const u8) pipelines.Program {
+    assert(fragment.len > 0);
+    return .{ .msl = @embedFile("vision.metal"), .vertex = "vision_vertex", .fragment = fragment };
+}
 
 pub const Context = struct {
     pso: *const pipelines.HudPso,
+    /// What the thermal sight reads, and null for night vision.
+    scene: objc.Id,
     uniforms: Uniforms,
 };
 
@@ -72,15 +76,13 @@ pub const Context = struct {
 /// for it, so they show the field equally well at any hour.
 const NIGHT_GAIN: f32 = 2.9;
 
-pub fn uniformsFor(mode: Vision, options: struct { night: f32, aspect: f32, now_ns: u64 }) Uniforms {
-    assert(mode.repaints());
+pub fn uniformsFor(options: struct { night: f32, aspect: f32, now_ns: u64 }) Uniforms {
     assert(options.night >= -1);
     assert(options.night <= 1);
     assert(options.aspect > 0);
     // New grain 30 times per second. Faster than that it turns to gray.
     const step = options.now_ns / (std.time.ns_per_s / 30) % 64;
     return .{
-        .mode = mode,
         .gain = std.math.lerp(1, NIGHT_GAIN, @max(options.night, 0)),
         .seed = @floatFromInt(step),
         .aspect = options.aspect,
@@ -97,6 +99,7 @@ pub fn encode(encoder: objc.Id, ctx: ?*const anyopaque) void {
     for ([_]objc.Sel{ objc.sel("setVertexBytes:length:atIndex:"), objc.sel("setFragmentBytes:length:atIndex:") }) |set_bytes| {
         objc.msg(void, encoder, set_bytes, .{ @as(?*const anyopaque, @ptrCast(&self.uniforms)), @as(c_ulong, @sizeOf(Uniforms)), @as(c_ulong, 0) });
     }
+    if (self.scene) |scene| objc.msg(void, encoder, objc.sel("setFragmentTexture:atIndex:"), .{ scene, @as(c_ulong, 0) });
     objc.msg(void, encoder, objc.sel("drawPrimitives:vertexStart:vertexCount:"), .{
         @as(c_ulong, @backingInt(metal_api.MTLPrimitiveType.triangle)), @as(c_ulong, 0), @as(c_ulong, 3),
     });

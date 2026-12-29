@@ -78,4 +78,10 @@ pub const Light = struct {
     lamp: f32,
 };
 
-pub const View = struct { night: f32, aspect: f32, now_ns: u64 };
+pub const View = struct {
+    night: f32,
+    aspect: f32,
+    now_ns: u64,
+    /// Where an overlay can have the finished scene put (`frame.Overlay`).
+    scene: objc.Id,
+};
