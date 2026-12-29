@@ -130,7 +130,7 @@ pub const Level = struct {
     }
 };
 
-const spawn_yaws = [1 + plans.entries.len]f32{ std.math.pi / 2.0, std.math.pi, std.math.pi, 0, std.math.pi, 0, std.math.pi, 0 };
+const spawn_yaws = [1 + plans.entries.len]f32{ std.math.pi / 2.0, std.math.pi, std.math.pi, 0, std.math.pi, 0, std.math.pi, 0, std.math.pi };
 
 /// What a good takes up: half its width and depth, and its whole height.
 fn shapeOf(ware: plans.Ware) Vec3 {

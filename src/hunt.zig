@@ -32,8 +32,9 @@ pub fn main(init: std.process.Init) !void {
     return launch.run(init, &.{ .net_config = net_config, .map = &hunt.level.desc, .gun = "honey_badger", .spare_gun = "fix", .game = &game });
 }
 
-/// Enough for a band and two more, so that a kill does not end a charge.
-const BOARS_DEFAULT: u32 = 5;
+/// A boar that was shot stays dead, and the herd needs three losses to learn
+/// to charge. With all it can have, five are left to do it.
+const BOARS_DEFAULT: u32 = limits.MAX_HOGS;
 
 /// A hunt is offline only: clients would draw and hit people instead of boars.
 /// Returns where the herd's language model listens, if it has one. The engine

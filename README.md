@@ -166,23 +166,25 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
 ### Boar Hunt's flags
 
 `zig build hunt` forwards what follows `--`. The hunt is offline and always on
-its own field. It starts with five boars and takes up to 8 with `--bots N`. A
-round lasts 12 minutes, from dusk into the night. You hold the `honey_badger`
-unless `--gun` names another. It fires one round for each pull of the trigger, as
-fast as you can pull it. There are no grenades and no radar. `--look`,
+its own field. It starts with eight boars, or fewer with `--bots N`. A level
+lasts up to 12 minutes, from dusk into the night. You hold the `honey_badger`
+unless `--gun` names another. It fires one round for each pull of the trigger,
+as fast as you can pull it. There are no grenades and no radar. `--look`,
 `--screen`, `--windowed` and `--no-sync` work as below.
 
 Boars are pests. Eight things stand in the lanes: crates, troughs, beehives and
-pumpkins. The herd wins the level when it has wrecked five of them. You win if
-the farm still stands when time runs out. A boar you shoot stays away for a
-while, so shooting thins out a raid. Every level after the first is a new field,
-made up while the scoreboard is showing.
+pumpkins. The herd wins the level when it has wrecked five of them. You win
+when you have shot every boar, or if the farm still stands when time runs out.
+A boar you shoot stays dead until the next level, and the last one comes for
+you instead of hiding. Every level after the first is a new field, made up
+while the scoreboard is showing.
 
-The herd learns from the boars you shoot. After the first loss it hides behind
-the bales while you fire, after the second it raids the farm together, and after
-the third it also gathers out of your sight, and up to three boars charge up the
-stand's ramp while the others stay hidden. Eight hits from their tusks kill you,
-and then nobody guards the farm.
+The herd learns from the boars you shoot, and one more lesson every two
+minutes. After the first it hides behind the bales while you fire, and after
+the second it raids the farm. After the third it also gathers out of your sight
+and charges up the stand's ramp. Three boars charge at a time and four raid, or
+up to six once the herd is experienced. The others stay hidden. Eight hits from
+their tusks kill you, and then nobody guards the farm.
 
 It takes what it learned into the next level: what it knows how to do, and what
 raids and charges on each side gained and cost. That is kept in

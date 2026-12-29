@@ -15,7 +15,7 @@ const plans = @import("plan.zig");
 /// What one kind of attack on one side has brought so far.
 pub const Tally = struct {
     tried: u32 = 0,
-    /// Goods wrecked by raids, or times that charges gored the hunter.
+    /// Goods wrecked by raids, or hits that charges landed on the hunter.
     gained: u32 = 0,
     /// Boars shot meanwhile.
     lost: u32 = 0,

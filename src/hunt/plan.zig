@@ -44,8 +44,8 @@ pub const Ware = enum { crates, trough, hives, pumpkins };
 pub const Good = struct { x: f32, y: f32, ware: Ware };
 
 pub const Spot = struct { x: f32, y: f32 };
-/// The lane a boar comes from, and how far along. The first grazes in plain
-/// view. Later ones come in from the ends of a lane.
+/// The lane a boar comes from, and how far along. The first and the last graze
+/// in plain view. The others come in from the ends of a lane.
 const Entry = struct { lane: u32, x: f32 };
 pub const entries = [_]Entry{
     .{ .lane = 0, .x = -4.5 },
@@ -55,6 +55,7 @@ pub const entries = [_]Entry{
     .{ .lane = 1, .x = -45 },
     .{ .lane = 0, .x = 43 },
     .{ .lane = 2, .x = -44 },
+    .{ .lane = 2, .x = 11 },
 };
 
 pub const LANES: u32 = 3;

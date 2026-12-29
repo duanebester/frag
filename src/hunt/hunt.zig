@@ -44,9 +44,9 @@ const weapons = @import("../sim/weapons.zig");
 
 /// Night is complete this far into a round, to leave time to hunt in it.
 const FULL_NIGHT_AT: f32 = 0.75;
-/// How long the herd is one short after a kill. With a bot's three seconds a
-/// raid never thinned out, and shooting did not save the farm.
-const BOAR_AWAY_TICKS: u32 = 25 * limits.SIM_HZ;
+/// Longer than a level and its scoreboard, so a boar that was shot only comes
+/// back with the next herd.
+const BOAR_AWAY_TICKS: u32 = limits.HUNT_TIME_LIMIT_TICKS + 2 * limits.MATCH_OVER_TICKS;
 /// The next field is built this long before the scoreboard goes, so that
 /// everybody comes to life on it. Longer than any frame takes ticks.
 const BUILD_AHEAD_TICKS: u32 = 4 * limits.MAX_SUBSTEPS_PER_FRAME;
@@ -117,6 +117,15 @@ pub const Hunt = struct {
         self.counselled = false;
     }
 
+    /// Boars that live. None comes back before the next level.
+    fn herdLeft(self: *const Hunt) u32 {
+        const shooter = self.shooter.?;
+        assert(shooter.bot_count > 0);
+        var count: u32 = 0;
+        for (shooter.sim.health.hp[0..shooter.bot_count]) |hp| count += @intFromBool(hp > 0);
+        return count;
+    }
+
     pub fn game(self: *Hunt) gameplay.Game {
         assert(self.seeing == .eyes);
         assert(self.changed_ns == 0);
@@ -159,7 +168,7 @@ fn startBots(context: *anyopaque, shooter: *engine.Engine) void {
     assert(shooter.net == null);
     assert(shooter.bot_count <= limits.MAX_HOGS);
     const sim = &shooter.sim;
-    // Night has to fall however good the hunter is, so kills end no round.
+    // The herd decides when a level ends, and no number of kills does.
     sim.match.frag_limit = match.NO_FRAG_LIMIT;
     sim.match.time_limit_ticks = limits.HUNT_TIME_LIMIT_TICKS;
     sim.match.time_left_ticks = limits.HUNT_TIME_LIMIT_TICKS;
@@ -223,7 +232,7 @@ fn referee(self: *Hunt, shooter: *engine.Engine, now_ns: u64) void {
     if (self.memory.changed and sim.match.phase == .over) keep(self);
     if (sim.match.phase == .live) {
         self.ready = false;
-        sim.called_winner = winnerOf(&self.farm, &sim.match);
+        sim.called_winner = winnerOf(&self.farm, self.herdLeft(), &sim.match);
         return;
     }
     const shown_ticks = @as(u32, @truncate(sim.tick_index)) -% sim.match.phase_started_tick;
@@ -234,14 +243,15 @@ fn referee(self: *Hunt, shooter: *engine.Engine, now_ns: u64) void {
     log.note("hunt: level {d}, seed {d}, built in {d} us\n", .{ self.level_number, now_ns, (clock.nowNanoseconds() - now_ns) / 1000 });
 }
 
-/// Who has won, going by the farm and not by kills: the herd once it has
-/// wrecked enough, whose first slot stands for all of it, and otherwise the
-/// hunter when the time is up. Just before that, or whoever leads in kills
-/// would win first.
-fn winnerOf(farm: *const farms.Farm, state: *const match.MatchState) ?u32 {
+/// Who has won: the herd once it has wrecked enough, whose first slot stands
+/// for all of it, and otherwise the hunter once no boar is left or the time is
+/// up. Just before that, or whoever leads in kills would win first.
+fn winnerOf(farm: *const farms.Farm, boars_left: u32, state: *const match.MatchState) ?u32 {
     assert(state.phase == .live);
+    assert(boars_left <= limits.MAX_HOGS);
     if (farm.lost()) return 0;
     comptime assert(vitals.HOST_INDEX >= limits.MAX_HOGS);
+    if (boars_left == 0) return vitals.HOST_INDEX;
     return if (state.time_left_ticks <= limits.MAX_SUBSTEPS_PER_FRAME) vitals.HOST_INDEX else null;
 }
 
@@ -250,7 +260,8 @@ fn verdict(context: *const anyopaque) ?[]const u8 {
     assert(self.level_number > 0);
     // The next farm is whole again, a moment before the result goes.
     if (self.ready) return null;
-    return if (self.farm.lost()) "THE HERD WRECKED THE FARM" else "THE FARM STILL STANDS";
+    if (self.farm.lost()) return "THE HERD WRECKED THE FARM";
+    return if (self.herdLeft() == 0) "YOU SHOT THE WHOLE HERD" else "THE FARM STILL STANDS";
 }
 
 /// Write the memory down. Only while the scoreboard is up, where nobody
@@ -303,21 +314,24 @@ fn overlay(context: *anyopaque, view: gameplay.View) ?frame.Overlay {
 }
 
 /// What the hunter sees through, just after a switch, and otherwise how the
-/// farm is doing.
+/// farm and the herd are doing.
 fn note(context: *const anyopaque, now_ns: u64) ?[]const u8 {
     const self: *const Hunt = @ptrCast(@alignCast(context));
     assert(self.changed_ns <= now_ns);
     if (self.changed_ns == 0 or now_ns - self.changed_ns >= NOTE_NS) {
-        return if (self.shooter == null) null else damages[@min(self.farm.wrecked(), farms.WRECKS_TO_WIN)];
+        return if (self.shooter == null) null else scores[@min(self.farm.wrecked(), farms.WRECKS_TO_WIN)][self.herdLeft()];
     }
     return self.seeing.note();
 }
 
 /// Written out ahead, because a note has to outlast the call.
-const damages = damages: {
-    var words: [farms.WRECKS_TO_WIN + 1][]const u8 = undefined;
-    for (&words, 0..) |*line, count| line.* = std.fmt.comptimePrint("WRECKED {d} OF {d}", .{ count, farms.WRECKS_TO_WIN });
-    break :damages words;
+const scores = scores: {
+    @setEvalBranchQuota(20_000);
+    var words: [farms.WRECKS_TO_WIN + 1][limits.MAX_HOGS + 1][]const u8 = undefined;
+    for (&words, 0..) |*row, wrecks| for (row, 0..) |*line, left| {
+        line.* = std.fmt.comptimePrint("WRECKED {d} OF {d}     {d} HOG{s} LEFT", .{ wrecks, farms.WRECKS_TO_WIN, left, if (left == 1) "" else "S" });
+    };
+    break :scores words;
 };
 
 const testing = std.testing;
@@ -333,21 +347,22 @@ test "hunt: night falls with the clock, and the last quarter is all night" {
     }
 }
 
-test "hunt: the farm decides who wins, whoever has more kills" {
+test "hunt: the herd wins with the farm, the hunter with the last boar or the clock" {
     var state: match.MatchState = undefined;
     state.initInPlace(match.NO_FRAG_LIMIT, 0);
     var farm: farms.Farm = undefined;
     farm.initInPlace();
     // A boar leads in kills, but the farm stands when the time is up.
     state.recordFrag(2, vitals.HOST_INDEX);
-    try testing.expectEqual(null, winnerOf(&farm, &state));
+    try testing.expectEqual(null, winnerOf(&farm, 1, &state));
+    try testing.expectEqual(vitals.HOST_INDEX, winnerOf(&farm, 0, &state).?);
     state.time_left_ticks = 1;
-    try testing.expectEqual(vitals.HOST_INDEX, winnerOf(&farm, &state).?);
+    try testing.expectEqual(vitals.HOST_INDEX, winnerOf(&farm, 1, &state).?);
     // In the last moment the fifth good falls after all.
     for (0..farms.WRECKS_TO_WIN) |index| while (farm.stands(index)) {
         _ = farm.ram(index);
     };
-    try testing.expectEqual(0, winnerOf(&farm, &state).?);
+    try testing.expectEqual(0, winnerOf(&farm, 1, &state).?);
 }
 
 test "hunt: one press changes the goggles once, says so for a moment, and three come back" {
