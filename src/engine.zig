@@ -103,6 +103,7 @@ const settings = @import("game/settings.zig");
 const touches = @import("game/touch.zig");
 const motions = @import("game/motion.zig");
 const math = @import("core/math.zig");
+const mesh = @import("core/mesh.zig");
 const metal = @import("platform/metal.zig");
 const metal_api = @import("platform/metal_api.zig");
 const mouse = @import("platform/mouse.zig");
@@ -1012,7 +1013,7 @@ fn lightMap(
     const moves = director and description.parts.len > 0;
     if (description.look == .own) {
         assert(!moves);
-        return self.game.?.finishMap(self.map_pool, self.ao);
+        return self.game.?.finishMap(self.game.?.context, self.map_pool, self.ao);
     }
     if (!description.look.outdoors()) {
         // Only that shader can draw a piece away from where it was baked.
@@ -1341,6 +1342,17 @@ fn initLevelGraphics(
             .sample_count = limits.EDGE_SAMPLES,
         });
     }
+}
+
+/// Draw other vertices in place of the level's from `first` on, starting with
+/// the next frame. For a game whose level changes; it changes the collision
+/// mesh itself. Waits for the frame that the GPU is still drawing.
+pub fn redrawLevel(self: *Engine, first: u32, vertices: []const mesh.Vertex, light: []const f32) void {
+    assert(self.game != null);
+    assert(self.stage == null);
+    _ = gfx_frame.waitForInFlightFrame(&self.renderer);
+    gfx_buffers.rewrite(&self.mesh, first, vertices, light);
+    if (self.sun) |*sun| sun.stale = true;
 }
 
 fn initHud(self: *Engine) !void {

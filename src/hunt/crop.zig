@@ -10,6 +10,7 @@ const hog_field = @import("hog_field.zig");
 const limits = @import("../limits.zig");
 const metal_api = @import("../platform/metal_api.zig");
 const objc = @import("../platform/objc.zig");
+const plans = @import("plan.zig");
 const pipelines = @import("../gfx/pipelines.zig");
 const shaders = @import("shaders.zig");
 
@@ -24,7 +25,7 @@ pub const Crop = struct {
     tuft_count: u32,
 };
 
-pub noinline fn initInPlace(self: *Crop, device: objc.Id, formats: pipelines.Formats) !void {
+pub noinline fn initInPlace(self: *Crop, device: objc.Id, formats: pipelines.Formats, plan: *const plans.Plan) !void {
     assert(device != null);
     assert(formats.sample_count > 0);
     try pipelines.solidInitInPlace(&self.pso, device, .{
@@ -37,8 +38,14 @@ pub noinline fn initInPlace(self: *Crop, device: objc.Id, formats: pipelines.For
     const shared: c_ulong = @backingInt(metal_api.MTLResourceOptions.storage_mode_shared);
     self.tufts = objc.msg(objc.Id, device, objc.sel("newBufferWithLength:options:"), .{ bytes, shared });
     if (self.tufts == null) return error.CropFailed;
+    sow(self, plan);
+}
+
+/// Replace the wheat with the one for `plan`. No frame may be reading it.
+pub fn sow(self: *Crop, plan: *const plans.Plan) void {
+    assert(self.tufts != null);
     const contents = objc.msg0(?*anyopaque, self.tufts, objc.sel("contents"));
-    self.tuft_count = hog_field.plant(@ptrCast(@alignCast(contents.?)));
+    self.tuft_count = hog_field.plant(plan, @ptrCast(@alignCast(contents.?)));
     assert(self.tuft_count > 0);
 }
 

@@ -209,6 +209,8 @@ pub const View = struct {
     notice: ?[]const u8,
     /// About changing sides.
     side_note: ?[]const u8,
+    /// Why the round ended as it did, or null to name its best player.
+    verdict: ?[]const u8 = null,
     letters: *const glyphs.Letters,
     /// What a phone's camera and round corners take from each side.
     side_inset_px: f32 = 0,
@@ -287,7 +289,7 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
     }
     switch (state.phase) {
         .live => if (!view.show_stats and state.time_left_ticks < LAST_CALL_TICKS) appendLastCall(state, &canvas),
-        .over => appendResult(state, &canvas, view.teams),
+        .over => appendResult(state, &canvas, view.teams, view.verdict),
     }
 }
 
@@ -671,7 +673,7 @@ fn appendColumn(state: *const match.MatchState, canvas: *const Canvas, table: ?*
     }
 }
 
-fn appendResult(state: *const match.MatchState, canvas: *const Canvas, table: ?*const teams.Teams) void {
+fn appendResult(state: *const match.MatchState, canvas: *const Canvas, table: ?*const teams.Teams, verdict: ?[]const u8) void {
     assert(state.phase == .over);
     assert(state.leader_slot < vitals.HEALTH_TABLE_SIZE);
     const best: u8 = @intCast(state.leader_slot);
@@ -680,6 +682,7 @@ fn appendResult(state: *const match.MatchState, canvas: *const Canvas, table: ?*
     const top = canvas.height * 0.24;
     hud.appendRect(canvas.frame, .{ .x = 0, .y = top, .width = canvas.width, .height = 210 * canvas.unit }, paint(PLATE, 0.78));
     canvas.centred(.title, if (won) "VICTORY" else "DEFEAT", middle, top + 36 * canvas.unit, paint(if (won) YELLOW else RED, 1));
+    if (verdict) |words| return canvas.centred(.body, words, middle, top + 156 * canvas.unit, paint(WHITE, 1));
     var buffer: [48]u8 = undefined;
     const kills = @min(state.frags[best], SCORE_MAX);
     canvas.centred(.body, print(&buffer, "BEST PLAYER     {s}     {d} KILL{s}", .{

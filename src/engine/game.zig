@@ -30,7 +30,7 @@ pub const Game = struct {
     figure_msl: [:0]const u8,
 
     /// Draw a map whose look is `.own` into what is left of its pool.
-    finishMap: *const fn (pool: *map_bake.MapPool, ambient: *occlusion.AoPool) skyline.Surface,
+    finishMap: *const fn (context: *anyopaque, pool: *map_bake.MapPool, ambient: *occlusion.AoPool) skyline.Surface,
     /// Make what the game draws itself. Runs once, before the first frame.
     initGraphics: *const fn (context: *anyopaque, device: objc.Id, formats: pipelines.Formats) anyerror!void,
     /// Put the bots in their slots and say who decides for them. Runs last,
@@ -48,6 +48,9 @@ pub const Game = struct {
     overlay: *const fn (context: *anyopaque, view: View) ?frame.Overlay,
     /// A line beside the stats, or null.
     note: *const fn (context: *const anyopaque, now_ns: u64) ?[]const u8,
+    /// Why the round that just ended was won or lost, under the result. Null
+    /// names its best player.
+    verdict: *const fn (context: *const anyopaque) ?[]const u8,
 };
 
 pub const View = struct { night: f32, aspect: f32, now_ns: u64 };

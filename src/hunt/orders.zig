@@ -1,27 +1,39 @@
 //! What the herd does together, and who says so.
 //!
-//! Boars start out naive and only forage. Every boar the hunter kills teaches
-//! the rest something: first to hide behind the bales, then to band together
-//! out of sight and rush the hunter. `Leader` holds the order in force. A
-//! language model may choose it (`counsel.zig`), but only from what the herd
-//! has learned, and the rules here choose when the model is slow or missing.
+//! Boars start out naive: they forage, and now and then one rams what it
+//! happens to find. Every boar the hunter kills teaches the rest something:
+//! first to hide behind the bales, then to raid the farm together, then to
+//! band together out of sight and rush the hunter. What a herd learned on one
+//! level it still knows on the next (`memory.zig`).
+//!
+//! `Leader` holds the order in force. A language model may choose it
+//! (`counsel.zig`), but only from what the herd has learned, and the rules here
+//! choose when the model is slow or missing.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
+const farms = @import("farm.zig");
 const limits = @import("../limits.zig");
+const memories = @import("memory.zig");
+const plans = @import("plan.zig");
 const vitals = @import("../sim/health.zig");
 
 const HZ = limits.SIM_HZ;
-/// Boars killed before the herd hides, and before it bands together.
+/// Lessons before the herd hides, raids, and bands together.
 const LESSONS_TO_HIDE: u32 = 1;
+const LESSONS_TO_RAID: u32 = 2;
 const LESSONS_TO_BAND: u32 = 3;
-/// Fewer than this do not dare to charge.
+/// Fewer than this do not dare to raid, or to charge.
+const RAID_MIN: u32 = 2;
 pub const BAND_MIN: u32 = 3;
+/// A raid breaks off after this many losses, or this long.
+const RAID_LOSSES: u32 = 2;
+const RAID_TICKS: u32 = 35 * HZ;
 /// A charge with fewer left than this breaks off, and so does a long one.
 const CHARGE_LEFT_MIN: u32 = 2;
 const CHARGE_TICKS: u32 = 25 * HZ;
-/// Between two charges the hunter gets time to reload and heal.
+/// Between two attacks the hunter gets time to reload and heal.
 const REST_TICKS: u32 = 20 * HZ;
 /// How long a band waits for its last boars, and how long for enough.
 const LATE_TICKS: u32 = 15 * HZ;
@@ -32,11 +44,30 @@ const ALARM_S: f32 = 10;
 const CALM_S: f32 = 25;
 /// The rules take over when the model has said nothing for this long.
 const SILENCE_TICKS: u32 = 15 * HZ;
+/// A side has to be this many times better than the one the hunter leaves
+/// open before the herd attacks under his eyes.
+const MUCH_BETTER: f32 = 2;
 
-pub const Kind = enum { forage, hide, gather, charge };
-/// Which rows of bales to gather behind, as the hunter sees them from the
-/// stand.
-pub const Side = enum { west, east, both };
+pub const Kind = enum { forage, hide, raid, gather, charge };
+/// Which side of the field to gather or raid on, as the hunter sees it from
+/// the stand.
+pub const Side = enum {
+    west,
+    east,
+    both,
+
+    pub fn flanks(self: Side) []const plans.Flank {
+        return switch (self) {
+            .west => &.{.west},
+            .east => &.{.east},
+            .both => &.{ .west, .east },
+        };
+    }
+
+    pub fn covers(self: Side, flank: plans.Flank) bool {
+        return std.mem.findScalar(plans.Flank, self.flanks(), flank) != null;
+    }
+};
 pub const Order = struct { kind: Kind, side: Side };
 pub const Kinds = std.EnumSet(Kind);
 
@@ -47,8 +78,13 @@ pub const Sight = struct {
     /// In their place behind a bale.
     ready: u32,
     charging: u32,
-    /// Boars killed in this round.
+    /// What the herd has learned, on this level and before it.
     lessons: u32,
+    /// Boars killed on this level.
+    kills: u32,
+    /// Goods that still stand, by flank.
+    standing: [2]u32,
+    wrecked: u32,
     /// Since the hunter's last shot.
     quiet_s: f32,
     hunter_hp: u16,
@@ -56,21 +92,33 @@ pub const Sight = struct {
     /// Zero is east, a quarter turn is north.
     hunter_yaw: f32,
     night: f32,
+    memory: *const memories.Memory,
+
+    /// Whether the herd knows how to raid, and has whom and what for.
+    fn mayRaid(self: *const Sight) bool {
+        assert(self.standing[0] + self.standing[1] <= plans.GOODS);
+        return self.lessons >= LESSONS_TO_RAID and self.living >= RAID_MIN and self.standing[0] + self.standing[1] > 0;
+    }
 };
 
 pub const Leader = struct {
     order: Order,
-    /// The tick of the order.
+    /// The tick of the order, and the kills up to then.
     since: u32,
-    /// The herd does not gather before this tick.
+    kills: u32,
+    /// The herd does not attack before this tick.
     rested: u32,
+    /// The attack before, so that the next one can be of the other kind.
+    last: memories.Attack,
     /// The tick of the model's last order, or null without one.
     guided: ?u32,
 
     pub fn initInPlace(self: *Leader, tick: u32) void {
         self.order = .{ .kind = .forage, .side = .both };
         self.since = tick;
+        self.kills = 0;
         self.rested = tick;
+        self.last = .charge;
         self.guided = null;
         assert(self.order.kind == .forage);
     }
@@ -79,13 +127,20 @@ pub const Leader = struct {
     pub fn allowed(self: *const Leader, sight: *const Sight) Kinds {
         assert(sight.ready <= sight.living);
         var kinds = Kinds.initOne(.forage);
-        // With the hunter down there is nothing to fear.
-        if (sight.hunter_hp == 0) return kinds;
+        const down = sight.hunter_hp == 0;
+        const rested = sight.tick >= self.rested;
+        // With the hunter down nobody guards the farm.
+        if (sight.mayRaid() and (rested or down)) kinds.insert(.raid);
+        if (down) return kinds;
         if (sight.lessons >= LESSONS_TO_HIDE) kinds.insert(.hide);
-        if (sight.lessons >= LESSONS_TO_BAND and sight.living >= BAND_MIN and sight.tick >= self.rested) kinds.insert(.gather);
+        if (sight.lessons >= LESSONS_TO_BAND and sight.living >= BAND_MIN and rested) kinds.insert(.gather);
         if (self.order.kind == .gather and sight.ready >= BAND_MIN) kinds.insert(.charge);
         assert(kinds.contains(.forage));
         return kinds;
+    }
+
+    pub fn attacking(self: *const Leader) bool {
+        return self.order.kind == .raid or self.order.kind == .charge;
     }
 
     /// Settle the order for now. `advice` is a fresh one from the model.
@@ -93,37 +148,52 @@ pub const Leader = struct {
     pub fn decide(self: *Leader, sight: *const Sight, advice: ?Order) bool {
         assert(sight.tick >= self.since);
         const before = self.order;
-        if (self.order.kind == .charge) {
-            // Nobody calls off a charge halfway but the boars themselves.
-            const spent = sight.charging < CHARGE_LEFT_MIN or sight.tick - self.since >= CHARGE_TICKS;
-            if (!spent and sight.hunter_hp > 0) return false;
-            self.rested = sight.tick + REST_TICKS;
-            self.give(.{ .kind = if (sight.hunter_hp > 0) .hide else .forage, .side = self.order.side }, sight.tick);
-            return true;
+        if (self.attacking()) {
+            // Nobody calls off an attack halfway but the boars themselves.
+            if (!self.spent(sight)) return false;
+            const down = sight.hunter_hp == 0;
+            self.rested = if (down) sight.tick else sight.tick + REST_TICKS;
+            const next: Kind = if (!down) .hide else if (sight.mayRaid()) .raid else .forage;
+            self.give(.{ .kind = next, .side = if (next == .raid) .both else self.order.side }, sight);
+            return !std.meta.eql(before, self.order);
         }
         const kinds = self.allowed(sight);
         if (advice) |wanted| if (kinds.contains(wanted.kind)) {
             self.guided = sight.tick;
-            self.give(wanted, sight.tick);
+            self.give(wanted, sight);
         };
         const guided = if (self.guided) |tick| sight.tick - tick < SILENCE_TICKS else false;
-        if (!guided or !kinds.contains(self.order.kind)) self.give(self.plan(sight, kinds), sight.tick);
+        if (!guided or !kinds.contains(self.order.kind)) self.give(self.plan(sight, kinds), sight);
         assert(kinds.contains(self.order.kind));
         return !std.meta.eql(before, self.order);
     }
 
-    fn give(self: *Leader, order: Order, tick: u32) void {
-        assert(tick >= self.since);
+    /// Whether the attack has run its course.
+    fn spent(self: *const Leader, sight: *const Sight) bool {
+        assert(self.attacking());
+        assert(sight.kills >= self.kills);
+        const held = sight.tick - self.since;
+        const down = sight.hunter_hp == 0;
+        if (self.order.kind == .charge) return down or sight.charging < CHARGE_LEFT_MIN or held >= CHARGE_TICKS;
+        if (sight.living == 0 or sight.standing[0] + sight.standing[1] == 0) return true;
+        return !down and (sight.kills - self.kills >= RAID_LOSSES or held >= RAID_TICKS);
+    }
+
+    fn give(self: *Leader, order: Order, sight: *const Sight) void {
+        assert(sight.tick >= self.since);
         if (std.meta.eql(order, self.order)) return;
         // The same order for another side starts over, except that a charge
         // comes from wherever the band is.
         self.order = order;
-        self.since = tick;
+        self.since = sight.tick;
+        self.kills = sight.kills;
+        if (order.kind == .raid) self.last = .raid;
+        if (order.kind == .charge) self.last = .charge;
     }
 
     /// The order without a model.
     fn plan(self: *Leader, sight: *const Sight, kinds: Kinds) Order {
-        assert(self.order.kind != .charge);
+        assert(!self.attacking());
         const side = self.order.side;
         const held = sight.tick - self.since;
         if (self.order.kind == .gather and kinds.contains(.gather)) {
@@ -133,20 +203,47 @@ pub const Leader = struct {
             self.rested = sight.tick + REST_TICKS;
             return .{ .kind = .hide, .side = side };
         }
-        if (kinds.contains(.gather) and sight.tick - self.rested >= patience(sight.lessons)) return .{ .kind = .gather, .side = blindSide(sight) };
+        if (self.nextAttack(sight, kinds)) |attack| return attack;
         if (!kinds.contains(.hide)) return .{ .kind = .forage, .side = side };
         if (sight.quiet_s < ALARM_S) return .{ .kind = .hide, .side = side };
         if (self.order.kind == .hide and sight.quiet_s < CALM_S) return self.order;
         return .{ .kind = .forage, .side = side };
     }
+
+    /// Raids and charges take turns, so that the hunter can neither only
+    /// watch the farm nor only the ramp. Null while it is no time for either.
+    fn nextAttack(self: *const Leader, sight: *const Sight, kinds: Kinds) ?Order {
+        const raids = kinds.contains(.raid);
+        if (sight.hunter_hp == 0) return if (raids) .{ .kind = .raid, .side = .both } else null;
+        const gathers = kinds.contains(.gather);
+        if (!raids and !gathers) return null;
+        assert(sight.tick >= self.rested);
+        if (sight.tick - self.rested < patience(sight.memory.skill())) return null;
+        const charges = gathers and (!raids or (self.last == .raid and !sight.memory.chargesFail()));
+        if (charges) return .{ .kind = .gather, .side = chooseSide(sight, &sight.memory.charges) };
+        return .{ .kind = .raid, .side = chooseSide(sight, &sight.memory.raids) };
+    }
 };
 
-/// The more of them died, the sooner they band together.
-fn patience(lessons: u32) u32 {
-    assert(lessons >= LESSONS_TO_BAND);
-    const seconds: u32 = 25 - 4 * @as(u32, @min(lessons, 5));
-    assert(seconds >= 5);
+/// The more the herd learned on earlier levels, the sooner it attacks again.
+/// Kills on this one do not count, or every level would soon play alike.
+fn patience(skill: u32) u32 {
+    assert(skill <= memories.SKILL_MAX);
+    const seconds = 50 - 6 * skill;
+    assert(seconds >= 26);
     return seconds * HZ;
+}
+
+/// Where the hunter is not looking, unless the other side has always paid
+/// off far better.
+fn chooseSide(sight: *const Sight, tallies: *const [2]memories.Tally) Side {
+    const west = tallies[@backingInt(plans.Flank.west)].worth();
+    const east = tallies[@backingInt(plans.Flank.east)].worth();
+    assert(west > 0);
+    assert(east > 0);
+    if (west >= MUCH_BETTER * east) return .west;
+    if (east >= MUCH_BETTER * west) return .east;
+    return blindSide(sight);
 }
 
 /// Where the hunter is not looking. Both sides when they look straight ahead.
@@ -161,12 +258,14 @@ fn blindSide(sight: *const Sight) Side {
 pub fn describe(self: *const Leader, sight: *const Sight, writer: *std.Io.Writer) !void {
     assert(sight.ready <= sight.living);
     assert(sight.night >= 0);
-    try writer.print("{d} boars live, {d} of them in cover. The hunter has killed {d}. ", .{ sight.living, sight.ready, sight.lessons });
+    try remember(sight.memory, writer);
+    try writer.print("Now: {d} boars live, {d} of them in cover. The hunter has killed {d} on this level. ", .{ sight.living, sight.ready, sight.kills });
+    try writer.print("You have wrecked {d} of the {d} farm goods you need. Still standing: {d} in the west, {d} in the east. ", .{ sight.wrecked, farms.WRECKS_TO_WIN, sight.standing[0], sight.standing[1] });
     try writer.print("Your order for the last {d} seconds: {s}, side {s}. ", .{ (sight.tick - self.since) / HZ, @tagName(self.order.kind), @tagName(self.order.side) });
     const compass = [_][]const u8{ "east", "north-east", "north", "north-west", "west", "south-west", "south", "south-east" };
     const turn: i32 = @intFromFloat(@round(sight.hunter_yaw / (std.math.pi / 4.0)));
     try writer.print("The hunter is {s}, looks {s}, ", .{ if (sight.hunter_on_stand) "up on the stand" else "down in the field", compass[@intCast(@mod(turn, 8))] });
-    try writer.print("{s} and last shot {d:.0} seconds ago. ", .{ if (sight.hunter_hp == vitals.MAX_HP) "is unhurt" else "is wounded", @min(sight.quiet_s, 999) });
+    try writer.print("{s} and last shot {d:.0} seconds ago. ", .{ if (sight.hunter_hp == 0) "is down" else if (sight.hunter_hp == vitals.MAX_HP) "is unhurt" else "is wounded", @min(sight.quiet_s, 999) });
     try writer.print("It is {s}.", .{if (sight.night < 0.3) "dusk" else if (sight.night < 0.9) "getting dark" else "night"});
     // The schema holds the model to these, but it cannot read the schema.
     try writer.writeAll(" Possible now:");
@@ -174,39 +273,71 @@ pub fn describe(self: *const Leader, sight: *const Sight, writer: *std.Io.Writer
     while (kinds.next()) |kind| try writer.print(" {s}", .{@tagName(kind)});
 }
 
+/// What earlier levels taught, for the model. Nothing on the first.
+pub fn remember(memory: *const memories.Memory, writer: *std.Io.Writer) !void {
+    assert(memory.wins <= memory.levels);
+    if (memory.levels > 0) try writer.print("You have played {d} levels against this hunter and won {d}. ", .{ memory.levels, memory.wins });
+    const Row = struct { name: []const u8, gain: []const u8, tallies: *const [2]memories.Tally };
+    for ([_]Row{ .{ .name = "Raids", .gain = "goods wrecked", .tallies = &memory.raids }, .{ .name = "Charges", .gain = "times gored", .tallies = &memory.charges } }) |row| {
+        for (row.tallies, std.enums.values(plans.Flank)) |*tally, flank| {
+            if (tally.tried == 0) continue;
+            try writer.print("{s} in the {s} so far: {d} tried, {d} {s}, {d} boars lost. ", .{ row.name, @tagName(flank), tally.tried, tally.gained, row.gain, tally.lost });
+        }
+    }
+    if (memory.plan_len > 0) try writer.print("Your plan from the last level: {s} ", .{memory.planText()});
+}
+
 const testing = std.testing;
+const blank: memories.Memory = .{};
 
 /// Nothing going on: a hunter who looks north and has just shot.
-const quiet_sight: Sight = .{ .tick = 100 * HZ, .living = 5, .ready = 0, .charging = 0, .lessons = 0, .quiet_s = 1, .hunter_hp = vitals.MAX_HP, .hunter_on_stand = true, .hunter_yaw = std.math.pi / 2.0, .night = 0 };
+const quiet_sight: Sight = .{ .tick = 100 * HZ, .living = 5, .ready = 0, .charging = 0, .lessons = 0, .kills = 0, .standing = .{ 4, 4 }, .wrecked = 0, .quiet_s = 1, .hunter_hp = vitals.MAX_HP, .hunter_on_stand = true, .hunter_yaw = std.math.pi / 2.0, .night = 0, .memory = &blank };
 
-test "herd: it learns to hide from the first loss, and to band together from the third" {
+test "herd: it learns to hide from the first loss, to raid from the second, and the model cannot skip a lesson" {
     const Case = struct { lessons: u32, living: u32, wanted: Kind };
     for ([_]Case{
         .{ .lessons = 0, .living = 5, .wanted = .forage },
         .{ .lessons = 1, .living = 5, .wanted = .hide },
-        .{ .lessons = 2, .living = 5, .wanted = .hide },
-        .{ .lessons = 3, .living = 5, .wanted = .gather },
-        .{ .lessons = 3, .living = 2, .wanted = .hide },
+        .{ .lessons = 2, .living = 5, .wanted = .raid },
+        .{ .lessons = 2, .living = 1, .wanted = .hide },
     }) |case| {
         var leader: Leader = undefined;
         leader.initInPlace(0);
         var sight = quiet_sight;
         sight.lessons = case.lessons;
         sight.living = case.living;
-        _ = leader.decide(&sight, null);
+        _ = leader.decide(&sight, .{ .kind = .charge, .side = .west });
         try testing.expectEqual(case.wanted, leader.order.kind);
-        // The model cannot skip a lesson either.
-        const early = leader.decide(&sight, .{ .kind = .charge, .side = .west });
-        try testing.expect(!early);
     }
 }
 
-test "herd: a band charges together, breaks off when it is spent, and rests" {
+test "herd: raids and charges take turns, and a raid breaks off after two losses" {
     var leader: Leader = undefined;
     leader.initInPlace(0);
     var sight = quiet_sight;
     sight.lessons = 3;
     // The hunter looks east, so they come from the west.
+    sight.hunter_yaw = 0.3;
+    try testing.expect(leader.decide(&sight, null));
+    try testing.expectEqual(Order{ .kind = .raid, .side = .west }, leader.order);
+    sight.kills = 1;
+    try testing.expect(!leader.decide(&sight, .{ .kind = .hide, .side = .both }));
+    sight.kills = 2;
+    try testing.expect(leader.decide(&sight, null));
+    try testing.expectEqual(.hide, leader.order.kind);
+    sight.tick += REST_TICKS - 1;
+    try testing.expect(!leader.allowed(&sight).contains(.raid));
+    sight.tick += 1 + 50 * HZ;
+    try testing.expect(leader.decide(&sight, null));
+    try testing.expectEqual(.gather, leader.order.kind);
+}
+
+test "herd: a band charges together, breaks off when it is spent, and plunders once the hunter is down" {
+    var leader: Leader = undefined;
+    leader.initInPlace(0);
+    leader.last = .raid;
+    var sight = quiet_sight;
+    sight.lessons = 3;
     sight.hunter_yaw = 0.3;
     _ = leader.decide(&sight, null);
     try testing.expectEqual(Order{ .kind = .gather, .side = .west }, leader.order);
@@ -223,16 +354,33 @@ test "herd: a band charges together, breaks off when it is spent, and rests" {
     sight.charging = 1;
     try testing.expect(leader.decide(&sight, null));
     try testing.expectEqual(.hide, leader.order.kind);
-    sight.tick += REST_TICKS - 1;
     try testing.expect(!leader.allowed(&sight).contains(.gather));
-    sight.tick += 1;
-    try testing.expect(leader.allowed(&sight).contains(.gather));
 
     leader.order.kind = .charge;
     sight.charging = 5;
     sight.hunter_hp = 0;
     try testing.expect(leader.decide(&sight, null));
-    try testing.expectEqual(.forage, leader.order.kind);
+    try testing.expectEqual(Order{ .kind = .raid, .side = .both }, leader.order);
+}
+
+test "herd: it goes where attacks paid off, and gives up charges that never do" {
+    var memory: memories.Memory = .{};
+    var sight = quiet_sight;
+    sight.memory = &memory;
+    sight.lessons = 3;
+    // He looks east, but the west has been a slaughter.
+    sight.hunter_yaw = 0.3;
+    memory.note(.raid, &.{.west}, .{ .gained = 0, .lost = 4 });
+    memory.note(.raid, &.{.east}, .{ .gained = 2, .lost = 1 });
+    var leader: Leader = undefined;
+    leader.initInPlace(0);
+    _ = leader.decide(&sight, null);
+    try testing.expectEqual(Order{ .kind = .raid, .side = .east }, leader.order);
+    leader.initInPlace(0);
+    leader.last = .raid;
+    for (0..4) |_| memory.note(.charge, &.{.west}, .{ .gained = 0, .lost = 3 });
+    _ = leader.decide(&sight, null);
+    try testing.expectEqual(.raid, leader.order.kind);
 }
 
 test "herd: the model's order stands until it falls silent" {
@@ -240,11 +388,11 @@ test "herd: the model's order stands until it falls silent" {
     leader.initInPlace(0);
     var sight = quiet_sight;
     sight.lessons = 3;
-    // The rules would gather.
+    // The rules would raid.
     try testing.expect(!leader.decide(&sight, .{ .kind = .forage, .side = .both }));
     sight.tick += SILENCE_TICKS - 1;
     try testing.expect(!leader.decide(&sight, null));
     sight.tick += 1;
     try testing.expect(leader.decide(&sight, null));
-    try testing.expectEqual(.gather, leader.order.kind);
+    try testing.expectEqual(.raid, leader.order.kind);
 }

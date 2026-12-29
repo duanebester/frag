@@ -1,13 +1,13 @@
 
 // The hog field: one draw for everything solid, the hills and the sky, and an
-// instanced one for the wheat. `harvest.metal` comes first. The lanes, the
-// track and the clearing come from `hog_field.zig`, which also keeps the
-// wheat out of them.
+// instanced one for the wheat. `harvest.metal` comes first. The track and the
+// clearing come from `hog_field.zig`, which also keeps the wheat out of them.
+// The lanes differ from level to level and come with the mesh.
 
 // In the order of `Paint` in `hog_field.zig`.
-constant uint GROUND = 0, HILLS = 9, SKYBOX = 12;
-constant uint PAINTS[12] = {
-    0, 0x1f6b66, 0x2d827a, 0x5b3a35, 0xc8371f, 0x27434a, 0xfdeecb, 0xfadb76, 0x9a6040, 0x4a9a92, 0x9a8fb4, 0xf0a08e,
+constant uint GROUND = 0, HILLS = 10, SKYBOX = 13;
+constant uint PAINTS[13] = {
+    0, 0x1f6b66, 0x2d827a, 0x5b3a35, 0xc8371f, 0x27434a, 0xfdeecb, 0xfadb76, 0x9a6040, 0xf07c1e, 0x4a9a92, 0x9a8fb4, 0xf0a08e,
 };
 constant uint CROP_ROOT = 0xdc8a24, CROP_EAR = 0xf6bd45;
 constant uint MOWN_PALE = 0xf4d28c, MOWN_DARK = 0xebc071, DIRT = 0xd99a5b;
@@ -20,6 +20,10 @@ struct FieldOut {
     float depth;
     float3 normal [[flat]];
     uint paint [[flat]];
+    // The middle, half the width and the turn of each lane.
+    float3 lane_near [[flat]];
+    float3 lane_middle [[flat]];
+    float3 lane_far [[flat]];
 };
 
 // The camera is where clip x, y and w are all zero.
@@ -105,8 +109,12 @@ vertex float4 sky_vertex(uint id [[vertex_id]]) {
 fragment half4 sky_fragment() { return half4(0); }
 
 vertex FieldOut opaque_vertex(uint id [[vertex_id]], device const Vertex* vertices [[buffer(0)]],
+    device const packed_float3* lanes [[buffer(1)]],
     constant FrameUniforms& U [[buffer(2)]], constant float4x4& sun_matrix [[buffer(3)]]) {
     FieldOut out;
+    out.lane_near = lanes[0];
+    out.lane_middle = lanes[1];
+    out.lane_far = lanes[2];
     out.world = vertices[id].position.xyz;
     out.normal = vertices[id].normal.xyz;
     out.paint = uint(vertices[id].normal.w);
@@ -119,17 +127,19 @@ vertex FieldOut opaque_vertex(uint id [[vertex_id]], device const Vertex* vertic
     return out;
 }
 
+// Whether `p` is in a lane.
+static float mown(float2 p, float3 lane) {
+    return edge(lane.y - abs(p.y - lane.x - LANE_SWAY * sin(p.x * LANE_BEND + lane.z)));
+}
+
 // Mown stripes in the lanes, two ruts along the track, and bare earth in the
 // color of roots under the wheat.
-static float3 ground(float2 p) {
+static float3 ground(float2 p, FieldOut in) {
     float stripe = edge(abs(fract((p.y + 0.12 * p.x) / 3.0) - 0.5) * 3.0 - 0.75);
-    float3 mown = mix(ink(MOWN_PALE), ink(MOWN_DARK), stripe);
+    float3 stubble = mix(ink(MOWN_PALE), ink(MOWN_DARK), stripe);
     float open = edge(CLEARING.y - length(p - float2(0, CLEARING.x)));
-    for (uint i = 0; i < LANE_COUNT; i++) {
-        float middle = LANES[i].x + LANE_SWAY * sin(p.x * LANE_BEND + LANES[i].z);
-        open = max(open, edge(LANES[i].y - abs(p.y - middle)));
-    }
-    float3 color = mix(ink(CROP_ROOT) * 0.86, mown, open);
+    open = max(open, max(mown(p, in.lane_near), max(mown(p, in.lane_middle), mown(p, in.lane_far))));
+    float3 color = mix(ink(CROP_ROOT) * 0.86, stubble, open);
     float track = abs(p.x - 3.5 * sin(p.y * 0.05 + 0.6) + 2.0);
     // Past the hedge there is no track.
     float inside = edge(60.0 - abs(p.y - 20.0));
@@ -147,7 +157,7 @@ fragment Surface opaque_fragment(FieldOut in [[stage_in]], constant FrameUniform
     float3 color;
     if (in.paint == GROUND) {
         // Level ground is always fully lit. By its angle it would be grey.
-        color = ground(in.world.xy) * mix(SHADE_INK * 1.03, float3(1.0), 0.90 * sun);
+        color = ground(in.world.xy, in) * mix(SHADE_INK * 1.03, float3(1.0), 0.90 * sun);
     } else {
         color = print(ink(PAINTS[in.paint]), in.normal, to_sun, sun);
     }

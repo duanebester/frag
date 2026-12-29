@@ -4,10 +4,10 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const hog_field = @import("hunt/hog_field.zig");
 const hunts = @import("hunt/hunt.zig");
 const launch = @import("launch.zig");
 const limits = @import("limits.zig");
+const memories = @import("hunt/memory.zig");
 const net_cli = @import("net/cli.zig");
 const socket = @import("platform/socket.zig");
 const touches = @import("game/touch.zig");
@@ -24,10 +24,12 @@ pub fn main(init: std.process.Init) !void {
     };
 
     const hunt = try init.arena.allocator().create(hunts.Hunt);
-    hunt.initInPlace(adviser);
+    const home = init.environ_map.get("HOME") orelse "";
+    const memory: memories.Memory = if (home.len > 0) try memories.load(init.io, init.gpa, init.arena.allocator(), home) else .{};
+    hunt.initInPlace(adviser, &memory, if (home.len > 0) .{ .io = init.io, .home = home } else null);
     defer hunt.deinit();
     const game = hunt.game();
-    return launch.run(init, &.{ .net_config = net_config, .map = &hog_field.desc, .gun = "honey_badger", .spare_gun = "fix", .game = &game });
+    return launch.run(init, &.{ .net_config = net_config, .map = &hunt.level.desc, .gun = "honey_badger", .spare_gun = "fix", .game = &game });
 }
 
 /// Enough for a band and two more, so that a kill does not end a charge.
@@ -58,8 +60,10 @@ fn printUsage(err: anyerror) void {
         "error: {s}\nusage: fraghunt [--bots N] [--adviser HOST:PORT] [--gun NAME] [--look NAME] [--screen N] [--windowed] [--no-sync]\n" ++
             "  Hunt boars in a wheat field from dusk into the night. N switches between\n" ++
             "  your eyes, night vision and a thermal sight, and Q between your two guns.\n" ++
-            "  The herd learns from every boar you shoot: it hides behind the bales, then\n" ++
-            "  bands together and charges.\n" ++
+            "  Boars wreck what stands in the lanes, and win with five of the eight. The\n" ++
+            "  herd learns from every boar you shoot: it hides behind the bales, raids and\n" ++
+            "  charges. It remembers, and every level is a new field. To make it forget,\n" ++
+            "  delete ~/Library/Application Support/frag/herd.zon.\n" ++
             "  --bots N      N boars, up to {d} (default {d})\n" ++
             "  --adviser HOST:PORT  let a local language model lead the herd (llama-server)\n" ++
             "  --gun NAME    hold another gun: battle_rifle, carbine, honey_badger, fix or your own .zon file\n" ++
@@ -99,9 +103,12 @@ test "hunt: a herd unless told otherwise, and never online, elsewhere or in team
 comptime {
     _ = @import("hunt/boar.zig");
     _ = @import("hunt/counsel.zig");
+    _ = @import("hunt/farm.zig");
     _ = @import("hunt/hog.zig");
     _ = @import("hunt/hog_field.zig");
     _ = @import("hunt/hunt.zig");
+    _ = @import("hunt/memory.zig");
     _ = @import("hunt/orders.zig");
+    _ = @import("hunt/plan.zig");
     _ = @import("hunt/rules.zig");
 }

@@ -40,6 +40,8 @@ pub const SunMap = struct {
     figure_pipeline: objc.Id,
     /// Where the pieces were when the shadows were last drawn.
     drawn: buffers.Motions,
+    /// Set when the level itself changed, so its shadows are out of date.
+    stale: bool,
 };
 
 const NearMap = [limits.FIGURE_CELLS * limits.FIGURE_CELLS / 32]u32;
@@ -71,6 +73,7 @@ pub noinline fn initInPlace(self: *SunMap, options: *const Options) error{SunMap
     self.figures = try makeTexture(options.device, .depth16unorm, limits.FIGURE_MAP_SIZE);
     self.figure_pipeline = null;
     self.near = @splat(0);
+    self.stale = false;
     self.pipeline = try makePipeline(options.device, options.pso.library, .{ .vertex = "sun_vertex", .fragment = null });
     self.depth_stencil = options.pso.depth_stencil;
 
@@ -82,15 +85,16 @@ pub noinline fn initInPlace(self: *SunMap, options: *const Options) error{SunMap
     if (objc.msg0(objc.Id, command, objc.sel("error")) != null) return error.SunMapFailed;
 }
 
-/// Redraw the shadows if the pieces moved since last time. Metal runs
+/// Redraw the shadows if anything moved since last time. Metal runs
 /// this before any later pass in the same command buffer reads them.
 pub fn refresh(self: *SunMap, command: objc.Id, mesh: *const buffers.StaticMesh, motions: *const buffers.Motions) void {
     assert(command != null);
     assert(mesh.piece_count <= motions.offsets.len);
     // The blend is light and casts no shadow.
-    if (std.meta.eql(motions.offsets, self.drawn.offsets)) return;
+    if (!self.stale and std.meta.eql(motions.offsets, self.drawn.offsets)) return;
     // A frame with stale shadows beats a dropped one; the next one retries.
     drawShadows(self, command, mesh, motions) catch return;
+    self.stale = false;
 }
 
 /// The figures' shader library is only built once the level's sun map is

@@ -171,6 +171,17 @@ pub noinline fn initInPlace(
     self.piece_count = 0;
 }
 
+/// Put other vertices in place of those from `first` on. No frame may be
+/// reading them, and the indices stay as they are.
+pub fn rewrite(self: *StaticMesh, first: u32, vertices: []const mesh.Vertex, light: []const f32) void {
+    assert(vertices.len == light.len);
+    assert(first + vertices.len <= self.vertex_count);
+    const all: [*]mesh.Vertex = @ptrCast(@alignCast(objc.msg0(?*anyopaque, self.vertex_buffer, objc.sel("contents")).?));
+    const lit: [*]f32 = @ptrCast(@alignCast(objc.msg0(?*anyopaque, self.ao_buffer, objc.sel("contents")).?));
+    @memcpy(all[first..][0..vertices.len], vertices);
+    @memcpy(lit[first..][0..light.len], light);
+}
+
 /// Light the mesh for the outdoor shader, and tell it which of its parts
 /// can move.
 pub fn attachLight(self: *StaticMesh, device: objc.Id, light: []const [2]f32, pieces: []const geom.Piece) void {

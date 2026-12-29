@@ -1,0 +1,307 @@
+//! Where everything on a field stands: its lanes, bales, trees and the farm's
+//! goods that the herd wants to wreck.
+//!
+//! The first level is always the same field, `harvest`. Every later one comes
+//! from a seed, so a level can be made on the fly and made again. What the
+//! numbers may be is bounded here, so that each field can be played: lanes do
+//! not touch, a band can hide behind each row of bales, and the hunter sees
+//! all the goods from the stand.
+//!
+//! This only says where things are. `hog_field.zig` builds them.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const rng = @import("../core/rng.zig");
+
+/// Where a lane's middle runs, and half its width. It winds, so that nobody
+/// sees all of one from its end.
+pub const Lane = struct { y: f32, half: f32, turn: f32 };
+pub const LANE_SWAY: f32 = 2.2;
+pub const LANE_BEND: f32 = 0.06;
+
+/// The middle of a lane at `x`. `field.metal` paints the same line.
+pub fn laneY(lane: *const Lane, x: f32) f32 {
+    assert(std.math.isFinite(x));
+    assert(lane.half > 0);
+    return lane.y + LANE_SWAY * @sin(x * LANE_BEND + lane.turn);
+}
+
+/// As seen from the stand, which looks north.
+pub const Flank = enum { west, east };
+
+/// A round bale on its end. Low enough to shoot over, and high enough to hide
+/// a boar from the stand.
+pub const Bale = struct {
+    x: f32,
+    y: f32,
+    /// The row it belongs to, or null if it stands alone.
+    row: ?Flank,
+};
+
+/// What a farm leaves in the lanes, and boars like to break.
+pub const Ware = enum { crates, trough, hives, pumpkins };
+pub const Good = struct { x: f32, y: f32, ware: Ware };
+
+pub const Spot = struct { x: f32, y: f32 };
+/// The lane a boar comes from, and how far along. The first grazes in plain
+/// view. Later ones come in from the ends of a lane.
+const Entry = struct { lane: u32, x: f32 };
+pub const entries = [_]Entry{
+    .{ .lane = 0, .x = -4.5 },
+    .{ .lane = 1, .x = 45 },
+    .{ .lane = 0, .x = -44 },
+    .{ .lane = 2, .x = 44 },
+    .{ .lane = 1, .x = -45 },
+    .{ .lane = 0, .x = 43 },
+    .{ .lane = 2, .x = -44 },
+};
+
+pub const LANES: u32 = 3;
+pub const ROW: u32 = 3;
+const LOOSE: u32 = 6;
+pub const BALES: u32 = LOOSE + 2 * ROW;
+pub const TREES: u32 = 4;
+pub const GOODS: u32 = 8;
+
+/// Where the hunter's eye is.
+const STAND: Spot = .{ .x = 0, .y = -0.6 };
+/// Between the middles of two things that a boar has to pass between.
+const PASS_M: f32 = 3.4;
+/// Around a good, so that a boar can get at it from any side.
+const REACH_M: f32 = 4;
+/// Two goods closer than this would fall to one visit.
+const APART_M: f32 = 7;
+/// How far the line of sight to a good stays clear of the middle of whatever
+/// stands before it. Bales and crates are the widest, at 0.8.
+const SIGHT_M: f32 = 1.2;
+/// Between two bales of a row. A boar behind them shows in no gap.
+const ROW_STEP_M: f32 = 1.72;
+/// Tries for a single thing, and for a whole field.
+const PLACE_TRIES: u32 = 24;
+const FIELD_TRIES: u32 = 64;
+
+pub const Plan = struct {
+    lanes: [LANES]Lane,
+    /// The loose ones, then the row in the west, then the one in the east.
+    bales: [BALES]Bale,
+    trees: [TREES]Spot,
+    goods: [GOODS]Good,
+
+    pub fn entry(self: *const Plan, index: usize) Spot {
+        assert(index < entries.len);
+        const at = entries[index];
+        return .{ .x = at.x, .y = laneY(&self.lanes[at.lane], at.x) };
+    }
+};
+
+/// The field of the first level.
+pub fn harvest() Plan {
+    var plan: Plan = undefined;
+    plan.lanes = .{
+        .{ .y = 16, .half = 2.7, .turn = 0 },
+        .{ .y = 34, .half = 3.4, .turn = 2 },
+        .{ .y = 58, .half = 4.6, .turn = 4 },
+    };
+    const Place = struct { lane: u32, x: f32, aside: f32 };
+    for (plan.bales[0..LOOSE], [LOOSE]Place{
+        .{ .lane = 0, .x = -10, .aside = 0.9 },
+        .{ .lane = 1, .x = 10.5, .aside = -1.2 },
+        .{ .lane = 1, .x = -13, .aside = 1.4 },
+        .{ .lane = 2, .x = 17, .aside = 0.5 },
+        .{ .lane = 2, .x = -22, .aside = -1 },
+        .{ .lane = 2, .x = 4.2, .aside = 2.2 },
+    }) |*bale, at| bale.* = .{ .x = at.x, .y = laneY(&plan.lanes[at.lane], at.x) + at.aside, .row = null };
+    setRow(&plan, .west, .{ .x = -20, .y = 14 });
+    setRow(&plan, .east, .{ .x = 20, .y = 18 });
+    plan.trees = .{ .{ .x = -17, .y = 45 }, .{ .x = 21, .y = 25 }, .{ .x = -24, .y = 22 }, .{ .x = 33, .y = 47 } };
+    for (&plan.goods, [GOODS]Place{
+        .{ .lane = 0, .x = -30, .aside = 0 },
+        .{ .lane = 0, .x = 9, .aside = 0 },
+        .{ .lane = 0, .x = 31, .aside = 0 },
+        .{ .lane = 1, .x = -26, .aside = 0 },
+        .{ .lane = 1, .x = 1, .aside = 0 },
+        .{ .lane = 1, .x = 25, .aside = 0 },
+        .{ .lane = 2, .x = -9, .aside = 0 },
+        .{ .lane = 2, .x = 30, .aside = 0 },
+    }, 0..) |*good, at, index| good.* = .{ .x = at.x, .y = laneY(&plan.lanes[at.lane], at.x) + at.aside, .ware = wareOf(index) };
+    return plan;
+}
+
+/// The field that belongs to `seed`.
+pub fn fromSeed(seed: u64) Plan {
+    var state = seed;
+    for (0..FIELD_TRIES) |_| {
+        var random = rng.init(rng.splitMix64(&state));
+        if (attempt(&random)) |plan| return plan;
+    }
+    // More than half of all attempts work, which a test holds them to.
+    @panic("no field for this seed");
+}
+
+/// One field, or null if something found no place.
+fn attempt(random: *rng.Rng) ?Plan {
+    var plan: Plan = undefined;
+    // Even at their widest, these leave wheat between the lanes.
+    for (&plan.lanes, [LANES][4]f32{ .{ 14.5, 17.5, 2.6, 3.2 }, .{ 31, 38, 2.8, 4 }, .{ 54, 62, 3.8, 5 } }) |*lane, most| {
+        lane.* = .{ .y = rng.next_range_f32(random, most[0], most[1]), .half = rng.next_range_f32(random, most[2], most[3]), .turn = rng.next_range_f32(random, 0, 2 * std.math.pi) };
+    }
+    for ([_]Flank{ .west, .east }) |flank| {
+        const side: f32 = if (flank == .west) -1 else 1;
+        const x = side * rng.next_range_f32(random, 18, 24);
+        setRow(&plan, flank, .{ .x = x, .y = laneY(&plan.lanes[0], x) + rng.next_range_f32(random, -0.6, 0.6) });
+    }
+    // Each step only looks at what stands already: the rows, then the loose
+    // bales, the trees and the goods.
+    for (plan.bales[0..LOOSE], 0..) |*bale, index| {
+        const at = findPlace(&plan, random, .{ .loose = @intCast(index), .trees = 0, .goods = 0 }, .bale) orelse return null;
+        bale.* = .{ .x = at.x, .y = at.y, .row = null };
+    }
+    for (&plan.trees, 0..) |*tree, index| {
+        tree.* = findPlace(&plan, random, .{ .loose = LOOSE, .trees = @intCast(index), .goods = 0 }, .tree) orelse return null;
+    }
+    for (&plan.goods, 0..) |*good, index| {
+        const at = findPlace(&plan, random, .{ .loose = LOOSE, .trees = TREES, .goods = @intCast(index) }, .good) orelse return null;
+        good.* = .{ .x = at.x, .y = at.y, .ware = wareOf(index) };
+    }
+    return plan;
+}
+
+/// Two of each kind.
+fn wareOf(index: usize) Ware {
+    assert(index < GOODS);
+    const wares = std.enums.values(Ware);
+    comptime assert(GOODS % wares.len == 0);
+    return wares[index % wares.len];
+}
+
+/// Broadside to the stand, so that a whole band is hidden from it.
+fn setRow(plan: *Plan, flank: Flank, middle: Spot) void {
+    const away = distance(STAND, middle);
+    assert(away > 20);
+    const along: Spot = .{ .x = -(middle.y - STAND.y) / away, .y = (middle.x - STAND.x) / away };
+    const first = LOOSE + ROW * @as(u32, @backingInt(flank));
+    for (plan.bales[first..][0..ROW], 0..) |*bale, index| {
+        const step = (@as(f32, @floatFromInt(index)) - (ROW - 1) / 2) * ROW_STEP_M;
+        bale.* = .{ .x = middle.x + along.x * step, .y = middle.y + along.y * step, .row = flank };
+    }
+}
+
+/// How much of a plan is settled. Its rows always are.
+const Placed = struct { loose: u32, trees: u32, goods: u32 };
+const Thing = enum { bale, tree, good };
+
+fn findPlace(plan: *const Plan, random: *rng.Rng, placed: Placed, thing: Thing) ?Spot {
+    for (0..PLACE_TRIES) |_| {
+        const at: Spot = switch (thing) {
+            // In the wheat or beside a lane, but not over the middle of the
+            // field, where it would stand in the hunter's view of everything.
+            .tree => tree: {
+                const side: f32 = if (rng.next_f32(random) < 0.5) -1 else 1;
+                break :tree .{ .x = side * rng.next_range_f32(random, 12, 38), .y = rng.next_range_f32(random, 21, 68) };
+            },
+            .bale, .good => lane: {
+                const lane = &plan.lanes[rng.next_u32_below(random, LANES)];
+                const x = rng.next_range_f32(random, -38, 38);
+                // The rest of the lane has to stay open on one side.
+                const aside = rng.next_range_f32(random, -0.4, 0.4) * lane.half;
+                break :lane .{ .x = x, .y = laneY(lane, x) + aside };
+            },
+        };
+        if (fits(plan, placed, thing, at)) return at;
+    }
+    return null;
+}
+
+/// Whether `thing` can stand at `at` among what is placed already.
+fn fits(plan: *const Plan, placed: Placed, thing: Thing, at: Spot) bool {
+    assert(placed.loose <= LOOSE);
+    assert(placed.trees <= TREES);
+    const room: f32 = if (thing == .good) REACH_M else PASS_M;
+    for (0..entries.len) |index| if (distance(at, plan.entry(index)) < room) return false;
+    for (plan.bales[0..placed.loose]) |bale| if (distance(at, .{ .x = bale.x, .y = bale.y }) < room) return false;
+    for (plan.bales[LOOSE..]) |bale| if (distance(at, .{ .x = bale.x, .y = bale.y }) < room + 1) return false;
+    for (plan.trees[0..placed.trees]) |tree| if (distance(at, tree) < room) return false;
+    for (plan.goods[0..placed.goods]) |good| if (distance(at, .{ .x = good.x, .y = good.y }) < APART_M) return false;
+    return thing != .good or inSight(plan, placed, at);
+}
+
+/// Whether nothing hides a good at `at` from the stand, and it hides no other.
+fn inSight(plan: *const Plan, placed: Placed, at: Spot) bool {
+    assert(placed.loose == LOOSE);
+    assert(placed.trees == TREES);
+    for (plan.bales) |bale| if (besideSight(.{ .x = bale.x, .y = bale.y }, at) < SIGHT_M) return false;
+    for (plan.trees) |tree| if (besideSight(tree, at) < SIGHT_M) return false;
+    for (plan.goods[0..placed.goods]) |good| {
+        const other: Spot = .{ .x = good.x, .y = good.y };
+        if (besideSight(other, at) < SIGHT_M or besideSight(at, other) < SIGHT_M) return false;
+    }
+    return true;
+}
+
+/// How far `spot` is from the line between the stand and `target`.
+fn besideSight(spot: Spot, target: Spot) f32 {
+    const way: Spot = .{ .x = target.x - STAND.x, .y = target.y - STAND.y };
+    const long = way.x * way.x + way.y * way.y;
+    assert(long > 0);
+    const share = std.math.clamp(((spot.x - STAND.x) * way.x + (spot.y - STAND.y) * way.y) / long, 0, 1);
+    return distance(spot, .{ .x = STAND.x + share * way.x, .y = STAND.y + share * way.y });
+}
+
+pub fn distance(a: Spot, b: Spot) f32 {
+    const x = b.x - a.x;
+    const y = b.y - a.y;
+    assert(std.math.isFinite(x));
+    assert(std.math.isFinite(y));
+    return @sqrt(x * x + y * y);
+}
+
+const testing = std.testing;
+
+/// What has to hold on every field, read off the finished plan.
+fn expectPlayable(plan: *const Plan) !void {
+    for (0..401) |step| {
+        const x = @as(f32, @floatFromInt(step)) * 0.25 - 50;
+        for (plan.lanes[0 .. LANES - 1], plan.lanes[1..]) |*near, *far| {
+            try testing.expect(laneY(far, x) - far.half - laneY(near, x) - near.half > 1);
+        }
+        try testing.expect(laneY(&plan.lanes[LANES - 1], x) + plan.lanes[LANES - 1].half < 72);
+    }
+    for (&plan.goods, 0..) |good, index| {
+        const at: Spot = .{ .x = good.x, .y = good.y };
+        // In a lane, where the wheat does not hide it.
+        var mown = false;
+        for (&plan.lanes) |*lane| mown = mown or @abs(good.y - laneY(lane, good.x)) < 0.5 * lane.half;
+        try testing.expect(mown);
+        for (plan.goods[index + 1 ..]) |other| try testing.expect(distance(at, .{ .x = other.x, .y = other.y }) >= 7);
+        for (plan.bales) |bale| try testing.expect(distance(at, .{ .x = bale.x, .y = bale.y }) >= 3.9);
+        for (plan.trees) |tree| try testing.expect(besideSight(tree, at) >= 1);
+    }
+    var rows = [2]u32{ 0, 0 };
+    for (plan.bales) |bale| if (bale.row) |flank| {
+        rows[@backingInt(flank)] += 1;
+        try testing.expect(if (flank == .west) bale.x < -15 else bale.x > 15);
+    };
+    try testing.expectEqual([2]u32{ 3, 3 }, rows);
+}
+
+test "hog plan: the first field and those of many seeds can all be played" {
+    try expectPlayable(&harvest());
+    var state: u64 = 5;
+    for (0..5000) |_| try expectPlayable(&fromSeed(rng.splitMix64(&state)));
+}
+
+test "hog plan: a seed gives the same field again, another seed another, and most attempts work" {
+    try testing.expectEqualDeep(fromSeed(7), fromSeed(7));
+    const one = fromSeed(7);
+    const two = fromSeed(8);
+    try testing.expect(one.lanes[1].y != two.lanes[1].y);
+    try testing.expect(one.goods[0].x != two.goods[0].x);
+    var worked: u32 = 0;
+    for (0..2000) |seed| {
+        var random = rng.init(seed);
+        worked += @intFromBool(attempt(&random) != null);
+    }
+    // At this rate 64 failures in a row never happen.
+    try testing.expect(worked > 1000);
+}

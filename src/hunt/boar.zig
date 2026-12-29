@@ -1,5 +1,6 @@
-//! What boars do on the hog field: graze, wander along the lanes and bolt, and,
-//! once the herd has learned to (`orders.zig`), hide behind bales and charge.
+//! What boars do on the hog field: graze, wander along the lanes, ram what the
+//! farm left there and bolt, and, once the herd has learned to (`orders.zig`),
+//! hide behind bales, raid and charge.
 //!
 //! A boar sits in a player's slot and presses a player's keys, so movement,
 //! shots and respawns are the same code as for everybody else. It needs none
@@ -13,6 +14,7 @@ const assert = std.debug.assert;
 
 const accel = @import("../core/bvh.zig");
 const counsels = @import("counsel.zig");
+const farms = @import("farm.zig");
 const bodies = @import("../sim/systems/bodies.zig");
 const hog = @import("hog.zig");
 const hog_field = @import("hog_field.zig");
@@ -22,8 +24,10 @@ const log = @import("../core/log.zig");
 const match = @import("../game/match.zig");
 const math = @import("../core/math.zig");
 const melee = @import("../sim/systems/melee.zig");
+const memories = @import("memory.zig");
 const orders = @import("orders.zig");
 const pawn = @import("../game/player.zig");
+const plans = @import("plan.zig");
 const peers = @import("../sim/peer_players.zig");
 const rng = @import("../core/rng.zig");
 const vitals = @import("../sim/health.zig");
@@ -76,6 +80,8 @@ const LEVEL_M: f32 = 1.0;
 /// Where a charge comes round the stand, and where it turns up the ramp.
 const CORNER_X: f32 = 4.5;
 const CORNER_Y: f32 = -9;
+/// The middle of a boar that has left the ground for the stand.
+const ALOFT_Z: f32 = 2;
 const RAMP_FOOT_Y: f32 = hog_field.RAMP.foot_y - 1.2;
 
 /// Boars that charge keep this far apart where they have the room, and one
@@ -91,7 +97,23 @@ const NEAR_LEVEL_M: f32 = 0.4;
 /// How strongly they veer from each other, against the pull of the goal.
 const VEER: f32 = 1.5;
 
-const Mood = enum { graze, wander, bolt, cover, charge };
+/// How often a naive boar that sets off goes for one of the farm's goods.
+const PEST_SHARE: f32 = 0.08;
+/// From the middle of a boar to the middle of what it rams. Its dash covers
+/// the rest.
+const RAM_M: f32 = 1.9;
+/// From here on nothing but the good itself is in the way, because the plan
+/// keeps bales and trees farther off.
+const CLOSING_M: f32 = 4.2;
+/// How far beyond the middle of a good the second boar aims.
+const BESIDE_M: f32 = 1.8;
+/// How far into a swing it hits, and the pause until the next one.
+const RAM_AGE: u8 = 10;
+const RAM_TICKS: u32 = 3 * HZ / 2;
+/// More than this many at one good would be in each other's way.
+const SHARE_MAX: u32 = 2;
+
+const Mood = enum { graze, wander, bolt, raid, cover, charge };
 
 const Boar = struct {
     mood: Mood,
@@ -100,6 +122,9 @@ const Boar = struct {
     goal: math.Vec3,
     /// The bale it hides behind, or null.
     bale: ?u8,
+    /// The good it rams, or null, and when it may ram again.
+    good: ?u8,
+    ram_at: u32,
     /// Added to the way to the goal to get around something.
     detour: f32,
     random: rng.Rng,
@@ -115,6 +140,10 @@ pub const Options = struct {
     hunter: *const pawn.Player,
     weapon: *const weapons.Weapon,
     bvh: *const accel.Bvh,
+    /// The field they are on.
+    plan: *const plans.Plan,
+    farm: *farms.Farm,
+    memory: *memories.Memory,
     match: *const match.MatchState,
     nightShare: *const fn (state: *const match.MatchState) f32,
     /// Null when the herd leads itself.
@@ -127,9 +156,20 @@ pub const Herd = struct {
     options: Options,
     boars: [limits.MAX_HOGS]Boar,
     leader: orders.Leader,
-    /// Boars killed in this round, and what was left of it.
-    lessons: u32,
+    /// Boars killed on this level, and how often the hunter was gored.
+    kills: u32,
+    gored: u32,
+    hunter_hp: u16,
+    /// The same two and the wrecks when the order in force was given.
+    kills_then: u32,
+    gored_then: u32,
+    wrecked_then: u32,
+    /// What was left of the round, to notice a new one.
     time_left: u32,
+    /// Whether this level's end has gone into the memory, and its outcome
+    /// until the model has been asked about it.
+    closed: bool,
+    outcome: ?counsels.Outcome,
     /// The ticks of the hunter's last shot and of the model's last answer.
     shot_at: ?u32,
     advised_at: u32,
@@ -146,8 +186,10 @@ pub const Herd = struct {
         self.options = options.*;
         self.tick = 0;
         self.leader.initInPlace(0);
-        self.lessons = 0;
+        self.hunter_hp = options.health.hp[vitals.HOST_INDEX];
         self.time_left = options.match.time_left_ticks;
+        self.outcome = null;
+        openLevel(self);
         self.shot_at = null;
         self.advised_at = 0;
         self.shots = options.weapon.shots_fired;
@@ -155,10 +197,22 @@ pub const Herd = struct {
         self.shot_length = 0;
         var state = options.seed;
         for (&self.boars) |*boar| {
-            boar.* = .{ .mood = .graze, .until = 0, .goal = math.Vec3.zero, .bale = null, .detour = 0, .random = rng.init(rng.splitMix64(&state)), .hp = 0, .position = math.Vec3.zero, .mark = math.Vec3.zero };
+            boar.* = .{ .mood = .graze, .until = 0, .goal = math.Vec3.zero, .bale = null, .good = null, .ram_at = 0, .detour = 0, .random = rng.init(rng.splitMix64(&state)), .hp = 0, .position = math.Vec3.zero, .mark = math.Vec3.zero };
         }
     }
 };
+
+/// A level begins with a herd that only knows what the memory holds.
+fn openLevel(self: *Herd) void {
+    self.kills = 0;
+    self.gored = 0;
+    self.kills_then = 0;
+    self.gored_then = 0;
+    self.wrecked_then = 0;
+    self.closed = false;
+    self.leader.initInPlace(self.tick);
+    assert(!self.leader.attacking());
+}
 
 /// What the boar in `slot` presses. Matches `tick.PeerInputLookupFn`.
 pub fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.FrameCommand {
@@ -176,7 +230,8 @@ pub fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.Fram
     boar.hp = hp;
     boar.position = me.position;
     if (hp == 0) {
-        if (before > 0) self.lessons += 1;
+        if (before > 0) self.kills += 1;
+        boar.good = null;
         return input_state.zero_command;
     }
 
@@ -185,8 +240,15 @@ pub fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.Fram
         settle(boar, me.position, t);
     } else if (boar.mood != .charge) startle(self, boar, hp < before, t);
     follow(self, boar);
+    ram(self, boar, me);
     decide(self, boar, t);
-    if (boar.mood != .graze and t % FEEL_TICKS == slot % FEEL_TICKS) boar.detour = if (onRamp(me.position)) 0 else wayAround(self, boar);
+    if (boar.mood != .charge and stranded(me.position)) return climbDown(me, t);
+    if (boar.mood == .raid) boar.goal = approach(self, boar);
+    if (boar.mood != .graze and t % FEEL_TICKS == slot % FEEL_TICKS) {
+        const straight = onRamp(me.position) or (closing(self, boar, CLOSING_M) and std.meta.eql(boar.goal, goodAt(self, boar)));
+        boar.detour = if (straight) 0 else wayAround(self, boar);
+    }
+    if (closing(self, boar, RAM_M)) return dash(self, boar, me, t);
     return press(self, boar, me, t);
 }
 
@@ -196,6 +258,8 @@ fn startle(self: *const Herd, boar: *Boar, hurt: bool, t: u32) void {
     assert(boar.hp > 0);
     assert(boar.mood != .charge);
     if (hurt) return bolt(self, boar, t);
+    // A herd that raids together keeps its nerve. A stray boar does not.
+    if (self.leader.order.kind == .raid) return;
     // One that already runs keeps its way, or a burst would turn it on the
     // spot.
     if (boar.mood == .bolt) return;
@@ -206,30 +270,128 @@ fn startle(self: *const Herd, boar: *Boar, hurt: bool, t: u32) void {
 fn follow(self: *Herd, boar: *Boar) void {
     assert(boar.hp > 0);
     const kind = self.leader.order.kind;
+    if (boar.mood == .raid and !self.options.farm.stands(boar.good.?)) settle(boar, boar.position, self.tick);
     if (kind == .forage) {
         if (boar.mood == .cover or boar.mood == .charge) settle(boar, boar.position, self.tick);
         return;
     }
-    if (boar.mood == .charge) {
-        if (kind == .charge) {
-            const hunter = self.options.hunter.position;
-            boar.goal = chargeGoal(boar.position, hunter);
-            if (closesIn(boar.position, hunter)) boar.goal = placeAt(self, boar) orelse hunter;
-            return;
-        }
-    } else if (boar.mood == .bolt) return;
+    if (boar.mood == .charge and kind == .charge) {
+        const hunter = self.options.hunter.position;
+        boar.goal = chargeGoal(boar.position, hunter);
+        if (closesIn(boar.position, hunter)) boar.goal = placeAt(self, boar) orelse hunter;
+        return;
+    }
+    if (boar.mood == .bolt) return;
+    if (kind == .raid) {
+        boar.bale = null;
+        if (boar.mood == .raid or seek(self, boar)) return;
+        // Too many boars for what is left. The others wait their turn.
+        if (boar.mood != .graze) settle(boar, boar.position, self.tick);
+        return;
+    }
+    boar.good = null;
     boar.mood = .cover;
     if (boar.bale == null) claim(self, boar);
-    boar.goal = hideSpot(&hog_field.bales[boar.bale.?], self.options.hunter.position);
+    boar.goal = hideSpot(&self.options.plan.bales[boar.bale.?], self.options.hunter.position);
+}
+
+/// Set off for the nearest good that still stands, on the order's side if
+/// there is one. Returns whether there was any.
+fn seek(self: *const Herd, boar: *Boar) bool {
+    assert(boar.hp > 0);
+    var best = std.math.inf(f32);
+    var found: ?u8 = null;
+    for (&self.options.plan.goods, 0..) |*good, index| {
+        if (!self.options.farm.stands(index)) continue;
+        var takers: u32 = 0;
+        for (self.boars[0..self.options.count]) |*other| takers += @intFromBool(other != boar and other.good == @as(u8, @intCast(index)));
+        if (takers >= SHARE_MAX) continue;
+        const away = flatDistance(boar.position, math.Vec3.init(good.x, good.y, 0));
+        // Better to spread out than to queue. The last part is farther than
+        // the field is long, so any on the right side comes first.
+        const cost = away + 12 * @as(f32, @floatFromInt(takers)) + @as(f32, if (self.leader.order.side.covers(flankOf(good))) 0 else 1000);
+        if (cost >= best) continue;
+        best = cost;
+        found = @intCast(index);
+    }
+    const index = found orelse return false;
+    const good = &self.options.plan.goods[index];
+    boar.good = index;
+    boar.mood = .raid;
+    boar.until = self.tick + GOAL_TICKS;
+    boar.goal = math.Vec3.init(good.x, good.y, boar.position.z());
+    // It may have waited somewhere until now, which is not being stuck.
+    boar.mark = boar.goal;
+    return true;
+}
+
+fn flankOf(good: *const plans.Good) plans.Flank {
+    assert(std.math.isFinite(good.x));
+    return if (good.x < 0) .west else .east;
+}
+
+/// The middle of what a boar rams.
+fn goodAt(self: *const Herd, boar: *const Boar) math.Vec3 {
+    assert(boar.mood == .raid);
+    const good = &self.options.plan.goods[boar.good.?];
+    return math.Vec3.init(good.x, good.y, boar.position.z());
+}
+
+/// Where to get at the good from. Boars are solid, so a second one goes round
+/// to the far side instead of standing behind the first.
+fn approach(self: *const Herd, boar: *const Boar) math.Vec3 {
+    const middle = goodAt(self, boar);
+    const mine = flatDistance(boar.position, middle);
+    if (mine < RAM_M) return middle;
+    for (self.boars[0..self.options.count]) |*other| {
+        if (other == boar or other.good != boar.good) continue;
+        const theirs = flatDistance(other.position, middle);
+        if (theirs >= mine or theirs < 0.1) continue;
+        const across = middle.sub(other.position).scale(BESIDE_M / theirs);
+        return middle.add(math.Vec3.init(across.x(), across.y(), 0));
+    }
+    return middle;
+}
+
+/// Whether it is within `reach` of what it rams.
+fn closing(self: *const Herd, boar: *const Boar, reach: f32) bool {
+    assert(reach > 0);
+    return boar.mood == .raid and flatDistance(boar.position, goodAt(self, boar)) < reach;
+}
+
+/// Count a dash that hits the good.
+fn ram(self: *Herd, boar: *Boar, me: *const pawn.Player) void {
+    if (!closing(self, boar, RAM_M)) return;
+    const good = boar.good.?;
+    assert(self.options.farm.stands(good));
+    // Every age of a swing lasts one tick, so each counts once.
+    if (pawn.swingAge(me) != RAM_AGE) return;
+    boar.ram_at = self.tick + RAM_TICKS;
+    // Whoever draws the farm notices what broke.
+    _ = self.options.farm.ram(good);
+}
+
+/// Face the good and throw itself against it, with a pause in between.
+fn dash(self: *const Herd, boar: *const Boar, me: *const pawn.Player, t: u32) input_state.FrameCommand {
+    assert(boar.mood == .raid);
+    assert(boar.hp > 0);
+    var command = input_state.zero_command;
+    command.view_tick = t;
+    const turn = std.math.wrap(headingTo(me.position, goodAt(self, boar)) - me.yaw, std.math.pi);
+    command.mouse_delta_x = points(turn, BOLT_TURN_RAD_S);
+    command.mouse_delta_y = points(-me.pitch, NOD_RAD_S);
+    const recovered = @as(i32, @bitCast(t -% boar.ram_at)) >= 0;
+    command.melee = @intFromBool(recovered and @abs(turn) < 0.3);
+    return command;
 }
 
 /// Take the nearest bale that nobody else has. A herd that gathers fills the
 /// rows on its side first.
 fn claim(self: *const Herd, boar: *Boar) void {
-    comptime assert(hog_field.bales.len >= limits.MAX_HOGS);
+    comptime assert(plans.BALES >= limits.MAX_HOGS);
     var best = std.math.inf(f32);
     var found: ?u8 = null;
-    bales: for (&hog_field.bales, 0..) |*bale, index| {
+    bales: for (&self.options.plan.bales, 0..) |*bale, index| {
         for (self.boars[0..self.options.count]) |*other| if (other != boar and other.bale == @as(u8, @intCast(index))) continue :bales;
         const away = flatDistance(boar.position, math.Vec3.init(bale.x, bale.y, 0));
         // Farther than the field is long, so any wanted bale comes first.
@@ -241,12 +403,12 @@ fn claim(self: *const Herd, boar: *Boar) void {
     assert(found != null);
     boar.bale = found;
     // It may have waited somewhere until now, which is not being stuck.
-    const bale = &hog_field.bales[found.?];
+    const bale = &self.options.plan.bales[found.?];
     boar.mark = math.Vec3.init(bale.x, bale.y, boar.position.z());
 }
 
 /// Whether the order is to be behind this bale rather than others.
-fn wanted(order: orders.Order, bale: *const hog_field.Bale) bool {
+fn wanted(order: orders.Order, bale: *const plans.Bale) bool {
     assert(order.kind != .forage);
     if (order.kind != .gather) return true;
     const row = bale.row orelse return false;
@@ -258,7 +420,7 @@ fn wanted(order: orders.Order, bale: *const hog_field.Bale) bool {
 }
 
 /// Behind the bale as the hunter sees it.
-fn hideSpot(bale: *const hog_field.Bale, hunter: math.Vec3) math.Vec3 {
+fn hideSpot(bale: *const plans.Bale, hunter: math.Vec3) math.Vec3 {
     assert(hunter.isFinite());
     const middle = math.Vec3.init(bale.x, bale.y, hunter.z());
     const away = if (flatDistance(hunter, middle) > 0.1) headingTo(hunter, middle) else 0;
@@ -361,6 +523,29 @@ fn chargePace(self: *const Herd, boar: *const Boar) f32 {
     return @max(pace, 0);
 }
 
+/// Up on the deck or on the ramp. Only a charge has any business there.
+fn stranded(position: math.Vec3) bool {
+    assert(position.isFinite());
+    const on_deck = position.z() > ALOFT_Z;
+    return on_deck or (onRamp(position) and position.y() > RAMP_FOOT_Y + ARRIVED_M);
+}
+
+/// Walk to the top of the ramp and down. The rays that keep a boar off things
+/// would only show it the rails.
+fn climbDown(me: *const pawn.Player, t: u32) input_state.FrameCommand {
+    assert(stranded(me.position));
+    var command = input_state.zero_command;
+    command.view_tick = t;
+    const top = math.Vec3.init(0, hog_field.RAMP.top_y + 0.7, me.position.z());
+    const lined_up = @abs(me.position.x()) < 0.45;
+    const goal = if (lined_up or onRamp(me.position)) math.Vec3.init(0, RAMP_FOOT_Y - ARRIVED_M, me.position.z()) else top;
+    const turn = std.math.wrap(headingTo(me.position, goal) - me.yaw, std.math.pi);
+    command.mouse_delta_x = points(turn, BOLT_TURN_RAD_S);
+    command.mouse_delta_y = points(-me.pitch, NOD_RAD_S);
+    command.move_forward = if (@abs(turn) < 0.6) 1 else 0.1;
+    return command;
+}
+
 /// On the ramp, or in front of its foot and about to be.
 fn onRamp(position: math.Vec3) bool {
     assert(position.isFinite());
@@ -371,6 +556,9 @@ fn onRamp(position: math.Vec3) bool {
 fn beginTick(self: *Herd, t: u32) void {
     assert(t > 0);
     self.tick = t;
+    const hunter_hp = self.options.health.hp[vitals.HOST_INDEX];
+    if (hunter_hp == 0 and self.hunter_hp > 0) self.gored += 1;
+    self.hunter_hp = hunter_hp;
     const shots = self.options.weapon.shots_fired;
     // A lower count is a respawn, which clears it.
     const fired = shots > self.shots;
@@ -389,26 +577,63 @@ fn beginTick(self: *Herd, t: u32) void {
 fn lead(self: *Herd, t: u32) void {
     assert(t == self.tick);
     const time_left = self.options.match.time_left_ticks;
-    // A new round brings a herd that has seen nothing yet.
     if (time_left > self.time_left) {
-        self.lessons = 0;
-        self.leader.initInPlace(t);
+        self.options.memory.fade();
+        openLevel(self);
     }
     self.time_left = time_left;
+    if (self.options.match.phase == .over) {
+        if (!self.closed) closeLevel(self);
+        _ = advise(self, null);
+        return;
+    }
     const sight = look(self, t);
     const advice = advise(self, &sight);
+    const before = self.leader.order;
     if (!self.leader.decide(&sight, advice)) return;
+    noteAttack(self, before);
     const order = self.leader.order;
-    log.note("herd: {s} {s}, {d} live, {d} ready, {d} killed{s}\n", .{ @tagName(order.kind), @tagName(order.side), sight.living, sight.ready, sight.lessons, if (advice != null) ", as advised" else "" });
+    log.note("herd: {s} {s}, {d} live, {d} ready, {d} killed, {d} lessons{s}\n", .{ @tagName(order.kind), @tagName(order.side), sight.living, sight.ready, sight.kills, sight.lessons, if (advice != null) ", as advised" else "" });
     for (self.boars[0..self.options.count]) |*boar| {
         if (order.kind == .charge) {
             if (hidden(boar)) boar.mood = .charge;
         } else if (order.kind == .forage) {
             boar.bale = null;
+        } else if (order.kind == .raid) {
+            // Strays join in, on the side of this order.
+            if (boar.mood == .raid) settle(boar, boar.position, t);
         } else if (boar.bale) |bale| {
-            if (!wanted(order, &hog_field.bales[bale])) boar.bale = null;
+            if (!wanted(order, &self.options.plan.bales[bale])) boar.bale = null;
         }
     }
+}
+
+/// Remember what the attack that `before` ordered has brought.
+fn noteAttack(self: *Herd, before: orders.Order) void {
+    const wrecked = self.options.farm.wrecked();
+    assert(wrecked >= self.wrecked_then);
+    assert(self.kills >= self.kills_then);
+    const lost = self.kills - self.kills_then;
+    if (before.kind == .raid) self.options.memory.note(.raid, before.side.flanks(), .{ .gained = wrecked - self.wrecked_then, .lost = lost });
+    if (before.kind == .charge) self.options.memory.note(.charge, before.side.flanks(), .{ .gained = self.gored - self.gored_then, .lost = lost });
+    self.kills_then = self.kills;
+    self.gored_then = self.gored;
+    self.wrecked_then = wrecked;
+}
+
+/// The round is over: keep what it taught.
+fn closeLevel(self: *Herd) void {
+    assert(!self.closed);
+    noteAttack(self, self.leader.order);
+    const state = self.options.match;
+    assert(state.time_left_ticks <= state.time_limit_ticks);
+    const won = self.options.farm.lost();
+    self.options.memory.closeLevel(.{ .won = won, .kills = self.kills });
+    self.outcome = .{ .won = won, .kills = self.kills, .wrecked = self.options.farm.wrecked(), .gored = self.gored, .seconds = (state.time_limit_ticks - state.time_left_ticks) / HZ };
+    self.closed = true;
+    log.note("herd: {s} the level, {d} wrecked, {d} killed, gored {d}. Next skill {d}\n", .{ if (won) "won" else "lost", self.outcome.?.wrecked, self.kills, self.gored, self.options.memory.skill() });
+    self.leader.initInPlace(self.tick);
+    for (self.boars[0..self.options.count]) |*boar| if (boar.hp > 0) settle(boar, boar.position, self.tick);
 }
 
 fn look(self: *const Herd, t: u32) orders.Sight {
@@ -419,13 +644,18 @@ fn look(self: *const Herd, t: u32) orders.Sight {
         .living = 0,
         .ready = 0,
         .charging = 0,
-        .lessons = self.lessons,
+        .lessons = self.options.memory.skill() + self.kills,
+        .kills = self.kills,
+        .standing = .{ 0, 0 },
+        .wrecked = self.options.farm.wrecked(),
+        .memory = self.options.memory,
         .quiet_s = if (self.shot_at) |tick| @as(f32, @floatFromInt(t - tick)) / HZ else std.math.floatMax(f32),
         .hunter_hp = self.options.health.hp[vitals.HOST_INDEX],
         .hunter_on_stand = hunter.position.z() > 2,
         .hunter_yaw = hunter.yaw,
         .night = self.options.nightShare(self.options.match),
     };
+    for (&self.options.plan.goods, 0..) |*good, index| sight.standing[@backingInt(flankOf(good))] += @intFromBool(self.options.farm.stands(index));
     for (self.boars[0..self.options.count]) |*boar| {
         if (boar.hp == 0) continue;
         sight.living += 1;
@@ -441,25 +671,49 @@ fn hidden(boar: *const Boar) bool {
     return boar.hp > 0 and boar.mood == .cover and boar.bale != null and flatDistance(boar.position, boar.goal) < HIDDEN_M;
 }
 
-/// Take the model's answer if there is a new one, and ask again.
-fn advise(self: *Herd, sight: *const orders.Sight) ?orders.Order {
+/// Take the model's answer if there is a new one, and ask again. `sight` is
+/// null between levels, when there is nothing to order.
+fn advise(self: *Herd, sight: ?*const orders.Sight) ?orders.Order {
     const counsel = self.options.counsel orelse return null;
-    assert(sight.tick == self.tick);
+    const t = self.tick;
+    assert(t >= self.advised_at);
     const arrived = counsel.courier.arrived() catch |err| {
         log.note("herd: {s}\n", .{@errorName(err)});
         return null;
     };
     if (arrived) {
-        self.advised_at = sight.tick;
-        const answer = &counsel.answer;
-        log.note("herd: advised after {d} ms: {s} {s}: {s}\n", .{ (sight.tick - answer.asked) * 1000 / HZ, @tagName(answer.order.kind), @tagName(answer.order.side), answer.why() });
-        return answer.order;
+        self.advised_at = t;
+        return hear(self, counsel, sight != null);
     }
-    // A naive herd has nothing to choose from, and a charge nothing to ask.
-    const choices = self.leader.allowed(sight).count();
-    if (choices < 2 or self.leader.order.kind == .charge) return null;
-    if (counsel.courier.ready() and sight.tick - self.advised_at >= COUNSEL_TICKS) counsel.ask(&self.leader, sight);
+    if (!counsel.courier.ready()) return null;
+    if (self.outcome) |*outcome| {
+        counsel.review(outcome, self.options.memory, t);
+        self.outcome = null;
+        return null;
+    }
+    const now = sight orelse return null;
+    // A naive herd has nothing to choose from, and an attack nothing to ask.
+    if (self.leader.attacking() or self.leader.allowed(now).count() < 2) return null;
+    if (t - self.advised_at >= COUNSEL_TICKS) counsel.ask(&self.leader, now);
     return null;
+}
+
+/// Keep a plan, or pass on an order if there is anything to order.
+fn hear(self: *Herd, counsel: *const counsels.Counsel, live: bool) ?orders.Order {
+    const answer = &counsel.answer;
+    assert(self.tick >= answer.asked);
+    const waited_ms = @as(u64, self.tick - answer.asked) * 1000 / HZ;
+    switch (counsel.topic) {
+        .plan => {
+            self.options.memory.setPlan(answer.words());
+            log.note("herd: planned after {d} ms: {s}\n", .{ waited_ms, answer.words() });
+            return null;
+        },
+        .order => {
+            log.note("herd: advised after {d} ms: {s} {s}: {s}\n", .{ waited_ms, @tagName(answer.order.kind), @tagName(answer.order.side), answer.words() });
+            return if (live) answer.order else null;
+        },
+    }
 }
 
 fn hunterNear(self: *const Herd, position: math.Vec3) bool {
@@ -483,6 +737,7 @@ fn shotNear(self: *const Herd, position: math.Vec3) bool {
 fn settle(boar: *Boar, position: math.Vec3, t: u32) void {
     assert(position.isFinite());
     boar.mood = .graze;
+    boar.good = null;
     boar.until = t + 4 * HZ + rng.next_u32_below(&boar.random, 6 * HZ);
     boar.mark = position;
     boar.detour = 0;
@@ -507,6 +762,7 @@ fn bolt(self: *const Herd, boar: *Boar, t: u32) void {
     }
     assert(boar.goal.isFinite());
     boar.mood = .bolt;
+    boar.good = null;
     boar.until = t + 12 * HZ;
     boar.mark = from;
 }
@@ -516,10 +772,14 @@ fn bolt(self: *const Herd, boar: *Boar, t: u32) void {
 fn wander(self: *const Herd, boar: *Boar, t: u32) void {
     const from = boar.position;
     assert(from.isFinite());
+    // Not over the scoreboard, where a wreck would count for nothing.
+    const strays = self.leader.order.kind == .forage and !self.closed and rng.next_f32(&boar.random) < PEST_SHARE;
+    if (strays and seek(self, boar)) return;
     const stay = rng.next_f32(&boar.random) < 0.75;
-    var lane = &hog_field.lanes[rng.next_u32_below(&boar.random, hog_field.lanes.len)];
-    if (stay) for (&hog_field.lanes) |*other| {
-        if (@abs(from.y() - hog_field.laneY(other, from.x())) < @abs(from.y() - hog_field.laneY(lane, from.x()))) lane = other;
+    const lanes = &self.options.plan.lanes;
+    var lane = &lanes[rng.next_u32_below(&boar.random, lanes.len)];
+    if (stay) for (lanes) |*other| {
+        if (@abs(from.y() - plans.laneY(other, from.x())) < @abs(from.y() - plans.laneY(lane, from.x()))) lane = other;
     };
     boar.mood = .wander;
     boar.until = t + GOAL_TICKS;
@@ -529,7 +789,7 @@ fn wander(self: *const Herd, boar: *Boar, t: u32) void {
         const side: f32 = if (rng.next_f32(&boar.random) < 0.5) -1 else 1;
         const x = std.math.clamp(from.x() + side * step, -42, 42);
         const aside = rng.next_range_f32(&boar.random, -0.5, 0.5) * lane.half;
-        boar.goal = math.Vec3.init(x, hog_field.laneY(lane, x) + aside, from.z());
+        boar.goal = math.Vec3.init(x, plans.laneY(lane, x) + aside, from.z());
         if (flatDistance(from, boar.goal) > 3 and roomAt(self.options.bvh, boar.goal)) return;
     }
     // Nowhere to go is a reason to stay and eat.
@@ -548,12 +808,14 @@ fn decide(self: *const Herd, boar: *Boar, t: u32) void {
     if (t % HZ == 0) {
         const stuck = flatDistance(boar.position, boar.mark) < STUCK_M;
         boar.mark = boar.position;
-        const waiting = boar.mood == .cover and flatDistance(boar.position, boar.goal) < HIDDEN_M;
+        // One that rams may also stand behind another.
+        const waiting = closing(self, boar, RAM_M + bodies.TOUCH_M) or (boar.mood == .cover and flatDistance(boar.position, boar.goal) < HIDDEN_M);
         // Those who charge jostle on the ramp, and that sorts itself out.
         if (stuck and !waiting and boar.mood != .charge) return if (boar.mood == .wander) settle(boar, boar.position, t) else bolt(self, boar, t);
     }
-    // The herd's orders end these two.
+    // The herd's orders end these, and a wreck ends a raid.
     if (boar.mood == .cover or boar.mood == .charge) return;
+    if (boar.mood == .raid) return if (over and self.leader.order.kind != .raid) settle(boar, boar.position, t);
     if (!arrived and !over) return;
     // Out of breath in the wheat, it heads back to a lane.
     if (boar.mood == .bolt) wander(self, boar, t) else settle(boar, boar.position, t);
@@ -634,6 +896,7 @@ fn press(self: *const Herd, boar: *const Boar, me: *const pawn.Player, t: u32) i
     const pace: f32 = switch (boar.mood) {
         .graze => unreachable,
         .wander => if (left > FAR_M) TROT else AMBLE,
+        .raid => if (self.leader.order.kind == .raid) 1 else TROT,
         .bolt => 1,
         .charge => chargePace(self, boar),
         .cover => std.math.clamp(left / BRAKE_M, AMBLE, 1),
@@ -675,6 +938,7 @@ const testing = std.testing;
 
 /// The field, a hunter on the stand, and boars moved by the real player code.
 const Meadow = struct {
+    level: hog_field.Level,
     pool: map_bake.MapPool,
     bvh: accel.Bvh,
     peer_players: peers.PeerPlayers,
@@ -682,6 +946,8 @@ const Meadow = struct {
     hunter: pawn.Player,
     weapon: weapons.Weapon,
     match: match.MatchState,
+    farm: farms.Farm,
+    memory: memories.Memory,
     herd: Herd,
     tick: u32,
 
@@ -691,7 +957,8 @@ const Meadow = struct {
     fn init(count: u32, seed: u64) !*Meadow {
         const self = try testing.allocator.create(Meadow);
         errdefer testing.allocator.destroy(self);
-        const map = try map_bake.bake(&self.pool, &hog_field.desc);
+        self.level.initInPlace(&plans.harvest());
+        const map = try map_bake.bake(&self.pool, &self.level.desc);
         geom.buildTree(&self.bvh, map);
         peers.peerPlayersInitInPlace(&self.peer_players);
         vitals.healthInitInPlace(&self.health);
@@ -699,7 +966,9 @@ const Meadow = struct {
         pawn.initInPlace(&self.hunter, map.spawns[0], std.math.pi / 2.0);
         for (0..count) |slot| peers.peerActivate(&self.peer_players, @intCast(slot), map.spawns[1 + slot % (map.spawns.len - 1)], 0);
         self.match.initInPlace(match.NO_FRAG_LIMIT, 0);
-        self.herd.initInPlace(&.{ .match = &self.match, .nightShare = dusk, .counsel = null, .peer_players = &self.peer_players, .health = &self.health, .hunter = &self.hunter, .weapon = &self.weapon, .bvh = &self.bvh, .count = count, .seed = seed });
+        self.farm.initInPlace();
+        self.memory = .{};
+        self.herd.initInPlace(&.{ .match = &self.match, .farm = &self.farm, .memory = &self.memory, .nightShare = dusk, .counsel = null, .peer_players = &self.peer_players, .health = &self.health, .hunter = &self.hunter, .weapon = &self.weapon, .bvh = &self.bvh, .plan = &self.level.plan, .count = count, .seed = seed });
         self.tick = 0;
         return self;
     }
@@ -796,7 +1065,8 @@ test "boar: a herd that has learned hides every boar from the stand, then charge
     const herd = &meadow.herd;
     meadow.hunter.pitch = 1.2;
     meadow.weapon.shots_fired += 1;
-    herd.lessons = 3;
+    meadow.memory.levels = 3;
+    herd.leader.last = .raid;
     var charged = false;
     var gored = false;
     for (0..90 * HZ) |_| {
@@ -822,10 +1092,10 @@ test "boar: a herd that has learned hides every boar from the stand, then charge
     try testing.expect(charged);
     try testing.expect(gored);
 
-    // With the hunter down they lose interest.
+    // With the hunter down they plunder the farm.
     meadow.health.hp[vitals.HOST_INDEX] = 0;
     for (0..HZ) |_| meadow.step();
-    try testing.expectEqual(.forage, herd.leader.order.kind);
+    try testing.expectEqual(.raid, herd.leader.order.kind);
     for (herd.boars[0..5]) |*boar| try testing.expect(boar.mood != .charge);
 }
 
@@ -841,7 +1111,8 @@ test "boar: a charge keeps its distance, and still gets three to the hunter" {
         meadow.hunter.yaw = yaw;
         meadow.hunter.pitch = 1.2;
         meadow.weapon.shots_fired += 1;
-        herd.lessons = 3;
+        meadow.memory.levels = 3;
+        herd.leader.last = .raid;
         var gored: [5]bool = @splat(false);
         // In the open, from two seconds into the charge.
         var gaps_m: f32 = 0;
@@ -868,4 +1139,75 @@ test "boar: a charge keeps its distance, and still gets three to the hunter" {
         try testing.expect(gaps > 0);
         try testing.expect(gaps_m / gaps > 3);
     }
+}
+
+test "boar: a naive herd wrecks the farm slowly and by chance, a taught one fast" {
+    // Nobody shoots, so both win. What the herd has learned has to show, or
+    // levels would not get harder.
+    var seconds: [2]u32 = @splat(0);
+    for (&seconds, [_]u32{ 0, 6 }) |*spent, levels| {
+        const meadow = try Meadow.init(5, 21);
+        defer testing.allocator.destroy(meadow);
+        meadow.memory.levels = levels;
+        while (!meadow.farm.lost()) : (spent.* += 1) {
+            try testing.expect(spent.* < 720);
+            for (0..HZ) |_| meadow.step();
+        }
+    }
+    try testing.expect(seconds[0] > 60);
+    try testing.expect(2 * seconds[1] < seconds[0]);
+}
+
+test "boar: the end of a level goes into the memory once, and the next begins with it" {
+    const meadow = try Meadow.init(5, 4);
+    defer testing.allocator.destroy(meadow);
+    for (0..HZ) |_| meadow.step();
+    // Two boars fall, and the farm is lost.
+    for (0..2) |slot| meadow.health.hp[slot] = 0;
+    for (0..farms.WRECKS_TO_WIN) |index| while (meadow.farm.stands(index)) {
+        _ = meadow.farm.ram(index);
+    };
+    meadow.match.time_left_ticks -= 60 * HZ;
+    meadow.match.phase = .over;
+    for (0..3 * HZ) |_| meadow.step();
+    try testing.expectEqual(1, meadow.memory.levels);
+    try testing.expectEqual(1, meadow.memory.wins);
+    try testing.expectEqual(2, meadow.memory.kills);
+
+    meadow.farm.initInPlace();
+    meadow.match.time_left_ticks = meadow.match.time_limit_ticks;
+    meadow.match.phase = .live;
+    for (0..3 * HZ) |_| meadow.step();
+    try testing.expectEqual(0, meadow.herd.kills);
+    try testing.expectEqual(1, meadow.memory.levels);
+    try testing.expectEqual(1, meadow.memory.skill());
+}
+
+test "boar: after a charge nobody stays up on the stand" {
+    // The hunter survives here, so the charge runs out of time with boars all
+    // around him. They have to find the ramp again, or no raid ever follows.
+    const meadow = try Meadow.init(5, 11);
+    defer testing.allocator.destroy(meadow);
+    for (0..HZ) |_| meadow.step();
+    const herd = &meadow.herd;
+    meadow.hunter.pitch = 1.2;
+    meadow.weapon.shots_fired += 1;
+    meadow.memory.levels = 3;
+    herd.leader.last = .raid;
+    var highest: u32 = 0;
+    for (0..90 * HZ) |_| {
+        const charging = herd.leader.order.kind == .charge;
+        meadow.step();
+        highest = @max(highest, aloft(meadow));
+        if (charging and herd.leader.order.kind != .charge) break;
+    }
+    try testing.expect(highest >= 2);
+    for (0..12 * HZ) |_| meadow.step();
+    try testing.expectEqual(0, aloft(meadow));
+}
+
+fn aloft(meadow: *const Meadow) u32 {
+    var count: u32 = 0;
+    for (meadow.peer_players.players[0..meadow.herd.options.count]) |*player| count += @intFromBool(player.position.z() > 2);
+    return count;
 }

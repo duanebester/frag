@@ -4,8 +4,10 @@
 //! through them from the stand. Boars graze in the lanes, where they can be
 //! seen whole, and cross the wheat, where only their red ridge shows.
 //!
-//! What stops a shot is in `solids`, and is drawn from the same list, so the
-//! two agree. Leaves, the barn, the wind pump and the hills are only drawn. All
+//! `plan.zig` says where things stand, and that differs from level to level.
+//!
+//! What stops a shot is in `Level.solids`, and is drawn from the same places,
+//! so the two agree. Leaves, the barn, the wind pump and the hills are only drawn. All
 //! of those are above reach or behind the hedge.
 //!
 //! The wheat hides but does not stop anything. `plant` places it, and
@@ -14,11 +16,13 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const accel = @import("../core/bvh.zig");
 const bake = @import("../geom/bake.zig");
 const geom = @import("../geom/comptime.zig");
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const occlusion = @import("../geom/ao.zig");
+const plans = @import("plan.zig");
 const rng = @import("../core/rng.zig");
 const skyline = @import("../maps/skyline.zig");
 
@@ -26,7 +30,7 @@ const Vec3 = math.Vec3;
 const v = Vec3.init;
 
 /// `field.metal` has the colors in this order.
-pub const Paint = enum(u8) { ground, leaf_dark, leaf_light, trunk, barn, roof, trim, hay, timber, hill_near, hill_middle, hill_far, sky };
+pub const Paint = enum(u8) { ground, leaf_dark, leaf_light, trunk, barn, roof, trim, hay, timber, gourd, hill_near, hill_middle, hill_far, sky };
 
 const EAST: f32 = 50;
 const SOUTH: f32 = -14;
@@ -37,24 +41,6 @@ const HEDGE_DEEP: f32 = 1.6;
 const DECK: f32 = 2.75;
 /// The ramp up to the stand: half its width, and where it starts and ends.
 pub const RAMP: struct { half: f32, foot_y: f32, top_y: f32 } = .{ .half = 1, .foot_y = -10, .top_y = -3 };
-
-/// Where a lane's middle runs, and half its width. It winds, so that nobody
-/// sees all of one from its end.
-pub const Lane = struct { y: f32, half: f32, turn: f32 };
-pub const lanes = [_]Lane{
-    .{ .y = 16, .half = 2.7, .turn = 0 },
-    .{ .y = 34, .half = 3.4, .turn = 2 },
-    .{ .y = 58, .half = 4.6, .turn = 4 },
-};
-pub const LANE_SWAY: f32 = 2.2;
-pub const LANE_BEND: f32 = 0.06;
-
-/// The middle of a lane at `x`. `field.metal` paints the same line.
-pub fn laneY(lane: *const Lane, x: f32) f32 {
-    assert(std.math.isFinite(x));
-    assert(lane.half > 0);
-    return lane.y + LANE_SWAY * @sin(x * LANE_BEND + lane.turn);
-}
 
 pub const TRACK_HALF: f32 = 1.7;
 /// Around the stand's foot.
@@ -71,102 +57,89 @@ fn box(low: Vec3, high: Vec3, paint: Paint) Solid {
     return .{ .brush = .{ .box = .{ .min = low, .max = high } }, .paint = paint };
 }
 
-/// A round bale on its end. Low enough to shoot over, and high enough to hide
-/// a boar from the stand.
-pub const Bale = struct {
-    x: f32,
-    y: f32,
-    /// The row it belongs to, or null if it stands alone.
-    row: ?Flank,
-};
-/// As seen from the stand, which looks north.
-pub const Flank = enum { west, east };
 const BALE_RADIUS: f32 = 0.8;
 const BALE_HIGH: f32 = 1.2;
 
-fn loose(x: f32, lane: usize, aside: f32) Bale {
-    // `laneY` in comptime floats would differ from the painted lane.
-    return .{ .x = x, .y = laneY(&lanes[lane], x) + aside, .row = null };
-}
-
-/// Two rows of three stand in the first lane, broadside to the stand, so a
-/// band of boars can gather behind each without being seen.
-pub const bales = [_]Bale{
-    loose(-10, 0, 0.9),
-    loose(10.5, 1, -1.2),
-    loose(-13, 1, 1.4),
-    loose(17, 2, 0.5),
-    loose(-22, 2, -1),
-    loose(4.2, 2, 2.2),
-    .{ .x = -21.0, .y = 12.6, .row = .west },
-    .{ .x = -20.0, .y = 14.0, .row = .west },
-    .{ .x = -19.0, .y = 15.4, .row = .west },
-    .{ .x = 21.2, .y = 16.7, .row = .east },
-    .{ .x = 20.0, .y = 18.0, .row = .east },
-    .{ .x = 18.8, .y = 19.3, .row = .east },
+/// The same on every field: the ground, the hedge and the stand.
+const fixed = [_]Solid{
+    box(v(-EAST, SOUTH, -0.5), v(EAST, NORTH, 0), .ground),
+    box(v(-EAST, SOUTH, 0), v(EAST, SOUTH + HEDGE_DEEP, HEDGE_HIGH), .leaf_dark),
+    box(v(-EAST, NORTH - HEDGE_DEEP, 0), v(EAST, NORTH, HEDGE_HIGH), .leaf_dark),
+    box(v(-EAST, SOUTH + HEDGE_DEEP, 0), v(-EAST + HEDGE_DEEP, NORTH - HEDGE_DEEP, HEDGE_HIGH), .leaf_dark),
+    box(v(EAST - HEDGE_DEEP, SOUTH + HEDGE_DEEP, 0), v(EAST, NORTH - HEDGE_DEEP, HEDGE_HIGH), .leaf_dark),
+    // The stand: a deck, the ramp up to it from behind, and rails.
+    box(v(-2.6, -3, DECK - 0.2), v(2.6, 0.9, DECK), .timber),
+    .{ .brush = .{ .wedge = .{ .min = v(-RAMP.half, RAMP.foot_y, 0), .max = v(RAMP.half, RAMP.top_y, DECK), .rising_axis = .y } }, .paint = .timber },
+    box(v(-2.6, 0.72, DECK + 0.76), v(2.6, 0.84, DECK + 0.88), .timber),
+    box(v(-2.6, -3, DECK + 0.76), v(-2.48, 0.72, DECK + 0.88), .timber),
+    box(v(2.48, -3, DECK + 0.76), v(2.6, 0.72, DECK + 0.88), .timber),
+    box(v(-2.6, 0.70, 0), v(-2.44, 0.86, DECK + 0.76), .timber),
+    box(v(2.44, 0.70, 0), v(2.6, 0.86, DECK + 0.76), .timber),
+    box(v(-2.6, -3, 0), v(-2.44, -2.84, DECK + 0.76), .timber),
+    box(v(2.44, -3, 0), v(2.6, -2.84, DECK + 0.76), .timber),
 };
+/// The goods come last, so that their triangles are the end of the mesh.
+const FIRST_GOOD: u32 = fixed.len + plans.BALES + plans.TREES;
+const SOLIDS: u32 = FIRST_GOOD + plans.GOODS;
 
-const TREES = [_][2]f32{ .{ -17, 45 }, .{ 21, 25 }, .{ -24, 22 }, .{ 33, 47 } };
+/// A plan as the engine's map. It points into itself, so it must not move.
+pub const Level = struct {
+    plan: plans.Plan,
+    solids: [SOLIDS]Solid,
+    brushes: [SOLIDS]bake.BrushDesc,
+    spawns: [1 + plans.entries.len]Vec3,
+    desc: bake.MapDesc,
+    /// Where the goods start in the drawn mesh. Set by `finish`.
+    goods_first: u32,
 
-const solids = solids: {
-    @setEvalBranchQuota(20_000);
-    var out = [_]Solid{
-        box(v(-EAST, SOUTH, -0.5), v(EAST, NORTH, 0), .ground),
-        box(v(-EAST, SOUTH, 0), v(EAST, SOUTH + HEDGE_DEEP, HEDGE_HIGH), .leaf_dark),
-        box(v(-EAST, NORTH - HEDGE_DEEP, 0), v(EAST, NORTH, HEDGE_HIGH), .leaf_dark),
-        box(v(-EAST, SOUTH + HEDGE_DEEP, 0), v(-EAST + HEDGE_DEEP, NORTH - HEDGE_DEEP, HEDGE_HIGH), .leaf_dark),
-        box(v(EAST - HEDGE_DEEP, SOUTH + HEDGE_DEEP, 0), v(EAST, NORTH - HEDGE_DEEP, HEDGE_HIGH), .leaf_dark),
-        // The stand: a deck, the ramp up to it from behind, and rails.
-        box(v(-2.6, -3, DECK - 0.2), v(2.6, 0.9, DECK), .timber),
-        .{ .brush = .{ .wedge = .{ .min = v(-RAMP.half, RAMP.foot_y, 0), .max = v(RAMP.half, RAMP.top_y, DECK), .rising_axis = .y } }, .paint = .timber },
-        box(v(-2.6, 0.72, DECK + 0.76), v(2.6, 0.84, DECK + 0.88), .timber),
-        box(v(-2.6, -3, DECK + 0.76), v(-2.48, 0.72, DECK + 0.88), .timber),
-        box(v(2.48, -3, DECK + 0.76), v(2.6, 0.72, DECK + 0.88), .timber),
-        box(v(-2.6, 0.70, 0), v(-2.44, 0.86, DECK + 0.76), .timber),
-        box(v(2.44, 0.70, 0), v(2.6, 0.86, DECK + 0.76), .timber),
-        box(v(-2.6, -3, 0), v(-2.44, -2.84, DECK + 0.76), .timber),
-        box(v(2.44, -3, 0), v(2.6, -2.84, DECK + 0.76), .timber),
-    } ++ @as([bales.len + TREES.len]Solid, undefined);
-    for (bales, out[out.len - TREES.len - bales.len ..][0..bales.len]) |at, *bale| {
-        bale.* = .{ .brush = .{ .cylinder = .{ .center = v(at.x, at.y, 0), .radius = BALE_RADIUS, .height = BALE_HIGH, .segments = 12 } }, .paint = .hay };
+    pub noinline fn initInPlace(self: *Level, plan: *const plans.Plan) void {
+        self.plan = plan.*;
+        self.solids[0..fixed.len].* = fixed;
+        for (self.solids[fixed.len..][0..plans.BALES], &plan.bales) |*solid, at| {
+            solid.* = .{ .brush = .{ .cylinder = .{ .center = v(at.x, at.y, 0), .radius = BALE_RADIUS, .height = BALE_HIGH, .segments = 12 } }, .paint = .hay };
+        }
+        for (self.solids[fixed.len + plans.BALES ..][0..plans.TREES], &plan.trees) |*solid, at| {
+            // Up into the leaves. This is also the top of the map, which has
+            // to be above the head of a hunter on the stand.
+            solid.* = .{ .brush = .{ .cylinder = .{ .center = v(at.x, at.y, 0), .radius = 0.34, .height = 4.4, .segments = 7 } }, .paint = .trunk };
+        }
+        for (self.solids[FIRST_GOOD..], &plan.goods) |*solid, *good| {
+            const half = shapeOf(good.ware);
+            solid.* = box(v(good.x - half.x(), good.y - half.y(), 0), v(good.x + half.x(), good.y + half.y(), half.z()), .timber);
+        }
+        for (&self.solids, &self.brushes) |*solid, *brush| brush.* = solid.brush;
+        // The hunter's, then the boars' (`rules.spotFor`).
+        self.spawns[0] = v(0, -0.6, DECK + 1);
+        for (self.spawns[1..], 0..) |*spawn, index| {
+            const at = plan.entry(index);
+            spawn.* = v(at.x, at.y, 1);
+        }
+        self.desc = .{
+            .brushes = &self.brushes,
+            .spawns = &self.spawns,
+            .spawn_yaws = &spawn_yaws,
+            // Low, over the hunter's left shoulder. With the sun behind them,
+            // boars would be black shapes.
+            .sun_dir = v(0.7346, 0.4452, -0.5120),
+            .look = .own,
+            .death_below = -6,
+        };
+        self.goods_first = 0;
+        assert(self.desc.brushes.len == SOLIDS);
+        assert(self.desc.spawns.len == self.desc.spawn_yaws.len);
     }
-    for (TREES, out[out.len - TREES.len ..]) |at, *tree| {
-        // Up into the leaves. This is also the top of the map, which has to
-        // be above the head of a hunter on the stand.
-        tree.* = .{ .brush = .{ .cylinder = .{ .center = v(at[0], at[1], 0), .radius = 0.34, .height = 4.4, .segments = 7 } }, .paint = .trunk };
-    }
-    break :solids out;
 };
 
-pub const desc = bake.MapDesc{
-    .brushes = brushes: {
-        var out: [solids.len]bake.BrushDesc = undefined;
-        for (solids, &out) |solid, *brush| brush.* = solid.brush;
-        const done = out;
-        break :brushes &done;
-    },
-    // The hunter's, then the boars' (`sim/systems/respawn.zig`). The first
-    // boar grazes in plain view. Later ones come in from the ends of a lane.
-    .spawns = &.{
-        v(0, -0.6, DECK + 1),
-        laneSpot(0, -4.5),
-        laneSpot(1, 45),
-        laneSpot(0, -44),
-        laneSpot(2, 44),
-        laneSpot(1, -45),
-        laneSpot(0, 43),
-        laneSpot(2, -44),
-    },
-    .spawn_yaws = &.{ std.math.pi / 2.0, std.math.pi, std.math.pi, 0, std.math.pi, 0, std.math.pi, 0 },
-    // Low, over the hunter's left shoulder. With the sun behind them, boars
-    // would be black shapes.
-    .sun_dir = v(0.7346, 0.4452, -0.5120),
-    .look = .own,
-    .death_below = -6,
-};
+const spawn_yaws = [1 + plans.entries.len]f32{ std.math.pi / 2.0, std.math.pi, std.math.pi, 0, std.math.pi, 0, std.math.pi, 0 };
 
-fn laneSpot(lane: usize, x: f32) Vec3 {
-    return v(x, laneY(&lanes[lane], x), 1);
+/// What a good takes up: half its width and depth, and its whole height.
+fn shapeOf(ware: plans.Ware) Vec3 {
+    return switch (ware) {
+        .crates => v(0.8, 0.45, 1.25),
+        .trough => v(1.0, 0.4, 0.65),
+        .hives => v(1.0, 0.35, 1.0),
+        .pumpkins => v(0.8, 0.6, 0.6),
+    };
 }
 
 // The drawn mesh.
@@ -199,6 +172,13 @@ const Easel = struct {
             self.vertex_count += 1;
             self.index_count += 1;
         }
+    }
+
+    /// Add triangles without any size until there are `vertex_count`.
+    fn fill(self: *Easel, vertex_count: u32) void {
+        if (self.vertex_count > vertex_count) std.debug.panic("room for {d} field vertices, {d} drawn", .{ vertex_count, self.vertex_count });
+        assert((vertex_count - self.vertex_count) % 3 == 0);
+        while (self.vertex_count < vertex_count) self.write(@splat(Vec3.zero), Vec3.z_axis, .ground);
     }
 
     fn quad(self: *Easel, inside: Vec3, corners: [4]Vec3, paint: Paint) void {
@@ -269,27 +249,131 @@ const Ring = struct {
     }
 };
 
+/// How many vertices every field is drawn with. The rest is filled up with
+/// triangles that show nothing, so one level fits into another's buffers.
+pub const FIELD_VERTICES: u32 = 150_000;
+
 /// Draw the field into what is left of the map's pool.
-pub fn finish(pool: *bake.MapPool, ambient: *occlusion.AoPool) skyline.Surface {
+pub fn finish(level: *Level, pool: *bake.MapPool, ambient: *occlusion.AoPool) skyline.Surface {
     assert(pool.map.vertices.len > 0);
-    assert(pool.map.spawns.len == desc.spawns.len);
+    assert(pool.map.spawns.len == level.spawns.len);
+    const plan = &level.plan;
     var easel = Easel{ .vertices = pool.vertices[pool.map.vertices.len..], .indices = pool.indices[pool.map.indices.len..] };
     // The ground first, far past the hedge, so the hills stand on it.
     easel.write(.{ v(-260, -260, 0), v(260, -260, 0), v(260, 260, 0) }, Vec3.z_axis, .ground);
     easel.write(.{ v(-260, -260, 0), v(260, 260, 0), v(-260, 260, 0) }, Vec3.z_axis, .ground);
-    for (solids[1..]) |*solid| drawSolid(&easel, solid);
+    for (level.solids[1..FIRST_GOOD]) |*solid| drawSolid(&easel, solid);
+    level.goods_first = easel.vertex_count;
+    for (&plan.goods) |*good| {
+        const first = easel.vertex_count;
+        drawGood(&easel, good);
+        easel.fill(first + GOOD_VERTICES);
+    }
     drawHedgeTop(&easel);
-    for (TREES, 0..) |at, index| drawFir(&easel, v(at[0], at[1], 0), .{ .low = 2.7, .high = 11, .radius = 2.9, .seed = @floatFromInt(index), .paint = .leaf_light });
+    for (&plan.trees, 0..) |at, index| drawFir(&easel, v(at.x, at.y, 0), .{ .low = 2.7, .high = 11, .radius = 2.9, .seed = @floatFromInt(index), .paint = .leaf_light });
     drawWoods(&easel);
     drawHills(&easel);
     drawBarn(&easel, v(27, 86, 0));
     drawPump(&easel, v(-20, 81, 0));
     drawSky(&easel);
-    if (easel.vertex_count > ambient.ao_values.len) @panic("field light");
-    // This look has no baked light. The mesh wants a value for each vertex.
-    @memset(ambient.ao_values[0..easel.vertex_count], 1);
-    ambient.count = easel.vertex_count;
-    return .{ .vertices = easel.vertices[0..easel.vertex_count], .indices = easel.indices[0..easel.index_count], .light = ambient.slice() };
+    easel.fill(FIELD_VERTICES);
+    // This look has no baked light, so what the mesh carries for each vertex
+    // is free to tell the ground's shader where the lanes are.
+    @memset(ambient.ao_values[0..FIELD_VERTICES], 0);
+    for (&plan.lanes, 0..) |lane, index| ambient.ao_values[index * 3 ..][0..3].* = .{ lane.y, lane.half, lane.turn };
+    ambient.count = FIELD_VERTICES;
+    return .{ .vertices = easel.vertices[0..FIELD_VERTICES], .indices = easel.indices[0..FIELD_VERTICES], .light = ambient.slice() };
+}
+
+/// The part of the drawn mesh that a wreck changed.
+pub const Patch = struct { first: u32, vertices: []const geom.Vertex };
+
+/// Break a good: nobody runs into it any more, and it lies in pieces.
+pub fn wreck(level: *const Level, pool: *bake.MapPool, tree: *accel.Bvh, index: u32) Patch {
+    assert(index < plans.GOODS);
+    assert(level.goods_first > 0);
+    // Its box goes under the ground. Taking it out would mean a new tree.
+    const Box = @TypeOf(geom.boxMesh(Vec3.zero, Vec3.zero));
+    const corners: u32 = @typeInfo(@FieldType(Box, "vertices")).array.len;
+    const edges: u32 = @typeInfo(@FieldType(Box, "indices")).array.len;
+    const after = plans.GOODS - index;
+    const solid_count: u32 = @intCast(pool.map.vertices.len);
+    for (pool.vertices[solid_count - after * corners ..][0..corners]) |*vertex| {
+        assert(vertex.position.z() >= 0);
+        vertex.position = vertex.position.sub(v(0, 0, 2));
+    }
+    const triangles = @divExact(edges, 3);
+    accel.refit(tree, tree.tri_count - after * triangles, triangles);
+
+    const first = level.goods_first + index * GOOD_VERTICES;
+    var easel = Easel{ .vertices = pool.vertices[solid_count..], .indices = pool.indices[pool.map.indices.len..], .vertex_count = first, .index_count = first };
+    drawWreck(&easel, &level.plan.goods[index], @floatFromInt(index));
+    easel.fill(first + GOOD_VERTICES);
+    return .{ .first = first, .vertices = easel.vertices[first..][0..GOOD_VERTICES] };
+}
+
+/// Splinters lying every which way, low enough to see that it is lost.
+fn drawWreck(easel: *Easel, good: *const plans.Good, seed: f32) void {
+    assert(@abs(good.x) < EAST);
+    const paints: [2]Paint = switch (good.ware) {
+        .crates => .{ .timber, .trim },
+        .trough => .{ .timber, .leaf_light },
+        .hives => .{ .trim, .barn },
+        .pumpkins => .{ .gourd, .leaf_dark },
+    };
+    for (0..14) |piece| {
+        const f: f32 = @floatFromInt(piece);
+        const out = 0.25 + 0.95 * @abs(@sin(f * 2.9 + seed));
+        const around = f * 2.4 + seed;
+        const from = v(good.x + out * @cos(around), good.y + out * @sin(around), 0.035);
+        const lean = f * 1.7 + seed * 3;
+        const long = 0.28 + 0.2 * @abs(@sin(f * 1.3));
+        const to = from.add(v(long * @cos(lean), long * @sin(lean), 0.07 * @abs(@sin(f * 3.7))));
+        easel.beam(from, to, .{ 0.035, 0.09 }, paints[piece % 2]);
+    }
+}
+
+/// Room for one good in the mesh, whole or wrecked.
+const GOOD_VERTICES: u32 = 1_200;
+
+/// Each kind has its own outline, so that the hunter can tell from the stand
+/// what is under attack.
+fn drawGood(easel: *Easel, good: *const plans.Good) void {
+    assert(@abs(good.x) < EAST);
+    const at = v(good.x, good.y, 0);
+    switch (good.ware) {
+        .crates => {
+            for ([_][3]f32{ .{ -0.4, 0, 0 }, .{ 0.4, 0.03, 0 }, .{ -0.05, 0, 0.62 } }) |place| {
+                const low = at.add(v(place[0], place[1], place[2]));
+                block(easel, low, .{ 0.34, 0.34 }, 0.6, .timber);
+                // Pale battens, or three crates look like one lump.
+                block(easel, low.add(v(0, 0, 0.05)), .{ 0.37, 0.37 }, 0.09, .trim);
+                block(easel, low.add(v(0, 0, 0.46)), .{ 0.37, 0.37 }, 0.09, .trim);
+            }
+        },
+        .trough => {
+            for ([_]f32{ -0.7, 0.7 }) |x| block(easel, at.add(v(x, 0, 0)), .{ 0.08, 0.36 }, 0.3, .trunk);
+            for ([_]f32{ -0.33, 0.33 }) |y| block(easel, at.add(v(0, y, 0.25)), .{ 0.98, 0.05 }, 0.4, .timber);
+            for ([_]f32{ -0.94, 0.94 }) |x| block(easel, at.add(v(x, 0, 0.25)), .{ 0.05, 0.3 }, 0.4, .timber);
+            block(easel, at.add(v(0, 0, 0.25)), .{ 0.92, 0.3 }, 0.24, .leaf_light);
+        },
+        .hives => for ([_]f32{ -0.65, 0, 0.65 }) |x| {
+            block(easel, at.add(v(x, 0, 0)), .{ 0.2, 0.2 }, 0.2, .trunk);
+            block(easel, at.add(v(x, 0, 0.2)), .{ 0.26, 0.28 }, 0.66, .trim);
+            block(easel, at.add(v(x, 0, 0.86)), .{ 0.31, 0.33 }, 0.1, .barn);
+        },
+        .pumpkins => for ([_][3]f32{ .{ -0.45, -0.2, 0.3 }, .{ 0.4, -0.15, 0.34 }, .{ 0, 0.3, 0.27 }, .{ -0.02, -0.38, 0.2 } }) |gourd| {
+            drawCrown(easel, at.add(v(gourd[0], gourd[1], gourd[2] * 0.8)), gourd[2], gourd[2] * 0.8, gourd[0] * 9, .gourd);
+            block(easel, at.add(v(gourd[0], gourd[1], gourd[2] * 1.5)), .{ 0.035, 0.035 }, 0.14, .leaf_dark);
+        },
+    }
+}
+
+/// An upright box on `foot`, `half` as wide and deep.
+fn block(easel: *Easel, foot: Vec3, half: [2]f32, high: f32, paint: Paint) void {
+    assert(high > 0);
+    assert(half[0] > 0);
+    easel.beam(foot, foot.add(v(0, 0, high)), half, paint);
 }
 
 fn drawSolid(easel: *Easel, solid: *const Solid) void {
@@ -303,7 +387,7 @@ fn drawSolid(easel: *Easel, solid: *const Solid) void {
             easel.solid(&mesh.vertices, &mesh.indices, solid.paint);
         },
         .cylinder => |c| easel.stack(c.center, c.segments, &.{ .{ .z = 0, .radius = c.radius }, .{ .z = c.height, .radius = c.radius } }, solid.paint),
-        // `solids` holds none.
+        // A level has none.
         .arch, .carved => unreachable,
     }
 }
@@ -486,18 +570,18 @@ pub const Tuft = extern struct { x: f32, y: f32, size: f32, turn: f32 };
 const TUFT_SPACING_M: f32 = 0.40;
 
 /// Whether wheat grows here.
-fn sown(x: f32, y: f32) bool {
+fn sown(plan: *const plans.Plan, x: f32, y: f32) bool {
     if (@abs(x) > EAST - HEDGE_DEEP or y < SOUTH + HEDGE_DEEP or y > NORTH - HEDGE_DEEP) return false;
-    for (&lanes) |*lane| if (@abs(y - laneY(lane, x)) < lane.half) return false;
+    for (&plan.lanes) |*lane| if (@abs(y - plans.laneY(lane, x)) < lane.half) return false;
     if (@abs(x - trackX(y)) < TRACK_HALF) return false;
     if (@abs(x) < 4 and y < 3) return false;
-    for (&bales) |*bale| if (@abs(x - bale.x) < BALE_RADIUS and @abs(y - bale.y) < BALE_RADIUS) return false;
+    for (&plan.bales) |*bale| if (@abs(x - bale.x) < BALE_RADIUS and @abs(y - bale.y) < BALE_RADIUS) return false;
     const north = y - CLEARING.y;
     return x * x + north * north > CLEARING.radius * CLEARING.radius;
 }
 
 /// Fill `out` with the field's wheat and return how much there is.
-pub fn plant(out: *[limits.MAX_CROP_TUFTS]Tuft) u32 {
+pub fn plant(plan: *const plans.Plan, out: *[limits.MAX_CROP_TUFTS]Tuft) u32 {
     comptime assert(@sizeOf(Tuft) == 16);
     var random = rng.init(0x3EA7);
     var count: u32 = 0;
@@ -507,7 +591,7 @@ pub fn plant(out: *[limits.MAX_CROP_TUFTS]Tuft) u32 {
         // A shaken grid leaves neither rows nor bald patches.
         const x = -EAST + (@as(f32, @floatFromInt(column)) + rng.next_f32(&random)) * TUFT_SPACING_M;
         const y = SOUTH + (@as(f32, @floatFromInt(row)) + rng.next_f32(&random)) * TUFT_SPACING_M;
-        if (!sown(x, y)) continue;
+        if (!sown(plan, x, y)) continue;
         if (count == out.len) @panic("MAX_CROP_TUFTS is too small for this field");
         out[count] = .{ .x = x, .y = y, .size = rng.next_range_f32(&random, 0.80, 1.08), .turn = rng.next_range_f32(&random, 0, 2 * std.math.pi) };
         count += 1;
@@ -518,38 +602,102 @@ pub fn plant(out: *[limits.MAX_CROP_TUFTS]Tuft) u32 {
 
 const testing = std.testing;
 
-test "hog field: every spawn has room, and the stand sees into every lane" {
-    // Boars must start in the open, and the hunter must see the lanes over
-    // the rail, or there is nothing to shoot.
-    const accel = @import("../core/bvh.zig");
-    const pool = try testing.allocator.create(bake.MapPool);
-    defer testing.allocator.destroy(pool);
-    const tree = try testing.allocator.create(accel.Bvh);
-    defer testing.allocator.destroy(tree);
-    const map = try bake.bake(pool, &desc);
-    geom.buildTree(tree, map);
+/// A level with the mesh and the tree that the game would play it on.
+const Built = struct {
+    level: Level,
+    pool: bake.MapPool,
+    tree: accel.Bvh,
 
-    const eye = v(0, -0.6, DECK + 1.6);
-    for (desc.spawns[1..]) |spawn| {
-        for ([_]Vec3{ Vec3.x_axis, Vec3.y_axis, Vec3.x_axis.neg(), Vec3.y_axis.neg() }) |way| {
-            try testing.expect(!accel.traceRay(tree, math.Ray.init(spawn, way), 1.5).hit);
-        }
-        try testing.expect(accel.traceRay(tree, math.Ray.init(spawn, Vec3.z_axis.neg()), 1.1).hit);
+    fn build(self: *Built, plan: *const plans.Plan) !void {
+        self.level.initInPlace(plan);
+        geom.buildTree(&self.tree, try bake.bake(&self.pool, &self.level.desc));
     }
-    for (&lanes) |*lane| {
-        const boar = v(5, laneY(lane, 5), 0.7);
-        const way = boar.sub(eye);
-        try testing.expect(!accel.traceRay(tree, math.Ray.init(eye, way.normalize()), way.length() - 0.5).hit);
+
+    fn sees(self: *const Built, from: Vec3, to: Vec3, short: f32) bool {
+        const way = to.sub(from);
+        return !accel.traceRay(&self.tree, math.Ray.init(from, way.normalize()), way.length() - short).hit;
+    }
+};
+
+test "hog field: on any field every spawn has room, goods are in sight and a band is not" {
+    // Against the real collision mesh: boars must start in the open, the
+    // hunter must be able to guard what the herd wrecks, and a boar behind
+    // either row has to be hidden from the stand.
+    const built = try testing.allocator.create(Built);
+    defer testing.allocator.destroy(built);
+    const eye = v(0, -0.6, DECK + 1.6);
+    for (0..60) |seed| {
+        const plan = if (seed == 0) plans.harvest() else plans.fromSeed(seed);
+        try built.build(&plan);
+        for (built.level.spawns[1..]) |spawn| {
+            for ([_]Vec3{ Vec3.x_axis, Vec3.y_axis, Vec3.x_axis.neg(), Vec3.y_axis.neg() }) |way| {
+                try testing.expect(built.sees(spawn, spawn.add(way.scale(1.5)), 0));
+            }
+            try testing.expect(!built.sees(spawn, spawn.sub(v(0, 0, 1.1)), 0));
+        }
+        for (&plan.goods) |good| {
+            const top = v(good.x, good.y, shapeOf(good.ware).z() + 0.05);
+            try testing.expect(built.sees(eye, top, 0));
+        }
+        for (&plan.bales) |bale| if (bale.row != null) {
+            const away = v(bale.x, bale.y + 0.6, 0).normalize();
+            const boar = v(bale.x, bale.y, 0).add(away.scale(2));
+            // Its middle and its ears.
+            for ([_]f32{ 0.5, 0.85 }) |height| try testing.expect(!built.sees(eye, v(boar.x(), boar.y(), height), 0));
+        };
     }
 }
 
-test "hog field: wheat fits its cap and keeps out of the lanes" {
+test "hog field: a wreck lets shots and boars through, and leaves the rest standing" {
+    const built = try testing.allocator.create(Built);
+    defer testing.allocator.destroy(built);
+    const ambient = try testing.allocator.create(occlusion.AoPool);
+    defer testing.allocator.destroy(ambient);
+    const plan = plans.fromSeed(12);
+    try built.build(&plan);
+    _ = finish(&built.level, &built.pool, ambient);
+    // Level through the middle of each, from one side to the other.
+    var broken: [plans.GOODS]bool = @splat(false);
+    for ([_]u32{ 7, 0, 3 }) |index| {
+        const patch = wreck(&built.level, &built.pool, &built.tree, index);
+        try testing.expect(patch.first + patch.vertices.len <= FIELD_VERTICES);
+        broken[index] = true;
+        for (&plan.goods, broken) |*good, gone| {
+            const at = v(good.x, good.y, 0.4);
+            try testing.expectEqual(gone, built.sees(at.sub(v(0, 1.2, 0)), at.add(v(0, 1.2, 0)), 0));
+        }
+    }
+}
+
+test "hog field: wheat fits its cap and keeps out of the lanes on any field" {
     const tufts = try testing.allocator.create([limits.MAX_CROP_TUFTS]Tuft);
     defer testing.allocator.destroy(tufts);
-    const count = plant(tufts);
-    // Fewer would leave the ground showing.
-    try testing.expect(count > 30_000);
-    for (tufts[0..count]) |tuft| for (&lanes) |*lane| {
-        try testing.expect(@abs(tuft.y - laneY(lane, tuft.x)) >= lane.half);
-    };
+    for (0..40) |seed| {
+        const plan = if (seed == 0) plans.harvest() else plans.fromSeed(seed);
+        const count = plant(&plan, tufts);
+        // Fewer would leave the ground showing.
+        try testing.expect(count > 28_000);
+        for (tufts[0..count]) |tuft| for (&plan.lanes) |*lane| {
+            try testing.expect(@abs(tuft.y - plans.laneY(lane, tuft.x)) >= lane.half);
+        };
+    }
+}
+
+test "hog field: every field draws into the room of the first, and its lanes reach the shader" {
+    // A new level is copied over the old one's buffers, so the counts have
+    // to be the same whatever the plan.
+    const built = try testing.allocator.create(Built);
+    defer testing.allocator.destroy(built);
+    const ambient = try testing.allocator.create(occlusion.AoPool);
+    defer testing.allocator.destroy(ambient);
+    for (0..20) |seed| {
+        const plan = if (seed == 0) plans.harvest() else plans.fromSeed(seed);
+        try built.build(&plan);
+        const surface = finish(&built.level, &built.pool, ambient);
+        try testing.expectEqual(FIELD_VERTICES, surface.vertices.len);
+        try testing.expectEqual(FIELD_VERTICES, surface.indices.len);
+        try testing.expectEqual(FIELD_VERTICES, surface.light.len);
+        try testing.expectEqual(plan.lanes[2].y, surface.light[6]);
+        try testing.expectEqual(plan.lanes[0].turn, surface.light[2]);
+    }
 }

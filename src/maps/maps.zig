@@ -8,11 +8,12 @@
 //! of a repeat of this file's own migration.
 //!
 //! `active` defaults to a comptime bake and is replaced once at init.
-//! The hard line: the level bakes once
-//! and is immutable for the lifetime of the match — nothing downstream
-//! may reassign `active` mid-match. When a later step (§7 step 4+)
-//! makes the live map init-time-selected (CLI seed, embedded data, a
-//! network handshake), this is the only file that changes; every
+//! The hard line: the level is immutable while a match is played, and
+//! nothing downstream may reassign `active`. Between matches a game may bake
+//! its next level into the same storage, as the hunt does behind the
+//! scoreboard, and must then call `engine.redrawLevel`. When a later step
+//! (§7 step 4+) makes the live map init-time-selected (CLI seed, embedded
+//! data, a network handshake), this is the only file that changes; every
 //! consumer already reads through the pointer.
 
 const std = @import("std");

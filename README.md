@@ -170,16 +170,27 @@ round lasts 12 minutes, from dusk into the night. You hold the `honey_badger`
 unless `--gun` names another. There are no grenades and no radar. `--look`,
 `--screen`, `--windowed` and `--no-sync` work as below.
 
-The herd learns from the boars you shoot. After the first it hides behind the
-bales while you fire. After the third, any three that live gather out of your
-sight behind a row of bales, then charge up the stand's ramp together. Two hits
-from their tusks kill you. A new round brings a naive herd.
+Boars are pests. Eight things stand in the lanes: crates, troughs, beehives and
+pumpkins. The herd wins the level when it has wrecked five of them. You win if
+the farm still stands when time runs out. A boar you shoot stays away for a
+while, so shooting thins out a raid. Every level after the first is a new field,
+made up while the scoreboard is showing.
+
+The herd learns from the boars you shoot. After the first loss it hides behind
+the bales while you fire, after the second it raids the farm together, and after
+the third it also gathers out of your sight and charges up the stand's ramp. Two
+hits from their tusks kill you, and then nobody guards the farm.
+
+It takes what it learned into the next level: what it knows how to do, and what
+raids and charges on each side gained and cost. That is kept in
+`~/Library/Application Support/frag/herd.zon`. Delete the file for a naive herd.
 
 `--adviser HOST:PORT` lets a local language model lead the herd, over the chat
-protocol `llama-server` speaks. It picks when to hide, gather and charge, and
-from which side, but only among what the herd has learned. When it is slow or
-missing, the herd leads itself, as it always does on an iPhone. Build with
-`-Dlog` to see each order and the model's reason.
+protocol `llama-server` speaks. It picks when to hide, raid, gather and charge,
+and on which side, but only among what the herd has learned. After each level it
+writes itself a short plan, which it reads on the next. When it is slow or
+missing, the herd leads itself from the same record, as it always does on an
+iPhone. Build with `-Dlog` to see each order, the model's reasons and its plans.
 
 ```sh
 zig build hunt -Doptimize=ReleaseFast -Dlog -- --adviser 127.0.0.1:8001
