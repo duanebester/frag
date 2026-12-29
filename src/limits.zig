@@ -196,6 +196,9 @@ pub const MAX_HUD_MARKS: u32 = 8;
 /// Hogs on the hog field. Each takes seven hit volumes (`hunt/hog.zig`) out
 /// of `MAX_HIT_CAPSULES`.
 pub const MAX_HOGS: u32 = 8;
+/// People on one hunt server. They all start on the stand, which has no room
+/// for more.
+pub const MAX_HUNTERS: u32 = 8;
 
 /// Clumps of wheat on the hog field (`hunt/hog_field.zig`), at 16 bytes and
 /// 18 vertices each. A field with more would be drawn slower than all else.

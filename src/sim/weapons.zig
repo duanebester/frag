@@ -1108,6 +1108,9 @@ pub fn adoptRounds(weapon: *Weapon, player: *const snapshot.PlayerSnapshot) void
         return;
     }
     if (weapon.reload_ticks > 0 or weapon.fire_cooldown_ticks > 0) return;
+    // The server has not heard of a change to the other gun yet, and these
+    // are the rounds in that one.
+    if (snapshot.unpackWeapon(player.flags) != weapon.kind) return;
     // The packet decides this number, so it is bounded and not asserted.
     weapon.rounds = @min(snapshot.unpackRounds(player.flags), full);
     assert(weapon.rounds <= full);

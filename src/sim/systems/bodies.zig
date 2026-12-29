@@ -55,10 +55,10 @@ pub fn enemiesOf(self: *const tick.SimState, slot: u32, room: *Room) []const Bod
     if (self.shown) |shown| {
         // A client simulates nobody but its own player.
         assert(slot == vitals.HOST_INDEX);
-        for (shown.positions[0..shown.count], shown.ids[0..shown.count]) |position, id| {
+        for (shown.stances[0..shown.count], shown.ids[0..shown.count]) |*stance, id| {
             const other = vitals.healthIndexForId(id);
             if (other == slot or teams.allied(self.teams, slot, other)) continue;
-            room[count] = .{ .position = position };
+            room[count] = .{ .position = stance.position };
             count += 1;
         }
         return room[0..count];
@@ -70,7 +70,7 @@ pub fn enemiesOf(self: *const tick.SimState, slot: u32, room: *Room) []const Bod
         const hosted = id == snapshot.PLAYER_ID_HOST;
         room[count] = .{
             .position = if (hosted) self.player.position else self.peer_players.?.players[id].position,
-            .touch_m = if (hosted or slot == vitals.HOST_INDEX) TOUCH_M else self.rules.peer_touch_m,
+            .touch_m = if (self.rules.isBeast(slot) and self.rules.isBeast(other)) self.rules.beast_touch_m else TOUCH_M,
         };
         count += 1;
     }

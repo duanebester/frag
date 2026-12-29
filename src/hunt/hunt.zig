@@ -45,9 +45,6 @@ const weapons = @import("../sim/weapons.zig");
 
 /// Night is complete this far into a round, to leave time to hunt in it.
 const FULL_NIGHT_AT: f32 = 0.75;
-/// Longer than a level and its scoreboard, so a hog that was shot only comes
-/// back with the next herd.
-const HOG_AWAY_TICKS: u32 = limits.HUNT_TIME_LIMIT_TICKS + 2 * limits.MATCH_OVER_TICKS;
 /// The next field is built this long before the scoreboard goes, so that
 /// everybody comes to life on it. Longer than any frame takes ticks.
 const BUILD_AHEAD_TICKS: u32 = 4 * limits.MAX_SUBSTEPS_PER_FRAME;
@@ -186,7 +183,6 @@ fn startBots(context: *anyopaque, shooter: *engine.Engine) !void {
     sim.match.frag_limit = match.NO_FRAG_LIMIT;
     sim.match.time_limit_ticks = limits.HUNT_TIME_LIMIT_TICKS;
     sim.match.time_left_ticks = limits.HUNT_TIME_LIMIT_TICKS;
-    sim.peer_respawn_delay_ticks = HOG_AWAY_TICKS;
     for (0..shooter.bot_count) |index| {
         const slot: u32 = @intCast(index);
         const spot = rules.spotFor(slot, 0);
@@ -203,8 +199,7 @@ fn startBots(context: *anyopaque, shooter: *engine.Engine) !void {
     self.herd.initInPlace(&.{
         .peer_players = shooter.peer_players,
         .health = &sim.health,
-        .hunter = &sim.player,
-        .weapon = &sim.weapon,
+        .host = .{ .player = &sim.player, .weapon = &sim.weapon },
         .bvh = shooter.bvh,
         .plan = &self.level.plan,
         .farm = &self.farm,

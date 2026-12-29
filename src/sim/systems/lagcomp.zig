@@ -25,6 +25,7 @@ const math = @import("../../core/math.zig");
 const peers = @import("../peer_players.zig");
 const pose_history = @import("../player_history.zig");
 const pawn = @import("../../game/player.zig");
+const rulebook = @import("../rules.zig");
 const vitals = @import("../health.zig");
 const teams = @import("../teams.zig");
 const snapshot = @import("../../core/snapshot.zig");
@@ -100,26 +101,55 @@ pub fn buildLagcompCapsules(
     assert(firer_slot < snapshot.PLAYER_ID_HOST);
     const firer_id_u8: u8 = @intCast(firer_slot);
 
-    return packCapsulesFromSlot(rewind_slot, self.teams, firer_id_u8, out);
+    return packCapsulesFromSlot(self, rewind_slot, firer_id_u8, out);
 }
 
 /// Everybody as an online client draws them this frame, by wire id. Its
 /// simulation holds nobody else, and this lets shots stop at them.
 pub const Shown = struct {
-    positions: [limits.MAX_PLAYERS]math.Vec3,
+    stances: [limits.MAX_PLAYERS]rulebook.Stance,
     ids: [limits.MAX_PLAYERS]u8,
     count: u32,
 };
 
-/// The hit volumes of everybody shown but the firer and its teammates.
-pub fn packShownCapsules(shown: *const Shown, table: ?*const teams.Teams, firer_id: u8, out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget) u32 {
+/// Who cannot be hit by whom, and what of the others can.
+pub const Sides = struct {
+    rules: *const rulebook.Rules,
+    /// Null without teams.
+    teams: ?*const teams.Teams,
+
+    fn of(self: *const SimState) Sides {
+        return .{ .rules = self.rules, .teams = self.teams };
+    }
+
+    /// Shots pass through whoever they could not hurt, instead of being
+    /// wasted on somebody who runs in front.
+    fn spares(self: Sides, firer_id: u8, id: u8) bool {
+        assert(firer_id != id);
+        const firer = vitals.healthIndexForId(firer_id);
+        const other = vitals.healthIndexForId(id);
+        return teams.allied(self.teams, firer, other) or self.rules.spares(firer, other);
+    }
+
+    fn append(self: Sides, out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u32, stance: *const rulebook.Stance, id: u8) void {
+        assert(stance.position.isFinite());
+        assert(id != snapshot.PLAYER_ID_NONE);
+        if (self.rules.isBeast(vitals.healthIndexForId(id))) {
+            self.rules.appendVolumes.?(out, count, stance, id);
+        } else {
+            appendPlayerHitboxes(out, count, stance.position, id);
+        }
+    }
+};
+
+/// The hit volumes of everybody shown but the firer and those it spares.
+pub fn packShownCapsules(shown: *const Shown, sides: Sides, firer_id: u8, out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget) u32 {
     assert(shown.count <= limits.MAX_PLAYERS);
     assert(firer_id != snapshot.PLAYER_ID_NONE);
     var count: u32 = 0;
-    for (shown.positions[0..shown.count], shown.ids[0..shown.count]) |position, id| {
-        if (id == firer_id) continue;
-        if (teams.allied(table, vitals.healthIndexForId(firer_id), vitals.healthIndexForId(id))) continue;
-        appendPlayerHitboxes(out, &count, position, id);
+    for (shown.stances[0..shown.count], shown.ids[0..shown.count]) |*stance, id| {
+        if (id == firer_id or sides.spares(firer_id, id)) continue;
+        sides.append(out, &count, stance, id);
     }
     return count;
 }
@@ -221,10 +251,10 @@ fn packLiveCapsulesForPeerFirer(
     // publishing a drawable pose during its respawn delay), so
     // its hit volume must be culled too. CLAUDE rule 11: positive
     // form ("alive host is a target").
-    // A teammate is no target, so shots pass through instead of being
-    // wasted on whoever runs in front.
-    if (vitals.isAlive(&self.health, vitals.HOST_INDEX) and !teams.allied(self.teams, firer_slot, vitals.HOST_INDEX)) {
-        appendPlayerHitboxes(out, &count, self.player.position, @as(u32, snapshot.PLAYER_ID_HOST));
+    const sides: Sides = .of(self);
+    const firer_id: u8 = @intCast(firer_slot);
+    if (vitals.isAlive(&self.health, vitals.HOST_INDEX) and !sides.spares(firer_id, snapshot.PLAYER_ID_HOST)) {
+        sides.append(out, &count, &.of(&self.player), snapshot.PLAYER_ID_HOST);
     }
 
     // Active peers, firer excluded, dead peers excluded — see the
@@ -233,10 +263,11 @@ fn packLiveCapsulesForPeerFirer(
     while (slot < limits.MAX_NET_PLAYERS) : (slot += 1) {
         if (pp.state[slot] != .active) continue;
         if (slot == firer_slot) continue;
-        if (teams.allied(self.teams, firer_slot, slot)) continue;
+        const id: u8 = @intCast(slot);
+        if (sides.spares(firer_id, id)) continue;
         if (!vitals.isAlive(&self.health, slot)) continue;
         assert(slot < snapshot.PLAYER_ID_HOST);
-        appendPlayerHitboxes(out, &count, pp.players[slot].position, @as(u32, slot));
+        sides.append(out, &count, &.of(&pp.players[slot]), id);
     }
     return count;
 }
@@ -254,14 +285,15 @@ fn packLiveCapsulesForPeerFirer(
 ///
 /// CLAUDE rule 5: 22 lines.
 fn packCapsulesFromSlot(
+    self: *const SimState,
     rewind_slot: *const pose_history.PlayerHistorySlot,
-    table: ?*const teams.Teams,
     firer_id: u8,
     out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget,
 ) u32 {
     assert(rewind_slot.player_count >= 1);
     assert(rewind_slot.player_count <= limits.MAX_PLAYERS);
 
+    const sides: Sides = .of(self);
     var count: u32 = 0;
     var i: u32 = 0;
     while (i < rewind_slot.player_count) : (i += 1) {
@@ -274,15 +306,11 @@ fn packCapsulesFromSlot(
         if (id == firer_id) continue;
         if (id == snapshot.PLAYER_ID_NONE) continue;
         // By the sides of now, like the damage that follows.
-        if (teams.allied(table, firer_id, vitals.healthIndexForId(id))) continue;
-
-        const p = &rewind_slot.players[i];
-        // Cast `id` (a u8 with `PLAYER_ID_HOST = 0xFE` sentinel)
-        // up to `u32` for the `CapsuleTarget.id` field. The value
-        // round-trips through the hitscan's `ShotHit.capsule_id`
-        // back to sim's diagnostic and the damage application path.
-        // `appendPlayerHitboxes` asserts the output cap internally.
-        appendPlayerHitboxes(out, &count, p.position, @as(u32, id));
+        if (sides.spares(firer_id, id)) continue;
+        // The history keeps the poses of the dead, whom nobody sees. A hog
+        // stays dead for the whole level and would stop shots until its end.
+        if (!vitals.isAlive(&self.health, vitals.healthIndexForId(id))) continue;
+        sides.append(out, &count, &.of(&rewind_slot.players[i]), id);
     }
     return count;
 }
@@ -309,6 +337,7 @@ pub fn packLivePeerCapsules(
 ) u32 {
     const pp = self.peer_players orelse return 0;
 
+    const sides: Sides = .of(self);
     var count: u32 = 0;
     var slot: u32 = 0;
     while (slot < limits.MAX_NET_PLAYERS) : (slot += 1) {
@@ -326,13 +355,12 @@ pub fn packLivePeerCapsules(
         // directly. CLAUDE rule 11: positive form ("alive peer is a
         // target").
         if (!vitals.isAlive(&self.health, slot)) continue;
-        if (teams.allied(self.teams, vitals.HOST_INDEX, slot)) continue;
         // CLAUDE rule 18: explicit cast guard — slot < 32 fits
         // in u8 without alias against `PLAYER_ID_HOST = 0xFE`.
-        // `appendPlayerHitboxes` asserts the output cap internally;
-        // each active peer contributes a body + head pair.
         assert(slot < snapshot.PLAYER_ID_HOST);
-        if (self.rules.appendVolumes) |append| append(out, &count, &pp.players[slot], slot) else appendPlayerHitboxes(out, &count, pp.players[slot].position, @as(u32, slot));
+        const id: u8 = @intCast(slot);
+        if (sides.spares(snapshot.PLAYER_ID_HOST, id)) continue;
+        sides.append(out, &count, &.of(&pp.players[slot]), id);
     }
     return count;
 }

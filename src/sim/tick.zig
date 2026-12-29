@@ -694,7 +694,7 @@ fn packHostFireCapsules(
     if (!weapons.willFire(&self.weapon, host_cmd.fire)) return 0;
 
     const count = if (self.shown) |shown|
-        lagcomp.packShownCapsules(shown, self.teams, snapshot.PLAYER_ID_HOST, out)
+        lagcomp.packShownCapsules(shown, .{ .rules = self.rules, .teams = self.teams }, snapshot.PLAYER_ID_HOST, out)
     else
         lagcomp.packLivePeerCapsules(self, out);
     assert(count <= limits.MAX_HIT_CAPSULES);
@@ -801,7 +801,7 @@ fn prepareTick(self: *SimState) void {
         vitals.regenerate(
             &self.health,
             @intCast(self.tick_index & 0xFFFF_FFFF),
-            if (self.rules.peers_heal) 0 else vitals.HOST_INDEX,
+            self.rules.beasts,
         );
     }
 
@@ -814,6 +814,16 @@ fn prepareTick(self: *SimState) void {
             _ = audio_event_ring.push(self.audio_events, stamped);
         }
     }
+}
+
+/// What the rules make of a player's gun and trigger before it may fire. The
+/// server does this for everybody, and a client the same for its own player.
+pub fn readyWeapon(rules: *const rulebook.Rules, weapon: *weapons.Weapon, command: *input_state.FrameCommand, player: *const pawn.Player) void {
+    assert(player.position.isFinite());
+    if (rules.two_guns) weapons.trade(weapon, command.weapon) else weapons.equip(weapon, command.weapon);
+    weapons.holsterForSwing(weapon, command, player);
+    if (rules.single_shots) weapons.pullOnce(weapon, command);
+    if (rules.two_guns) assert(weapon.kind == command.weapon);
 }
 
 /// Run the host's weapon for this tick, throw its grenade, and apply the
@@ -838,9 +848,7 @@ fn fireHostWeapon(
         host_cmd.grenade = 0;
         self.weapon.burst_remaining = 0;
     }
-    if (self.rules.host_has_two_guns) weapons.trade(&self.weapon, host_cmd.weapon) else weapons.equip(&self.weapon, host_cmd.weapon);
-    weapons.holsterForSwing(&self.weapon, host_cmd, &self.player);
-    if (self.rules.host_single_shots) weapons.pullOnce(&self.weapon, host_cmd);
+    readyWeapon(self.rules, &self.weapon, host_cmd, &self.player);
     grenade.handle(self, snapshot.PLAYER_ID_HOST, host_cmd);
     var host_capsules: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
     const host_capsule_count = packHostFireCapsules(self, host_cmd, &host_capsules);

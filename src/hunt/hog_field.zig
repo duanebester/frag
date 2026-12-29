@@ -39,6 +39,8 @@ const NORTH: f32 = 74;
 const HEDGE_HIGH: f32 = 3;
 const HEDGE_DEEP: f32 = 1.6;
 const DECK: f32 = 2.75;
+/// Where a hunter starts, on the stand.
+pub const STAND: Vec3 = v(0, -0.6, DECK + 1);
 /// The ramp up to the stand: half its width, and where it starts and ends.
 pub const RAMP: struct { half: f32, foot_y: f32, top_y: f32 } = .{ .half = 1, .foot_y = -10, .top_y = -3 };
 
@@ -109,7 +111,7 @@ pub const Level = struct {
         }
         for (&self.solids, &self.brushes) |*solid, *brush| brush.* = solid.brush;
         // The hunter's, then the hogs' (`rules.spotFor`).
-        self.spawns[0] = v(0, -0.6, DECK + 1);
+        self.spawns[0] = STAND;
         for (self.spawns[1..], 0..) |*spawn, index| {
             const at = plan.entry(index);
             spawn.* = v(at.x, at.y, 1);

@@ -497,7 +497,7 @@ pub fn soakPeerShowOthers(client: *SoakPeer, now_ns: u64) void {
         .rings = .{ .decals = client.decal_ring, .tracers = client.tracer_ring, .hit_sparks = null },
         .audio_events = client.audio_event_ring,
         .tick_index = client.sim.tick_index,
-        .teams = client.sim.teams,
+        .sides = .{ .rules = client.sim.rules, .teams = client.sim.teams },
     });
 }
 
@@ -532,7 +532,8 @@ pub fn reconcilePeerPlayersHarness(self: *SoakPeer) void {
     const pp = self.peer_players;
     if (self.sim.teams) |table| network.serverPassWishes(ns, table);
 
-    var slot: u32 = 0;
+    // Beasts live below the first one, without a connection.
+    var slot: u32 = ns.transport.connection_first;
     while (slot < ns.transport.connection_high_water) : (slot += 1) {
         const conn_connected = ns.transport.connections[slot].state == .connected;
         const peer_active = pp.state[slot] == .active;

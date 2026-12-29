@@ -1,5 +1,5 @@
 //! How a hog hunt differs from a fight between people (`sim/rules.zig`).
-//! Every peer is a hog, and the host hunts them.
+//! The first slots are hogs, and everybody else hunts them.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -46,36 +46,60 @@ pub const rules: rulebook.Rules = .{
     // Hogs wear no shield.
     .head_kills = true,
     .body_damage_min = DAMAGE_PER_HIT,
-    .host_single_shots = true,
-    .peer_melee_damage = DAMAGE_PER_GORE,
+    .single_shots = true,
+    .two_guns = true,
     .grenades = false,
-    .peers_heal = false,
-    // A herd charges shoulder to shoulder.
-    .peers_spare_peers = true,
-    .peer_touch_m = anatomy.TOUCH_M,
-    .host_has_two_guns = true,
+    .beasts = limits.MAX_HOGS,
+    .beast_melee_damage = DAMAGE_PER_GORE,
+    .beast_touch_m = anatomy.TOUCH_M,
     .spotFor = spotFor,
-    .appendVolumes = appendVolumes,
+    .appendVolumes = volumesWith(HARD_SKULL),
 };
 
-/// The hunter always returns to the stand, the map's first spawn. Hogs take
-/// turns at the others, however near the hunter is: a hunt is no duel.
+/// The same for people who hunt together over a network. A Mac's server may
+/// have only phones in it, so its hogs have the soft skull that phones need.
+pub const shared_rules: rulebook.Rules = shared: {
+    var changed = rules;
+    changed.appendVolumes = volumesWith(false);
+    break :shared changed;
+};
+
+/// Hunters always return to the stand, the map's first spawn, side by side.
+/// Hogs take turns at the others, however near a hunter is: a hunt is no duel.
 pub fn spotFor(who: u32, turn: u32) teams.Spot {
     assert(who < vitals.HEALTH_TABLE_SIZE);
     const herd: u32 = @intCast(maps.active.spawns.len - 1);
     assert(herd > 0);
-    return peers.peerSpawnForSlot(if (who == vitals.HOST_INDEX) 0 else 1 + (who +% turn) % herd);
+    if (rules.isBeast(who)) return peers.peerSpawnForSlot(1 + (who +% turn) % herd);
+    var spot = peers.peerSpawnForSlot(0);
+    if (who == vitals.HOST_INDEX) return spot;
+    const place = places[(who - limits.MAX_HOGS) % places.len];
+    spot.position = spot.position.add(math.Vec3.init(place[0], place[1], 0));
+    assert(spot.position.isFinite());
+    return spot;
+}
+
+/// Where on the stand the hunters of a server stand, from its middle, in
+/// metres. Any two are farther apart than two people who touch.
+const places = [limits.MAX_HUNTERS][2]f32{ .{ -0.5, 0 }, .{ 0.5, 0 }, .{ -1.4, 0 }, .{ 1.4, 0 }, .{ -0.5, -0.9 }, .{ 0.5, -0.9 }, .{ -1.4, -0.9 }, .{ 1.4, -0.9 } };
+
+fn volumesWith(comptime hard_skull: bool) *const fn (*[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, *u32, *const rulebook.Stance, u32) void {
+    return struct {
+        fn append(out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u32, hog: *const rulebook.Stance, id: u32) void {
+            appendVolumes(out, count, hog, id, hard_skull);
+        }
+    }.append;
 }
 
 /// A hog's volumes lie in a row along its body, so unlike a person's they
 /// turn with it.
-fn appendVolumes(out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u32, hog: *const pawn.Player, id: u32) void {
+fn appendVolumes(out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u32, hog: *const rulebook.Stance, id: u32, hard_skull: bool) void {
     assert(count.* + anatomy.VOLUME_COUNT <= out.len);
     assert(id < snapshot.PLAYER_ID_HOST);
     const ground = hog.position.z() + anatomy.GROUND_Z;
     const speed = @sqrt(hog.velocity.x() * hog.velocity.x() + hog.velocity.y() * hog.velocity.y());
     // One that lowers its head to charge shows him the same bone.
-    const skull = HARD_SKULL and (speed > RUN_M_S or anatomy.isBraced(hog.pitch));
+    const skull = hard_skull and (speed > RUN_M_S or anatomy.isBraced(hog.pitch));
     for (anatomy.volumes(anatomy.dipOf(hog.pitch))) |volume| {
         out[count.*] = .{
             .centre = math.Vec3.init(
@@ -231,7 +255,7 @@ test "hunt: the skull of a hog that runs or is about to stops a round, and that 
         hog.pitch = case.pitch;
         var volumes: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
         var count: u32 = 0;
-        rules.appendVolumes.?(&volumes, &count, &hog, 3);
+        rules.appendVolumes.?(&volumes, &count, &.of(&hog), 3);
         try testing.expectEqual(anatomy.VOLUME_COUNT, count);
         var heads: u32 = 0;
         for (volumes[0..count]) |*volume| heads += @intFromBool(volume.region == .head);

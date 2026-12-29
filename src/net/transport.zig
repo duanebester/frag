@@ -270,7 +270,9 @@ pub const Transport = struct {
     /// grows; we never compact.
     connection_high_water: u32,
 
-    /// Slots open to peers. A server with bots keeps the rest for them.
+    /// Slots open to peers, from the first up to the limit. A server keeps
+    /// the ones above for bots and the ones below for beasts.
+    connection_first: u32,
     connection_limit: u32,
 
     /// Total packets the kernel handed us via `recvfrom` (after
@@ -337,6 +339,7 @@ fn initInPlace(self: *Transport, role: TransportRole) void {
         connection.connectionReset(c);
     }
     self.connection_high_water = 0;
+    self.connection_first = 0;
     self.connection_limit = limits.MAX_NET_CONNECTIONS;
     self.packets_received_total = 0;
     self.packets_dropped_too_short = 0;
@@ -522,7 +525,8 @@ pub fn transportCreateConnection(
         return CreateConnectionError.AlreadyExists;
     }
 
-    var i: u32 = 0;
+    var i: u32 = self.connection_first;
+    assert(self.connection_first < self.connection_limit);
     assert(self.connection_limit <= limits.MAX_NET_CONNECTIONS);
     while (i < self.connection_limit) : (i += 1) {
         const c = &self.connections[i];

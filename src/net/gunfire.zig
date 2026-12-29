@@ -20,7 +20,6 @@ const math = @import("../core/math.zig");
 const pawn = @import("../game/player.zig");
 const pose_history = @import("../sim/player_history.zig");
 const snapshot = @import("../core/snapshot.zig");
-const teams = @import("../sim/teams.zig");
 const weapons = @import("../sim/weapons.zig");
 
 /// Where a copied shot leaves its marks: the client's own simulation.
@@ -29,8 +28,8 @@ pub const Stage = struct {
     rings: weapons.UpdateRings,
     audio_events: *event_ring.AudioEventRing,
     tick_index: u64,
-    /// Shots pass through teammates. Null without teams.
-    teams: ?*const teams.Teams,
+    /// Whom shots pass through.
+    sides: lagcomp.Sides,
 };
 
 pub const Gunfire = struct {
@@ -77,7 +76,12 @@ pub const Gunfire = struct {
             if (player.health == 0) continue;
             const from = positionOf(before, id) orelse player.transform.position;
             self.shown.ids[self.shown.count] = id;
-            self.shown.positions[self.shown.count] = from.lerp(player.transform.position, alpha);
+            self.shown.stances[self.shown.count] = .{
+                .position = from.lerp(player.transform.position, alpha),
+                .velocity = player.velocity.linear,
+                .yaw = player.look_yaw,
+                .pitch = player.look_pitch,
+            };
             self.shown.count += 1;
         }
         assert(self.shown.count <= after.player_count);
@@ -92,7 +96,7 @@ pub const Gunfire = struct {
         weapons.initInPlace(&weapon);
         weapon.kind = snapshot.unpackWeapon(from.flags);
         var targets: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
-        const target_count = lagcomp.packShownCapsules(&self.shown, stage.teams, id, &targets);
+        const target_count = lagcomp.packShownCapsules(&self.shown, stage.sides, id, &targets);
         assert(target_count <= targets.len);
 
         var out: weapons.UpdateOutputs = undefined;
@@ -167,7 +171,7 @@ const Scene = struct {
             .rings = .{ .decals = decals, .tracers = tracers, .hit_sparks = null },
             .audio_events = audio_events,
             .tick_index = 9,
-            .teams = null,
+            .sides = .{ .rules = &.{}, .teams = null },
         } };
     }
 

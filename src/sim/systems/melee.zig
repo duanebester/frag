@@ -101,7 +101,7 @@ fn nearestInReach(self: *SimState, attacker: u8) ?u8 {
     for (0..vitals.HEALTH_TABLE_SIZE) |index| {
         const other: u32 = @intCast(index);
         if (other == slot or teams.allied(self.teams, slot, other)) continue;
-        if (self.rules.peers_spare_peers and slot != vitals.HOST_INDEX and other != vitals.HOST_INDEX) continue;
+        if (self.rules.spares(slot, other)) continue;
         const target = damage.fighterId(self, other) orelse continue;
         const distance = reaches(player, damage.playerOf(self, target), self.bvh) orelse continue;
         if (distance >= nearest) continue;
@@ -119,7 +119,7 @@ fn land(self: *SimState, landing: Landing) void {
     const hp = self.health.hp[vitals.healthIndexForId(landing.target)];
     if (hp == 0) return; // Another swing got there first this tick.
     const by_host = landing.attacker == snapshot.PLAYER_ID_HOST;
-    const amount = if (by_host) damageTo(hp) else self.rules.peer_melee_damage orelse damageTo(hp);
+    const amount = if (self.rules.isBeast(vitals.healthIndexForId(landing.attacker))) self.rules.beast_melee_damage else damageTo(hp);
     const outcome = damage.strike(self, .{ .attacker = landing.attacker, .target = landing.target, .damage = amount, .kind = .melee, .from = attacker.position });
     assert(outcome != .already_dead);
     damage.play(self, sounds.SOUND_ID_PUNCH, weapons.FIRE_VOICE_PRIORITY, damage.playerOf(self, landing.target).position);

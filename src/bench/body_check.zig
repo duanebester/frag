@@ -96,7 +96,8 @@ pub const BodyCheck = struct {
         if (client.health.hp[vitals.HOST_INDEX] == 0) return;
         const shown = client.shown.?;
         const position = client.player.position;
-        for (shown.positions[0..shown.count], shown.ids[0..shown.count]) |person, id| {
+        for (shown.stances[0..shown.count], shown.ids[0..shown.count]) |stance, id| {
+            const person = stance.position;
             // The player at this machine is in the list too, without a slot.
             if (id >= limits.MAX_NET_PLAYERS) continue;
             if (sameSide(client.teams, vitals.HOST_INDEX, id)) continue;

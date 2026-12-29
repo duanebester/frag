@@ -598,7 +598,10 @@ fn initTransport(
         .offline => unreachable,
     }
 
-    if (config.mode == .server) self.transport.connection_limit = cli.firstBotSlot(&config);
+    if (config.mode == .server) {
+        self.transport.connection_first = config.beast_slots;
+        self.transport.connection_limit = if (config.beast_slots > 0) config.beast_slots + limits.MAX_HUNTERS else cli.firstBotSlot(&config);
+    }
 
     // Install synthetic packet loss if the CLI configured a non-zero
     // rate. The transport defaults to `NO_LOSS`, so a zero fraction

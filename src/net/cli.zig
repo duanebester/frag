@@ -116,6 +116,9 @@ pub const Config = struct {
     bot_count: u32 = 0,
     /// An empty rooftop is useful for inspecting routes and baked shadows.
     bots_explicit: bool = false,
+    /// Not from the command line: how many of the first slots a server keeps
+    /// for the game's beasts (`sim/rules.zig`). People get the ones after.
+    beast_slots: u32 = 0,
     /// `--teammates N`: bots in the west, with the player. The other bots
     /// are in the east. Offline, none means no teams.
     teammate_count: u32 = 0,
@@ -168,6 +171,7 @@ pub const MAX_TEAM_BOTS: u32 = limits.MAX_PLAYERS - 1;
 pub fn firstBotSlot(config: *const Config) u32 {
     assert(config.mode != .client);
     if (config.mode == .offline) return 0;
+    if (config.beast_slots > 0) return 0;
     assert(config.bot_count + config.teammate_count <= MAX_SERVER_BOTS);
     return limits.MAX_PLAYERS - 1 - config.bot_count - config.teammate_count;
 }

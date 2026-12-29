@@ -119,8 +119,7 @@ fn applyOnePeerInput(
     pawn.update(&pp.players[slot], &cmd, dt_seconds, self.bvh);
     var room: bodies.Room = undefined;
     bodies.block(&pp.players[slot], before, bodies.enemiesOf(self, slot, &room), self.bvh);
-    weapons.equip(&pp.weapons[slot], cmd.weapon);
-    weapons.holsterForSwing(&pp.weapons[slot], &cmd, &pp.players[slot]);
+    tick.readyWeapon(self.rules, &pp.weapons[slot], &cmd, &pp.players[slot]);
     grenade.handle(self, @intCast(slot), &cmd);
 
     // Fire pipeline, split into leaves so this parent stays a flat

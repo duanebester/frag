@@ -4,8 +4,16 @@
 //! The defaults are a match between people: shields, healing, and a return to
 //! the safest spot. Everyone who takes part in one match needs the same rules,
 //! so they are set once, before the first tick.
+//!
+//! A game may also have beasts, which people hunt together. They fill the
+//! first slots, on a server as well as offline, so a slot alone says which of
+//! the two somebody is.
+
+const std = @import("std");
+const assert = std.debug.assert;
 
 const limits = @import("../limits.zig");
+const math = @import("../core/math.zig");
 const pawn = @import("../game/player.zig");
 const teams = @import("teams.zig");
 const weapons = @import("weapons.zig");
@@ -17,26 +25,52 @@ pub const Rules = struct {
     body_damage_min: u16 = 0,
     /// Whether anyone has grenades to throw.
     grenades: bool = true,
-    /// Whether the host carries two guns and may change between them at any
+    /// Whether everybody carries two guns and may change between them at any
     /// time. Otherwise the choice is made before the first shot of a life.
-    host_has_two_guns: bool = false,
-    /// Whether the host's rifle fires one round for each pull of the trigger,
-    /// as fast as they can pull it, and not bursts.
-    host_single_shots: bool = false,
-    /// What a peer's swing takes from the host. Null is a whole shield, or
-    /// everything once it is down, as between people.
-    peer_melee_damage: ?u16 = null,
-    /// Whether peers recover from wounds. The host always does.
-    peers_heal: bool = true,
-    /// Whether a peer's swing passes over other peers. Teams would do that
-    /// too, but teammates also walk through one another.
-    peers_spare_peers: bool = false,
-    /// How close the middles of two peers may come. Two people touch at this
+    two_guns: bool = false,
+    /// Whether a rifle fires one round for each pull of the trigger, as fast
+    /// as they can pull it, and not bursts.
+    single_shots: bool = false,
+    /// How many of the first slots belong to beasts. Beasts do not heal, and
+    /// neither they nor people hurt their own kind.
+    beasts: u32 = 0,
+    /// What a beast's swing takes. A person's takes a whole shield, or
+    /// everything once it is down.
+    beast_melee_damage: u16 = 0,
+    /// How close the middles of two beasts may come. Two people touch at this
     /// distance, and a longer animal needs more.
-    peer_touch_m: f32 = 2 * pawn.PLAYER_RADIUS,
+    beast_touch_m: f32 = 2 * pawn.PLAYER_RADIUS,
+    /// Adds what can be hit of a living beast. A game with beasts needs it.
+    appendVolumes: ?*const fn (out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u32, beast: *const Stance, id: u32) void = null,
     /// Where `who` starts their life number `turn`. Null picks the safest of
     /// the map's spots, or of their team's.
     spotFor: ?*const fn (who: u32, turn: u32) teams.Spot = null,
-    /// Adds what can be hit of a living peer. Null is a person's body and head.
-    appendVolumes: ?*const fn (out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u32, peer: *const pawn.Player, id: u32) void = null,
+
+    /// `slot` as in the health table.
+    pub fn isBeast(self: *const Rules, slot: u32) bool {
+        assert(self.beasts <= limits.MAX_HOGS);
+        assert(slot <= limits.MAX_NET_PLAYERS);
+        return slot < self.beasts;
+    }
+
+    /// Whether these two cannot hurt each other. Unlike teammates they still
+    /// do not walk through one another.
+    pub fn spares(self: *const Rules, one: u32, other: u32) bool {
+        assert(one != other);
+        return self.beasts > 0 and self.isBeast(one) == self.isBeast(other);
+    }
+};
+
+/// How somebody stands, as far as it decides where they can be hit.
+pub const Stance = struct {
+    position: math.Vec3,
+    velocity: math.Vec3,
+    yaw: f32,
+    pitch: f32,
+
+    pub fn of(player: *const pawn.Player) Stance {
+        assert(player.position.isFinite());
+        assert(std.math.isFinite(player.yaw));
+        return .{ .position = player.position, .velocity = player.velocity, .yaw = player.yaw, .pitch = player.pitch };
+    }
 };

@@ -769,7 +769,7 @@ fn advanceOthers(self: *Engine, now_ns: u64) void {
         .audio_events = self.sim.audio_events,
         // The next tick publishes them.
         .tick_index = self.sim.tick_index,
-        .teams = self.sim.teams,
+        .sides = .{ .rules = self.sim.rules, .teams = self.sim.teams },
     });
 }
 
@@ -1398,7 +1398,8 @@ fn reconcilePeerPlayers(self: *Engine, ns: *const network.NetState) void {
     // beyond it have never been brought up by the connection
     // table and can't be `connected`. Walking only the live
     // range keeps the cost proportional to actual peer count.
-    var slot: u32 = 0;
+    // Beasts live below the first one, without a connection.
+    var slot: u32 = ns.transport.connection_first;
     while (slot < ns.transport.connection_high_water) : (slot += 1) {
         const conn_connected = ns.transport.connections[slot].state == .connected;
         const peer_active = pp.state[slot] == .active;

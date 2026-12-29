@@ -48,8 +48,8 @@ pub fn applyRespawns(self: *SimState) void {
 
     // Walk peer slots first, then the host slot. Order matters
     // only for the diagnostic counter — every respawn that fires
-    // bumps `respawns_total` once.
-    var i: u32 = 0;
+    // bumps `respawns_total` once. A beast stays dead until the next round.
+    var i: u32 = self.rules.beasts;
     while (i < limits.MAX_NET_PLAYERS) : (i += 1) {
         const ready = vitals.isRespawnReadyWithDelay(
             &self.health,
