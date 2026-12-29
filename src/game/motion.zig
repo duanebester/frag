@@ -18,6 +18,11 @@
 //! lands hard on the glass jolts the phone too, and iOS reports it only
 //! afterwards, so a tap waits a moment to see whether one did.
 //!
+//! Flicking the right side of the phone away swings the gun, like the melee
+//! key. That is also a turn to the left, only faster than anyone aims. The view
+//! goes back to where it was before the flick, so the swing lands on what the
+//! player was looking at, and waits there until the phone is back.
+//!
 //! What comes out are the events of a mouse and a key, as from `touch.zig`.
 //! The scope slows the mouse down and the player's sensitivity applies.
 
@@ -61,7 +66,21 @@ const AGAIN_NS: u64 = 500 * MS;
 /// The samples whose turns a tap takes back.
 const TAKEN_BACK: u32 = 2;
 
+/// A flick is this fast, in radians per second, once it has gone this far. In
+/// two and a half minutes of play on the phone the fastest turn that way was
+/// 3.2, and it went 0.5 radians. Nobody has recorded a flick yet.
+const FLICK_SPEED: f32 = 4.5;
+const FLICK_ANGLE: f32 = 0.2;
+/// Slower than this the phone rests, or has turned around.
+const FLICK_REST: f32 = 0.5;
+/// How much of the turn has to be about the picture's upright axis.
+const FLICK_SHARE: f32 = 0.75;
+/// The view waits for the phone to come back, but no longer than this. A swing
+/// takes as long, so the next flick cannot come sooner either.
+const FLICK_NS: u64 = 700 * MS;
+
 comptime {
+    assert(FLICK_SPEED > FLICK_REST);
     assert(THUMB_NS < STILL_NS);
     assert(STILL_NS < AGAIN_NS);
 }
@@ -83,6 +102,10 @@ pub const Feeling = struct {
 
 const Step = struct { x: f32 = 0, y: f32 = 0 };
 
+/// A turn of the phone's right side away from the player, while it lasts: how
+/// far, and what the view made of it.
+const Flick = struct { angle: f32 = 0, step: Step = .{} };
+
 /// `waiting` for a thumb to be reported, then `resting` until the phone is still.
 const Tap = enum { ready, waiting, resting };
 
@@ -101,6 +124,11 @@ pub const Motion = struct {
     still_ns: u64,
     /// The turns sent last, the newest first.
     steps: [TAKEN_BACK]Step,
+    flick: Flick,
+    /// When the last flick counted, or 0 for never.
+    flicked_ns: u64,
+    /// How far the phone still is from where that flick began, in radians.
+    away: f32,
 
     pub fn initInPlace(self: *Motion) void {
         self.felt_ns = 0;
@@ -111,6 +139,9 @@ pub const Motion = struct {
         self.tap_key = keys.KEY_N;
         self.still_ns = 0;
         self.steps = @splat(.{});
+        self.flick = .{};
+        self.flicked_ns = 0;
+        self.away = 0;
         assert(self.felt_ns == 0);
     }
 
@@ -127,10 +158,40 @@ pub const Motion = struct {
         if (!follows) return;
         self.feelJolt(ring, feeling, jolt, spent_ns);
         const seconds = @as(f32, @floatFromInt(spent_ns)) / std.time.ns_per_s;
-        const still = feeling.timestamp_ns < self.still_ns;
+        const still = feeling.timestamp_ns < self.still_ns or self.away > 0;
         const step: Step = if (aims and !still) stepOf(turnOf(feeling), if (feeling.zoomed) SCOPE_GAIN else TURN_GAIN, seconds) else .{};
         self.steps = .{ step, self.steps[0] };
         sendStep(ring, step, feeling.timestamp_ns);
+        self.feelFlick(ring, feeling, step, seconds);
+    }
+
+    /// Does this turn look like a flick?
+    fn feelFlick(self: *Motion, ring: *input.EventRing, feeling: *const Feeling, step: Step, seconds: f32) void {
+        assert(seconds > 0);
+        assert(self.away >= 0);
+        const now_ns = feeling.timestamp_ns;
+        const speed = feeling.turn.dot(math.Vec3.z_axis.cross(feeling.right));
+        const resting = self.flicked_ns != 0 and now_ns - self.flicked_ns < FLICK_NS;
+        if (self.away > 0) self.away = if (resting) @max(self.away + speed * seconds, 0) else 0;
+        if (speed < FLICK_REST) {
+            self.flick = .{};
+            return;
+        }
+        self.flick.angle += speed * seconds;
+        self.flick.step.x += step.x;
+        self.flick.step.y += step.y;
+        const quick = speed > FLICK_SPEED and speed > FLICK_SHARE * feeling.turn.length();
+        if (!quick or self.flick.angle < FLICK_ANGLE or resting) return;
+        log.note("[motion] flick at {d:.1} rad/s after {d:.2} rad\n", .{ speed, self.flick.angle });
+        sendStep(ring, .{ .x = -self.flick.step.x, .y = -self.flick.step.y }, now_ns);
+        sendKey(ring, keys.KEY_F, now_ns);
+        self.flicked_ns = now_ns;
+        self.away = self.flick.angle;
+        self.flick = .{};
+        self.steps = @splat(.{});
+        // The phone stops as hard as a tap hits.
+        self.tap = .resting;
+        self.tapped_ns = now_ns;
     }
 
     /// Does this jolt look like a tap?
@@ -259,6 +320,8 @@ const Hand = struct {
     switches: u32,
     /// And how often the gun did.
     swaps: u32,
+    /// How many swings the phone asked for.
+    swings: u32,
     zoomed: bool,
 
     const SAMPLE_NS: u64 = 10 * MS;
@@ -282,6 +345,7 @@ const Hand = struct {
         self.landed_ns = 0;
         self.switches = 0;
         self.swaps = 0;
+        self.swings = 0;
         self.zoomed = false;
     }
 
@@ -315,6 +379,7 @@ const Hand = struct {
         self.swaps += @intFromBool(self.state.gun_tapped);
         self.state.gun_tapped = false;
         const command = keys.takeFrame(&self.state);
+        self.swings += command.melee;
         pawn.integrateLook(&self.yaw, &self.pitch, command.mouse_delta_x, command.mouse_delta_y);
     }
 
@@ -327,6 +392,19 @@ const Hand = struct {
         self.shake(v(0.8, 0, 1.2), v(1.4, 0.2, 0.4));
         self.shake(v(-0.5, 0, -0.9), v(-0.9, 0.1, -0.3));
         self.shake(v(0.3, 0, 0.4), v(0.7, 0, 0.1));
+    }
+
+    /// Turn by `radians` at up to `speed`, gathering it and losing it again as
+    /// an arm does. To the left if positive, which takes the right side away.
+    fn sweep(self: *Hand, radians: f32, speed: f32) void {
+        const samples: u32 = @intFromFloat(@round(@abs(radians) / speed * 100 * std.math.pi / 2.0));
+        const count: f32 = @floatFromInt(samples);
+        // The sines below add up to this, so the angle is exact.
+        const most = radians * 100 * @sin(std.math.pi / (2 * count));
+        for (0..samples) |index| {
+            const share = (@as(f32, @floatFromInt(index)) + 0.5) / count;
+            self.sample(self.axes[0].scale(-self.right.y() * most * @sin(share * std.math.pi)));
+        }
     }
 
     /// At one radian per second, to the left if positive.
@@ -436,6 +514,45 @@ test "motion: a tap on the upper or lower edge switches the gun, whichever way u
         try testing.expectEqual(0, hand.switches);
         try testing.expectApproxEqAbs(0, hand.pitch, 1e-4);
     }
+}
+
+test "motion: a flick of the right side away swings once and the view stays, whichever way up the phone is" {
+    for ([_]f32{ -1, 1 }) |way| for ([_]f32{ 0, 0.8 }) |lean| {
+        var hand: Hand = undefined;
+        hand.initInPlace(lean, 0);
+        if (way > 0) for (&hand.axes) |*axis| {
+            axis.* = Hand.turned(axis.*, Hand.turned(v(0, 1, 0), v(1, 0, 0), -lean), std.math.pi);
+        };
+        hand.right = v(0, way, 0);
+        hand.rest(20);
+        for (1..3) |flicks| {
+            hand.sweep(0.6, 7);
+            hand.sweep(-0.6, 4);
+            hand.rest(60);
+            try testing.expectEqual(flicks, hand.swings);
+        }
+        try testing.expectApproxEqAbs(0, hand.yaw, 0.03);
+        try testing.expectApproxEqAbs(0, hand.pitch, 0.03);
+        try testing.expectEqual(0, hand.switches + hand.swaps);
+        // And it aims on afterwards.
+        const yaw = hand.yaw;
+        for (0..10) |_| hand.sample(v(0, 0, 1));
+        try testing.expectApproxEqAbs(yaw + 0.1 * TURN_GAIN, hand.yaw, 1e-3);
+    };
+}
+
+test "motion: fast aiming, and a flick the other way, swing nothing" {
+    // The recorded 3.2 radians per second and a little more, then the left
+    // side away, and last a short twitch.
+    var hand: Hand = undefined;
+    hand.initInPlace(0.3, 0);
+    hand.rest(20);
+    hand.sweep(0.9, 4);
+    try testing.expectApproxEqAbs(0.9 * TURN_GAIN * @cos(0.3), hand.yaw, 0.03);
+    hand.sweep(-0.9, 9);
+    hand.sweep(0.12, 7);
+    hand.rest(60);
+    try testing.expectEqual(0, hand.swings);
 }
 
 test "motion: the scope steadies the hand" {
