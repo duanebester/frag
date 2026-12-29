@@ -229,6 +229,11 @@ pub const SimState = struct {
     /// host, peer, and bot shot passes through.
     hit_log: ?*damage.HitLog,
 
+    /// How far the local player's near misses may bend onto a target, in
+    /// radians (`weapons.UpdateInputs`). Only an iPhone sets it. A server that
+    /// plays for one has to pass the same, or it would refuse the hits.
+    host_aim_help_rad: f32,
+
     /// The last hits, for the HUD.
     combat: combat_log.CombatLog,
 
@@ -484,6 +489,7 @@ pub fn simInitInPlace(
     // and `writeSnapshot` writes `hit_spark_count = 0`.
     self.hit_spark_ring = null;
     self.hit_log = null;
+    self.host_aim_help_rad = 0;
     self.combat.initInPlace();
     self.grenades.initInPlace();
     self.stage = null;
@@ -848,6 +854,7 @@ fn fireHostWeapon(
             .bvh = self.bvh,
             .tick_index = self.tick_index,
             .capsules = host_capsules[0..host_capsule_count],
+            .aim_help_rad = self.host_aim_help_rad,
         },
         .{
             .decals = self.decal_ring,

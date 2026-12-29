@@ -707,6 +707,38 @@ pub fn traceShotWithCapsules(
     return best;
 }
 
+/// A helped shot goes this far into its target, as a share of it. Right at the
+/// surface, rounding would let some of them slip past.
+const HELP_INTO: f32 = 0.2;
+
+/// The smallest turn from `direction` that hits a target, or null if that is
+/// more than `inputs.aim_help_rad` or something else is in the way.
+fn helpAim(origin: math.Vec3, direction: math.Vec3, inputs: *const UpdateInputs) ?math.Vec3 {
+    assert(inputs.aim_help_rad > 0);
+    assert(inputs.aim_help_rad < 0.1);
+    var best: ?math.Vec3 = null;
+    // Between unit vectors this close, the distance is the angle.
+    var least = inputs.aim_help_rad;
+    for (inputs.capsules) |*target| {
+        const along = target.centre.sub(origin).dot(direction);
+        if (along <= 0) continue;
+        // The point of the target that is nearest to where the shot passes.
+        const past = origin.add(direction.scale(along)).sub(target.centre);
+        const aside = @sqrt(past.x() * past.x() + past.y() * past.y());
+        const radius = target.radius * (1 - HELP_INTO);
+        const inward = if (aside > radius) radius / aside else 1;
+        const half = target.height * 0.5 * (1 - HELP_INTO);
+        const nearest = target.centre.add(math.Vec3.init(past.x() * inward, past.y() * inward, std.math.clamp(past.z(), -half, half)));
+        const way = nearest.sub(origin).normalize();
+        const turn = way.sub(direction).length();
+        if (turn >= least) continue;
+        if (traceShotWithCapsules(origin, way, inputs.bvh, inputs.capsules).kind != .capsule) continue;
+        least = turn;
+        best = way;
+    }
+    return best;
+}
+
 /// Entry distance + surface normal for one resolved target hit.
 /// Returned by `intersectTarget`; consumed only inside
 /// `traceShotWithCapsules`. Two fields so the parent doesn't have
@@ -899,6 +931,9 @@ pub const UpdateInputs = struct {
     /// owns the storage; backing array is per-call and may be
     /// stack-resident.
     capsules: []const CapsuleTarget = &.{},
+    /// How far a shot that misses every target may turn to reach one, in
+    /// radians. 0 is no help, as everywhere but on a phone.
+    aim_help_rad: f32 = 0,
 };
 
 /// Per-tick rings the weapon may push onto. Bundled per CLAUDE
@@ -952,7 +987,7 @@ pub const UpdateOutputs = struct {
     /// Distance along the shot ray to this tick's contact. Valid iff
     /// `last_shot_kind != .miss`; 0 otherwise. Sim's hit log carries
     /// it so a checker can rebuild the contact point from the firer's
-    /// eye and look direction.
+    /// eye and look direction, unless `aim_help_rad` bent the shot.
     last_shot_distance_m: f32,
 };
 
@@ -1137,11 +1172,19 @@ pub fn tryFireShot(
     // every Pass 7.3-era call site — critical for the Phase 4
     // Pass 3 determinism replay gate.
     const eye = pawn.eyePosition(inputs.player);
-    const dir = pawn.lookDirection(inputs.player);
-    const shot = if (inputs.capsules.len == 0)
+    var dir = pawn.lookDirection(inputs.player);
+    var shot = if (inputs.capsules.len == 0)
         traceShot(eye, dir, inputs.bvh)
     else
         traceShotWithCapsules(eye, dir, inputs.bvh, inputs.capsules);
+    // From here on `dir` is where the shot really goes, tracer and all.
+    if (shot.kind != .capsule and inputs.aim_help_rad > 0) {
+        if (helpAim(eye, dir, &inputs)) |helped| {
+            dir = helped;
+            shot = traceShotWithCapsules(eye, dir, inputs.bvh, inputs.capsules);
+            assert(shot.kind == .capsule);
+        }
+    }
 
     // Pass 8.7.9 — surface the hit outcome to the caller so sim
     // can bump `lagcomp.capsule_hits_total` and (future) apply

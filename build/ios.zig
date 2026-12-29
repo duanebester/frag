@@ -23,6 +23,8 @@ const App = struct {
     title: []const u8,
     /// Its entry point.
     root: []const u8,
+    /// Its page in the iPhone's settings, or null.
+    settings: ?[]const u8,
 };
 
 const APPS = [_]App{
@@ -33,6 +35,7 @@ const APPS = [_]App{
         .name = "frag",
         .title = "frag",
         .root = "src/main.zig",
+        .settings = null,
     },
     .{
         .step = "ios-hunt",
@@ -41,6 +44,7 @@ const APPS = [_]App{
         .name = "fraghunt",
         .title = "Hog Hunt",
         .root = "src/hunt.zig",
+        .settings = hunt_settings,
     },
 };
 const MINIMUM_IOS: std.SemanticVersion = .{ .major = 18, .minor = 0, .patch = 0 };
@@ -122,6 +126,7 @@ fn addBundle(b: *std.Build, app: *const App, optimize: std.lang.Optimize, build_
         .title = app.title,
         .minimum = b.fmt("{d}.{d}", .{ MINIMUM_IOS.major, MINIMUM_IOS.minor }),
     }));
+    if (app.settings) |page| _ = files.add("Settings.bundle/Root.plist", page);
     return files;
 }
 
@@ -180,6 +185,30 @@ const info_plist =
     \\    </array>
     \\    <key>UIApplicationSceneManifest</key>
     \\    <dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
+    \\</dict>
+    \\</plist>
+    \\
+;
+
+/// `engine.zig` reads the switch by its key when the app comes to the front.
+const hunt_settings =
+    \\<?xml version="1.0" encoding="UTF-8"?>
+    \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    \\<plist version="1.0">
+    \\<dict>
+    \\    <key>PreferenceSpecifiers</key>
+    \\    <array>
+    \\        <dict>
+    \\            <key>Type</key><string>PSGroupSpecifier</string>
+    \\            <key>FooterText</key><string>Bends a shot that narrowly misses a hog slightly onto it.</string>
+    \\        </dict>
+    \\        <dict>
+    \\            <key>Type</key><string>PSToggleSwitchSpecifier</string>
+    \\            <key>Title</key><string>Aim help</string>
+    \\            <key>Key</key><string>aim_help</string>
+    \\            <key>DefaultValue</key><true/>
+    \\        </dict>
+    \\    </array>
     \\</dict>
     \\</plist>
     \\

@@ -162,6 +162,8 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
 - A hard tap on its upper or lower edge changes between the honey badger and
   the sniper. On a Mac, Q does.
 - Flicking the phone's right side away from you swings the gun, like F on a Mac.
+- A shot that narrowly misses a hog bends slightly onto it. To turn that off,
+  open Settings → Apps → Hog Hunt → Aim help. A Mac never does it.
 
 ### Hog Hunt's flags
 
@@ -188,7 +190,9 @@ their tusks kill you, and then nobody guards the farm.
 
 On foot you are the prey. A hog that you walk up to turns on you, faster than
 you can back away, and up to two more come to help it. On the Mac its skull
-stops a round while it runs, so a charging hog takes five hits. While you are
+stops a round while it charges, so that takes five hits. Before any charge a
+hog squeals and stands with its head down for a moment, so turn to the side you
+hear it on. While you are
 off the stand the others go for the farm.
 
 The row of bars at the bottom is the farm, from west to east. A bar turns orange

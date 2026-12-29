@@ -822,6 +822,7 @@ fn initPhone(self: *Engine, kit: touches.Kit) void {
     self.input_ring = .{};
     self.input_owner = .{ .ring = &self.input_ring };
     self.touch.initInPlace(phoneArea(self), kit);
+    self.touch.aim_helps = uikit.isSwitchedOn(AIM_HELP_KEY);
     self.motion.initInPlace();
 
     self.running = true;
@@ -836,6 +837,9 @@ fn initPhone(self: *Engine, kit: touches.Kit) void {
     self.display_sync = true;
     self.sync_changed_ns = 0;
 }
+
+/// Its switch is in `build/ios.zig`.
+const AIM_HELP_KEY = "aim_help";
 
 fn phoneArea(self: *const Engine) touches.Area {
     const size = uikit.viewSize(self.ns_view);
@@ -864,6 +868,7 @@ fn onTouch(context: *anyopaque, touch: uikit.Touch) void {
 /// Before a frame reads its input: what the phone's sensors felt since the
 /// last one.
 pub fn feelPhone(self: *Engine) void {
+    self.sim.host_aim_help_rad = self.touch.aimHelp(self.input_state.look_scale);
     if (!self.touch.kit.motion) return;
     const right: f32 = switch (uikit.side()) {
         .bottom_right => -1,
@@ -908,6 +913,9 @@ fn onPhonePause(context: *anyopaque, paused: bool) void {
     if (paused) {
         self.touch.liftAll(&self.input_ring, clock.nowNanoseconds());
         self.motion.initInPlace();
+    } else {
+        // They may come from there.
+        self.touch.aim_helps = uikit.isSwitchedOn(AIM_HELP_KEY);
     }
     vsync.setPaused(self.display_link, paused);
     coreaudio.setPaused(&self.audio, paused);

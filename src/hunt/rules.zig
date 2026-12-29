@@ -145,6 +145,45 @@ test "hunt: the host hits a hog along its whole length, whichever way it faces, 
     }
 }
 
+test "hunt: with aim help a near miss hits the hog and the tracer shows it, and nothing else changes" {
+    // A hog broadside at 8 m, whose snout ends 0.99 m to the side. The help is
+    // 0.02 radians, so it reaches 16 cm there.
+    const Case = struct { aside: f32, help: f32, hits: u32 };
+    for ([_]Case{
+        .{ .aside = 1.07, .help = 0, .hits = 0 },
+        .{ .aside = 1.07, .help = 0.02, .hits = 1 },
+        .{ .aside = -1.05, .help = 0.02, .hits = 1 },
+        .{ .aside = 1.25, .help = 0.02, .hits = 0 },
+        .{ .aside = 0.80, .help = 0.02, .hits = 1 },
+    }) |case| {
+        var rig = try stand.TestRig.init(testing.allocator);
+        defer rig.deinit(testing.allocator);
+        const pp = try stand.allocPeerPlayers(testing.allocator);
+        defer testing.allocator.destroy(pp);
+        var stub: stand.FireWithViewTickStub = .{ .target_slot = 999, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
+        driver.simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), stand.fireWithViewTickLookupFn);
+        rig.sim.rules = &rules;
+        rig.sim.host_aim_help_rad = case.help;
+        peers.peerActivate(pp, 0, math.Vec3.init(8, 0, 1), std.math.pi / 2.0);
+        var cmd = input_state.zero_command;
+        for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+        stand.aimLookAt(&rig.sim.player, math.Vec3.init(8, case.aside, 0.60));
+        const yaw = rig.sim.player.yaw;
+        cmd.fire = 1;
+        driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+        try testing.expectEqual(1, rig.sim.weapon.shots_fired);
+        try testing.expectEqual(case.hits, rig.sim.host_capsule_hits_landed);
+        // The view stays where the player looks. Only the shot bends.
+        try testing.expectEqual(yaw, rig.sim.player.yaw);
+        const end = rig.tracer_ring.tracers[0].end;
+        if (case.hits == 1) try testing.expect(@abs(end.y()) < 1.0 and end.x() < 9);
+        // Straight on, to the wall behind it.
+        if (case.hits == 0) try testing.expect(end.x() > 9);
+        // A shot that hits anyway goes where it was aimed.
+        if (case.aside == 0.80) try testing.expectApproxEqAbs(@tan(yaw), end.y() / end.x(), 1e-3);
+    }
+}
+
 test "hunt: a rifle kills a hog with one round to the head or five to the body" {
     // Broadside, eight metres ahead, so the head is on one side of the middle
     // and the rump on the other. Against a player the head shot would not kill

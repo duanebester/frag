@@ -38,6 +38,9 @@ const BUTTON_SLACK: f32 = 6;
 pub const Kit = struct {
     /// Turning the phone aims too (`motion.zig`).
     motion: bool = false,
+    /// How far a near miss may bend onto a target, in radians, unless the player
+    /// turns that off in the iPhone's settings (`build/ios.zig`).
+    aim_help_rad: f32 = 0,
     buttons: std.EnumSet(Button) = .initMany(&.{ .fire, .zoom, .jump, .reload, .grenade, .melee, .stats }),
 };
 
@@ -45,6 +48,9 @@ pub const Kit = struct {
 /// (`motion.zig`), and an empty gun reloads by itself.
 pub const HUNT: Kit = .{
     .motion = true,
+    // 20 cm at 20 m. A scripted hunter with unsteady hands then lands 36 shots
+    // in a hundred instead of 26. Twice as much help makes it 50.
+    .aim_help_rad = 0.01,
     .buttons = .initMany(&.{ .fire, .zoom, .stats }),
 };
 
@@ -70,6 +76,8 @@ pub const Controls = struct {
     stick_origin: Point,
     /// When a finger last landed, or 0 for never. It shakes the phone.
     landed_ns: u64,
+    /// What the player chose in the iPhone's settings.
+    aim_helps: bool,
 
     pub fn initInPlace(self: *Controls, area: Area, kit: Kit) void {
         assert(area.width > 0);
@@ -79,6 +87,15 @@ pub const Controls = struct {
         self.finger_count = 0;
         self.stick_origin = .{ .x = 0, .y = 0 };
         self.landed_ns = 0;
+        self.aim_helps = true;
+    }
+
+    /// How far a near miss bends right now. `look_scale` is how much a scope
+    /// narrows the view, so the help looks equally small through any of them.
+    pub fn aimHelp(self: *const Controls, look_scale: f32) f32 {
+        assert(look_scale > 0);
+        assert(look_scale <= 1);
+        return if (self.aim_helps) self.kit.aim_help_rad * look_scale else 0;
     }
 
     /// A finger landed.

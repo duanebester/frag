@@ -147,6 +147,16 @@ pub fn side() Side {
     return if (orientation == ORIENTATION_BOTTOM_LEFT) .bottom_left else .bottom_right;
 }
 
+/// A switch from the app's page in the iPhone's settings. It is on until the
+/// player turns it off.
+pub fn isSwitchedOn(key: [:0]const u8) bool {
+    assert(key.len > 0);
+    const defaults = objc.msg0(objc.Id, objc.cls("NSUserDefaults"), objc.sel("standardUserDefaults"));
+    assert(defaults != null);
+    const chosen = objc.msg(objc.Id, defaults, objc.sel("objectForKey:"), .{nsString(key)});
+    return chosen == null or objc.msg0(bool, chosen, objc.sel("boolValue"));
+}
+
 fn nsString(text: [:0]const u8) objc.Id {
     assert(text.len > 0);
     return objc.msg(objc.Id, objc.cls("NSString"), objc.sel("stringWithUTF8String:"), .{@as([*:0]const u8, text.ptr)});
