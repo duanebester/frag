@@ -81,6 +81,9 @@ const TAKEN_BACK: u32 = 2;
 /// 3.2, and it went 0.5 radians. Nobody has recorded a flick yet.
 const FLICK_SPEED: f32 = 4.5;
 const FLICK_ANGLE: f32 = 0.2;
+/// A turn this fast is worth a note even if it was no flick, to see how close
+/// it came.
+const FLICK_NOTE: f32 = 2.5;
 /// Slower than this the phone rests, or has turned around.
 const FLICK_REST: f32 = 0.5;
 /// How much of the turn has to be about the picture's upright axis.
@@ -113,8 +116,8 @@ pub const Feeling = struct {
 const Step = struct { x: f32 = 0, y: f32 = 0 };
 
 /// A turn of the phone's right side away from the player, while it lasts: how
-/// far, and what the view made of it.
-const Flick = struct { angle: f32 = 0, step: Step = .{} };
+/// far, how fast at most, and what the view made of it.
+const Flick = struct { angle: f32 = 0, fastest: f32 = 0, step: Step = .{} };
 
 /// `waiting` for a thumb to be reported, then `resting` until the phone is still.
 const Tap = enum { ready, waiting, resting };
@@ -198,10 +201,12 @@ pub const Motion = struct {
         const resting = self.flicked_ns != 0 and now_ns - self.flicked_ns < FLICK_NS;
         if (self.away > 0) self.away = if (resting) @max(self.away + speed * seconds, 0) else 0;
         if (speed < FLICK_REST) {
+            if (self.flick.fastest > FLICK_NOTE and !resting) log.note("[motion] no flick: {d:.1} rad/s at most, {d:.2} rad\n", .{ self.flick.fastest, self.flick.angle });
             self.flick = .{};
             return;
         }
         self.flick.angle += speed * seconds;
+        self.flick.fastest = @max(self.flick.fastest, speed);
         self.flick.step.x += step.x;
         self.flick.step.y += step.y;
         const quick = speed > FLICK_SPEED and speed > FLICK_SHARE * feeling.turn.length();
