@@ -156,6 +156,7 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
 - Drag on the open part of the right side to turn further than your arms do.
   The phone does not aim while that thumb is down, so swing it back to where it
   is comfortable and then lift the thumb.
+- JUMP gets you out of the way of a charging hog.
 - A thumb on FIRE does not stop the phone from aiming.
 - A hard tap on the left or right side of the phone switches between bare eyes,
   night vision and thermal.
@@ -191,7 +192,8 @@ up to six once the herd is experienced. The others stay hidden. Eight hits from
 their tusks kill you, and then nobody guards the farm.
 
 On foot you are the prey. A hog that you walk up to turns on you, faster than
-you can back away, and up to two more come to help it. On the Mac its skull
+you can back away, and up to two more come to help it. On an iPhone it is only
+one more, and they are slower. On the Mac its skull
 stops a round while it charges, so that takes five hits. Before any charge a
 hog squeals and stands with its head down for a moment, so turn to the side you
 hear it on. While you are
