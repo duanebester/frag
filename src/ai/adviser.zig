@@ -2,32 +2,24 @@
 //! where, and what changes on the map. In between, the model may build on the
 //! map itself with the tools of `mason.zig`, one call per question.
 //!
-//! The model runs in another program that speaks the common chat protocol
-//! over HTTP, such as `llama-server`. A thread of its own does the waiting,
-//! so while a slow or missing model keeps it busy the director carries on
-//! alone, and only ever sees a finished, checked answer.
+//! A courier (`courier.zig`) does the waiting on a thread of its own, so
+//! while a slow or missing model keeps it busy the director carries on alone,
+//! and only ever sees a finished, checked answer.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
 const limits = @import("../limits.zig");
 
+const couriers = @import("courier.zig");
 const masons = @import("mason.zig");
 const plays = @import("plays.zig");
 const tactics = @import("tactics.zig");
 const socket = @import("../platform/socket.zig");
-const stream = @import("../platform/stream.zig");
 
-/// A thinking model on this machine takes three to eight seconds.
-const PATIENCE_S: u32 = 20;
 /// Enough thought to weigh a plan. Without a cap it took up to half a
 /// minute, and the fight had moved on.
 const THINKING_TOKENS: u32 = 256;
-/// How often the thread looks for a question, in milliseconds.
-const POLL_MS: u32 = 20;
-/// Rest after a failure, so a missing server is not hammered.
-const RETRY_MS: u32 = 3000;
-
 const RULES =
     "You command the red team of bots in an arena shooter against blue. Lead them like a well drilled team and keep the match tense, varied and fair. " ++
     "Pick the next team play; the bots aim, dodge and shoot by themselves. Plays:\n" ++
@@ -97,16 +89,9 @@ const Name = struct {
     }
 };
 
-/// Who may touch the shared fields: the director in `idle` and `answered`, the
-/// thread in `asked`.
-const State = enum(u8) { idle, asked, answered, failed };
-
 /// ~92 KiB. Heap-allocate it.
 pub const Adviser = struct {
-    endpoint: socket.Endpoint,
-    state: std.atomic.Value(State),
-    stopping: std.atomic.Value(bool),
-    thread: std.Thread,
+    courier: couriers.Courier,
     /// What the last question was about.
     subject: Subject,
     /// The question, or the messages of a conversation as JSON.
@@ -126,29 +111,22 @@ pub const Adviser = struct {
 
     pub fn start(self: *Adviser, endpoint: socket.Endpoint) !void {
         assert(endpoint.host_port != 0);
-        self.endpoint = endpoint;
-        self.state = .init(.idle);
-        self.stopping = .init(false);
         self.subject = .order;
         self.question_len = 0;
         self.place_count = 0;
         self.choice_count = 0;
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
-        assert(self.state.raw == .idle);
+        try self.courier.start(endpoint, self, consult);
+        assert(self.ready());
     }
 
     /// Ends the thread. A reply still on its way is dropped.
     pub fn stop(self: *Adviser) void {
-        assert(!self.stopping.raw);
-        self.stopping.store(true, .release);
-        self.thread.join();
-        assert(self.stopping.raw);
+        self.courier.stop();
     }
 
     /// Whether a new question can be asked now.
     pub fn ready(self: *const Adviser) bool {
-        assert(!self.stopping.raw);
-        return self.state.load(.acquire) == .idle;
+        return self.courier.ready();
     }
 
     /// Hand over a question about tick `t`. Only when `ready`. The names
@@ -180,57 +158,22 @@ pub const Adviser = struct {
         self.subject = subject;
         @memcpy(self.question[0..question.len], question);
         self.question_len = @intCast(question.len);
-        self.state.store(.asked, .release);
+        self.courier.send();
     }
 
     /// The answer, once. An error means the model could not be reached or
     /// made no sense; `subject` still says what it was asked about.
     pub fn take(self: *Adviser) error{NoAnswer}!?Finished {
-        const state = self.state.load(.acquire);
-        assert(!self.stopping.raw);
-        switch (state) {
-            .idle, .asked => return null,
-            .answered => {
-                const finished: Finished = switch (self.subject) {
-                    .order => .{ .order = self.answer },
-                    .map => .{ .map = self.reply_to_map },
-                };
-                self.state.store(.idle, .release);
-                return finished;
-            },
-            .failed => {
-                self.state.store(.idle, .release);
-                return error.NoAnswer;
-            },
-        }
+        if (!try self.courier.arrived()) return null;
+        return switch (self.subject) {
+            .order => .{ .order = self.answer },
+            .map => .{ .map = self.reply_to_map },
+        };
     }
 };
 
-fn run(self: *Adviser) void {
-    assert(self.endpoint.host_port != 0);
-    var rest_ms: u32 = 0;
-    while (!self.stopping.load(.acquire)) {
-        nap(POLL_MS);
-        rest_ms -|= POLL_MS;
-        if (rest_ms > 0 or self.state.load(.acquire) != .asked) continue;
-        consult(self) catch {
-            rest_ms = RETRY_MS;
-            self.state.store(.failed, .release);
-            continue;
-        };
-        self.state.store(.answered, .release);
-    }
-}
-
-pub fn nap(milliseconds: u32) void {
-    assert(milliseconds > 0);
-    assert(milliseconds < 1000);
-    const request: std.c.timespec = .{ .sec = 0, .nsec = @as(isize, milliseconds) * std.time.ns_per_ms };
-    _ = std.c.nanosleep(&request, null); // Waking early only means looking sooner.
-}
-
-fn consult(self: *Adviser) !void {
-    assert(self.state.raw == .asked);
+fn consult(context: *anyopaque) !void {
+    const self: *Adviser = @ptrCast(@alignCast(context));
     assert(self.question_len > 0);
     var body: [limits.MAX_ADVISER_REQUEST_BYTES - 512]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&body);
@@ -238,10 +181,7 @@ fn consult(self: *Adviser) !void {
         .order => try writeOrder(self, &writer),
         .map => try writeTools(self, &writer),
     }
-    const text = writer.buffered();
-    const request = try std.fmt.bufPrint(&self.request, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n" ++
-        "Content-Type: application/json\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n{s}", .{ text.len, text });
-    const reply = try stream.exchange(self.endpoint, request, &self.reply, PATIENCE_S, &self.stopping);
+    const reply = try self.courier.post(writer.buffered(), &self.request, &self.reply);
     switch (self.subject) {
         .order => try read(reply, &self.scratch, &self.answer),
         .map => try readCall(reply, &self.scratch, self.places[0..self.place_count], &self.reply_to_map),
@@ -332,23 +272,6 @@ fn tool(name: []const u8, description: []const u8, parameters: anytype) Declared
     return .{ .function = .{ .name = name, .description = description, .parameters = parameters } };
 }
 
-/// The JSON of a whole HTTP reply.
-fn bodyOf(reply: []const u8) error{Refused}![]const u8 {
-    if (!std.mem.startsWith(u8, reply, "HTTP/1.1 200")) return error.Refused;
-    const split = std.mem.indexOf(u8, reply, "\r\n\r\n") orelse return error.Refused;
-    assert(split + 4 <= reply.len);
-    return reply[split + 4 ..];
-}
-
-/// Copy what fits of a text that is only printed. Anything but plain
-/// letters could garble the terminal.
-fn plain(text: []const u8, out: *[limits.MAX_ADVISER_REASON_BYTES]u8) u32 {
-    const length = @min(text.len, out.len);
-    for (out[0..length], text[0..length]) |*to, char| to.* = if (std.ascii.isPrint(char)) char else ' ';
-    assert(length <= out.len);
-    return @intCast(length);
-}
-
 /// Take the tool call out of a whole HTTP reply. An answer without one means
 /// that the map may stay as it is.
 fn readCall(reply: []const u8, scratch: []u8, places: []const []const u8, out: *Reply) !void {
@@ -358,10 +281,10 @@ fn readCall(reply: []const u8, scratch: []u8, places: []const []const u8, out: *
     const Use = struct { function: struct { name: masons.Tool, arguments: []const u8 } };
     const Chat = struct { choices: []const struct { message: struct { content: ?[]const u8 = null, tool_calls: []const Use = &.{} } } };
     const lenient: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-    const chat = try std.json.parseFromSliceLeaky(Chat, memory.allocator(), try bodyOf(reply), lenient);
+    const chat = try std.json.parseFromSliceLeaky(Chat, memory.allocator(), try couriers.bodyOf(reply), lenient);
     if (chat.choices.len == 0) return error.Refused;
     const message = &chat.choices[0].message;
-    out.word_count = plain(message.content orelse "", &out.words);
+    out.word_count = couriers.plain(message.content orelse "", &out.words);
     out.call = null;
     if (message.tool_calls.len == 0) return;
     const use = &message.tool_calls[0].function;
@@ -396,13 +319,13 @@ fn read(reply: []const u8, scratch: []u8, answer: *Answer) !void {
     const Chat = struct { choices: []const struct { message: struct { content: []const u8 } } };
     const Order = struct { play: plays.Kind, place: []const u8, by: []const u8, changes: []const []const u8, why: []const u8 };
     const lenient: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-    const chat = try std.json.parseFromSliceLeaky(Chat, memory.allocator(), try bodyOf(reply), lenient);
+    const chat = try std.json.parseFromSliceLeaky(Chat, memory.allocator(), try couriers.bodyOf(reply), lenient);
     if (chat.choices.len == 0) return error.Refused;
     const order = try std.json.parseFromSliceLeaky(Order, memory.allocator(), chat.choices[0].message.content, lenient);
     answer.kind = order.play;
     answer.place = try .init(order.place);
     answer.by = try .init(order.by);
-    answer.reason_len = plain(order.why, &answer.reason);
+    answer.reason_len = couriers.plain(order.why, &answer.reason);
     if (order.changes.len > answer.changes.len) return error.Refused;
     for (order.changes, answer.changes[0..order.changes.len]) |change, *out| out.* = try .init(change);
     answer.change_count = @intCast(order.changes.len);
@@ -484,7 +407,7 @@ test "adviser: nobody listening is a failed answer, not a hang" {
     for (0..500) |_| {
         const answer = adviser.take() catch return;
         try testing.expectEqual(null, answer);
-        nap(10);
+        couriers.nap(10);
     }
     return error.TestUnexpectedResult;
 }

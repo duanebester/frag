@@ -23,7 +23,7 @@ const assert = std.debug.assert;
 
 const accel = @import("../core/bvh.zig");
 const additions = @import("../geom/addition.zig");
-const advisers = @import("adviser.zig");
+const couriers = @import("courier.zig");
 const geom = @import("../geom/comptime.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
@@ -276,7 +276,7 @@ pub const Architect = struct {
             .trial => self.examine(),
             .search => |*wish| self.search(wish),
         };
-        while (self.dark.load(.acquire) and !self.stopping.load(.acquire)) advisers.nap(POLL_MS);
+        while (self.dark.load(.acquire) and !self.stopping.load(.acquire)) couriers.nap(POLL_MS);
         self.turn.store(.ready, .release);
     }
 
@@ -401,7 +401,7 @@ fn explorer(self: *Architect) void {
     assert(self.map.pieces.len > 0);
     while (!self.stopping.load(.acquire)) {
         if (self.turn.load(.acquire) == .asked) self.work();
-        advisers.nap(POLL_MS);
+        couriers.nap(POLL_MS);
     }
 }
 
@@ -414,7 +414,7 @@ fn lighter(self: *Architect) void {
             light.run(light.context, self.bvh, &self.plan, &self.stopping);
             self.dark.store(false, .release);
         }
-        advisers.nap(POLL_MS);
+        couriers.nap(POLL_MS);
     }
 }
 

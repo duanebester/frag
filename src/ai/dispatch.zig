@@ -30,6 +30,7 @@ const log = @import("../core/log.zig");
 
 const additions = @import("../geom/addition.zig");
 const advisers = @import("adviser.zig");
+const couriers = @import("courier.zig");
 const architects = @import("architect.zig");
 const directors = @import("director.zig");
 const drills = @import("drill.zig");
@@ -44,7 +45,7 @@ const squads = @import("squad.zig");
 const stages = @import("../sim/stage.zig");
 const tactics = @import("tactics.zig");
 
-pub const nap = advisers.nap;
+pub const nap = couriers.nap;
 /// How often the thread looks for a new state, in milliseconds.
 const POLL_MS: u32 = 10;
 /// Orders older than this describe a fight that has moved on.
