@@ -117,8 +117,11 @@ pub fn boxVertices(piece: anytype) [PIECE_VERTS]mesh.Vertex {
     for (faces, 0..) |face, index| {
         var normal = face[2].sub(face[0]).cross(face[3].sub(face[1])).normalize();
         normal.v[3] = @floatFromInt(@backingInt(piece.material));
+        // Faces 2 and 4 of a rod's box lie inside the rod. Pixels of them used
+        // to show through its ends, so they shrink to a point.
+        const buried = piece.round and (index == 2 or index == 4);
         for (face, 0..) |corner, k| {
-            var position = corner;
+            var position = if (buried) face[0] else corner;
             position.v[3] = @floatFromInt(@backingInt(piece.joint));
             out[index * 4 + k] = .{ .position = position, .normal = normal };
             // Faces 3 and 5 are the outer ones of a rod's box. Their first two

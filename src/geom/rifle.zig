@@ -210,7 +210,7 @@ fn flashSpike(reach: [3]f32, half: f32) Piece {
 
 const PIECES_MAX = limits.MAX_GUN_PIECES + back_hand.len + front_hand.len + flash_spikes.len + 1;
 
-/// Room to build one gun: about 300 KB, so it goes on the heap.
+/// Room to build one gun: about 640 KB, so it goes on the heap.
 pub const Workbench = struct {
     pieces: [PIECES_MAX]Piece,
     vertices: [PIECES_MAX * plates.PIECE_VERTS]mesh.Vertex,

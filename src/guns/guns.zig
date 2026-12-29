@@ -152,16 +152,17 @@ fn wholeFault(text: *const Text) ?[]const u8 {
 
 /// Boxes in a rod with eight sides.
 const FLAT_BOXES: u32 = 4;
-/// And in a round one. With 24 sides the corners of a scope still showed on a
-/// 5K screen. With 40 they stand out by half a pixel there.
-const ROUND_BOXES: u32 = 20;
+/// And in a round one. On a 5K screen the corners of a scope stand out by half
+/// a pixel with 40 sides, which still shows. With 80 it is an eighth of one, so
+/// the outline is a circle as far as the pixels can tell.
+const ROUND_BOXES: u32 = 40;
 
 /// Add one part, or say why it does not fit.
 fn appendPart(pieces: *std.ArrayList(rifle.Piece), part: Part) !?[]const u8 {
-    var rod_boxes: [ROUND_BOXES]rifle.Piece = undefined;
     var box: rifle.Piece = undefined;
-    const added: []const rifle.Piece = switch (part) {
-        .box => |b| added: {
+    var flat: [FLAT_BOXES]rifle.Piece = undefined;
+    const outline: []const rifle.Piece = switch (part) {
+        .box => |b| outline: {
             box = .{
                 .from = b.from,
                 .to = b.to,
@@ -171,12 +172,12 @@ fn appendPart(pieces: *std.ArrayList(rifle.Piece), part: Part) !?[]const u8 {
                 .material = materialOf(b.material),
                 .joint = jointOf(b.moves),
             };
-            break :added (&box)[0..1];
+            break :outline (&box)[0..1];
         },
-        .rod => |r| added: {
+        .rod => |r| outline: {
             // The boxes compare equal radii, which NaN never is.
             if (!std.math.isFinite(r.from_radius) or !std.math.isFinite(r.to_radius)) return "has a radius that is not a number";
-            const core: rifle.Piece = .{
+            box = .{
                 .from = r.from,
                 .to = r.to,
                 .from_half = @splat(r.from_radius),
@@ -185,16 +186,17 @@ fn appendPart(pieces: *std.ArrayList(rifle.Piece), part: Part) !?[]const u8 {
                 .material = materialOf(r.material),
                 .joint = jointOf(r.moves),
             };
-            if (r.round) {
-                rod_boxes = plates.rod(ROUND_BOXES, core);
-                break :added &rod_boxes;
-            }
-            rod_boxes[0..FLAT_BOXES].* = plates.rod(FLAT_BOXES, core);
-            break :added rod_boxes[0..FLAT_BOXES];
+            flat = plates.rod(FLAT_BOXES, box);
+            break :outline &flat;
         },
     };
+    // A round rod is checked as the eight-sided one around it. Its own boxes
+    // are slivers, which would be too thin to draw if they stood alone.
+    for (outline) |*piece| if (rifle.fault(piece)) |reason| return reason;
+    var round: [ROUND_BOXES]rifle.Piece = undefined;
+    if (box.round) round = plates.rod(ROUND_BOXES, box);
+    const added: []const rifle.Piece = if (box.round) &round else outline;
     assert(added.len > 0);
-    for (added) |*piece| if (rifle.fault(piece)) |reason| return reason;
     if (pieces.items.len + added.len > limits.MAX_GUN_PIECES) {
         return std.fmt.comptimePrint("is one too many: a gun may have {d} boxes, a rod counts as {d} and a round one as {d}", .{ limits.MAX_GUN_PIECES, FLAT_BOXES, ROUND_BOXES });
     }
