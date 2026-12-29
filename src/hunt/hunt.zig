@@ -53,6 +53,8 @@ const HOG_AWAY_TICKS: u32 = limits.HUNT_TIME_LIMIT_TICKS + 2 * limits.MATCH_OVER
 const BUILD_AHEAD_TICKS: u32 = 4 * limits.MAX_SUBSTEPS_PER_FRAME;
 /// How high a good's bar floats, above the goods and the hogs that ram them.
 const MARK_Z: f32 = 1.8;
+/// A squeal is never fainter than from here. Nobody hears past 32 m.
+const SQUEAL_FAR_M: f32 = 10;
 /// How long the screen says which goggles are on.
 const NOTE_NS: u64 = 1500 * std.time.ns_per_ms;
 
@@ -244,6 +246,10 @@ fn referee(self: *Hunt, shooter: *engine.Engine, now_ns: u64) void {
         engine.redrawLevel(shooter, patch.first, patch.vertices, shooter.ao.slice()[patch.first..][0..patch.vertices.len]);
         log.note("hunt: {s} wrecked, {d} of {d}\n", .{ @tagName(good.ware), self.farm.wrecked(), farms.WRECKS_TO_WIN });
     }
+    for (0..limits.MAX_HOGS) |_| {
+        const from = self.herd.nextSqueal() orelse break;
+        damage.play(sim, sounds.SOUND_ID_SQUEAL, sounds.HURT_VOICE_PRIORITY, heardAt(sim.player.position, from));
+    }
     if (self.memory.changed and sim.match.phase == .over) keep(self);
     if (sim.match.phase == .live) {
         self.ready = false;
@@ -256,6 +262,16 @@ fn referee(self: *Hunt, shooter: *engine.Engine, now_ns: u64) void {
     self.level_number += 1;
     build(self, shooter, &plans.fromSeed(now_ns));
     log.note("hunt: level {d}, seed {d}, built in {d} us\n", .{ self.level_number, now_ns, (clock.nowNanoseconds() - now_ns) / 1000 });
+}
+
+/// Where a squeal seems to come from: the right way, but never so far off that
+/// it is faint, because a charge may start at the other end of the field.
+fn heardAt(ear: math.Vec3, from: math.Vec3) math.Vec3 {
+    assert(ear.isFinite());
+    assert(from.isFinite());
+    const way = from.sub(ear);
+    const far = way.length();
+    return if (far > SQUEAL_FAR_M) ear.add(way.scale(SQUEAL_FAR_M / far)) else from;
 }
 
 /// Who has won: the herd once it has wrecked enough, whose first slot stands
@@ -398,6 +414,16 @@ test "hunt: the herd wins with the farm, the hunter with the last hog or the clo
         _ = farm.ram(index);
     };
     try testing.expectEqual(0, winnerOf(&farm, 1, &state).?);
+}
+
+test "hunt: a squeal comes from where the hog is, and from nearer if that is far off" {
+    const ear = math.Vec3.init(3, 60, 1);
+    const near = math.Vec3.init(3, 55, 1);
+    try testing.expectEqual(near, heardAt(ear, near));
+    // At the far side of the field, to the south west.
+    const heard = heardAt(ear, math.Vec3.init(-27, 20, 1)).sub(ear);
+    try testing.expectApproxEqAbs(-6, heard.x(), 1e-3);
+    try testing.expectApproxEqAbs(-8, heard.y(), 1e-3);
 }
 
 test "hunt: one press changes the goggles once, says so for a moment, and three come back" {

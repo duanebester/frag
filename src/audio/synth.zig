@@ -359,6 +359,33 @@ fn finishShot(comptime n: u32, comptime dry: [n]f32) [n]i16 {
     return out;
 }
 
+/// An angry pig: a voice that jumps up and slides down, torn by a rattle in the
+/// throat. Its overtones sit where phone and laptop speakers are loudest.
+pub fn squeal(comptime seed: u64, comptime duration_s: f32) [samplesFor(duration_s)]i16 {
+    comptime assert(duration_s >= 0.2); // Shorter is a chirp.
+    @setEvalBranchQuota(8_000_000);
+    const n = comptime samplesFor(duration_s);
+    const fs: f32 = @floatFromInt(limits.AUDIO_SAMPLE_RATE);
+    var rng = std.Random.Xoshiro256.init(seed);
+    var out: [n]i16 = @splat(0);
+    var phase: f32 = 0;
+    for (&out, 0..) |*sample, i| {
+        const t: f32 = @as(f32, @floatFromInt(i)) / fs;
+        const share = t / duration_s;
+        const high: i32 = @bitCast(@as(u32, @truncate(rng.next() >> 32)));
+        const white: f32 = @as(f32, @floatFromInt(high)) / 2147483648.0;
+        const pitch = 620.0 + 780.0 * @sin(std.math.pi * @sqrt(share)) + 30.0 * @sin(2.0 * std.math.pi * 31.0 * t);
+        phase = @rem(phase + 2.0 * std.math.pi * pitch / fs, 2.0 * std.math.pi);
+        const voice = @sin(phase) + 0.6 * @sin(2.0 * phase) + 0.35 * @sin(3.0 * phase);
+        const rattle = 0.7 + 0.3 * @sin(2.0 * std.math.pi * 74.0 * t);
+        const loud = @min(1.0, t / 0.015) * @min(1.0, 3.0 * (1.0 - share));
+        const driven = 1.8 * (voice * rattle + 0.25 * white) * loud;
+        assert(std.math.isFinite(driven));
+        sample.* = @intFromFloat(driven / (1.0 + @abs(driven)) * 31000.0);
+    }
+    return out;
+}
+
 /// Stone dragged over steel: dark noise that shudders, over a low drone.
 pub fn rumble(comptime seed: u64, comptime duration_s: f32) [samplesFor(duration_s)]i16 {
     @setEvalBranchQuota(4_000_000);

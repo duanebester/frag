@@ -22,6 +22,7 @@
 //!  12 — `SOUND_ID_BLAST`    (a grenade goes off).
 //!  18 — `SOUND_ID_SNIPER`   (one heavy shot).
 //!  19 — `SOUND_ID_LIFT`     (somebody steps into a lift).
+//!  20 — `SOUND_ID_SQUEAL`   (a hog is about to charge).
 //!
 //! Enemy-hit confirm (hitsound) note
 //! ---------------------------------
@@ -267,6 +268,10 @@ const lift_pcm: [synth.samplesFor(0.900)]i16 = synth.envelope(
     .{ .attack_ms = 110, .decay_ms = 700, .peak_gain = 0.9, .sustain_gain = 0.9 },
 );
 
+pub const SOUND_ID_SQUEAL: u8 = 20;
+
+const squeal_pcm = synth.squeal(0x5351_4C4C, 0.60); // seed "SQLL"
+
 /// How far each playing may stray from the recorded pitch, as a share. The
 /// same recording twice in a row is what makes a burst sound like a machine.
 /// Tones that carry a meaning, such as a headshot, always sound the same.
@@ -275,7 +280,7 @@ pub fn pitchSpread(sound_id: u8) f32 {
     return switch (sound_id) {
         FIRE, SNIPER => 0.035,
         IMPACT, SOUND_ID_CLINK => 0.08,
-        SOUND_ID_STEP, SOUND_ID_OWN_STEP, SOUND_ID_JUMP, SOUND_ID_LAND => 0.10,
+        SOUND_ID_STEP, SOUND_ID_OWN_STEP, SOUND_ID_JUMP, SOUND_ID_LAND, SOUND_ID_SQUEAL => 0.10,
         else => 0,
     };
 }
@@ -355,6 +360,7 @@ const sounds: [limits.MAX_SOUND_IDS]Sound = .{
     .{ .pcm_ptr = &land_pcm, .pcm_len = land_pcm.len, .gain = 0.60 }, // 17 landing
     .{ .pcm_ptr = &sniper_pcm, .pcm_len = sniper_pcm.len, .gain = 1.0 }, // 18 sniper
     .{ .pcm_ptr = &lift_pcm, .pcm_len = lift_pcm.len, .gain = 0.7 }, // 19 lift
+    .{ .pcm_ptr = &squeal_pcm, .pcm_len = squeal_pcm.len, .gain = 0.8 }, // 20 squeal
 };
 
 /// Look up a sound by `sound_id`. Returns the silence sentinel for
@@ -471,7 +477,8 @@ test "totalBytes: sums all PCM lengths" {
         @as(u32, jump_pcm.len * @sizeOf(i16)) + // slot 16
         @as(u32, land_pcm.len * @sizeOf(i16)) + // slot 17
         @as(u32, sniper_pcm.len * @sizeOf(i16)) + // slot 18
-        @as(u32, lift_pcm.len * @sizeOf(i16)); // slot 19
+        @as(u32, lift_pcm.len * @sizeOf(i16)) + // slot 19
+        @as(u32, squeal_pcm.len * @sizeOf(i16)); // slot 20
     try testing.expectEqual(expected, totalBytes());
 }
 

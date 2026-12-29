@@ -697,7 +697,7 @@ pub const MAX_SOUND_DURATION_SAMPLES: u32 = 96000;
 /// Index 0 is reserved for silence so a stray `sound_id = 0` event is a
 /// no-op rather than a buffer-OOB read; indices 1..N hold the palette
 /// (`SOUND_ID_FIRE`, `SOUND_ID_IMPACT`, …). Every slot is in use.
-pub const MAX_SOUND_IDS: u32 = 20;
+pub const MAX_SOUND_IDS: u32 = 21;
 
 // =============================================================================
 // Window / platform (Phase 1)

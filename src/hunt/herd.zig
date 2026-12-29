@@ -58,6 +58,10 @@ const FIGHT_JOIN_M: f32 = 35;
 const FIGHT_LOST_M: f32 = 45;
 /// Share of a player's run. Nobody gets away from it by walking backwards.
 const FIGHT_PACE: f32 = 1.45;
+/// Before it goes for him, a hog squeals and lowers its head for this long, so
+/// that he can turn around. The nod is quick, or he would not see it.
+const WARN_TICKS: u32 = 3 * HZ / 4;
+const WARN_NOD_RAD_S: f32 = 5;
 /// It throws itself at him from here. The dash covers the last metre.
 const FIGHT_DASH_M: f32 = 2.7;
 /// It swerves on its way to him, by this angle and this often, and runs
@@ -156,6 +160,9 @@ const Hog = struct {
     /// The good it rams, or null, and when it may ram again.
     good: ?u8,
     ram_at: u32,
+    /// Until when it only threatens, and whether nobody has heard that yet.
+    warns_until: u32,
+    squeals: bool,
     /// Added to the way to the goal to get around something.
     detour: f32,
     /// Its own beat to swerve to, so that two do not move as one.
@@ -230,8 +237,20 @@ pub const Herd = struct {
         self.shot_length = 0;
         var state = options.seed;
         for (&self.hogs, 0..) |*hog, index| {
-            hog.* = .{ .stride = @as(u32, @intCast(index)) * SWERVE_TICKS / 3, .mood = .graze, .until = 0, .goal = math.Vec3.zero, .bale = null, .good = null, .ram_at = 0, .detour = 0, .random = rng.init(rng.splitMix64(&state)), .hp = 0, .position = math.Vec3.zero, .mark = math.Vec3.zero };
+            hog.* = .{ .stride = @as(u32, @intCast(index)) * SWERVE_TICKS / 3, .mood = .graze, .until = 0, .goal = math.Vec3.zero, .bale = null, .good = null, .ram_at = 0, .warns_until = 0, .squeals = false, .detour = 0, .random = rng.init(rng.splitMix64(&state)), .hp = 0, .position = math.Vec3.zero, .mark = math.Vec3.zero };
         }
+    }
+
+    /// Where a hog has just squealed, once for each time one did.
+    pub fn nextSqueal(self: *Herd) ?math.Vec3 {
+        assert(self.options.count <= limits.MAX_HOGS);
+        for (self.hogs[0..self.options.count]) |*hog| {
+            if (!hog.squeals) continue;
+            hog.squeals = false;
+            assert(hog.position.isFinite());
+            return hog.position;
+        }
+        return null;
     }
 };
 
@@ -276,6 +295,7 @@ pub fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.Fram
     ram(self, hog, me);
     decide(self, hog, t);
     if (hog.mood != .charge and stranded(me.position)) return climbDown(me, t);
+    if (threatens(hog, t)) return brace(self, me, t);
     if (hog.mood == .raid) hog.goal = approach(self, hog);
     if (hog.mood != .graze and t % FEEL_TICKS == slot % FEEL_TICKS) {
         const straight = onRamp(me.position) or (closing(self, hog, CLOSING_M) and std.meta.eql(hog.goal, goodAt(self, hog)));
@@ -292,13 +312,8 @@ fn startle(self: *const Herd, hog: *Hog, hurt: bool, t: u32) void {
     assert(hog.mood != .charge);
     if (hog.mood == .fight) return;
     if (provoked(self, hog, hurt)) {
-        hog.mood = .fight;
         hog.bale = null;
-        hog.good = null;
-        hog.detour = 0;
-        // It may have stood still until now, which is not being stuck.
-        hog.mark = self.options.hunter.position;
-        return;
+        return rouse(self, hog, .fight);
     }
     if (hurt) return bolt(self, hog, t);
     // A herd that raids together keeps its nerve. A stray hog does not.
@@ -307,6 +322,37 @@ fn startle(self: *const Herd, hog: *Hog, hurt: bool, t: u32) void {
     // spot.
     if (hog.mood == .bolt) return;
     if (hunterWithin(self, hog.position, HUNTER_NEAR_M) or (hog.mood != .cover and shotNear(self, hog.position))) bolt(self, hog, t);
+}
+
+/// Set a hog on the hunter, with a warning first.
+fn rouse(self: *const Herd, hog: *Hog, mood: Mood) void {
+    assert(hog.hp > 0);
+    assert(mood == .charge or mood == .fight);
+    hog.mood = mood;
+    hog.good = null;
+    hog.detour = 0;
+    hog.warns_until = self.tick + WARN_TICKS;
+    hog.squeals = true;
+    // It may have stood still until now, which is not being stuck.
+    hog.mark = self.options.hunter.position;
+}
+
+fn threatens(hog: *const Hog, t: u32) bool {
+    assert(hog.hp > 0);
+    const over = @as(i32, @bitCast(t -% hog.warns_until)) >= 0;
+    return !over and (hog.mood == .charge or hog.mood == .fight);
+}
+
+/// Stand still, face the hunter and lower the head.
+fn brace(self: *const Herd, me: *const pawn.Player, t: u32) input_state.FrameCommand {
+    assert(me.position.isFinite());
+    assert(std.math.isFinite(me.pitch));
+    var command = input_state.zero_command;
+    command.view_tick = t;
+    const turn = std.math.wrap(headingTo(me.position, self.options.hunter.position) - me.yaw, std.math.pi);
+    command.mouse_delta_x = points(turn, BOLT_TURN_RAD_S);
+    command.mouse_delta_y = points(anatomy.BRACED_PITCH - me.pitch, WARN_NOD_RAD_S);
+    return command;
 }
 
 /// Whether a hog turns on the hunter. Only on foot, because from the stand he
@@ -337,11 +383,9 @@ fn follow(self: *Herd, hog: *Hog) void {
     }
     // One that runs from something finishes that first. It may have been stuck.
     if (kind == .charge and self.leader.desperate and hog.mood != .charge and hog.mood != .bolt) {
-        hog.mood = .charge;
         hog.bale = null;
-        hog.good = null;
-        hog.detour = 0;
-        hog.mark = self.options.hunter.position;
+        // One that fights already has warned him.
+        if (hog.mood == .fight) hog.mood = .charge else rouse(self, hog, .charge);
     }
     if (hog.mood == .charge and kind == .charge) {
         const hunter = self.options.hunter.position;
@@ -695,9 +739,7 @@ fn muster(self: *Herd, ready: u32) void {
             if (nearest) |other| if (chargeLeft(hog.position, hunter) >= chargeLeft(other.position, hunter)) continue;
             nearest = hog;
         }
-        nearest.?.mood = .charge;
-        // It waited in cover until now, which is not being stuck.
-        nearest.?.mark = hunter;
+        rouse(self, nearest.?, .charge);
     }
 }
 
@@ -906,7 +948,7 @@ fn decide(self: *const Herd, hog: *Hog, t: u32) void {
         const stuck = flatDistance(hog.position, hog.mark) < STUCK_M;
         hog.mark = hog.position;
         // One that rams may also stand behind another.
-        const waiting = closing(self, hog, RAM_M + bodies.TOUCH_M) or (hog.mood == .cover and flatDistance(hog.position, hog.goal) < HIDDEN_M);
+        const waiting = threatens(hog, t) or closing(self, hog, RAM_M + bodies.TOUCH_M) or (hog.mood == .cover and flatDistance(hog.position, hog.goal) < HIDDEN_M);
         // Those who charge jostle around the stand or keep their distance, and
         // that sorts itself out.
         const jostling = hog.mood == .charge and (hog.position.y() < STAND_Y or chargePace(self, hog) < 1);
@@ -1179,6 +1221,15 @@ test "hog: one that the hunter walks up to turns on him, wounded or not, and nev
     meadow.hunter.position = first.add(math.Vec3.init(FIGHT_M - 1, 0, 0));
     meadow.step();
     try testing.expectEqual(.fight, herd.hogs[0].mood);
+    // It squeals once and stays where it is with its head down, facing him.
+    const squeal = herd.nextSqueal().?;
+    try testing.expect(flatDistance(first, squeal) < 0.1);
+    for (0..WARN_TICKS - 2) |_| meadow.step();
+    try testing.expect(flatDistance(squeal, players[0].position) < 0.3);
+    try testing.expect(anatomy.isBraced(players[0].pitch));
+    try testing.expect(@abs(std.math.wrap(headingTo(players[0].position, meadow.hunter.position) - players[0].yaw, std.math.pi)) < 0.1);
+    for (0..HZ / 2) |_| meadow.step();
+    try testing.expect(flatDistance(squeal, players[0].position) > 1);
     // A hit does not turn it around.
     meadow.health.hp[0] -= 24;
     meadow.weapon.shots_fired += 1;
@@ -1216,6 +1267,11 @@ test "hog: a herd that has learned hides every hog from the stand, then charges 
         meadow.step();
         if (herd.leader.order.kind == .charge and before != .charge) {
             charged = true;
+            // Every one that comes says so, and nobody else.
+            var chargers: u32 = 0;
+            for (herd.hogs[0..5]) |*hog| chargers += @intFromBool(hog.mood == .charge);
+            for (0..chargers) |_| try testing.expect(herd.nextSqueal() != null);
+            try testing.expectEqual(null, herd.nextSqueal());
             const eye = pawn.eyePosition(&meadow.hunter);
             for (herd.hogs[0..5], meadow.peer_players.players[0..5]) |*hog, *player| {
                 if (hog.mood != .charge) continue;

@@ -124,6 +124,16 @@ pub fn dipOf(pitch: f32) f32 {
     return std.math.clamp(-pitch, 0, DIP_MAX);
 }
 
+/// Where a hog looks that is about to charge. Its head can go no lower than
+/// when it grazes, so only its pitch tells the two apart.
+pub const BRACED_PITCH: f32 = -(DIP_MAX + 0.2);
+
+pub fn isBraced(pitch: f32) bool {
+    comptime assert(BRACED_PITCH < -DIP_MAX);
+    assert(std.math.isFinite(pitch));
+    return pitch < (BRACED_PITCH - DIP_MAX) / 2;
+}
+
 /// How close the middles of two hogs may come. Behind one another, the
 /// snout of one then brushes the tail of the next. More would be too much: the
 /// bales of a row stand 1.72 m apart, and a hog has to fit behind each.

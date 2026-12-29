@@ -74,7 +74,8 @@ fn appendVolumes(out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u
     assert(id < snapshot.PLAYER_ID_HOST);
     const ground = hog.position.z() + anatomy.GROUND_Z;
     const speed = @sqrt(hog.velocity.x() * hog.velocity.x() + hog.velocity.y() * hog.velocity.y());
-    const skull = HARD_SKULL and speed > RUN_M_S;
+    // One that lowers its head to charge shows him the same bone.
+    const skull = HARD_SKULL and (speed > RUN_M_S or anatomy.isBraced(hog.pitch));
     for (anatomy.volumes(anatomy.dipOf(hog.pitch))) |volume| {
         out[count.*] = .{
             .centre = math.Vec3.init(
@@ -173,18 +174,22 @@ test "hunt: a rifle kills a hog with one round to the head or five to the body" 
     }
 }
 
-test "hunt: the skull of a hog that runs stops a round, and that of any other does not" {
-    // Whichever way it runs. A trot is 45 percent of a run.
+test "hunt: the skull of a hog that runs or is about to stops a round, and that of any other does not" {
+    // Whichever way it runs. A trot is 45 percent of a run, and one that grazes
+    // has its head as low as one that threatens.
     var hog: pawn.Player = undefined;
     pawn.initInPlace(&hog, math.Vec3.init(8, 0, 1), 0);
-    const Case = struct { velocity: math.Vec3, heads: u32 };
+    const Case = struct { velocity: math.Vec3, pitch: f32 = 0, heads: u32 };
     for ([_]Case{
         .{ .velocity = math.Vec3.zero, .heads = 1 },
+        .{ .velocity = math.Vec3.zero, .pitch = -anatomy.DIP_MAX, .heads = 1 },
+        .{ .velocity = math.Vec3.zero, .pitch = anatomy.BRACED_PITCH, .heads = 0 },
         .{ .velocity = math.Vec3.init(0.45 * pawn.WALK_SPEED_M_S, 0, 0), .heads = 1 },
         .{ .velocity = math.Vec3.init(0, 0, -pawn.WALK_SPEED_M_S), .heads = 1 },
         .{ .velocity = math.Vec3.init(0, -pawn.WALK_SPEED_M_S, 0), .heads = 0 },
     }) |case| {
         hog.velocity = case.velocity;
+        hog.pitch = case.pitch;
         var volumes: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
         var count: u32 = 0;
         rules.appendVolumes.?(&volumes, &count, &hog, 3);
