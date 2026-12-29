@@ -118,10 +118,19 @@ pub fn bodyOf(reply: []const u8) error{Refused}![]const u8 {
 }
 
 /// Copy what fits of a text that is only printed. Anything but plain
-/// letters could garble the terminal.
+/// letters could garble the terminal, so it becomes a blank. A dash is three
+/// such bytes, and a run of blanks would grow each time a model repeats its
+/// own words, so only the first is kept.
 pub fn plain(text: []const u8, out: *[limits.MAX_ADVISER_REASON_BYTES]u8) u32 {
-    const length = @min(text.len, out.len);
-    for (out[0..length], text[0..length]) |*to, char| to.* = if (std.ascii.isPrint(char)) char else ' ';
+    var length: u32 = 0;
+    for (text) |char| {
+        if (length == out.len) break;
+        const kept = if (std.ascii.isPrint(char)) char else ' ';
+        if (kept == ' ' and length > 0 and out[length - 1] == ' ') continue;
+        out[length] = kept;
+        length += 1;
+    }
+    assert(length <= text.len);
     assert(length <= out.len);
-    return @intCast(length);
+    return length;
 }
