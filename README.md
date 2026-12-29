@@ -161,13 +161,15 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
   night vision and thermal.
 - A hard tap on its upper or lower edge changes between the honey badger and
   the sniper. On a Mac, Q does.
+- Flicking the phone's right side away from you swings the gun, like F on a Mac.
 
 ### Boar Hunt's flags
 
 `zig build hunt` forwards what follows `--`. The hunt is offline and always on
 its own field. It starts with five boars and takes up to 8 with `--bots N`. A
 round lasts 12 minutes, from dusk into the night. You hold the `honey_badger`
-unless `--gun` names another. There are no grenades and no radar. `--look`,
+unless `--gun` names another. It fires one round for each pull of the trigger, as
+fast as you can pull it. There are no grenades and no radar. `--look`,
 `--screen`, `--windowed` and `--no-sync` work as below.
 
 Boars are pests. Eight things stand in the lanes: crates, troughs, beehives and
@@ -178,8 +180,9 @@ made up while the scoreboard is showing.
 
 The herd learns from the boars you shoot. After the first loss it hides behind
 the bales while you fire, after the second it raids the farm together, and after
-the third it also gathers out of your sight and charges up the stand's ramp. Two
-hits from their tusks kill you, and then nobody guards the farm.
+the third it also gathers out of your sight, and up to three boars charge up the
+stand's ramp while the others stay hidden. Eight hits from their tusks kill you,
+and then nobody guards the farm.
 
 It takes what it learned into the next level: what it knows how to do, and what
 raids and charges on each side gained and cost. That is kept in

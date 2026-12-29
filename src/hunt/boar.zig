@@ -84,6 +84,9 @@ const CORNER_Y: f32 = -9;
 const ALOFT_Z: f32 = 2;
 const RAMP_FOOT_Y: f32 = hog_field.RAMP.foot_y - 1.2;
 
+/// No more than this many charge at once. The others stay in cover, so the
+/// hunter never meets the whole herd on the stand.
+const CHARGERS_MAX: u32 = 3;
 /// Boars that charge keep this far apart where they have the room, and one
 /// that follows another stops at the shorter distance. A line of them up the
 /// ramp then gives the hunter a target at a time.
@@ -594,10 +597,9 @@ fn lead(self: *Herd, t: u32) void {
     noteAttack(self, before);
     const order = self.leader.order;
     log.note("herd: {s} {s}, {d} live, {d} ready, {d} killed, {d} lessons{s}\n", .{ @tagName(order.kind), @tagName(order.side), sight.living, sight.ready, sight.kills, sight.lessons, if (advice != null) ", as advised" else "" });
+    if (order.kind == .charge) return muster(self, sight.ready);
     for (self.boars[0..self.options.count]) |*boar| {
-        if (order.kind == .charge) {
-            if (hidden(boar)) boar.mood = .charge;
-        } else if (order.kind == .forage) {
+        if (order.kind == .forage) {
             boar.bale = null;
         } else if (order.kind == .raid) {
             // Strays join in, on the side of this order.
@@ -605,6 +607,23 @@ fn lead(self: *Herd, t: u32) void {
         } else if (boar.bale) |bale| {
             if (!wanted(order, &self.options.plan.bales[bale])) boar.bale = null;
         }
+    }
+}
+
+/// Send those in cover who are nearest to the hunter, but never all of them.
+fn muster(self: *Herd, ready: u32) void {
+    assert(self.leader.order.kind == .charge);
+    assert(ready >= orders.BAND_MIN);
+    const hunter = self.options.hunter.position;
+    for (0..@min(ready - 1, CHARGERS_MAX)) |_| {
+        var nearest: ?*Boar = null;
+        for (self.boars[0..self.options.count]) |*boar| {
+            // Whoever has been sent is no longer hidden.
+            if (!hidden(boar)) continue;
+            if (nearest) |other| if (chargeLeft(boar.position, hunter) >= chargeLeft(other.position, hunter)) continue;
+            nearest = boar;
+        }
+        nearest.?.mood = .charge;
     }
 }
 
@@ -1099,7 +1118,7 @@ test "boar: a herd that has learned hides every boar from the stand, then charge
     for (herd.boars[0..5]) |*boar| try testing.expect(boar.mood != .charge);
 }
 
-test "boar: a charge keeps its distance, and still gets three to the hunter" {
+test "boar: a charge keeps its distance, gets three to the hunter and leaves the rest in cover" {
     // They come from both sides of the field and meet at the foot of the ramp.
     // The first one up must not block the deck for the rest either.
     for ([_]f32{ std.math.pi / 2.0, 0.2, 2.9 }) |yaw| {
@@ -1122,6 +1141,9 @@ test "boar: a charge keeps its distance, and still gets three to the hunter" {
             meadow.step();
             if (charging and herd.leader.order.kind != .charge) break;
             if (!charging) continue;
+            var chargers: u32 = 0;
+            for (herd.boars[0..5]) |*boar| chargers += @intFromBool(boar.mood == .charge);
+            try testing.expect(chargers <= 3);
             for (players, 0..) |*player, index| {
                 if (herd.boars[index].mood == .charge and melee.reaches(player, &meadow.hunter, &meadow.bvh) != null) gored[index] = true;
                 var nearest = std.math.inf(f32);

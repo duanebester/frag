@@ -16,13 +16,18 @@ const teams = @import("../sim/teams.zig");
 const vitals = @import("../sim/health.zig");
 const weapons = @import("../sim/weapons.zig");
 
-/// Two bursts into a boar's body kill it, with one round to spare. With a
-/// player's numbers it would take five, and it bolts at the first.
+/// Five rounds into a boar's body kill it. With a player's numbers it would
+/// take fifteen, and it bolts at the first.
 const DAMAGE_PER_HIT: u16 = 24;
+/// Eight gores kill the hunter. With a player's numbers it would be two, and a
+/// charge was over before he could turn around.
+const DAMAGE_PER_GORE: u16 = 15;
 
 comptime {
     assert(4 * @as(u32, DAMAGE_PER_HIT) < vitals.MAX_HP);
     assert(5 * @as(u32, DAMAGE_PER_HIT) >= vitals.MAX_HP);
+    assert(7 * @as(u32, DAMAGE_PER_GORE) < vitals.MAX_HP);
+    assert(8 * @as(u32, DAMAGE_PER_GORE) >= vitals.MAX_HP);
     assert(limits.MAX_HOGS * hog.VOLUME_COUNT <= limits.MAX_HIT_CAPSULES);
 }
 
@@ -30,6 +35,8 @@ pub const rules: rulebook.Rules = .{
     // Boars wear no shield.
     .head_kills = true,
     .body_damage_min = DAMAGE_PER_HIT,
+    .host_single_shots = true,
+    .peer_melee_damage = DAMAGE_PER_GORE,
     .grenades = false,
     .peers_heal = false,
     // A herd charges shoulder to shoulder.
@@ -141,8 +148,9 @@ test "hunt: a rifle kills a boar with one round to the head or five to the body"
         var cmd = input_state.zero_command;
         for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
 
-        cmd.fire = 1;
-        for (0..2 * limits.SIM_HZ) |_| {
+        for (0..2 * limits.SIM_HZ) |index| {
+            // Eight taps a second.
+            cmd.fire = if (index % 16 < 8) 1 else 0;
             if (rig.sim.health.hp[0] == 0) break;
             stand.aimLookAt(&rig.sim.player, math.Vec3.init(8, case.aside, 0.60));
             driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
@@ -158,12 +166,12 @@ test "hunt: each gun keeps its rounds while the other is out, and a change takes
     rig.sim.rules = &rules;
     var cmd = input_state.zero_command;
     for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
-    // One burst, let go, then change with the trigger down again.
+    // One shot, let go, then change with the trigger down again.
     cmd.fire = 1;
     for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
     cmd.fire = 0;
     for (0..64) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
-    try testing.expectEqual(33, rig.sim.weapon.rounds);
+    try testing.expectEqual(35, rig.sim.weapon.rounds);
     cmd.weapon = .sniper;
     cmd.fire = 1;
     for (0..24) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
@@ -173,10 +181,30 @@ test "hunt: each gun keeps its rounds while the other is out, and a change takes
     cmd.fire = 0;
     cmd.weapon = .rifle;
     driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
-    try testing.expectEqual(33, rig.sim.weapon.rounds);
+    try testing.expectEqual(35, rig.sim.weapon.rounds);
     cmd.weapon = .sniper;
     driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
     try testing.expectEqual(3, rig.sim.weapon.rounds);
+}
+
+test "hunt: the rifle fires once for each pull, however long or quick it is" {
+    // Held for a second, then tapped as fast as two thumbs could, then pulled
+    // again before the gun is ready and held until it is.
+    const Pull = struct { down: u32, up: u32, times: u32, shots: u32 };
+    for ([_]Pull{ .{ .down = 128, .up = 8, .times = 1, .shots = 1 }, .{ .down = 4, .up = 4, .times = 20, .shots = 20 }, .{ .down = 4, .up = 1, .times = 2, .shots = 2 } }) |pull| {
+        var rig = try stand.TestRig.init(testing.allocator);
+        defer rig.deinit(testing.allocator);
+        rig.sim.rules = &rules;
+        var cmd = input_state.zero_command;
+        for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+        for (0..pull.times) |_| {
+            cmd.fire = 1;
+            for (0..pull.down) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+            cmd.fire = 0;
+            for (0..pull.up) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+        }
+        try testing.expectEqual(pull.shots, rig.sim.weapon.shots_fired);
+    }
 }
 
 test "hunt: the grenade key throws nothing" {
@@ -214,7 +242,14 @@ test "hunt: boars that charge side by side gore the hunter and not one another" 
     peers.peerActivate(pp, 0, host.add(math.Vec3.init(1.2, 0, 0)), std.math.pi);
     peers.peerActivate(pp, 1, host.add(math.Vec3.init(2.4, 0, 0)), std.math.pi);
     const cmd = input_state.zero_command;
-    for (0..2 * limits.SIM_HZ) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+    // One bite each leaves him most of his health, and a few seconds do not.
+    for (0..limits.SIM_HZ / 2) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+    try testing.expect(rig.sim.health.hp[vitals.HOST_INDEX] < vitals.MAX_HP);
+    try testing.expect(rig.sim.health.hp[vitals.HOST_INDEX] >= vitals.MAX_HP - 2 * DAMAGE_PER_GORE);
+    for (0..7 * limits.SIM_HZ) |_| {
+        if (rig.sim.health.hp[vitals.HOST_INDEX] == 0) break;
+        driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+    }
     try testing.expectEqual(0, rig.sim.health.hp[vitals.HOST_INDEX]);
     try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[0]);
     try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[1]);
