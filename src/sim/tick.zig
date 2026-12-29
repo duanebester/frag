@@ -820,9 +820,10 @@ fn prepareTick(self: *SimState) void {
 /// server does this for everybody, and a client the same for its own player.
 pub fn readyWeapon(rules: *const rulebook.Rules, weapon: *weapons.Weapon, command: *input_state.FrameCommand, player: *const pawn.Player) void {
     assert(player.position.isFinite());
+    // First, because how many rounds may be pending depends on it.
+    weapon.automatic = rules.full_auto;
     if (rules.two_guns) weapons.trade(weapon, command.weapon) else weapons.equip(weapon, command.weapon);
     weapons.holsterForSwing(weapon, command, player);
-    if (rules.single_shots) weapons.pullOnce(weapon, command);
     if (rules.two_guns) assert(weapon.kind == command.weapon);
 }
 

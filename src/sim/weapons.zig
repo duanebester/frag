@@ -107,19 +107,15 @@ const SNIPER: Spec = .{
     .tracer_radius_m = 2 * TRACER_RADIUS_M,
 };
 
-/// The rifle with one round for each pull. The pause is only as long as
-/// between the rounds of a burst, which is faster than anyone can tap.
-const SINGLE: Spec = single: {
+/// The rifle for a game where it fires for as long as the trigger is held:
+/// 768 rounds a minute, slower than within a burst and without the pause after.
+const AUTOMATIC: Spec = automatic: {
     var spec = RIFLE;
     spec.burst_rounds = 1;
     spec.round_interval_ticks = 0;
-    spec.recovery_ticks = BURST_ROUND_INTERVAL_TICKS;
-    break :single spec;
+    spec.recovery_ticks = 10;
+    break :automatic spec;
 };
-
-/// What the trigger does. `burst` fires for as long as it is held. A game with
-/// single shots uses the other two: `spent` until it is let go.
-pub const Trigger = enum(u8) { burst, ready, spent };
 
 comptime {
     // A body shot breaks a full shield and does not kill; the second does.
@@ -322,8 +318,9 @@ pub const Weapon = extern struct {
     /// Rounds missing from the gun that is put away (`trade`). Counted this way
     /// round, a fresh weapon needs no word about its other gun.
     spare_spent: u8 = 0,
-    /// Set by `pullOnce`.
-    trigger: Trigger = .burst,
+    /// Whether the rifle fires on and on instead of in bursts. The game's rules
+    /// decide (`tick.readyWeapon`).
+    automatic: bool = false,
 };
 
 /// Twelve whole bursts, enough for two kills with some misses.
@@ -376,7 +373,7 @@ pub fn initInPlace(self: *Weapon) void {
     self.reload_ticks = 0;
     self.kind = .rifle;
     self.spare_spent = 0;
-    self.trigger = .burst;
+    self.automatic = false;
     assert(self.fire_cooldown_ticks == 0);
     assert(self.shots_fired == 0);
 }
@@ -1047,27 +1044,12 @@ pub fn update(
     tryFireShot(weapon, inputs, rings, out);
 }
 
-/// How the gun fires, which for the rifle depends on its trigger.
+/// How the gun fires, which for the rifle depends on the game.
 fn firingSpec(weapon: *const Weapon) *const Spec {
-    const spec = if (weapon.kind == .rifle and weapon.trigger != .burst) &SINGLE else specOf(weapon.kind);
+    const spec = if (weapon.kind == .rifle and weapon.automatic) &AUTOMATIC else specOf(weapon.kind);
     assert(spec.burst_rounds > 0);
     assert(spec.magazine_rounds == specOf(weapon.kind).magazine_rounds);
     return spec;
-}
-
-/// Let one pull of the trigger fire the rifle once. A pull that comes too
-/// early still counts while it is held, so a quick finger loses no shot.
-pub fn pullOnce(weapon: *Weapon, cmd: *input_state.FrameCommand) void {
-    assert(weapon.burst_remaining == 0);
-    if (weapon.trigger == .burst or cmd.fire <= 0.5) weapon.trigger = .ready;
-    if (weapon.trigger == .spent) {
-        // The sniper's bolt is slow enough by itself.
-        if (weapon.kind == .rifle) cmd.fire = 0;
-    } else if (willFire(weapon, cmd.fire)) {
-        weapon.trigger = .spent;
-        return;
-    }
-    assert(weapon.kind != .rifle or !willFire(weapon, cmd.fire));
 }
 
 /// Share the pre-decrement fire gate with the sim's hitbox builders.

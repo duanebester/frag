@@ -28,9 +28,9 @@ pub const Rules = struct {
     /// Whether everybody carries two guns and may change between them at any
     /// time. Otherwise the choice is made before the first shot of a life.
     two_guns: bool = false,
-    /// Whether a rifle fires one round for each pull of the trigger, as fast
-    /// as they can pull it, and not bursts.
-    single_shots: bool = false,
+    /// Whether a rifle fires for as long as the trigger is held, and not in
+    /// bursts.
+    full_auto: bool = false,
     /// How many of the first slots belong to beasts. Beasts do not heal, and
     /// neither they nor people hurt their own kind.
     beasts: u32 = 0,

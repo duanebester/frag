@@ -18,9 +18,11 @@ const vitals = @import("../sim/health.zig");
 const weapons = @import("../sim/weapons.zig");
 
 /// A round to the head kills a hog, except where `HARD_SKULL` says otherwise.
-/// Five rounds into a hog's body kill it. With a player's numbers it would
-/// take fifteen, and it bolts at the first.
-const DAMAGE_PER_HIT: u16 = 24;
+/// Nine rounds into a hog's body kill it, which is 0.6 s of steady fire. With a
+/// player's numbers it would take fifteen, and it bolts at the first. When the
+/// rifle fired once for each pull it was five, and with that a rifle that
+/// fires on and on made the herd harmless.
+const DAMAGE_PER_HIT: u16 = 13;
 /// Eight gores kill the hunter. With a player's numbers it would be two, and a
 /// charge was over before he could turn around.
 const DAMAGE_PER_GORE: u16 = 15;
@@ -35,8 +37,8 @@ const HARD_SKULL = builtin.target.os.tag != .ios;
 
 comptime {
     assert(RUN_M_S < pawn.WALK_SPEED_M_S);
-    assert(4 * @as(u32, DAMAGE_PER_HIT) < vitals.MAX_HP);
-    assert(5 * @as(u32, DAMAGE_PER_HIT) >= vitals.MAX_HP);
+    assert(8 * @as(u32, DAMAGE_PER_HIT) < vitals.MAX_HP);
+    assert(9 * @as(u32, DAMAGE_PER_HIT) >= vitals.MAX_HP);
     assert(7 * @as(u32, DAMAGE_PER_GORE) < vitals.MAX_HP);
     assert(8 * @as(u32, DAMAGE_PER_GORE) >= vitals.MAX_HP);
     assert(limits.MAX_HOGS * anatomy.VOLUME_COUNT <= limits.MAX_HIT_CAPSULES);
@@ -46,7 +48,7 @@ pub const rules: rulebook.Rules = .{
     // Hogs wear no shield.
     .head_kills = true,
     .body_damage_min = DAMAGE_PER_HIT,
-    .single_shots = true,
+    .full_auto = true,
     .two_guns = true,
     .grenades = false,
     .beasts = limits.MAX_HOGS,
@@ -216,12 +218,12 @@ test "hunt: with aim help a near miss hits the hog and the tracer shows it, and 
     }
 }
 
-test "hunt: a rifle kills a hog with one round to the head or five to the body" {
+test "hunt: a rifle kills a hog with one round to the head or nine to the body" {
     // Broadside, eight metres ahead, so the head is on one side of the middle
     // and the rump on the other. Against a player the head shot would not kill
     // and the body would take fifteen.
     const Case = struct { aside: f32, rounds: u32 };
-    for ([_]Case{ .{ .aside = 0.80, .rounds = 1 }, .{ .aside = -0.80, .rounds = 5 } }) |case| {
+    for ([_]Case{ .{ .aside = 0.80, .rounds = 1 }, .{ .aside = -0.80, .rounds = 9 } }) |case| {
         var rig = try stand.TestRig.init(testing.allocator);
         defer rig.deinit(testing.allocator);
         const pp = try stand.allocPeerPlayers(testing.allocator);
@@ -279,7 +281,7 @@ test "hunt: each gun keeps its rounds while the other is out, and a change takes
     for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
     // One shot, let go, then change with the trigger down again.
     cmd.fire = 1;
-    for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+    for (0..4) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
     cmd.fire = 0;
     for (0..64) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
     try testing.expectEqual(35, rig.sim.weapon.rounds);
@@ -298,15 +300,24 @@ test "hunt: each gun keeps its rounds while the other is out, and a change takes
     try testing.expectEqual(3, rig.sim.weapon.rounds);
 }
 
-test "hunt: the rifle fires once for each pull, however long or quick it is" {
-    // Held for a second, then tapped as fast as two thumbs could, then pulled
-    // again before the gun is ready and held until it is.
-    const Pull = struct { down: u32, up: u32, times: u32, shots: u32 };
-    for ([_]Pull{ .{ .down = 128, .up = 8, .times = 1, .shots = 1 }, .{ .down = 4, .up = 4, .times = 20, .shots = 20 }, .{ .down = 4, .up = 1, .times = 2, .shots = 2 } }) |pull| {
+test "hunt: the rifle fires for as long as the trigger is held, a tap fires once, and the sniper is no faster" {
+    // A second at 10 ticks a round is 13 rounds, the first of them at once. A
+    // rifle that fires bursts would get through 9. After its 36 rounds it falls
+    // silent for the 192 ticks of a reload, and then goes on by itself.
+    const Pull = struct { gun: snapshot.WeaponKind = .rifle, down: u32, up: u32 = 8, times: u32 = 1, shots: u32 };
+    for ([_]Pull{
+        .{ .down = 1, .shots = 1 },
+        .{ .down = 4, .up = 12, .times = 8, .shots = 8 },
+        .{ .down = limits.SIM_HZ, .shots = 13 },
+        .{ .down = 36 * 10 + 150, .shots = 36 },
+        .{ .down = 36 * 10 + 250, .shots = 43 },
+        .{ .gun = .sniper, .down = limits.SIM_HZ, .shots = 1 },
+    }) |pull| {
         var rig = try stand.TestRig.init(testing.allocator);
         defer rig.deinit(testing.allocator);
         rig.sim.rules = &rules;
         var cmd = input_state.zero_command;
+        cmd.weapon = pull.gun;
         for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
         for (0..pull.times) |_| {
             cmd.fire = 1;

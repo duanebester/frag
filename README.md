@@ -192,8 +192,8 @@ A Mac hosts with `--server`, and iPhones see it like any other game. It joins wi
 `zig build hunt` forwards what follows `--`. Without `--server` or `--client` the
 hunt is offline. It is always on its own field. It starts with eight hogs, or fewer with `--bots N`. A level
 lasts up to 12 minutes, from dusk into the night. You hold the `honey_badger`
-unless `--gun` names another. It fires one round for each pull of the trigger,
-as fast as you can pull it. There are no grenades and no radar. `--look`,
+unless `--gun` names another. It fires for as long as you hold the trigger, and
+36 rounds last about three seconds. There are no grenades and no radar. `--look`,
 `--screen`, `--windowed` and `--no-sync` work as below.
 
 Hogs are pests. Eight things stand in the lanes: crates, troughs, beehives and
@@ -213,7 +213,7 @@ their tusks kill you, and then nobody guards the farm.
 On foot you are the prey. A hog that you walk up to turns on you, faster than
 you can back away, and up to two more come to help it. On an iPhone it is only
 one more, and they are slower. On the Mac its skull
-stops a round while it charges, so that takes five hits. Before any charge a
+stops a round while it charges, so that takes nine hits. Before any charge a
 hog squeals and stands with its head down for a moment, so turn to the side you
 hear it on. While you are
 off the stand the others go for the farm.
