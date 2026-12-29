@@ -1,11 +1,13 @@
 // A short tan carbine modelled on the Q Honey Badger: slotted gray handguard,
-// bronze muzzle brake, red dot sight and the blue stock of an early one.
+// bronze muzzle brake, a holographic sight and the blue stock of an early one.
 //
 //   zig build run -Doptimize=ReleaseFast -- --gun honey_badger
 .{
     .muzzle = .{ 0.5, 0, 0.004 },
-    .scope = .{ 0.07, 0, 0.095 },
-    .display = .{ .at = .{ 0.045, 0, 0.057 }, .half_height = 0.012 },
+    .scope = .{ 0.076, 0, 0.0945 },
+    .sight = .holo,
+    .zoom = 1.5,
+    .display = .{ .at = .{ 0.0445, 0, 0.0645 }, .half_height = 0.0085 },
     .front_hand = .{ 0.31, 0, -0.024 },
     .colors = .{ .metal = 0x2C3036, .shell = 0xB09A74, .accent = 0x9A5A32, .steel = 0x6E6A64, .glass = 0x2F5F87 },
     .parts = .{
@@ -75,11 +77,20 @@
         .{ .box = .{ .from = .{ -0.215, 0, 0.008 }, .to = .{ -0.058, 0, 0.008 }, .from_half = .{ 0.015, 0.0145 }, .to_half = .{ 0.015, 0.0145 }, .material = .glass } },
         .{ .box = .{ .from = .{ -0.215, 0, -0.021 }, .to = .{ -0.055, 0, -0.021 }, .from_half = .{ 0.006, 0.01 }, .to_half = .{ 0.006, 0.01 }, .material = .glass } },
         .{ .box = .{ .from = .{ -0.215, 0, 0.026 }, .to = .{ -0.245, 0, -0.115 }, .from_half = .{ 0.014, 0.018 }, .to_half = .{ 0.01, 0.015 }, .material = .glass } },
-        // Red dot sight: an open window on the ammo display.
-        .{ .box = .{ .from = .{ 0.0465, 0, 0.057 }, .to = .{ 0.095, 0, 0.055 }, .from_half = .{ 0.0145, 0.0182 }, .to_half = .{ 0.012, 0.015 } } },
-        .{ .box = .{ .from = .{ 0.07, 0, 0.038 }, .to = .{ 0.07, 0, 0.05 }, .from_half = .{ 0.022, 0.012 }, .to_half = .{ 0.022, 0.012 } } },
-        .{ .box = .{ .from = .{ 0.07, 0.0185, 0.066 }, .to = .{ 0.07, 0.0185, 0.114 }, .from_half = .{ 0.015, 0.0022 }, .to_half = .{ 0.012, 0.0022 } } },
-        .{ .box = .{ .from = .{ 0.07, -0.0185, 0.066 }, .to = .{ 0.07, -0.0185, 0.114 }, .from_half = .{ 0.015, 0.0022 }, .to_half = .{ 0.012, 0.0022 } } },
-        .{ .box = .{ .from = .{ 0.058, 0, 0.115 }, .to = .{ 0.082, 0, 0.115 }, .from_half = .{ 0.0025, 0.0207 }, .to_half = .{ 0.0025, 0.0207 } } },
+        // Holographic sight, after an EOTech: a squared hood around a wide
+        // window, on a low body with the ammo display on its back. The hood is
+        // short, or up close it would be a tunnel.
+        .{ .box = .{ .from = .{ 0.048, 0, 0.0475 }, .to = .{ 0.112, 0, 0.0475 }, .from_half = .{ 0.005, 0.0125 }, .to_half = .{ 0.005, 0.0125 } } },
+        .{ .box = .{ .from = .{ 0.046, 0, 0.0635 }, .to = .{ 0.112, 0, 0.0635 }, .from_half = .{ 0.0115, 0.0175 }, .to_half = .{ 0.0125, 0.0185 } } },
+        // The battery runs across the front, with its cap on the right.
+        .{ .box = .{ .from = .{ 0.094, 0, 0.0605 }, .to = .{ 0.12, 0, 0.0605 }, .from_half = .{ 0.0105, 0.0215 }, .to_half = .{ 0.0085, 0.0215 } } },
+        .{ .box = .{ .from = .{ 0.099, -0.0225, 0.0605 }, .to = .{ 0.114, -0.0225, 0.0605 }, .from_half = .{ 0.0065, 0.002 }, .to_half = .{ 0.0065, 0.002 }, .material = .steel } },
+        // Hood: a sill, two walls, a roof and a chamfer at each upper corner.
+        .{ .box = .{ .from = .{ 0.074, 0, 0.0778 }, .to = .{ 0.1, 0, 0.0778 }, .from_half = .{ 0.0022, 0.0222 }, .to_half = .{ 0.0022, 0.0222 } } },
+        .{ .box = .{ .from = .{ 0.076, 0.0211, 0.0925 }, .to = .{ 0.098, 0.0211, 0.0925 }, .from_half = .{ 0.0135, 0.0013 }, .to_half = .{ 0.0135, 0.0013 } } },
+        .{ .box = .{ .from = .{ 0.076, -0.0211, 0.0925 }, .to = .{ 0.098, -0.0211, 0.0925 }, .from_half = .{ 0.0135, 0.0013 }, .to_half = .{ 0.0135, 0.0013 } } },
+        .{ .box = .{ .from = .{ 0.076, 0.0193, 0.1078 }, .to = .{ 0.098, 0.0193, 0.1078 }, .from_half = .{ 0.0031, 0.0013 }, .to_half = .{ 0.0031, 0.0013 }, .roll_degrees = 45 } },
+        .{ .box = .{ .from = .{ 0.076, -0.0193, 0.1078 }, .to = .{ 0.098, -0.0193, 0.1078 }, .from_half = .{ 0.0031, 0.0013 }, .to_half = .{ 0.0031, 0.0013 }, .roll_degrees = -45 } },
+        .{ .box = .{ .from = .{ 0.076, 0, 0.1096 }, .to = .{ 0.098, 0, 0.1096 }, .from_half = .{ 0.0013, 0.0178 }, .to_half = .{ 0.0013, 0.0178 } } },
     },
 }

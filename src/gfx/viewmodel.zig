@@ -150,6 +150,11 @@ const AIM_SECONDS: f32 = 0.12;
 /// How far up the rifle is when the view through the scope takes over. It
 /// is no longer drawn from there, or its own scope would fill the screen.
 const SCOPE_FROM: f32 = 0.6;
+/// How far in front of the eye the window of an open sight is held. At arm's
+/// length it would be too small to look through.
+const HOLO_RELIEF_M: f32 = 0.13;
+/// Share of the kick left there. All of it would push the sight into the eye.
+const HOLO_KICK: f32 = 0.35;
 /// Share of the lean, the jolt of a shot and the rifle's own motion left
 /// while zoomed, because the scope magnifies all of it.
 const AIM_LOOSE: f32 = 0.2;
@@ -338,8 +343,18 @@ pub fn canAim(inputs: *const UpdateInputs) bool {
 }
 
 /// How much of the view through the scope to show, 0 to 1. Above 0 the
-/// rifle itself is not drawn.
+/// rifle itself is not drawn. An open sight always shows the rifle.
 pub fn scopeShare(self: *const Viewmodel) f32 {
+    return if (self.fit.sight == .scope) sightShare(self) else 0;
+}
+
+/// Whether the red ring of an open sight takes the crosshair's place.
+pub fn showsRing(self: *const Viewmodel) bool {
+    return self.fit.sight == .holo and sightShare(self) > 0;
+}
+
+/// How far the sight has come up to the eye, once it is close enough to use.
+fn sightShare(self: *const Viewmodel) f32 {
     const share = std.math.clamp((ramp(self.aim) - SCOPE_FROM) / (1.0 - SCOPE_FROM), 0, 1);
     assert(share >= 0);
     assert(share <= 1);
@@ -574,11 +589,13 @@ fn carryRifle(self: *Viewmodel, inputs: UpdateInputs, step_s: f32) void {
     assert(self.carry.length() < 0.2);
 }
 
-/// Zooming lifts the scope to the eye, straight ahead.
+/// Zooming lifts the scope to the eye, straight ahead, and pulls an open sight
+/// closer as well.
 fn aimMove(self: *const Viewmodel) math.Vec3 {
     const resting = rifle.HOLD.add(self.fit.scope);
     assert(resting.isFinite());
-    return math.Vec3.init(0, -resting.y(), -resting.z());
+    const closer = if (self.fit.sight == .holo) HOLO_RELIEF_M - resting.x() else 0;
+    return math.Vec3.init(closer, -resting.y(), -resting.z());
 }
 
 /// Share of the loose motion left while aiming.
@@ -609,18 +626,19 @@ fn currentPose(self: *const Viewmodel) Pose {
     const lowered = 1.0 - self.raised;
     const aimed = ramp(self.aim);
     const loose = looseness(self);
+    const kick = self.kick * if (self.fit.sight == .holo) 1.0 - (1.0 - HOLO_KICK) * aimed else 1.0;
     const bob_side = @sin(self.bob_angle) * BOB_SIDE_M * self.bob_size * loose;
     const bob_drop = @cos(2.0 * self.bob_angle) * BOB_DROP_M * self.bob_size * loose;
     const sway_yaw = self.sway_yaw * loose;
     // Turning about +Y by a positive angle points the barrel down.
-    const climb = self.kick * KICK_CLIMB_RAD + self.sway_pitch * loose - lowered * LOWER_RAD - self.toss * TOSS_DROP_RAD + self.tipped * RELOAD_RAISE_RAD;
-    const roll = self.kick * KICK_ROLL_RAD * shotSide(self) + sway_yaw * 0.8 + self.swing * SWING_ROLL_RAD + self.toss * TOSS_ROLL_RAD + self.tipped * RELOAD_ROLL_RAD;
+    const climb = kick * KICK_CLIMB_RAD + self.sway_pitch * loose - lowered * LOWER_RAD - self.toss * TOSS_DROP_RAD + self.tipped * RELOAD_RAISE_RAD;
+    const roll = kick * KICK_ROLL_RAD * shotSide(self) + sway_yaw * 0.8 + self.swing * SWING_ROLL_RAD + self.toss * TOSS_ROLL_RAD + self.tipped * RELOAD_ROLL_RAD;
     const turn = math.Quat.fromAxisAngle(math.Vec3.z_axis, sway_yaw + self.swing * SWING_TURN_RAD + self.tipped * RELOAD_TURN_RAD)
         .mul(math.Quat.fromAxisAngle(math.Vec3.y_axis, -climb))
         .mul(math.Quat.fromAxisAngle(math.Vec3.x_axis, roll));
     const tipped_hold = RELOAD_SHOWS_M.sub(turn.rotate(self.fit.magazine));
     const offset = rifle.HOLD.lerp(tipped_hold, self.tipped).add(math.Vec3.init(
-        -self.kick * KICK_BACK_M,
+        -kick * KICK_BACK_M,
         bob_side,
         bob_drop - lowered * LOWER_M + self.swap.lift_m,
     )).add(self.carry.scale(loose)).add(SWING_MOVE_M.scale(self.swing)).add(TOSS_MOVE_M.scale(self.toss)).add(aimMove(self).scale(aimed));

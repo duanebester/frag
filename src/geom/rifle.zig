@@ -71,6 +71,10 @@ pub const Gun = struct {
     fit: Fit,
 };
 
+/// What aiming shows: the picture in a scope, without the gun, or the gun with
+/// a red ring in its open window.
+pub const Sight = enum { scope, holo };
+
 /// What drawing and moving the gun needs to know about it.
 pub const Fit = struct {
     /// Where the flash and the tracers start.
@@ -79,6 +83,7 @@ pub const Fit = struct {
     scope: math.Vec3,
     /// How many times larger the scope shows the world.
     zoom: f32 = 2,
+    sight: Sight = .scope,
     /// Middle of the ammo display, which faces the shooter, and in `w` half
     /// its height. The shader lights the digits, so they cost no geometry.
     display: math.Vec4,

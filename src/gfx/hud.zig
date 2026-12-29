@@ -195,6 +195,14 @@ pub const HUD_CROSSHAIR_COLOR_IDLE: math.Vec4 = math.Vec4.init(1.0, 1.0, 1.0, 1.
 /// sim tick only (Pass 7.3 `weapons.update` clears it next tick).
 pub const HUD_CROSSHAIR_COLOR_FIRING: math.Vec4 = math.Vec4.init(1.0, 0.30, 0.25, 1.0);
 
+/// The ring of an open sight. Twice the size of a real one, whose 68 minutes
+/// of arc would be as small as the crosshair.
+const HUD_RING_RADIUS_PX: f32 = 25.0;
+const HUD_RING_THICKNESS_PX: f32 = 2.5;
+const HUD_RING_TICK_PX: f32 = 7.0;
+const HUD_RING_DOT_PX: f32 = 2.75;
+const HUD_RING_COLOR: math.Vec4 = math.Vec4.init(1.0, 0.045, 0.02, 1.0);
+
 // Muzzle flash tunables (Pass 7.4). The flash is a single fullscreen
 // rect drawn first in the HUD pass, so it sits between the FX output
 // (decals + tracers) and the HUD's panel/crosshair. Source-over
@@ -378,6 +386,8 @@ pub const UpdateInputs = struct {
     /// each shot, so the crosshair flashes red for the render frame(s)
     /// within that tick (typically one frame at 120 Hz vs 128 Hz).
     firing: bool,
+    /// Draw the red ring of an open sight in the crosshair's place.
+    ring: bool = false,
     /// Per-frame muzzle-flash alpha in `[0, 1]`. `0` skips the
     /// fullscreen rect entirely (the idle case); a positive value
     /// emits one rect covering the drawable with premultiplied colour
@@ -456,7 +466,11 @@ pub fn update(self: *HudFrame, inputs: UpdateInputs) void {
     // overlapping primitives within the same draw call --
     // `instances[i+1]` blends over `instances[i]` because both emit
     // at depth 0 and the HUD pass disables depth testing.
-    appendCrosshair(self, inputs.drawable_width_px, inputs.drawable_height_px, inputs.firing);
+    if (inputs.ring) {
+        appendRing(self, inputs.drawable_width_px, inputs.drawable_height_px);
+    } else {
+        appendCrosshair(self, inputs.drawable_width_px, inputs.drawable_height_px, inputs.firing);
+    }
 
     // Hit-marker on top of the crosshair so a connect reads *over*
     // the firing flash rather than under it (the whole point of #1:
@@ -595,6 +609,38 @@ fn appendCrosshair(self: *HudFrame, viewport_w: f32, viewport_h: f32, firing: bo
     appendEdges(self, &ticks, edge, 1.0);
     const color = if (firing) HUD_CROSSHAIR_COLOR_FIRING else HUD_CROSSHAIR_COLOR_IDLE;
     for (ticks) |tick| appendRect(self, tick, color);
+}
+
+/// The reticle of a holographic sight: a ring with a tick at each quarter and
+/// a dot in the middle. The dot is where the shot goes, so unlike the window
+/// around it, it never moves.
+fn appendRing(self: *HudFrame, viewport_w: f32, viewport_h: f32) void {
+    comptime assert(1 + 1 + 4 + 1 <= HUD_CROSSHAIR_INSTANCES);
+    assert(self.instance_count + HUD_CROSSHAIR_INSTANCES <= HUD_INSTANCE_CAPACITY);
+    const scale = centreScale(viewport_h);
+    const cx = viewport_w * 0.5;
+    const cy = viewport_h * 0.5;
+    const radius = HUD_RING_RADIUS_PX * scale;
+    const thickness = HUD_RING_THICKNESS_PX * scale;
+    const circle = struct {
+        fn around(x: f32, y: f32, r: f32) Box {
+            assert(r > 0);
+            return .{ .x = x - r, .y = y - r, .width = r * 2, .height = r * 2 };
+        }
+    }.around;
+    // The light bleeds a little, which also lifts it off a red evening sky.
+    const glow = radius + 1.5 * thickness;
+    appendShape(self, circle(cx, cy, glow), HUD_RING_COLOR.scale(0.22), .{ .kind = .ring, .angle = 4 * thickness / glow });
+    appendShape(self, circle(cx, cy, radius), HUD_RING_COLOR, .{ .kind = .ring, .angle = thickness / radius });
+    const length = HUD_RING_TICK_PX * scale;
+    const half = thickness * 0.5;
+    for ([_]Box{
+        .{ .x = cx - half, .y = cy - radius - length, .width = thickness, .height = length },
+        .{ .x = cx - half, .y = cy + radius, .width = thickness, .height = length },
+        .{ .x = cx - radius - length, .y = cy - half, .width = length, .height = thickness },
+        .{ .x = cx + radius, .y = cy - half, .width = length, .height = thickness },
+    }) |tick| appendRect(self, tick, HUD_RING_COLOR);
+    appendShape(self, circle(cx, cy, HUD_RING_DOT_PX * scale), HUD_RING_COLOR, .{ .kind = .disc });
 }
 
 // =============================================================================

@@ -897,6 +897,7 @@ fn updateHud(self: *Engine, now_ns: u64, host_dead: bool) void {
         .drawable_width_px = @floatCast(self.renderer.drawable_pixels.width),
         .drawable_height_px = @floatCast(self.renderer.drawable_pixels.height),
         .firing = firing,
+        .ring = gfx_viewmodel.showsRing(&self.viewmodel),
         .flash_intensity = flash_intensity,
         .hitmarker_intensity = hitmarker_intensity,
         .hitmarker_headshot = self.last_hit_was_headshot,

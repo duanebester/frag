@@ -12,6 +12,7 @@
 //!         .muzzle = .{ 0.58, 0, 0 },     // where the flash and tracers start
 //!         .scope = .{ 0.062, 0, 0.1 },   // zooming brings this to the eye
 //!         .zoom = 2,                     // optional: how much it magnifies, 1 to 12
+//!         .sight = .scope,               // optional: .scope, or .holo for a window with a red ring
 //!         .shoots = .rifle,              // optional: .rifle or .sniper
 //!         .display = .{ .at = .{ 0.0635, 0, 0.06 }, .half_height = 0.0155 }, // rounds left
 //!         .front_hand = .{ 0.27, 0, -0.058 },  // optional: the front palm
@@ -79,6 +80,7 @@ const Text = struct {
     muzzle: Point,
     scope: Point,
     zoom: f32 = 2,
+    sight: rifle.Sight = .scope,
     shoots: snapshot.WeaponKind = .rifle,
     display: struct { at: Point, half_height: f32 },
     front_hand: ?Point = null,
@@ -126,6 +128,7 @@ pub fn parse(
             .muzzle = vector(text.muzzle),
             .scope = vector(text.scope),
             .zoom = text.zoom,
+            .sight = text.sight,
             .display = math.Vec4.fromVec3(vector(text.display.at), text.display.half_height),
         },
     };
