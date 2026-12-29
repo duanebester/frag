@@ -138,6 +138,10 @@ pub const Sides = struct {
             self.rules.appendVolumes.?(out, count, stance, id);
         } else {
             appendPlayerHitboxes(out, count, stance.position, id);
+            // In a hunt whoever can be hit here is a friend of whoever fires.
+            if (self.rules.beasts > 0) for (out[count.* - 2 .. count.*]) |*volume| {
+                volume.draws_aim = false;
+            };
         }
     }
 };

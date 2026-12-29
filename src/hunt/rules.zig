@@ -40,7 +40,8 @@ comptime {
     assert(RUN_M_S < pawn.WALK_SPEED_M_S);
     assert(7 * @as(u32, DAMAGE_PER_GORE) < vitals.MAX_HP);
     assert(8 * @as(u32, DAMAGE_PER_GORE) >= vitals.MAX_HP);
-    assert(limits.MAX_HOGS * anatomy.VOLUME_COUNT <= limits.MAX_HIT_CAPSULES);
+    // Every hog, and every hunter but the one who fires.
+    assert(limits.MAX_HOGS * anatomy.VOLUME_COUNT + limits.MAX_HUNTERS * 2 <= limits.MAX_HIT_CAPSULES);
 }
 
 pub const rules: rulebook.Rules = .{
@@ -51,6 +52,7 @@ pub const rules: rulebook.Rules = .{
     .two_guns = true,
     .grenades = false,
     .beasts = limits.MAX_HOGS,
+    .friendly_fire = true,
     .beast_melee_damage = DAMAGE_PER_GORE,
     .beast_touch_m = anatomy.TOUCH_M,
     .spotFor = spotFor,
@@ -94,8 +96,9 @@ comptime {
 
 /// Every hog has the same health, so its size changes what a round takes of it.
 fn bodyDamageMin(target: u32) u16 {
-    // Hogs do not shoot, and hunters cannot hurt one another.
-    assert(target < limits.MAX_HOGS);
+    assert(target < vitals.HEALTH_TABLE_SIZE);
+    // Another hunter takes what the gun does to anybody.
+    if (target >= limits.MAX_HOGS) return 0;
     const rounds: u16 = @intFromFloat(@round(ROUNDS_TO_KILL * anatomy.sizeOf(target)));
     assert(rounds > 0);
     return std.math.divCeil(u16, vitals.MAX_HP, rounds) catch unreachable; // `rounds` is not 0
@@ -381,6 +384,41 @@ fn alwaysSwing(_: *anyopaque, _: u32, _: u64) ?input_state.FrameCommand {
     var cmd = input_state.zero_command;
     cmd.melee = 1;
     return cmd;
+}
+
+test "hunt: hunters can shoot one another, which costs a kill, but aim help never bends a shot onto a friend" {
+    // A guest stands 6 m ahead, where a hog would die of one round to the head
+    // and nine to the body. His shield takes it instead, like a player's. The
+    // near miss is one that aim help turns into a hit on a hog.
+    const Case = struct { aside: f32 = 0, height: f32, help: f32 = 0, shots: u32 = 1, left: u16, deaths: u16 = 0 };
+    const one = vitals.MAX_HP - vitals.DAMAGE_PER_HIT;
+    for ([_]Case{
+        .{ .height = 1.0, .left = one },
+        .{ .height = 1.65, .left = one },
+        .{ .height = 1.0, .shots = 15, .left = 0, .deaths = 1 },
+        .{ .aside = pawn.BODY_RADIUS_M + 0.02, .height = 1.0, .help = 0.02, .left = vitals.MAX_HP },
+        .{ .height = 1.0, .help = 0.02, .left = one },
+    }) |case| {
+        var rig = try stand.TestRig.init(testing.allocator);
+        defer rig.deinit(testing.allocator);
+        const pp = try stand.allocPeerPlayers(testing.allocator);
+        defer testing.allocator.destroy(pp);
+        var stub: stand.FireWithViewTickStub = .{ .target_slot = 999, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
+        driver.simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), stand.fireWithViewTickLookupFn);
+        rig.sim.rules = &shared_rules;
+        rig.sim.host_aim_help_rad = case.help;
+        rig.sim.match.frags[vitals.HOST_INDEX] = 3;
+        const guest = limits.MAX_HOGS;
+        peers.peerActivate(pp, guest, math.Vec3.init(6, 0, 1), 0);
+        var cmd = input_state.zero_command;
+        for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+        stand.aimLookAt(&rig.sim.player, math.Vec3.init(6, case.aside, case.height));
+        cmd.fire = 1;
+        while (rig.sim.weapon.shots_fired < case.shots) driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+        try testing.expectEqual(case.left, rig.sim.health.hp[guest]);
+        try testing.expectEqual(case.deaths, rig.sim.match.deaths[guest]);
+        try testing.expectEqual(3 - case.deaths, rig.sim.match.frags[vitals.HOST_INDEX]);
+    }
 }
 
 test "hunt: hogs that charge side by side gore the hunter and not one another" {

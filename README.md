@@ -178,8 +178,9 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
 On an iPhone the app opens with a choice: start a game, or join one that
 somebody on the same Wi-Fi has started. iOS asks once whether the app may use the
 local network, and without that nobody finds anybody. Whoever starts the game
-runs the herd for up to eight guests. All of you defend one farm, and nobody can
-shoot another hunter. You may join in the middle of a level.
+runs the herd for up to eight guests. All of you defend one farm, but watch your
+fire: shots and swings hurt other hunters too, and killing one costs you a kill.
+You may join in the middle of a level.
 
 A game lasts as long as its host's app is in front. Guests wait while it is not,
 and join again by themselves. To leave, or to choose again, close the app.

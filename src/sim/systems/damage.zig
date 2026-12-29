@@ -88,9 +88,10 @@ pub fn applyDamageFromCapsuleHit(
     // `HitRegion` (CLAUDE rule 11: every case handled), so adding a
     // future region (e.g. `.limb`) lights up here.
     const spec = weapons.specOf(weaponOf(self, firer_id).kind);
+    const target_slot = vitals.healthIndexForId(target_id);
     const damage: u16 = switch (weapon_out.last_shot_region) {
-        .head => if (spec.pierces_shield or self.rules.head_kills) vitals.MAX_HP else vitals.headshotDamage(&self.health, target_id),
-        .body => if (self.rules.bodyDamageMin) |least| @max(spec.body_damage, least(vitals.healthIndexForId(target_id))) else spec.body_damage,
+        .head => if (spec.pierces_shield or (self.rules.head_kills and self.rules.isBeast(target_slot))) vitals.MAX_HP else vitals.headshotDamage(&self.health, target_id),
+        .body => if (self.rules.bodyDamageMin) |least| @max(spec.body_damage, least(target_slot)) else spec.body_damage,
     };
 
     _ = strike(self, .{
@@ -141,7 +142,11 @@ pub fn strike(self: *SimState, hit: Strike) vitals.DamageOutcome {
         .kind = hit.kind,
         .killed = outcome == .killed,
     });
-    if (outcome == .killed and self.match.phase == .live) self.match.recordFrag(attacker_slot, target_slot);
+    if (outcome == .killed and self.match.phase == .live) {
+        if (attacker_slot != target_slot and self.rules.friends(attacker_slot, target_slot)) {
+            self.match.recordBetrayal(attacker_slot, target_slot);
+        } else self.match.recordFrag(attacker_slot, target_slot);
+    }
     return outcome;
 }
 

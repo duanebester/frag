@@ -792,8 +792,9 @@ fn notice(self: *Herd, hunter: *Hunter, index: u32) void {
     hunter.* = .{ .present = true, .position = who.player.position, .yaw = who.player.yaw, .hp = self.options.health.hp[slot], .shots = who.weapon.shots_fired, .shot = null, .shot_length = 0 };
     if (!before.present) return;
     // Every hit counts. Few charges bring anybody down, and a herd that only
-    // counted those would give up charging.
-    if (hunter.hp < before.hp) self.gored += 1;
+    // counted those would give up charging. What another hunter did teaches it
+    // nothing.
+    if (hunter.hp < before.hp and self.options.health.last_attacker[slot] < limits.MAX_HOGS) self.gored += 1;
     // A lower count is a respawn, which clears it.
     if (hunter.shots <= before.shots) return;
     const line = math.Ray.init(pawn.eyePosition(who.player), pawn.lookDirection(who.player));

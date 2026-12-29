@@ -84,6 +84,14 @@ pub const MatchState = struct {
         }
     }
 
+    /// Somebody killed a friend. Like a death by oneself it costs a kill.
+    pub fn recordBetrayal(self: *MatchState, firer_slot: u32, victim_slot: u32) void {
+        assert(firer_slot < FRAG_TABLE_SIZE);
+        assert(firer_slot != victim_slot);
+        self.deaths[victim_slot] +|= 1;
+        self.frags[firer_slot] -|= 1;
+    }
+
     /// Pure query: has anyone reached the limit? Returns the first
     /// winning slot or null. A simpler `bool` would lose the slot the
     /// scoreboard needs (rule 10 tradeoff): the caller stamps it into

@@ -554,11 +554,13 @@ pub const CapsuleTarget = struct {
     /// the production body + head volumes, which enclose
     /// everything drawn.
     shape: TargetShape = .capsule,
+    /// Whether a near miss may bend onto it (`UpdateInputs.aim_help_rad`).
+    draws_aim: bool = true,
 };
 
 comptime {
     // 16 (centre) + 4 (height) + 4 (radius) + 4 (id) + 1 (region)
-    // + 1 (shape) + 2 (pad to 16-align). The region + shape bytes
+    // + 1 (shape) + 1 (draws_aim) + 1 (pad to 16-align). Those bytes
     // land in the trailing pad the original layout already wasted,
     // so the size is unchanged. Pinned so a future field add lights
     // up here.
@@ -717,6 +719,7 @@ fn helpAim(origin: math.Vec3, direction: math.Vec3, inputs: *const UpdateInputs)
     // Between unit vectors this close, the distance is the angle.
     var least = inputs.aim_help_rad;
     for (inputs.capsules) |*target| {
+        if (!target.draws_aim) continue;
         const along = target.centre.sub(origin).dot(direction);
         if (along <= 0) continue;
         // The point of the target that is nearest to where the shot passes.
@@ -729,7 +732,8 @@ fn helpAim(origin: math.Vec3, direction: math.Vec3, inputs: *const UpdateInputs)
         const way = nearest.sub(origin).normalize();
         const turn = way.sub(direction).length();
         if (turn >= least) continue;
-        if (traceShotWithCapsules(origin, way, inputs.bvh, inputs.capsules).kind != .capsule) continue;
+        // Nothing else may be in the way, least of all a friend.
+        if (traceShotWithCapsules(origin, way, inputs.bvh, inputs.capsules).capsule_id != target.id) continue;
         least = turn;
         best = way;
     }

@@ -83,9 +83,10 @@ pub const MAX_PLAYERS: u32 = 32; // CS-class
 /// body and a narrow head (`game/player.zig`'s two-cylinder model) —
 /// so this is twice `MAX_NET_PLAYERS`. Worst case is one shot from
 /// the host fired while all 32 player slots are occupied: 32 targets
-/// × 2 volumes = 64. Bounds the per-fire stack array; hitting it is
-/// a code-review event (CLAUDE rule 4).
-pub const MAX_HIT_CAPSULES: u32 = MAX_NET_PLAYERS * 2;
+/// × 2 volumes = 64. A full hunt needs more, because hogs have seven volumes
+/// each (`hunt/hog.zig`) and hunters can hit one another. Bounds the per-fire
+/// stack array; hitting it is a code-review event (CLAUDE rule 4).
+pub const MAX_HIT_CAPSULES: u32 = @max(MAX_NET_PLAYERS * 2, MAX_HOGS * 7 + MAX_HUNTERS * 2);
 
 /// Grenades in the air plus blasts still being drawn. Every fighter can
 /// have both of theirs out at once, just about.

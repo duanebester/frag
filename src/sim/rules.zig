@@ -19,7 +19,8 @@ const teams = @import("teams.zig");
 const weapons = @import("weapons.zig");
 
 pub const Rules = struct {
-    /// Whether any gun kills with one hit to the head, shield or not.
+    /// Whether any gun kills a beast with one hit to the head. People keep their
+    /// shield.
     head_kills: bool = false,
     /// What a hit to the body of `target`, a slot in the health table, does at
     /// least, whatever the gun says. Null leaves it to the gun.
@@ -33,8 +34,11 @@ pub const Rules = struct {
     /// bursts.
     full_auto: bool = false,
     /// How many of the first slots belong to beasts. Beasts do not heal, and
-    /// neither they nor people hurt their own kind.
+    /// do not hurt their own kind.
     beasts: u32 = 0,
+    /// Whether people who hunt beasts together can hurt one another. Killing
+    /// one costs a kill.
+    friendly_fire: bool = false,
     /// What a beast's swing takes. A person's takes a whole shield, or
     /// everything once it is down.
     beast_melee_damage: u16 = 0,
@@ -54,11 +58,16 @@ pub const Rules = struct {
         return slot < self.beasts;
     }
 
+    /// Whether these two are on one side of a hunt.
+    pub fn friends(self: *const Rules, one: u32, other: u32) bool {
+        assert(one != other);
+        return self.beasts > 0 and self.isBeast(one) == self.isBeast(other);
+    }
+
     /// Whether these two cannot hurt each other. Unlike teammates they still
     /// do not walk through one another.
     pub fn spares(self: *const Rules, one: u32, other: u32) bool {
-        assert(one != other);
-        return self.beasts > 0 and self.isBeast(one) == self.isBeast(other);
+        return self.friends(one, other) and (self.isBeast(one) or !self.friendly_fire);
     }
 };
 
