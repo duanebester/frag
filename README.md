@@ -160,6 +160,7 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
   The phone does not aim while that thumb is down, so swing it back to where it
   is comfortable and then lift the thumb.
 - JUMP gets you out of the way of a charging hog.
+- LOAD reloads early. An empty gun does it by itself.
 - A thumb on FIRE does not stop the phone from aiming.
 - A hard tap on the left or right side of the phone switches between bare eyes,
   night vision and thermal.

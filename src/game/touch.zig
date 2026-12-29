@@ -46,15 +46,16 @@ pub const Kit = struct {
     buttons: std.EnumSet(Button) = .initMany(&.{ .fire, .zoom, .jump, .reload, .grenade, .melee, .stats }),
 };
 
-/// Little stays on the glass. A jump gets the hunter out of a hog's way. A tap on the phone switches the goggles or the gun
-/// (`motion.zig`), and an empty gun reloads by itself.
+/// Little stays on the glass. A jump gets the hunter out of a hog's way, and a
+/// reload before the next charge saves him from an empty gun during it. A tap
+/// on the phone switches the goggles or the gun (`motion.zig`).
 pub const HUNT: Kit = .{
     .motion = true,
     .vibrates = true,
     // 20 cm at 20 m. A scripted hunter with unsteady hands then lands 36 shots
     // in a hundred instead of 26. Twice as much help makes it 50.
     .aim_help_rad = 0.01,
-    .buttons = .initMany(&.{ .fire, .zoom, .jump, .stats }),
+    .buttons = .initMany(&.{ .fire, .zoom, .jump, .reload, .stats }),
 };
 
 /// The usable part of the screen.
