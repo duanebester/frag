@@ -34,6 +34,7 @@ pub const rules: rulebook.Rules = .{
     .peers_heal = false,
     // A herd charges shoulder to shoulder.
     .peers_spare_peers = true,
+    .peer_touch_m = hog.TOUCH_M,
     .host_has_two_guns = true,
     .spotFor = spotFor,
     .appendVolumes = appendVolumes,
@@ -217,4 +218,32 @@ test "hunt: boars that charge side by side gore the hunter and not one another" 
     try testing.expectEqual(0, rig.sim.health.hp[vitals.HOST_INDEX]);
     try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[0]);
     try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[1]);
+}
+
+test "hunt: a boar stops at another boar's length, and comes right up to the hunter" {
+    // Both runs start 4 m short of whoever is in the way.
+    const Runner = struct {
+        fn lookup(context: *anyopaque, slot: u32, _: u64) ?input_state.FrameCommand {
+            const runner: *const u32 = @ptrCast(@alignCast(context));
+            var command = input_state.zero_command;
+            if (slot == runner.*) command.move_forward = 1;
+            return command;
+        }
+    };
+    for ([_]bool{ true, false }) |boar_ahead| {
+        var rig = try stand.TestRig.init(testing.allocator);
+        defer rig.deinit(testing.allocator);
+        const pp = try stand.allocPeerPlayers(testing.allocator);
+        defer testing.allocator.destroy(pp);
+        var runner: u32 = 0;
+        driver.simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&runner), Runner.lookup);
+        rig.sim.rules = &rules;
+        const ahead = if (boar_ahead) math.Vec3.init(8, 0, 1) else rig.sim.player.position;
+        peers.peerActivate(pp, 0, ahead.add(math.Vec3.init(4, 0, 0)), std.math.pi);
+        if (boar_ahead) peers.peerActivate(pp, 1, ahead, 0);
+        for (0..2 * limits.SIM_HZ) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &input_state.zero_command);
+        const other = if (boar_ahead) pp.players[1].position else rig.sim.player.position;
+        const gap = pp.players[0].position.sub(other);
+        try testing.expectApproxEqAbs(if (boar_ahead) hog.TOUCH_M else 2 * pawn.PLAYER_RADIUS, @sqrt(gap.x() * gap.x() + gap.y() * gap.y()), 0.02);
+    }
 }

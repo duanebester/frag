@@ -27,6 +27,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const bodies = @import("../sim/systems/bodies.zig");
 const limits = @import("../limits.zig");
 const snapshot = @import("../core/snapshot.zig");
 const socket = @import("../platform/socket.zig");
@@ -616,7 +617,7 @@ pub fn netReconcileLocal(
     sim_player: *pawn.Player,
     sim_tick_index: u64,
     bvh: *const accel.Bvh,
-    enemies: []const math.Vec3,
+    enemies: []const bodies.Body,
 ) reconcile.Outcome {
     // Pre: only client mode reconciles. Server / offline are
     // no-ops; surfaced as `slot_absent` so a tested caller can

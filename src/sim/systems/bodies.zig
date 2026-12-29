@@ -37,11 +37,18 @@ const ROUNDING_M: f32 = 2e-5;
 /// try is not enough there. Neither is it between two enemies.
 const TRIES_MAX: u32 = 4;
 
-pub const Room = [limits.MAX_PLAYERS]math.Vec3;
+/// Somebody in the way.
+pub const Body = struct {
+    position: math.Vec3,
+    /// How close the axis of whoever moves may come.
+    touch_m: f32 = TOUCH_M,
+};
+
+pub const Room = [limits.MAX_PLAYERS]Body;
 
 /// Where the living enemies of `slot` stand. The dead block nobody and are
 /// blocked by nobody. The result points into `room`.
-pub fn enemiesOf(self: *const tick.SimState, slot: u32, room: *Room) []const math.Vec3 {
+pub fn enemiesOf(self: *const tick.SimState, slot: u32, room: *Room) []const Body {
     assert(slot < vitals.HEALTH_TABLE_SIZE);
     if (!vitals.isAlive(&self.health, slot)) return room[0..0];
     var count: u32 = 0;
@@ -51,7 +58,7 @@ pub fn enemiesOf(self: *const tick.SimState, slot: u32, room: *Room) []const mat
         for (shown.positions[0..shown.count], shown.ids[0..shown.count]) |position, id| {
             const other = vitals.healthIndexForId(id);
             if (other == slot or teams.allied(self.teams, slot, other)) continue;
-            room[count] = position;
+            room[count] = .{ .position = position };
             count += 1;
         }
         return room[0..count];
@@ -60,7 +67,11 @@ pub fn enemiesOf(self: *const tick.SimState, slot: u32, room: *Room) []const mat
         const other: u32 = @intCast(index);
         if (other == slot or teams.allied(self.teams, slot, other)) continue;
         const id = damage.fighterId(self, other) orelse continue;
-        room[count] = if (id == snapshot.PLAYER_ID_HOST) self.player.position else self.peer_players.?.players[id].position;
+        const hosted = id == snapshot.PLAYER_ID_HOST;
+        room[count] = .{
+            .position = if (hosted) self.player.position else self.peer_players.?.players[id].position,
+            .touch_m = if (hosted or slot == vitals.HOST_INDEX) TOUCH_M else self.rules.peer_touch_m,
+        };
         count += 1;
     }
     assert(count <= room.len);
@@ -69,12 +80,12 @@ pub fn enemiesOf(self: *const tick.SimState, slot: u32, room: *Room) []const mat
 
 /// Take back whatever part of the step from `before` went into `enemies`.
 /// Sideways motion stays, so a runner slides around them.
-pub fn block(player: *pawn.Player, before: math.Vec3, enemies: []const math.Vec3, bvh: *const accel.Bvh) void {
+pub fn block(player: *pawn.Player, before: math.Vec3, enemies: []const Body, bvh: *const accel.Bvh) void {
     assert(before.isFinite());
     assert(enemies.len <= limits.MAX_PLAYERS);
     for (0..TRIES_MAX) |_| {
         var clear = true;
-        for (enemies) |enemy| {
+        for (enemies) |*enemy| {
             const back = wayOut(player.position, before, enemy) orelse continue;
             if (back.length() > ROUNDING_M) clear = false;
             shove(player, back, bvh);
@@ -89,14 +100,15 @@ pub fn block(player: *pawn.Player, before: math.Vec3, enemies: []const math.Vec3
 }
 
 /// How to get back out to where a step may end, or null if it already does.
-fn wayOut(position: math.Vec3, before: math.Vec3, enemy: math.Vec3) ?math.Vec3 {
-    const way = flatten(position.sub(enemy));
+fn wayOut(position: math.Vec3, before: math.Vec3, enemy: *const Body) ?math.Vec3 {
+    assert(enemy.touch_m > 0);
+    const way = flatten(position.sub(enemy.position));
     const distance = way.length();
     assert(std.math.isFinite(distance));
-    if (distance >= TOUCH_M) return null;
-    if (@abs(position.z() - enemy.z()) >= pawn.PLAYER_HEIGHT) return null;
-    const allowed = @min(flatten(before.sub(enemy)).length(), TOUCH_M);
-    assert(allowed <= TOUCH_M);
+    if (distance >= enemy.touch_m) return null;
+    if (@abs(position.z() - enemy.position.z()) >= pawn.PLAYER_HEIGHT) return null;
+    const allowed = @min(flatten(before.sub(enemy.position)).length(), enemy.touch_m);
+    assert(allowed <= enemy.touch_m);
     // On the same spot every direction leads out, so none is taken.
     if (distance >= allowed or distance < 1e-4) return null;
     return way.scale((allowed - distance) / distance);
@@ -124,14 +136,14 @@ test "bodies: out of one enemy is not into the next" {
 
     // Two enemies with a gap too narrow for a body, and a runner who pushes
     // into it off centre from where they touch both.
-    const enemies = [_]math.Vec3{ math.Vec3.init(-0.6, -4, 0.9), math.Vec3.init(0.6, -4, 0.9) };
+    const enemies = [_]Body{ .{ .position = math.Vec3.init(-0.6, -4, 0.9) }, .{ .position = math.Vec3.init(0.6, -4, 0.9) } };
     var player: pawn.Player = undefined;
     pawn.initInPlace(&player, math.Vec3.init(0, -4.6, 0.9), 0);
     for (0..64) |_| {
         const before = player.position;
         player.position = before.add(math.Vec3.init(0.02, 0.05, 0));
         block(&player, before, &enemies, bvh);
-        for (enemies) |enemy| try testing.expect(player.position.sub(enemy).length() > TOUCH_M - 0.01);
+        for (enemies) |enemy| try testing.expect(player.position.sub(enemy.position).length() > TOUCH_M - 0.01);
     }
     // They may still walk away.
     const before = player.position;
@@ -164,7 +176,7 @@ test "bodies: nobody sinks into an enemy by pushing down a ramp" {
     for (0..3 * limits.SIM_HZ) |_| {
         const before = player.position;
         pawn.update(&player, &command, tick.TICK_PERIOD_S, bvh);
-        block(&player, before, &.{enemy}, bvh);
+        block(&player, before, &.{.{ .position = enemy }}, bvh);
     }
     const distance = flatten(player.position.sub(enemy)).length();
     try testing.expect(player.position.x() < 0);

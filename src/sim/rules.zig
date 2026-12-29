@@ -25,6 +25,9 @@ pub const Rules = struct {
     /// Whether a peer's swing passes over other peers. Teams would do that
     /// too, but teammates also walk through one another.
     peers_spare_peers: bool = false,
+    /// How close the middles of two peers may come. Two people touch at this
+    /// distance, and a longer animal needs more.
+    peer_touch_m: f32 = 2 * pawn.PLAYER_RADIUS,
     /// Where `who` starts their life number `turn`. Null picks the safest of
     /// the map's spots, or of their team's.
     spotFor: ?*const fn (who: u32, turn: u32) teams.Spot = null,

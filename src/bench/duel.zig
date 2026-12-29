@@ -227,7 +227,7 @@ fn step(space: *Workspace, ground: *const tactics.Ground, t: u32) void {
     for (fighters, &commands, alive, 0..) |*fighter, *command, living, side| {
         const before = fighter.player.position;
         if (living) pawn.update(&fighter.player, command, DT, ground.bvh);
-        if (living and alive[1 - side]) bodies.block(&fighter.player, before, &.{fighters[1 - side].player.position}, ground.bvh);
+        if (living and alive[1 - side]) bodies.block(&fighter.player, before, &.{.{ .position = fighters[1 - side].player.position }}, ground.bvh);
         weapons.holsterForSwing(&fighter.weapon, command, &fighter.player);
         fighter.trail[t % tactics.AIM_LAG_TICKS] = fighter.player.position;
     }

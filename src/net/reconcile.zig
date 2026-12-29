@@ -208,7 +208,7 @@ pub fn reconcile(
     player: *pawn.Player,
     sim_tick_index: u64,
     bvh: *const accel.Bvh,
-    enemies: []const math.Vec3,
+    enemies: []const bodies.Body,
     counters: *Counters,
 ) Outcome {
     counters.invocations_total += 1;
@@ -338,7 +338,7 @@ fn replayCommands(
     snap_tick: u32,
     last_predicted_tick: u32,
     bvh: *const accel.Bvh,
-    enemies: []const math.Vec3,
+    enemies: []const bodies.Body,
 ) void {
     assert(last_predicted_tick > snap_tick);
     assert(last_predicted_tick - snap_tick <= MAX_REPLAY_TICKS);
@@ -677,6 +677,6 @@ test "a replay stops at an enemy, as the live tick does" {
     populateSnapshotPlayer(snap, 1, 1, player.position.add(math.Vec3.init(0.05, 0, 0)));
     var counters: Counters = .{};
     const enemy = player.position.add(math.Vec3.init(2, 0, 0));
-    try testing.expectEqual(Outcome.snapped_and_replayed, reconcile(h, snap, 1, &player, last + 1, bvh, &.{enemy}, &counters));
+    try testing.expectEqual(Outcome.snapped_and_replayed, reconcile(h, snap, 1, &player, last + 1, bvh, &.{.{ .position = enemy }}, &counters));
     try testing.expectApproxEqAbs(bodies.TOUCH_M, enemy.sub(player.position).length(), 0.01);
 }

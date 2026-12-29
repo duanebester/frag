@@ -124,6 +124,11 @@ pub fn dipOf(pitch: f32) f32 {
     return std.math.clamp(-pitch, 0, DIP_MAX);
 }
 
+/// How close the middles of two boars may come. Behind one another, the
+/// snout of one then brushes the tail of the next. More would be too much: the
+/// bales of a row stand 1.72 m apart, and a boar has to fit behind each.
+pub const TOUCH_M: f32 = 1.7;
+
 /// An upright cylinder in model space.
 pub const Volume = struct { x: f32, low: f32, high: f32, radius: f32, head: bool };
 
