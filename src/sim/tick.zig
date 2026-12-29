@@ -190,6 +190,9 @@ pub const SimState = struct {
     /// the phase clock but never serialises into the snapshot, so the
     /// determinism replay gate is unaffected (§8 of the milestone doc).
     match: match.MatchState,
+    /// Who has won by the game's own rules, whatever the score says. The
+    /// referee ends the round for it and clears it. Null while nobody has.
+    called_winner: ?u32,
 
     /// Static-level decal ring (Pass 7.3). Borrowed pointer; the
     /// engine heap-allocates the 24 KB ring once at startup and
@@ -487,6 +490,7 @@ pub fn simInitInPlace(
     self.teams = null;
     self.host_plays = true;
     self.rules = &.{};
+    self.called_winner = null;
     // Hit-feedback #1 — local-player connect counter starts at 0 so
     // the render watcher's first observation is a clean baseline,
     // and stays 0 across every headless run (no `.capsule` hit ever

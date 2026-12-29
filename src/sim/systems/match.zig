@@ -57,11 +57,12 @@ pub fn advance(self: *SimState) void {
     assert(self.match.phase == next);
 }
 
-/// Who has won: the first to the kill limit, or whoever leads once the time
-/// is up. With teams a side's kills count together, and this is its best
-/// player. Null while the round goes on.
+/// Who has won: whoever the game says, the first to the kill limit, or whoever
+/// leads once the time is up. With teams a side's kills count together, and
+/// this is its best player. Null while the round goes on.
 fn winnerSlot(self: *const SimState) ?u32 {
     assert(self.match.time_left_ticks <= self.match.time_limit_ticks);
+    if (self.called_winner) |slot| return slot;
     const time_is_up = self.match.time_left_ticks == 0;
     if (self.teams) |table| {
         return table.victorySlot(&self.match) orelse if (time_is_up) table.leaderSlot(&self.match) else null;
@@ -124,6 +125,7 @@ fn applyTransition(self: *SimState, next: match.MatchPhase, winner: ?u32, now_ti
             // time runs out level, the round goes on.
             assert(self.match.phase == .live);
             self.match.leader_slot = winner orelse unreachable;
+            self.called_winner = null;
             assert(self.match.leader_slot < match.FRAG_TABLE_SIZE);
         },
     }
@@ -193,6 +195,7 @@ fn initRefereeRig(frag_limit: u16) !*SimState {
     self.teams = null;
     self.host_plays = true;
     self.rules = &.{};
+    self.called_winner = null;
     self.tick_index = 0;
     return self;
 }
@@ -251,6 +254,23 @@ test "referee: a frag-limit victory flips live to over and stamps the leader" {
     try testing.expectEqual(match.MatchPhase.over, self.match.phase);
     try testing.expectEqual(@as(u32, 7), self.match.leader_slot);
     try testing.expectEqual(11, self.match.phase_started_tick);
+}
+
+test "referee: a game can end the round for anyone, once" {
+    const self = try initRefereeRig(30);
+    defer testing.allocator.destroy(self);
+    // Somebody else leads, and nobody is near the limit.
+    self.match.recordFrag(vitals.HOST_INDEX, 2);
+    advance(self);
+    try testing.expectEqual(.live, self.match.phase);
+    self.called_winner = 2;
+    advance(self);
+    try testing.expectEqual(.over, self.match.phase);
+    try testing.expectEqual(2, self.match.leader_slot);
+    // The next round is not lost before it starts.
+    self.tick_index += limits.MATCH_OVER_TICKS;
+    for (0..3) |_| advance(self);
+    try testing.expectEqual(.live, self.match.phase);
 }
 
 test "referee: round reset goes live again, zeroes the table, and restores HP" {
