@@ -156,6 +156,7 @@ pub fn forgetConnection(self: *NetState) void {
     self.hit_next = 0;
     match_board.clear(&self.board);
     self.board_tick = 0;
+    self.news_len = 0;
     // They name slots of the old connection.
     self.hits_taken = self.hits_heard.total;
     self.throws_taken = self.throws_heard.total;
@@ -221,11 +222,14 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
     // Before the delta, which may fail for want of its baseline: the
     // server takes this packet as proof that its hits arrived.
     hearHits(self, &feed);
-    if (feed.rest.len < snapshot_delta.HEADER_BYTES + match_board.BOARD_BYTES) {
+    const around_news = snapshot_delta.HEADER_BYTES + match_board.BOARD_BYTES + 1;
+    const news_len: u8 = if (feed.rest.len > 0) feed.rest[feed.rest.len - 1] else 0;
+    if (news_len > limits.MAX_NEWS_BYTES or feed.rest.len < around_news + news_len) {
         self.counters.delta_decode_errors_total += 1;
         return;
     }
-    const delta_bytes = feed.rest.len - match_board.BOARD_BYTES;
+    const news = feed.rest[feed.rest.len - 1 - news_len ..][0..news_len];
+    const delta_bytes = feed.rest.len - 1 - news_len - match_board.BOARD_BYTES;
     const baseline_tick = std.mem.readInt(u32, payload[4..8], .little);
     const baseline_opt: ?*const snapshot.WorldSnapshot = if (baseline_tick == 0)
         null
@@ -246,6 +250,8 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
         return;
     };
     self.board_tick = delta_tick;
+    @memcpy(self.news[0..news_len], news);
+    self.news_len = news_len;
 
     // Fully decoded: publish it. The old snapshot becomes the next
     // decode's scratch, so this is a pointer swap, not a 75 KiB copy.

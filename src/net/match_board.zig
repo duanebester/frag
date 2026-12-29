@@ -6,7 +6,7 @@
 //! Each snapshot carries the rows of `ROWS` players, and the tick says whose,
 //! so the whole table goes around every nine snapshots (70 ms).
 //!
-//! Layout, between the snapshot delta and the hit feed, little-endian:
+//! Layout, between the snapshot delta and the game's news, little-endian:
 //!
 //!   round start : u32      (tick)
 //!   time left   : u32      (ticks)
@@ -45,7 +45,7 @@ comptime {
     // Steps of `ROWS` reach every row whatever the slot count is, since the
     // two share no factor.
     assert(std.math.gcd(ROWS * limits.SNAPSHOT_SEND_INTERVAL_TICKS, SLOTS) == 1);
-    assert(snapshot_delta.MAX_DELTA_BYTES + BOARD_BYTES + hit_feed.MAX_FEED_BYTES <= limits.MAX_PACKET_PAYLOAD_BYTES);
+    assert(snapshot_delta.MAX_DELTA_BYTES + BOARD_BYTES + limits.MAX_NEWS_BYTES + 1 + hit_feed.MAX_FEED_BYTES <= limits.MAX_PACKET_PAYLOAD_BYTES);
 }
 
 /// The slot of row `index` in the snapshot of `tick`.

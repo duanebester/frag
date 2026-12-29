@@ -41,6 +41,9 @@ pub const Game = struct {
     /// Put the bots in their slots and say who decides for them. Runs last,
     /// and only if there are any.
     startBots: *const fn (context: *anyopaque, self: *engine.Engine) anyerror!void,
+    /// Get ready to be a client, or null if there is nothing to do. Runs last,
+    /// in place of `startBots`. The server's news is in `NetState.news`.
+    follow: ?*const fn (context: *anyopaque, self: *engine.Engine) void,
     /// End what `startBots` started that uses the engine's memory, and free
     /// what it allocated. Runs before the engine frees anything of the map.
     stop: ?*const fn (context: *anyopaque) void,

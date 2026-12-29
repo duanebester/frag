@@ -335,6 +335,11 @@ pub const NetState = struct {
     board: teams.Board,
     /// Client: the snapshot `board` is from, 0 before the first.
     board_tick: u32,
+    /// What the game itself has to say, which only the game can read. Server:
+    /// as of the last tick. Client: as of the newest snapshot, empty before
+    /// the first. A game without news leaves it empty.
+    news: [limits.MAX_NEWS_BYTES]u8,
+    news_len: u8,
 
     /// The side the player at this machine wishes for, on a client or a
     /// server. It outlives a lost connection.
@@ -369,8 +374,8 @@ pub const NetState = struct {
 
     // -- Reusable wire buffers (avoid `[1400]u8` stack frames on the   -
     //    hot path; CLAUDE rule 14) -------------------------------------
-    /// Buffer for the encoded snapshot delta, the match and the hits.
-    wire_buf: [snapshot_delta.MAX_DELTA_BYTES + match_board.BOARD_BYTES + hit_feed.MAX_FEED_BYTES]u8 align(8),
+    /// Buffer for the encoded snapshot delta, the match, the news and the hits.
+    wire_buf: [snapshot_delta.MAX_DELTA_BYTES + match_board.BOARD_BYTES + limits.MAX_NEWS_BYTES + 1 + hit_feed.MAX_FEED_BYTES]u8 align(8),
 
     // -- Counters -------------------------------------------------------
     counters: Counters,
@@ -752,6 +757,7 @@ pub fn netTick(
 
 pub const serverNoteFight = server.serverNoteFight;
 pub const serverNoteMatch = server.serverNoteMatch;
+pub const serverNoteNews = server.serverNoteNews;
 pub const serverPassWishes = server.serverPassWishes;
 pub const serverPublishToPeers = server.serverPublishToPeers;
 pub const netLookupInputForSim = server.netLookupInputForSim;

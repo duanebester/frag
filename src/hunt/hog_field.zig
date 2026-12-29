@@ -290,10 +290,11 @@ pub fn finish(level: *Level, pool: *bake.MapPool, ambient: *occlusion.AoPool) ou
 /// The part of the drawn mesh that a wreck changed.
 pub const Patch = struct { first: u32, vertices: []const geom.Vertex };
 
-/// Break a good: nobody runs into it any more, and it lies in pieces.
-pub fn wreck(level: *const Level, pool: *bake.MapPool, tree: *accel.Bvh, index: u32) Patch {
+/// Break a good for everybody who moves or shoots: nobody runs into it any
+/// more. `wreck` draws the pieces.
+pub fn clear(pool: *bake.MapPool, tree: *accel.Bvh, index: u32) void {
     assert(index < plans.GOODS);
-    assert(level.goods_first > 0);
+    assert(pool.map.vertices.len > 0);
     // Its box goes under the ground. Taking it out would mean a new tree.
     const Box = @TypeOf(geom.boxMesh(Vec3.zero, Vec3.zero));
     const corners: u32 = @typeInfo(@FieldType(Box, "vertices")).array.len;
@@ -306,7 +307,13 @@ pub fn wreck(level: *const Level, pool: *bake.MapPool, tree: *accel.Bvh, index: 
     }
     const triangles = @divExact(edges, 3);
     accel.refit(tree, tree.tri_count - after * triangles, triangles);
+}
 
+/// Draw a good in pieces, where `finish` drew it whole.
+pub fn wreck(level: *const Level, pool: *bake.MapPool, index: u32) Patch {
+    assert(index < plans.GOODS);
+    assert(level.goods_first > 0);
+    const solid_count: u32 = @intCast(pool.map.vertices.len);
     const first = level.goods_first + index * GOOD_VERTICES;
     var easel = Easel{ .vertices = pool.vertices[solid_count..], .indices = pool.indices[pool.map.indices.len..], .vertex_count = first, .index_count = first };
     drawWreck(&easel, &level.plan.goods[index], @floatFromInt(index));
@@ -661,7 +668,8 @@ test "hog field: a wreck lets shots and hogs through, and leaves the rest standi
     // Level through the middle of each, from one side to the other.
     var broken: [plans.GOODS]bool = @splat(false);
     for ([_]u32{ 7, 0, 3 }) |index| {
-        const patch = wreck(&built.level, &built.pool, &built.tree, index);
+        clear(&built.pool, &built.tree, index);
+        const patch = wreck(&built.level, &built.pool, index);
         try testing.expect(patch.first + patch.vertices.len <= FIELD_VERTICES);
         broken[index] = true;
         for (&plan.goods, broken) |*good, gone| {

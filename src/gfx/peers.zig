@@ -89,6 +89,9 @@ pub const PEER_INFLIGHT_SLOTS: u32 = limits.MAX_DRAWABLES;
 /// 32 * 64 B = 2 KiB -- inline-OK (CLAUDE rule 14, < 50 KiB cap).
 pub const PeerFrame = struct {
     instances: [MAX_CASTERS]shaders.PeerInstance,
+    /// The beasts of a game that has some come first, as they are drawn with
+    /// another mesh.
+    beast_count: u32,
     instance_count: u32,
     /// `instance_count`, plus one while the local viewer is alive. They come
     /// after everyone drawn, so the draw leaves them out and the shadows
@@ -123,6 +126,7 @@ const Reaction = struct {
 
 /// Initialise an empty peer frame. Out-pointer per CLAUDE rule 13.
 pub fn peerFrameInitInPlace(self: *PeerFrame) void {
+    self.beast_count = 0;
     self.instance_count = 0;
     self.caster_count = 0;
     self.last_ns = 0;
@@ -164,8 +168,8 @@ pub const PeerBuffers = struct {
     /// `MTLBuffer` of `[u32]` -- passed to
     /// `drawIndexedPrimitives:`. Lives for the engine's lifetime.
     index_buffer: objc.Id,
-    /// What the peers look like.
-    figure: Figure,
+    /// What the beasts look like, empty in a game without any.
+    beast: Figure,
     /// Triple-buffered ring of instance buffers, one per inflight
     /// drawable. Each is sized at
     /// `MAX_CASTERS * sizeof(PeerInstance)` = 2 KiB.
@@ -181,9 +185,10 @@ pub const Figure = struct { first_index: u32, index_count: u32 };
 const runner_mesh = bot_proxy.bake();
 pub const RUNNER: Figure = .{ .first_index = 0, .index_count = runner_mesh.indices.len };
 
-/// What the peers are in a game where they are not people. The local player
-/// always is one.
+/// What the peers in the first slots are in a game where people hunt beasts.
 pub const Species = struct {
+    /// How many slots are theirs, as in the game's `Rules`.
+    slots: u32,
     /// Made by `besideRunner`.
     mesh: plates.Mesh,
     /// What flies off one that is hit for good.
@@ -221,7 +226,7 @@ pub noinline fn peerBuffersInitInPlace(self: *PeerBuffers, device: objc.Id, spec
     assert(device != null);
 
     const mesh_data = if (species) |own| own.mesh else runner_mesh;
-    self.figure = if (species == null) RUNNER else .{ .first_index = RUNNER.index_count, .index_count = @intCast(mesh_data.indices.len - RUNNER.index_count) };
+    self.beast = if (species == null) .{ .first_index = 0, .index_count = 0 } else .{ .first_index = RUNNER.index_count, .index_count = @intCast(mesh_data.indices.len - RUNNER.index_count) };
 
     // CLAUDE rule 3 -- split assertions for each precondition.
     assert(mesh_data.vertices.len > 0);
@@ -331,7 +336,7 @@ pub const ProduceInputs = struct {
     body_hp: u16,
     /// Null while everyone fights for themselves.
     teams: ?*const teams.Teams,
-    /// Null while the peers are people.
+    /// Null while all peers are people.
     species: ?*const Species,
 };
 
@@ -361,28 +366,9 @@ pub fn produce(frame: *PeerFrame, inputs: ProduceInputs) void {
     const step_s = @min(secondsSince(frame.last_ns, inputs.now_ns), 0.1);
     frame.last_ns = inputs.now_ns;
 
-    var i: u32 = 1;
-    while (i < inputs.snap.player_count) : (i += 1) {
-        const player = &inputs.snap.players[i];
-        const id: u8 = inputs.snap.player_ids[i];
-        // The writer pins only trailing slots to NONE; a stale one in
-        // range must not draw.
-        if (id == snapshot.PLAYER_ID_NONE) continue;
-        const fighter = if (id == snapshot.PLAYER_ID_HOST) limits.MAX_NET_PLAYERS else id;
-        const reaction = &frame.reactions[fighter];
-        observe(reaction, player, &inputs);
-        if (player.health > 0) {
-            reaction.pose = blendedPose(inputs.prev, player, id, inputs.alpha);
-            const stride_m = if (inputs.species) |own| std.math.lerp(own.step_m, own.bound_m, @min(reaction.stride_size, 1)) else STRIDE_LENGTH_M;
-            run(reaction, player.velocity.linear, step_s, stride_m);
-            if (inputs.species) |own| reaction.dip = own.dipOf(player.look_pitch);
-        } else {
-            if (reaction.death_ns == 0) continue;
-            if (secondsSince(reaction.death_ns, inputs.now_ns) >= WRECK_SECONDS) continue;
-        }
-        const tint = if (inputs.species) |own| own.tint else if (inputs.teams) |table| sideColor(table.sides[fighter]) else colorForId(id);
-        appendPeer(frame, reaction, tint, inputs.now_ns);
-    }
+    if (inputs.species) |beasts| appendPeers(frame, &inputs, beasts, step_s);
+    frame.beast_count = frame.instance_count;
+    appendPeers(frame, &inputs, null, step_s);
     assert(frame.instance_count <= MAX_PEER_INSTANCES);
     frame.caster_count = frame.instance_count;
     if (inputs.own.latest.health == 0) return;
@@ -395,6 +381,36 @@ pub fn produce(frame: *PeerFrame, inputs: ProduceInputs) void {
 // =============================================================================
 // Internals
 // =============================================================================
+
+/// Stage the peers that are of `species`, or those that are people.
+fn appendPeers(frame: *PeerFrame, inputs: *const ProduceInputs, species: ?*const Species, step_s: f32) void {
+    assert(step_s >= 0);
+    assert(species == null or species == inputs.species);
+    const beast_slots = if (inputs.species) |beasts| beasts.slots else 0;
+    var i: u32 = 1;
+    while (i < inputs.snap.player_count) : (i += 1) {
+        const player = &inputs.snap.players[i];
+        const id: u8 = inputs.snap.player_ids[i];
+        // The writer pins only trailing slots to NONE; a stale one in
+        // range must not draw.
+        if (id == snapshot.PLAYER_ID_NONE) continue;
+        if ((id < beast_slots) != (species != null)) continue;
+        const fighter = if (id == snapshot.PLAYER_ID_HOST) limits.MAX_NET_PLAYERS else id;
+        const reaction = &frame.reactions[fighter];
+        observe(reaction, player, inputs);
+        if (player.health > 0) {
+            reaction.pose = blendedPose(inputs.prev, player, id, inputs.alpha);
+            const stride_m = if (species) |own| std.math.lerp(own.step_m, own.bound_m, @min(reaction.stride_size, 1)) else STRIDE_LENGTH_M;
+            run(reaction, player.velocity.linear, step_s, stride_m);
+            if (species) |own| reaction.dip = own.dipOf(player.look_pitch);
+        } else {
+            if (reaction.death_ns == 0) continue;
+            if (secondsSince(reaction.death_ns, inputs.now_ns) >= WRECK_SECONDS) continue;
+        }
+        const tint = if (species) |own| own.tint else if (inputs.teams) |table| sideColor(table.sides[fighter]) else colorForId(id);
+        appendPeer(frame, reaction, tint, inputs.now_ns);
+    }
+}
 
 fn secondsSince(then_ns: u64, now_ns: u64) f32 {
     const elapsed: f32 = @floatFromInt(now_ns -| then_ns);

@@ -79,9 +79,17 @@ pub fn spotFor(who: u32, turn: u32) teams.Spot {
     return spot;
 }
 
-/// Where on the stand the hunters of a server stand, from its middle, in
-/// metres. Any two are farther apart than two people who touch.
-const places = [limits.MAX_HUNTERS][2]f32{ .{ -0.5, 0 }, .{ 0.5, 0 }, .{ -1.4, 0 }, .{ 1.4, 0 }, .{ -0.5, -0.9 }, .{ 0.5, -0.9 }, .{ -1.4, -0.9 }, .{ 1.4, -0.9 } };
+/// Where on the stand the guests stand, from its middle, in metres. The host
+/// has the middle. Any two are farther apart than two people who touch.
+const places = [limits.MAX_HUNTERS][2]f32{ .{ -0.9, 0 }, .{ 0.9, 0 }, .{ -1.8, 0 }, .{ 1.8, 0 }, .{ -0.9, -0.9 }, .{ 0.9, -0.9 }, .{ -1.8, -0.9 }, .{ 1.8, -0.9 } };
+
+comptime {
+    @setEvalBranchQuota(20_000);
+    for (places, 0..) |place, index| {
+        assert(@abs(place[0]) > 2 * pawn.PLAYER_RADIUS);
+        for (places[0..index]) |other| assert(std.math.hypot(place[0] - other[0], place[1] - other[1]) > 2 * pawn.PLAYER_RADIUS);
+    }
+}
 
 fn volumesWith(comptime hard_skull: bool) *const fn (*[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, *u32, *const rulebook.Stance, u32) void {
     return struct {

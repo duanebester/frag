@@ -28,6 +28,7 @@ const match = @import("../../game/match.zig");
 const respawn = @import("respawn.zig");
 const sides = @import("../teams.zig");
 const tick = @import("../tick.zig");
+const vitals = @import("../health.zig");
 
 const SimState = tick.SimState;
 
@@ -89,7 +90,12 @@ pub fn adopt(self: *SimState, table: *sides.Teams, board: *const sides.Board) vo
     // Everyone is back at their end, and whatever was in the air is gone.
     const new_round = board.state.phase == .live and board.state.phase_started_tick != self.match.phase_started_tick;
     if (new_round) self.grenades.clear();
+    // The board does not say how long a whole round is, and the game knows.
+    const time_limit = self.match.time_limit_ticks;
     self.match = board.state;
+    self.match.time_limit_ticks = @max(time_limit, board.state.time_left_ticks);
+    // People who hunt together win together, whoever stands for them.
+    if (self.rules.beasts > 0 and !self.rules.isBeast(board.state.leader_slot)) self.match.leader_slot = vitals.HOST_INDEX;
     if (board.sides) |news| {
         table.sides = news;
         table.kills_left = board.kills_left;
@@ -178,7 +184,6 @@ const testing = std.testing;
 const math = @import("../../core/math.zig");
 const pawn = @import("../../game/player.zig");
 const peers = @import("../peer_players.zig");
-const vitals = @import("../health.zig");
 const weapons = @import("../weapons.zig");
 
 /// Build a `SimState` with only the referee-relevant fields live. The

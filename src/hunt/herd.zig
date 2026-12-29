@@ -265,14 +265,14 @@ pub const Herd = struct {
         }
     }
 
-    /// Where a hog has just squealed, once for each time one did.
-    pub fn nextSqueal(self: *Herd) ?math.Vec3 {
+    /// Which hog has just squealed, once for each time one did.
+    pub fn nextSqueal(self: *Herd) ?u32 {
         assert(self.options.count <= limits.MAX_HOGS);
-        for (self.hogs[0..self.options.count]) |*hog| {
+        for (self.hogs[0..self.options.count], 0..) |*hog, index| {
             if (!hog.squeals) continue;
             hog.squeals = false;
             assert(hog.position.isFinite());
-            return hog.position;
+            return @intCast(index);
         }
         return null;
     }
@@ -1446,7 +1446,7 @@ test "hog: one that the hunter walks up to turns on him, wounded or not, and nev
     meadow.step();
     try testing.expectEqual(.fight, herd.hogs[0].mood);
     // It squeals once and stays where it is with its head down, facing him.
-    const squeal = herd.nextSqueal().?;
+    const squeal = herd.hogs[herd.nextSqueal().?].position;
     try testing.expect(flatDistance(first, squeal) < 0.1);
     for (0..WARN_TICKS - 2) |_| meadow.step();
     try testing.expect(flatDistance(squeal, players[0].position) < 0.3);

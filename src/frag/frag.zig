@@ -80,6 +80,7 @@ pub const Frag = struct {
             .finishMap = null,
             .initGraphics = null,
             .startBots = startBots,
+            .follow = null,
             .stop = stop,
             .press = press,
             .think = think,

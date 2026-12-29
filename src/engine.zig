@@ -66,6 +66,7 @@ const coreaudio = @import("platform/coreaudio.zig");
 // Domain noun `vsync` rather than `display_link` so the import doesn't
 // shadow the `display_link` CADisplayLink field on `Engine` (CLAUDE
 // rule 9: don't overload names). The module is the vsync pacing source.
+const transport = @import("net/transport.zig");
 const vsync = @import("platform/display_link.zig");
 const components = @import("sim/components.zig");
 const decal = @import("sim/decal_ring.zig");
@@ -105,6 +106,7 @@ const mouse = @import("platform/mouse.zig");
 const objc = @import("platform/objc.zig");
 const limits = @import("limits.zig");
 const net_cli = @import("net/cli.zig");
+const nearby = @import("platform/nearby.zig");
 const network = @import("net/net.zig");
 const playback = @import("net/playback.zig");
 const peers = @import("sim/peer_players.zig");
@@ -628,6 +630,9 @@ pub const Engine = struct {
     /// Whether that connect killed, captured at the same instant.
     last_hit_killed: bool,
 
+    /// Shows other people a game that is played here.
+    announcement: nearby.Announcement,
+
     // True until we observe Cmd+Q or some external close request.
     running: bool,
 
@@ -720,6 +725,9 @@ pub noinline fn initInPlace(
     try initNet(self, gpa, net_config);
     initTeams(self, &net_config);
     if (self.bot_count > 0) try game.startBots(game.context, self);
+    if (self.net_config.mode == .client) {
+        if (game.follow) |follow| follow(game.context, self);
+    }
 
     showAndCapture(self);
     diagnostics.logStartupBanner(self);
@@ -874,7 +882,10 @@ fn onTouch(context: *anyopaque, touch: uikit.Touch) void {
 /// Before a frame reads its input: what the phone's sensors felt since the
 /// last one, and what the player's hands should feel of it.
 pub fn feelPhone(self: *Engine) void {
-    self.sim.host_aim_help_rad = self.touch.aimHelp(self.input_state.look_scale);
+    // A server only bends its own player's shots. On a client this would show
+    // hits that do not count.
+    const decides = self.net == null or self.net.?.mode == .server;
+    self.sim.host_aim_help_rad = if (decides) self.touch.aimHelp(self.input_state.look_scale) else 0;
     if (self.touch.kit.vibrates) vibrate(self);
     if (!self.touch.kit.motion) return;
     const right: f32 = switch (uikit.side()) {
@@ -940,6 +951,7 @@ fn onPhonePause(context: *anyopaque, paused: bool) void {
     } else {
         // They may come from there.
         self.touch.aim_helps = uikit.isSwitchedOn(AIM_HELP_KEY);
+        reopenHost(self);
     }
     vsync.setPaused(self.display_link, paused);
     coreaudio.setPaused(&self.audio, paused);
@@ -1595,8 +1607,10 @@ fn initNet(self: *Engine, gpa: std.mem.Allocator, net_config: net_cli.Config) !v
     // stays useful for the rest of its run rather than aborting
     // because of a missing network stack. CLAUDE rule 17.
     self.net_config = net_config;
-    self.net_config.map_card.id = maps.fingerprint(maps.active);
+    // A game whose field changes names itself, and checks the field too.
+    if (net_config.map_card.id == 0) self.net_config.map_card.id = maps.fingerprint(maps.active);
     self.net = null;
+    self.announcement = .{};
     if (net_config.mode != .offline) {
         const ns = try gpa.create(network.NetState);
         errdefer gpa.destroy(ns);
@@ -1629,8 +1643,30 @@ fn initNet(self: *Engine, gpa: std.mem.Allocator, net_config: net_cli.Config) !v
                 @ptrCast(ns),
                 network.netLookupInputForSim,
             );
+            announce(self);
         }
     }
+}
+
+/// Let others find the game. Without that they need its address.
+fn announce(self: *Engine) void {
+    assert(self.net.?.mode == .server);
+    const service = self.net_config.service orelse return;
+    self.announcement.start(service, self.net_config.listen_endpoint.host_port) catch |err| {
+        std.debug.print("[net] nobody can see this game: {s}\n", .{@errorName(err)});
+    };
+}
+
+/// The app was in the background, where iOS closes what it had open. A client
+/// notices the silence by itself and joins again.
+fn reopenHost(self: *Engine) void {
+    const ns = self.net orelse return;
+    if (ns.mode != .server) return;
+    assert(self.net_config.listen_endpoint.host_port != 0);
+    transport.transportRenewServer(&ns.transport, self.net_config.listen_endpoint) catch |err| {
+        std.debug.print("[net] cannot listen again: {s}\n", .{@errorName(err)});
+    };
+    announce(self);
 }
 
 fn initTeams(self: *Engine, net_config: *const net_cli.Config) void {
@@ -1697,6 +1733,7 @@ pub fn deinit(self: *Engine) void {
     // in the kernel. `deinit` closes the socket and frees the two
     // heap allocations (`SnapshotHistory` plus, on client, the
     // decoded-snapshot scratch).
+    self.announcement.stop();
     if (self.net) |ns| {
         network.deinit(ns);
         self.gpa.destroy(ns);

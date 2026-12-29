@@ -23,6 +23,8 @@ const App = struct {
     title: []const u8,
     /// Its entry point.
     root: []const u8,
+    /// More for its Info.plist.
+    info: []const u8,
     /// Its page in the iPhone's settings, or null.
     settings: ?[]const u8,
 };
@@ -35,6 +37,7 @@ const APPS = [_]App{
         .name = "frag",
         .title = "frag",
         .root = "src/main.zig",
+        .info = "",
         .settings = null,
     },
     .{
@@ -44,6 +47,7 @@ const APPS = [_]App{
         .name = "fraghunt",
         .title = "Hog Hunt",
         .root = "src/hunt.zig",
+        .info = hunt_info,
         .settings = hunt_settings,
     },
 };
@@ -124,6 +128,7 @@ fn addBundle(b: *std.Build, app: *const App, optimize: std.lang.Optimize, build_
         .id = app.id,
         .name = app.name,
         .title = app.title,
+        .info = app.info,
         .minimum = b.fmt("{d}.{d}", .{ MINIMUM_IOS.major, MINIMUM_IOS.minor }),
     }));
     if (app.settings) |page| _ = files.add("Settings.bundle/Root.plist", page);
@@ -185,9 +190,17 @@ const info_plist =
     \\    </array>
     \\    <key>UIApplicationSceneManifest</key>
     \\    <dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
+    \\{[info]s}
     \\</dict>
     \\</plist>
     \\
+;
+
+/// Without these iOS never asks the player about the local network, and nobody
+/// finds anybody. The service is `SERVICE` in `src/hunt.zig`.
+const hunt_info =
+    \\    <key>NSLocalNetworkUsageDescription</key><string>Hunt together with people on the same Wi-Fi.</string>
+    \\    <key>NSBonjourServices</key><array><string>_hoghunt._udp</string></array>
 ;
 
 /// `engine.zig` reads the switch by its key when the app comes to the front.
@@ -200,7 +213,7 @@ const hunt_settings =
     \\    <array>
     \\        <dict>
     \\            <key>Type</key><string>PSGroupSpecifier</string>
-    \\            <key>FooterText</key><string>Bends a shot that narrowly misses a hog slightly onto it.</string>
+    \\            <key>FooterText</key><string>Bends a shot that narrowly misses a hog slightly onto it. When you join a game that someone else started, it is off.</string>
     \\        </dict>
     \\        <dict>
     \\            <key>Type</key><string>PSToggleSwitchSpecifier</string>

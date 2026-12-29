@@ -1,0 +1,345 @@
+//! A hunt without its looks, which are in `hunt.zig`: the field, the farm, the
+//! herd, and who wins.
+//!
+//! Whoever hosts a game runs it for everybody. A client has one too, but no
+//! herd in it. It follows what the server says (`hear`), and builds the same
+//! field from the same seed.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const counsels = @import("counsel.zig");
+const farms = @import("farm.zig");
+const herds = @import("herd.zig");
+const hog_field = @import("hog_field.zig");
+const memories = @import("memory.zig");
+const newspaper = @import("news.zig");
+const plans = @import("plan.zig");
+const rules = @import("rules.zig");
+
+const accel = @import("../core/bvh.zig");
+const geom = @import("../geom/comptime.zig");
+const input_state = @import("../game/input_state.zig");
+const limits = @import("../limits.zig");
+const log = @import("../core/log.zig");
+const map_bake = @import("../geom/bake.zig");
+const maps = @import("../maps/maps.zig");
+const match = @import("../game/match.zig");
+const peers = @import("../sim/peer_players.zig");
+const snapshot = @import("../core/snapshot.zig");
+const socket = @import("../platform/socket.zig");
+const tick = @import("../sim/tick.zig");
+const vitals = @import("../sim/health.zig");
+
+/// Night is complete this far into a round, to leave time to hunt in it.
+const FULL_NIGHT_AT: f32 = 0.75;
+/// The next field is built this long before the scoreboard goes, so that
+/// everybody comes to life on it. Longer than any frame takes ticks.
+const BUILD_AHEAD_TICKS: u32 = 4 * limits.MAX_SUBSTEPS_PER_FRAME;
+/// Every herd does the same at first, so a level can be played again.
+const HERD_SEED: u64 = 0xB07_5EED_BEEF_C0DE;
+
+/// Where the herd's memory is written. `home` has to outlive the hunt.
+pub const Shelf = struct { io: std.Io, home: []const u8 };
+
+/// What a round is played on. It all has to outlive the round.
+pub const Ground = struct {
+    sim: *tick.SimState,
+    peer_players: *peers.PeerPlayers,
+    /// Holds the active map, and every later field takes its place there.
+    pool: *map_bake.MapPool,
+    bvh: *accel.Bvh,
+};
+
+/// Where the commands of people come from who joined over a network.
+pub const People = struct { context: *anyopaque, lookup: tick.PeerInputLookupFn };
+
+pub const Round = struct {
+    /// The field being played, its seed (0 for the first), and which one it
+    /// is, from 1.
+    level: hog_field.Level,
+    seed: u64,
+    level_number: u32,
+    /// Fields built so far. Whoever draws them sees by this that one is new.
+    planted: u32,
+    /// A hash of the field as it was built, before anything broke.
+    field: u32,
+    farm: farms.Farm,
+    /// The wrecks that nobody runs into any more.
+    cleared: [plans.GOODS]bool,
+    /// How often each hog has squealed.
+    squeals: [limits.MAX_HOGS]u8,
+    /// Hogs that live. None comes back before the next level.
+    living: u32,
+    /// Whether the field for the next level stands already.
+    ready: bool,
+    /// Whether this client built another field than the server plays, from the
+    /// same seed. It would run into other walls.
+    astray: bool,
+    /// What the herd knows from earlier levels, and where that is kept.
+    memory: memories.Memory,
+    shelf: ?Shelf,
+    /// Where a language model listens that may lead the herd, or null.
+    adviser: ?socket.Endpoint,
+    counsel: counsels.Counsel,
+    /// Whether `counsel` runs, and so has to be stopped.
+    counselled: bool,
+    /// Set by `start` or `follow`.
+    ground: ?Ground,
+    people: ?People,
+    /// Set by `start`. A client has none.
+    herd: herds.Herd,
+    hogs: u32,
+
+    pub fn initInPlace(self: *Round, adviser: ?socket.Endpoint, memory: *const memories.Memory, shelf: ?Shelf) void {
+        self.memory = memory.*;
+        self.shelf = shelf;
+        self.level.initInPlace(&planOf(0));
+        self.seed = 0;
+        self.level_number = 1;
+        self.planted = 1;
+        self.field = 0;
+        self.farm.initInPlace();
+        self.cleared = @splat(false);
+        self.squeals = @splat(0);
+        self.living = 0;
+        self.ready = false;
+        self.astray = false;
+        self.adviser = adviser;
+        self.counselled = false;
+        self.ground = null;
+        self.people = null;
+        self.hogs = 0;
+    }
+
+    /// Ends the counsel's thread, which uses this memory.
+    pub fn deinit(self: *Round) void {
+        if (self.counselled) self.counsel.courier.stop();
+        self.counselled = false;
+    }
+
+    /// Let `hogs` hogs loose on the ground, whose map is this level's field.
+    /// `people` is null unless others may join.
+    pub fn start(self: *Round, ground: *const Ground, people: ?People, hogs: u32) void {
+        assert(self.ground == null);
+        assert(hogs > 0);
+        assert(hogs <= limits.MAX_HOGS);
+        settleOn(self, ground);
+        self.people = people;
+        self.hogs = hogs;
+        self.living = hogs;
+        for (0..hogs) |index| {
+            const slot: u32 = @intCast(index);
+            const spot = rules.spotFor(slot, 0);
+            peers.peerActivate(ground.peer_players, slot, spot.position, spot.yaw);
+            vitals.healthResetSlot(&ground.sim.health, slot);
+        }
+        if (self.adviser) |endpoint| {
+            self.counselled = if (self.counsel.start(endpoint)) true else |err| none: {
+                std.debug.print("warning: the herd leads itself: {s}\n", .{@errorName(err)});
+                break :none false;
+            };
+        }
+        gatherHerd(self);
+        tick.simAttachPeerPlayers(ground.sim, ground.peer_players, @ptrCast(self), lookup);
+    }
+
+    /// Be the round of a client, which hears of everything from a server.
+    pub fn follow(self: *Round, ground: *const Ground) void {
+        assert(self.ground == null);
+        assert(self.hogs == 0);
+        settleOn(self, ground);
+    }
+
+    /// Judge the round. Call between ticks. `seed` is for the next field, if
+    /// this is the moment for one, and never the same twice.
+    pub fn step(self: *Round, seed: u64) void {
+        const sim = self.ground.?.sim;
+        assert(sim.match.frag_limit == match.NO_FRAG_LIMIT);
+        assert(self.hogs > 0);
+        for (0..limits.MAX_HOGS) |_| self.squeals[self.herd.nextSqueal() orelse break] +%= 1;
+        clearWrecks(self);
+        self.living = 0;
+        for (sim.health.hp[0..self.hogs]) |hp| self.living += @intFromBool(hp > 0);
+        if (self.memory.changed and sim.match.phase == .over) keep(self);
+        if (sim.match.phase == .live) {
+            self.ready = false;
+            sim.called_winner = winnerOf(&self.farm, self.living, &sim.match);
+            return;
+        }
+        const shown_ticks = @as(u32, @truncate(sim.tick_index)) -% sim.match.phase_started_tick;
+        if (self.ready or shown_ticks + BUILD_AHEAD_TICKS < limits.MATCH_OVER_TICKS) return;
+        self.ready = true;
+        self.level_number += 1;
+        plant(self, seed);
+        log.note("hunt: level {d}, seed {d}\n", .{ self.level_number, seed });
+    }
+
+    /// What a server has to say about this round.
+    pub fn tell(self: *const Round) newspaper.News {
+        assert(self.level_number > 0);
+        return .{ .seed = self.seed, .level = @truncate(@max(self.level_number, 1)), .farm = self.farm, .squeals = self.squeals, .field = self.field };
+    }
+
+    /// Follow what the server says, in its news and in the snapshot they came
+    /// with.
+    pub fn hear(self: *Round, news: *const newspaper.News, world: *const snapshot.WorldSnapshot) void {
+        assert(self.hogs == 0);
+        assert(world.player_count <= limits.MAX_PLAYERS);
+        const over = self.ground.?.sim.match.phase == .over;
+        // A server that started over has the first field again, and whole.
+        var mended = false;
+        for (self.cleared, 0..) |gone, index| mended = mended or (gone and news.farm.stands(index));
+        if (news.seed != self.seed or mended) {
+            plant(self, news.seed);
+            self.ready = over;
+        }
+        if (!over) self.ready = false;
+        self.astray = news.field != self.field;
+        self.level_number = news.level;
+        self.farm = news.farm;
+        self.squeals = news.squeals;
+        self.living = 0;
+        for (world.player_ids[0..world.player_count], world.players[0..world.player_count]) |id, *player| {
+            self.living += @intFromBool(id < limits.MAX_HOGS and player.health > 0);
+        }
+        // The packet may name one twice.
+        self.living = @min(self.living, limits.MAX_HOGS);
+        clearWrecks(self);
+    }
+};
+
+/// The field that belongs to a seed. The first level's is made by hand.
+fn planOf(seed: u64) plans.Plan {
+    return if (seed == 0) plans.harvest() else plans.fromSeed(seed);
+}
+
+fn settleOn(self: *Round, ground: *const Ground) void {
+    assert(maps.active == &ground.pool.map);
+    assert(ground.sim.rules.beasts == limits.MAX_HOGS);
+    self.ground = ground.*;
+    self.field = @truncate(maps.fingerprint(maps.active));
+    const state = &ground.sim.match;
+    // The herd decides when a level ends, and no number of kills does.
+    state.frag_limit = match.NO_FRAG_LIMIT;
+    state.time_limit_ticks = limits.HUNT_TIME_LIMIT_TICKS;
+    state.time_left_ticks = limits.HUNT_TIME_LIMIT_TICKS;
+}
+
+fn gatherHerd(self: *Round) void {
+    const ground = &self.ground.?;
+    assert(self.hogs > 0);
+    self.herd.initInPlace(&.{
+        .peer_players = ground.peer_players,
+        .health = &ground.sim.health,
+        .host = .{ .player = &ground.sim.player, .weapon = &ground.sim.weapon },
+        .bvh = ground.bvh,
+        .plan = &self.level.plan,
+        .farm = &self.farm,
+        .memory = &self.memory,
+        .match = &ground.sim.match,
+        .nightShare = nightShare,
+        .counsel = if (self.counselled) &self.counsel else null,
+        .count = self.hogs,
+        .seed = HERD_SEED,
+    });
+}
+
+/// What whoever is in `slot` presses. Matches `tick.PeerInputLookupFn`.
+fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.FrameCommand {
+    const self: *Round = @ptrCast(@alignCast(context));
+    assert(slot < limits.MAX_NET_PLAYERS);
+    if (slot < limits.MAX_HOGS) {
+        return herds.lookup(&self.herd, slot, tick_index);
+    }
+    const people = self.people orelse return null;
+    return people.lookup(people.context, slot, tick_index);
+}
+
+/// Put another field in place of this one, in the memory it already has.
+fn plant(self: *Round, seed: u64) void {
+    const ground = &self.ground.?;
+    assert(maps.active == &ground.pool.map);
+    self.seed = seed;
+    self.level.initInPlace(&planOf(seed));
+    // The same pool, so `maps.active` is the new field from here on.
+    const map = map_bake.bake(ground.pool, &self.level.desc) catch |err| std.debug.panic("a field that cannot be built: {s}", .{@errorName(err)});
+    geom.buildTree(ground.bvh, map);
+    self.field = @truncate(maps.fingerprint(map));
+    self.farm.initInPlace();
+    self.cleared = @splat(false);
+    self.planted +%= 1;
+    assert(map.spawns.len == plans.entries.len + 1);
+}
+
+fn clearWrecks(self: *Round) void {
+    const ground = &self.ground.?;
+    for (&self.cleared, 0..) |*gone, index| {
+        if (gone.* or self.farm.stands(index)) continue;
+        gone.* = true;
+        hog_field.clear(ground.pool, ground.bvh, @intCast(index));
+        log.note("hunt: {s} wrecked, {d} of {d}\n", .{ @tagName(self.level.plan.goods[index].ware), self.farm.wrecked(), farms.WRECKS_TO_WIN });
+    }
+    assert(std.mem.countScalar(bool, &self.cleared, true) == self.farm.wrecked());
+}
+
+/// Who has won: the herd once it has wrecked enough, whose first slot stands
+/// for all of it, and otherwise the hunters once no hog is left or the time is
+/// up. Just before that, or whoever leads in kills would win first.
+fn winnerOf(farm: *const farms.Farm, hogs_left: u32, state: *const match.MatchState) ?u32 {
+    assert(state.phase == .live);
+    assert(hogs_left <= limits.MAX_HOGS);
+    if (farm.lost()) return 0;
+    comptime assert(vitals.HOST_INDEX >= limits.MAX_HOGS);
+    if (hogs_left == 0) return vitals.HOST_INDEX;
+    return if (state.time_left_ticks <= limits.MAX_SUBSTEPS_PER_FRAME) vitals.HOST_INDEX else null;
+}
+
+/// Write the memory down. Only while the scoreboard is up, where nobody
+/// notices if the disk is slow.
+fn keep(self: *Round) void {
+    assert(self.memory.changed);
+    self.memory.changed = false;
+    const shelf = self.shelf orelse return;
+    assert(shelf.home.len > 0);
+    memories.save(shelf.io, shelf.home, &self.memory) catch |err| std.debug.print("warning: the herd forgets this level: {s}\n", .{@errorName(err)});
+}
+
+/// Night falls with the round's clock.
+pub fn nightShare(state: *const match.MatchState) f32 {
+    assert(state.time_limit_ticks > 0);
+    assert(state.time_left_ticks <= state.time_limit_ticks);
+    const spent: f32 = @floatFromInt(state.time_limit_ticks - state.time_left_ticks);
+    return @min(spent / (FULL_NIGHT_AT * @as(f32, @floatFromInt(state.time_limit_ticks))), 1);
+}
+
+const testing = std.testing;
+
+test "hunt: night falls with the clock, and the last quarter is all night" {
+    var state: match.MatchState = undefined;
+    state.initInPlace(match.NO_FRAG_LIMIT, 0);
+    state.time_limit_ticks = 1000;
+    const Case = struct { left: u32, night: f32 };
+    for ([_]Case{ .{ .left = 1000, .night = 0 }, .{ .left = 700, .night = 0.4 }, .{ .left = 250, .night = 1 }, .{ .left = 0, .night = 1 } }) |case| {
+        state.time_left_ticks = case.left;
+        try testing.expectApproxEqAbs(case.night, nightShare(&state), 1e-6);
+    }
+}
+
+test "hunt: the herd wins with the farm, the hunters with the last hog or the clock" {
+    var state: match.MatchState = undefined;
+    state.initInPlace(match.NO_FRAG_LIMIT, 0);
+    var farm: farms.Farm = undefined;
+    farm.initInPlace();
+    // A hog leads in kills, but the farm stands when the time is up.
+    state.recordFrag(2, vitals.HOST_INDEX);
+    try testing.expectEqual(null, winnerOf(&farm, 1, &state));
+    try testing.expectEqual(vitals.HOST_INDEX, winnerOf(&farm, 0, &state).?);
+    state.time_left_ticks = 1;
+    try testing.expectEqual(vitals.HOST_INDEX, winnerOf(&farm, 1, &state).?);
+    // In the last moment the fifth good falls after all.
+    for (0..farms.WRECKS_TO_WIN) |index| while (farm.stands(index)) {
+        _ = farm.ram(index);
+    };
+    try testing.expectEqual(0, winnerOf(&farm, 1, &state).?);
+}

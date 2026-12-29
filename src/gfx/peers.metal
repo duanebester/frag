@@ -3,7 +3,7 @@
 // `geom/bot_proxy.zig`. Legs run, hits flare, and a killed figure flies
 // apart here, so the CPU sends only 64 bytes per peer.
 // `OUTDOORS` is 1 on maps with a sun map; `sunlight.metal` comes first there.
-// `SPECIES` is 1 in a game whose peers are not people (`peers.zig`). Its own
+// `SPECIES` is 1 in a game where some peers are beasts (`peers.zig`). Its own
 // shaders follow this file and define the functions declared under it here.
 
 #include <metal_stdlib>
@@ -49,12 +49,12 @@ struct VsPeerOut {
 };
 
 #if SPECIES
-// Its materials start after the runner's, who still casts the player's shadow.
+// Its materials start after the runner's, which people wear there too.
 constant float SPECIES_MATERIAL = 3.0;
 // Where a point of the standing figure is while it moves.
 static float3 gait(float3 p, float joint, PeerInstance peer);
 // Sets the tint, the heat and the glow of a vertex.
-static void wear(thread VsPeerOut& out, float material, float dead);
+static void wear(thread VsPeerOut& out, float material, float3 color, float dead);
 static float3 light_figure(VsPeerOut in, constant PeerUniforms& U, float direct);
 // What the frame's alpha says about it, for an overlay to read.
 static float peer_alpha(VsPeerOut in);
@@ -172,7 +172,7 @@ vertex VsPeerOut peer_vertex(
     out.sun_uvz = sun_place(sun_matrix, posed.world, normalize(posed.normal));
 #endif
 #if SPECIES
-    wear(out, v.normal.w, dead);
+    wear(out, v.normal.w, peer.color.rgb, dead);
 #else
     // Charcoal suit, team-coloured armour, bright visor.
     bool visor = v.normal.w == 2.0;

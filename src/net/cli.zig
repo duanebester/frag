@@ -134,6 +134,9 @@ pub const Config = struct {
     /// Online only, and not from the command line: the map in play, for the
     /// handshake. `main` fills in the name and the baked map gives the id.
     map_card: map_card.MapCard = .{},
+    /// Not from the command line: a server is announced as this to others on
+    /// the same network (`platform/nearby.zig`), or not at all.
+    service: ?[:0]const u8 = null,
     /// `--gun NAME` or `--gun FILE`, or null for the battle rifle. Any mode
     /// may have one, because it never leaves this machine.
     gun: ?[]const u8 = null,

@@ -4,19 +4,18 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const herds = @import("herd.zig");
-const counsels = @import("counsel.zig");
 const crop = @import("crop.zig");
 const farms = @import("farm.zig");
 const anatomy = @import("hog.zig");
 const hog_field = @import("hog_field.zig");
+const newspaper = @import("news.zig");
+const rounds = @import("round.zig");
 const rules = @import("rules.zig");
 const memories = @import("memory.zig");
 const plans = @import("plan.zig");
 const shaders = @import("shaders.zig");
 const vision = @import("vision.zig");
 
-const clock = @import("../platform/clock.zig");
 const combat_hud = @import("../gfx/combat_hud.zig");
 const commands = @import("../game/input_state.zig");
 const damage = @import("../sim/systems/damage.zig");
@@ -25,13 +24,11 @@ const engine = @import("../engine.zig");
 const figures = @import("../gfx/peers.zig");
 const frame = @import("../gfx/frame.zig");
 const gameplay = @import("../engine/game.zig");
-const geom = @import("../geom/comptime.zig");
 const limits = @import("../limits.zig");
-const log = @import("../core/log.zig");
 const map_bake = @import("../geom/bake.zig");
 const maps = @import("../maps/maps.zig");
-const match = @import("../game/match.zig");
 const math = @import("../core/math.zig");
+const network = @import("../net/net.zig");
 const objc = @import("../platform/objc.zig");
 const occlusion = @import("../geom/ao.zig");
 const peers = @import("../sim/peer_players.zig");
@@ -39,15 +36,8 @@ const pipelines = @import("../gfx/pipelines.zig");
 const outdoor = @import("../maps/outdoor.zig");
 const socket = @import("../platform/socket.zig");
 const sounds = @import("../audio/sounds.zig");
-const tick = @import("../sim/tick.zig");
-const vitals = @import("../sim/health.zig");
 const weapons = @import("../sim/weapons.zig");
 
-/// Night is complete this far into a round, to leave time to hunt in it.
-const FULL_NIGHT_AT: f32 = 0.75;
-/// The next field is built this long before the scoreboard goes, so that
-/// everybody comes to life on it. Longer than any frame takes ticks.
-const BUILD_AHEAD_TICKS: u32 = 4 * limits.MAX_SUBSTEPS_PER_FRAME;
 /// How high a good's bar floats, above the goods and the hogs that ram them.
 const MARK_Z: f32 = 1.8;
 /// A squeal is never fainter than from here. Nobody hears past 32 m.
@@ -58,6 +48,7 @@ const NOTE_NS: u64 = 1500 * std.time.ns_per_ms;
 /// Short steps at a walk and long ones at a gallop. What flies off is straw,
 /// not blood.
 const hog: figures.Species = .{
+    .slots = limits.MAX_HOGS,
     .mesh = figures.besideRunner(anatomy.bake()),
     .tint = .{ 1.0, 0.62, 0.18 },
     .step_m = 1.25,
@@ -65,33 +56,22 @@ const hog: figures.Species = .{
     .dipOf = anatomy.dipOf,
 };
 
-/// Where the herd's memory is written. `home` has to outlive the hunt.
-pub const Shelf = struct { io: std.Io, home: []const u8 };
-
 pub const Hunt = struct {
-    /// The field being played, and which one it is, from 1.
-    level: hog_field.Level,
-    level_number: u32,
-    farm: farms.Farm,
-    /// The farm as it was last drawn.
+    /// What happens, whoever watches.
+    round: rounds.Round,
+    /// The farm and the squeals as they were last shown, and which field.
     shown: farms.Farm,
+    heard: [limits.MAX_HOGS]u8,
+    drawn: u32,
     /// The same for the HUD, from west to east, and each good's place in it.
     marks: [plans.GOODS]combat_hud.Mark,
     places: [plans.GOODS]u8,
-    /// What the herd knows from earlier levels, and where that is kept.
-    memory: memories.Memory,
-    shelf: ?Shelf,
-    /// Whether the field for the next round stands already.
-    ready: bool,
-    /// Set by `startBots`, so null without a herd.
+    /// Set by `startBots` or `follow`, so null without a herd.
     shooter: ?*engine.Engine,
-    /// Set by `startBots`.
-    herd: herds.Herd,
-    /// Where a language model listens that may lead the herd, or null.
-    adviser: ?socket.Endpoint,
-    counsel: counsels.Counsel,
-    /// Whether `counsel` runs, and so has to be stopped.
-    counselled: bool,
+    /// Whether other people may hunt the same herd.
+    shared: bool,
+    /// Whether the server has said anything yet, on a client.
+    informed: bool,
     /// Both set by `initGraphics`.
     wheat: crop.Crop,
     goggles: pipelines.HudPso,
@@ -101,35 +81,22 @@ pub const Hunt = struct {
     /// What the goggles paint this frame with.
     painted: vision.Context,
 
-    pub fn initInPlace(self: *Hunt, adviser: ?socket.Endpoint, memory: *const memories.Memory, shelf: ?Shelf) void {
-        self.memory = memory.*;
-        self.shelf = shelf;
-        self.level.initInPlace(&plans.harvest());
-        self.level_number = 1;
-        self.farm.initInPlace();
-        self.shown = self.farm;
+    pub fn initInPlace(self: *Hunt, adviser: ?socket.Endpoint, memory: *const memories.Memory, shelf: ?rounds.Shelf, shared: bool) void {
+        self.round.initInPlace(adviser, memory, shelf);
+        self.shown = self.round.farm;
+        self.heard = self.round.squeals;
+        self.drawn = self.round.planted;
         setMarks(self);
-        self.ready = false;
         self.shooter = null;
-        self.adviser = adviser;
-        self.counselled = false;
+        self.shared = shared;
+        self.informed = false;
         self.seeing = .eyes;
         self.changed_ns = 0;
     }
 
     /// Ends the counsel's thread, which uses this memory.
     pub fn deinit(self: *Hunt) void {
-        if (self.counselled) self.counsel.courier.stop();
-        self.counselled = false;
-    }
-
-    /// Hogs that live. None comes back before the next level.
-    fn herdLeft(self: *const Hunt) u32 {
-        const shooter = self.shooter.?;
-        assert(shooter.bot_count > 0);
-        var count: u32 = 0;
-        for (shooter.sim.health.hp[0..shooter.bot_count]) |hp| count += @intFromBool(hp > 0);
-        return count;
+        self.round.deinit();
     }
 
     pub fn game(self: *Hunt) gameplay.Game {
@@ -138,22 +105,23 @@ pub const Hunt = struct {
         return .{
             .context = self,
             .species = &hog,
-            .rules = &rules.rules,
+            .rules = if (self.shared) &rules.shared_rules else &rules.rules,
             .radar = false,
             .map_msl = shaders.field_msl,
             .figure_msl = shaders.figure_msl,
             .finishMap = finishMap,
             .initGraphics = initGraphics,
             .startBots = startBots,
+            .follow = follow,
             // Its thread is `deinit`'s to end, and only touches the hunt.
             .stop = null,
             .think = null,
             .press = press,
-            .nightShare = nightShare,
+            .nightShare = rounds.nightShare,
             .scenery = .{ .ctx = &self.wheat, .draw = crop.draw },
             .overlay = overlay,
             .note = note,
-            .notice = null,
+            .notice = notice,
             .marks = marksOf,
             .verdict = verdict,
         };
@@ -162,55 +130,58 @@ pub const Hunt = struct {
 
 fn finishMap(context: *anyopaque, pool: *map_bake.MapPool, ambient: *occlusion.AoPool) outdoor.Surface {
     const self: *Hunt = @ptrCast(@alignCast(context));
-    return hog_field.finish(&self.level, pool, ambient);
+    return hog_field.finish(&self.round.level, pool, ambient);
 }
 
 fn initGraphics(context: *anyopaque, device: objc.Id, formats: pipelines.Formats) !void {
     const self: *Hunt = @ptrCast(@alignCast(context));
     assert(device != null);
     assert(formats.sample_count > 0);
-    try crop.initInPlace(&self.wheat, device, formats, &self.level.plan);
+    try crop.initInPlace(&self.wheat, device, formats, &self.round.level.plan);
     try pipelines.hudInitInPlace(&self.goggles, device, vision.program, formats.color, formats.depth, formats.surface, formats.sample_count);
 }
 
-/// The bots are hogs. `hunt.zig` in `src` made sure that nobody is online.
+/// The bots are hogs. Offline and for a host they run here.
 fn startBots(context: *anyopaque, shooter: *engine.Engine) !void {
     const self: *Hunt = @ptrCast(@alignCast(context));
-    assert(shooter.net == null);
     assert(shooter.bot_count <= limits.MAX_HOGS);
-    const sim = &shooter.sim;
-    // The herd decides when a level ends, and no number of kills does.
-    sim.match.frag_limit = match.NO_FRAG_LIMIT;
-    sim.match.time_limit_ticks = limits.HUNT_TIME_LIMIT_TICKS;
-    sim.match.time_left_ticks = limits.HUNT_TIME_LIMIT_TICKS;
-    for (0..shooter.bot_count) |index| {
-        const slot: u32 = @intCast(index);
-        const spot = rules.spotFor(slot, 0);
-        peers.peerActivate(shooter.peer_players, slot, spot.position, spot.yaw);
-        vitals.healthResetSlot(&sim.health, slot);
-    }
     self.shooter = shooter;
-    if (self.adviser) |endpoint| {
-        self.counselled = if (self.counsel.start(endpoint)) true else |err| none: {
-            std.debug.print("warning: the herd leads itself: {s}\n", .{@errorName(err)});
-            break :none false;
-        };
-    }
-    self.herd.initInPlace(&.{
-        .peer_players = shooter.peer_players,
-        .health = &sim.health,
-        .host = .{ .player = &sim.player, .weapon = &sim.weapon },
-        .bvh = shooter.bvh,
-        .plan = &self.level.plan,
-        .farm = &self.farm,
-        .memory = &self.memory,
-        .match = &sim.match,
-        .nightShare = nightShare,
-        .counsel = if (self.counselled) &self.counsel else null,
-        .count = shooter.bot_count,
-        .seed = engine.BOT_SEED_V1,
-    });
-    tick.simAttachPeerPlayers(sim, shooter.peer_players, @ptrCast(&self.herd), herds.lookup);
+    const people: ?rounds.People = if (shooter.net) |server| .{ .context = server, .lookup = network.netLookupInputForSim } else null;
+    self.round.start(&groundOf(shooter), people, shooter.bot_count);
+}
+
+/// Hunt a server's herd. The field is ours to build and the rest is news.
+fn follow(context: *anyopaque, shooter: *engine.Engine) void {
+    const self: *Hunt = @ptrCast(@alignCast(context));
+    assert(self.shared);
+    assert(shooter.bot_count == 0);
+    self.shooter = shooter;
+    self.round.follow(&groundOf(shooter));
+}
+
+/// Judge the round, and tell whoever joined.
+fn lead(self: *Hunt, shooter: *engine.Engine, now_ns: u64) void {
+    assert(shooter.bot_count > 0);
+    self.round.step(now_ns);
+    const server = shooter.net orelse return;
+    assert(self.shared);
+    network.serverNoteNews(server, &newspaper.write(&self.round.tell()));
+}
+
+/// Take in the server's newest word, if it has said anything.
+fn hear(self: *Hunt, server: *const network.NetState) void {
+    assert(self.shared);
+    assert(server.mode == .client);
+    const news = newspaper.read(server.news[0..server.news_len]) orelse return;
+    self.round.hear(&news, server.latest_decoded.?);
+    // Whatever squealed before we came is over.
+    if (!self.informed) self.heard = news.squeals;
+    self.informed = true;
+}
+
+fn groundOf(shooter: *engine.Engine) rounds.Ground {
+    assert(maps.active == &shooter.map_pool.map);
+    return .{ .sim = &shooter.sim, .peer_players = shooter.peer_players, .pool = shooter.map_pool, .bvh = shooter.bvh };
 }
 
 /// One press goes on to the next goggles.
@@ -218,18 +189,22 @@ fn press(context: *anyopaque, state: *commands.InputState, now_ns: u64) void {
     const self: *Hunt = @ptrCast(@alignCast(context));
     assert(now_ns > 0);
     assert(self.changed_ns <= now_ns);
-    if (self.shooter) |shooter| referee(self, shooter, now_ns);
+    if (self.shooter) |shooter| {
+        if (shooter.bot_count > 0) lead(self, shooter, now_ns) else hear(self, shooter.net.?);
+        show(self, shooter, now_ns);
+    }
     if (!state.vision_tapped) return;
     self.seeing = self.seeing.next();
     self.changed_ns = now_ns;
 }
 
-/// Show what broke, end the round when the farm is lost, and have the next
-/// field ready when the scoreboard goes.
-fn referee(self: *Hunt, shooter: *engine.Engine, now_ns: u64) void {
+/// Show and sound what the round did since the last frame.
+fn show(self: *Hunt, shooter: *engine.Engine, now_ns: u64) void {
     const sim = &shooter.sim;
-    assert(sim.match.frag_limit == match.NO_FRAG_LIMIT);
-    for (&self.shown.left, self.farm.left, &self.level.plan.goods, 0..) |*shown, left, *good, index| {
+    const round = &self.round;
+    assert(round.level_number > 0);
+    if (self.drawn != round.planted) redraw(self, shooter);
+    for (&self.shown.left, round.farm.left, &round.level.plan.goods, 0..) |*shown, left, *good, index| {
         if (shown.* == left) continue;
         shown.* = left;
         const mark = &self.marks[self.places[index]];
@@ -237,26 +212,53 @@ fn referee(self: *Hunt, shooter: *engine.Engine, now_ns: u64) void {
         mark.hit_ns = now_ns;
         damage.play(sim, sounds.SOUND_ID_PUNCH, weapons.FIRE_VOICE_PRIORITY, math.Vec3.init(good.x, good.y, 0.6));
         if (left > 0) continue;
-        const patch = hog_field.wreck(&self.level, shooter.map_pool, shooter.bvh, @intCast(index));
+        const patch = hog_field.wreck(&round.level, shooter.map_pool, @intCast(index));
         engine.redrawLevel(shooter, patch.first, patch.vertices, shooter.ao.slice()[patch.first..][0..patch.vertices.len]);
-        log.note("hunt: {s} wrecked, {d} of {d}\n", .{ @tagName(good.ware), self.farm.wrecked(), farms.WRECKS_TO_WIN });
     }
-    for (0..limits.MAX_HOGS) |_| {
-        const from = self.herd.nextSqueal() orelse break;
+    for (&self.heard, round.squeals, 0..) |*heard, count, index| {
+        if (heard.* == count) continue;
+        heard.* = count;
+        const from = whereIs(shooter, @intCast(index)) orelse continue;
         damage.play(sim, sounds.SOUND_ID_SQUEAL, sounds.HURT_VOICE_PRIORITY, heardAt(sim.player.position, from));
     }
-    if (self.memory.changed and sim.match.phase == .over) keep(self);
-    if (sim.match.phase == .live) {
-        self.ready = false;
-        sim.called_winner = winnerOf(&self.farm, self.herdLeft(), &sim.match);
-        return;
+}
+
+/// Where a hog is, by the simulation that runs it.
+fn whereIs(shooter: *const engine.Engine, index: u32) ?math.Vec3 {
+    assert(index < limits.MAX_HOGS);
+    if (shooter.bot_count > 0) return shooter.peer_players.players[index].position;
+    const server = shooter.net.?;
+    const world = server.latest_decoded.?;
+    assert(world.player_count <= limits.MAX_PLAYERS);
+    for (world.player_ids[0..world.player_count], world.players[0..world.player_count]) |id, *player| {
+        if (id == index) return player.transform.position;
     }
-    const shown_ticks = @as(u32, @truncate(sim.tick_index)) -% sim.match.phase_started_tick;
-    if (self.ready or shown_ticks + BUILD_AHEAD_TICKS < limits.MATCH_OVER_TICKS) return;
-    self.ready = true;
-    self.level_number += 1;
-    build(self, shooter, &plans.fromSeed(now_ns));
-    log.note("hunt: level {d}, seed {d}, built in {d} us\n", .{ self.level_number, now_ns, (clock.nowNanoseconds() - now_ns) / 1000 });
+    return null;
+}
+
+/// What keeps the hunter from hunting properly, if anything does.
+fn notice(context: *const anyopaque, now_ns: u64) ?[]const u8 {
+    const self: *const Hunt = @ptrCast(@alignCast(context));
+    assert(now_ns > 0);
+    if (self.round.astray) return "THE HOST HAS ANOTHER VERSION OF THE GAME";
+    // The engine goes on offline without a socket, where a guest has no herd.
+    if (self.shared and self.shooter == null) return "NO NETWORK. START THE APP AGAIN";
+    return null;
+}
+
+/// Draw the field that the round has just built, whole.
+fn redraw(self: *Hunt, shooter: *engine.Engine) void {
+    assert(self.drawn != self.round.planted);
+    // The old wheat may still be on its way to the screen.
+    _ = frame.waitForInFlightFrame(&shooter.renderer);
+    const surface = hog_field.finish(&self.round.level, shooter.map_pool, shooter.ao);
+    engine.redrawLevel(shooter, 0, surface.vertices, surface.light);
+    crop.sow(&self.wheat, &self.round.level.plan);
+    decal.clear(shooter.decal_ring);
+    self.shown.initInPlace();
+    setMarks(self);
+    self.drawn = self.round.planted;
+    assert(self.shown.wrecked() == 0);
 }
 
 /// Where a squeal seems to come from: the right way, but never so far off that
@@ -269,28 +271,16 @@ fn heardAt(ear: math.Vec3, from: math.Vec3) math.Vec3 {
     return if (far > SQUEAL_FAR_M) ear.add(way.scale(SQUEAL_FAR_M / far)) else from;
 }
 
-/// Who has won: the herd once it has wrecked enough, whose first slot stands
-/// for all of it, and otherwise the hunter once no hog is left or the time is
-/// up. Just before that, or whoever leads in kills would win first.
-fn winnerOf(farm: *const farms.Farm, hogs_left: u32, state: *const match.MatchState) ?u32 {
-    assert(state.phase == .live);
-    assert(hogs_left <= limits.MAX_HOGS);
-    if (farm.lost()) return 0;
-    comptime assert(vitals.HOST_INDEX >= limits.MAX_HOGS);
-    if (hogs_left == 0) return vitals.HOST_INDEX;
-    return if (state.time_left_ticks <= limits.MAX_SUBSTEPS_PER_FRAME) vitals.HOST_INDEX else null;
-}
-
 fn marksOf(context: *const anyopaque) []const combat_hud.Mark {
     const self: *const Hunt = @ptrCast(@alignCast(context));
-    assert(self.level_number > 0);
+    assert(self.round.level_number > 0);
     return &self.marks;
 }
 
 /// A whole farm, from west to east as the hunter sees it from the stand.
 fn setMarks(self: *Hunt) void {
     comptime assert(plans.GOODS <= limits.MAX_HUD_MARKS);
-    const goods = &self.level.plan.goods;
+    const goods = &self.round.level.plan.goods;
     for (goods, 0..) |*good, index| {
         var place: u8 = 0;
         for (goods, 0..) |*other, at| place += @intFromBool(other.x < good.x or (other.x == good.x and at < index));
@@ -302,49 +292,11 @@ fn setMarks(self: *Hunt) void {
 
 fn verdict(context: *const anyopaque) ?[]const u8 {
     const self: *const Hunt = @ptrCast(@alignCast(context));
-    assert(self.level_number > 0);
+    assert(self.round.level_number > 0);
     // The next farm is whole again, a moment before the result goes.
-    if (self.ready) return null;
-    if (self.farm.lost()) return "THE HERD WRECKED THE FARM";
-    return if (self.herdLeft() == 0) "YOU SHOT THE WHOLE HERD" else "THE FARM STILL STANDS";
-}
-
-/// Write the memory down. Only while the scoreboard is up, where nobody
-/// notices if the disk is slow.
-fn keep(self: *Hunt) void {
-    assert(self.memory.changed);
-    self.memory.changed = false;
-    const shelf = self.shelf orelse return;
-    assert(shelf.home.len > 0);
-    memories.save(shelf.io, shelf.home, &self.memory) catch |err| std.debug.print("warning: the herd forgets this level: {s}\n", .{@errorName(err)});
-}
-
-/// Put another field in place of this one, in the memory it already has.
-fn build(self: *Hunt, shooter: *engine.Engine, plan: *const plans.Plan) void {
-    const pool = shooter.map_pool;
-    assert(maps.active == &pool.map);
-    // The old wheat may still be on its way to the screen.
-    _ = frame.waitForInFlightFrame(&shooter.renderer);
-    self.level.initInPlace(plan);
-    // The same pool, so `maps.active` is the new field from here on.
-    const map = map_bake.bake(pool, &self.level.desc) catch |err| std.debug.panic("a field that cannot be built: {s}", .{@errorName(err)});
-    geom.buildTree(shooter.bvh, map);
-    const surface = hog_field.finish(&self.level, pool, shooter.ao);
-    engine.redrawLevel(shooter, 0, surface.vertices, surface.light);
-    crop.sow(&self.wheat, plan);
-    decal.clear(shooter.decal_ring);
-    self.farm.initInPlace();
-    self.shown = self.farm;
-    setMarks(self);
-    assert(map.spawns.len == plans.entries.len + 1);
-}
-
-/// Night falls with the round's clock.
-fn nightShare(state: *const match.MatchState) f32 {
-    assert(state.time_limit_ticks > 0);
-    assert(state.time_left_ticks <= state.time_limit_ticks);
-    const spent: f32 = @floatFromInt(state.time_limit_ticks - state.time_left_ticks);
-    return @min(spent / (FULL_NIGHT_AT * @as(f32, @floatFromInt(state.time_limit_ticks))), 1);
+    if (self.round.ready) return null;
+    if (self.round.farm.lost()) return "THE HERD WRECKED THE FARM";
+    return if (self.round.living == 0) "YOU SHOT THE WHOLE HERD" else "THE FARM STILL STANDS";
 }
 
 fn overlay(context: *anyopaque, view: gameplay.View) ?frame.Overlay {
@@ -365,7 +317,7 @@ fn note(context: *const anyopaque, now_ns: u64) ?[]const u8 {
     const self: *const Hunt = @ptrCast(@alignCast(context));
     assert(self.changed_ns <= now_ns);
     if (self.changed_ns == 0 or now_ns - self.changed_ns >= NOTE_NS) {
-        return if (self.shooter == null) null else scores[@min(self.farm.wrecked(), farms.WRECKS_TO_WIN)][self.herdLeft()];
+        return if (self.shooter == null) null else scores[@min(self.round.farm.wrecked(), farms.WRECKS_TO_WIN)][self.round.living];
     }
     return self.seeing.note();
 }
@@ -382,35 +334,6 @@ const scores = scores: {
 
 const testing = std.testing;
 
-test "hunt: night falls with the clock, and the last quarter is all night" {
-    var state: match.MatchState = undefined;
-    state.initInPlace(match.NO_FRAG_LIMIT, 0);
-    state.time_limit_ticks = 1000;
-    const Case = struct { left: u32, night: f32 };
-    for ([_]Case{ .{ .left = 1000, .night = 0 }, .{ .left = 700, .night = 0.4 }, .{ .left = 250, .night = 1 }, .{ .left = 0, .night = 1 } }) |case| {
-        state.time_left_ticks = case.left;
-        try testing.expectApproxEqAbs(case.night, nightShare(&state), 1e-6);
-    }
-}
-
-test "hunt: the herd wins with the farm, the hunter with the last hog or the clock" {
-    var state: match.MatchState = undefined;
-    state.initInPlace(match.NO_FRAG_LIMIT, 0);
-    var farm: farms.Farm = undefined;
-    farm.initInPlace();
-    // A hog leads in kills, but the farm stands when the time is up.
-    state.recordFrag(2, vitals.HOST_INDEX);
-    try testing.expectEqual(null, winnerOf(&farm, 1, &state));
-    try testing.expectEqual(vitals.HOST_INDEX, winnerOf(&farm, 0, &state).?);
-    state.time_left_ticks = 1;
-    try testing.expectEqual(vitals.HOST_INDEX, winnerOf(&farm, 1, &state).?);
-    // In the last moment the fifth good falls after all.
-    for (0..farms.WRECKS_TO_WIN) |index| while (farm.stands(index)) {
-        _ = farm.ram(index);
-    };
-    try testing.expectEqual(0, winnerOf(&farm, 1, &state).?);
-}
-
 test "hunt: a squeal comes from where the hog is, and from nearer if that is far off" {
     const ear = math.Vec3.init(3, 60, 1);
     const near = math.Vec3.init(3, 55, 1);
@@ -423,7 +346,7 @@ test "hunt: a squeal comes from where the hog is, and from nearer if that is far
 
 test "hunt: one press changes the goggles once, says so for a moment, and three come back" {
     var self: Hunt = undefined;
-    self.initInPlace(null, &.{}, null);
+    self.initInPlace(null, &.{}, null, false);
     var state: commands.InputState = undefined;
     commands.initInPlace(&state);
     const view: gameplay.View = .{ .night = 0, .aspect = 1.6, .now_ns = 1 };

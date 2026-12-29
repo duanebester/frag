@@ -94,12 +94,19 @@ pub fn listen(events: Events) void {
     listener = events;
 }
 
+pub fn newWindow() objc.Id {
+    assert(window_scene != null);
+    const blank = objc.msg0(objc.Id, objc.cls("UIWindow"), objc.sel("alloc"));
+    const window = objc.msg(objc.Id, blank, objc.sel("initWithWindowScene:"), .{window_scene});
+    assert(window != null);
+    return window;
+}
+
 /// Fill the scene with a window whose view draws through a Metal layer.
 pub fn openScreen() Screen {
     assert(window_scene != null);
     const alloc = objc.sel("alloc");
-    const window = objc.msg(objc.Id, objc.msg0(objc.Id, objc.cls("UIWindow"), alloc), objc.sel("initWithWindowScene:"), .{window_scene});
-    assert(window != null);
+    const window = newWindow();
     const bounds = objc.msg0(metal_api.CGRect, window, objc.sel("bounds"));
     const view = objc.msg(objc.Id, objc.msg0(objc.Id, objc.cls("FragTouchView"), alloc), objc.sel("initWithFrame:"), .{bounds});
     assert(view != null);
@@ -157,7 +164,7 @@ pub fn isSwitchedOn(key: [:0]const u8) bool {
     return chosen == null or objc.msg0(bool, chosen, objc.sel("boolValue"));
 }
 
-fn nsString(text: [:0]const u8) objc.Id {
+pub fn nsString(text: [:0]const u8) objc.Id {
     assert(text.len > 0);
     return objc.msg(objc.Id, objc.cls("NSString"), objc.sel("stringWithUTF8String:"), .{@as([*:0]const u8, text.ptr)});
 }
@@ -199,7 +206,7 @@ fn registerClasses() void {
     objc.objc_registerClassPair(view);
 }
 
-fn subclass(parent: [*:0]const u8, name: [*:0]const u8) objc.Class {
+pub fn subclass(parent: [*:0]const u8, name: [*:0]const u8) objc.Class {
     const made = objc.objc_allocateClassPair(objc.cls(parent), name, 0);
     assert(made != null);
     return made;

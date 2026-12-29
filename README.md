@@ -98,6 +98,9 @@ zig build run -Doptimize=ReleaseFast -- --skyline --windowed
 # night vision, thermal and your own eyes
 zig build hunt -Doptimize=ReleaseFast
 
+# The same, and up to eight people on your network can join
+zig build hunt -Doptimize=ReleaseFast -- --server
+
 # Explore Skyline alone
 zig build run -Doptimize=ReleaseFast -- --skyline --windowed --bots 0
 
@@ -163,14 +166,29 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
   the sniper. On a Mac, Q does.
 - Flicking the phone's right side away from you swings the gun, like F on a Mac.
 - A shot that narrowly misses a hog bends slightly onto it. To turn that off,
-  open Settings → Apps → Hog Hunt → Aim help. A Mac never does it.
+  open Settings → Apps → Hog Hunt → Aim help. A Mac never does it, and neither
+  does a phone that joined somebody else's game.
 - The phone taps when you hit a hog, thuds when you kill one and jolts hard when
   one gores you.
 
+### Hunting together
+
+On an iPhone the app opens with a choice: start a game, or join one that
+somebody on the same Wi-Fi has started. iOS asks once whether the app may use the
+local network, and without that nobody finds anybody. Whoever starts the game
+runs the herd for up to eight guests. All of you defend one farm, and nobody can
+shoot another hunter. You may join in the middle of a level.
+
+A game lasts as long as its host's app is in front. Guests wait while it is not,
+and join again by themselves. To leave, or to choose again, close the app.
+
+A Mac hosts with `--server`, and iPhones see it like any other game. It joins with
+`--client HOST:PORT`.
+
 ### Hog Hunt's flags
 
-`zig build hunt` forwards what follows `--`. The hunt is offline and always on
-its own field. It starts with eight hogs, or fewer with `--bots N`. A level
+`zig build hunt` forwards what follows `--`. Without `--server` or `--client` the
+hunt is offline. It is always on its own field. It starts with eight hogs, or fewer with `--bots N`. A level
 lasts up to 12 minutes, from dusk into the night. You hold the `honey_badger`
 unless `--gun` names another. It fires one round for each pull of the trigger,
 as fast as you can pull it. There are no grenades and no radar. `--look`,

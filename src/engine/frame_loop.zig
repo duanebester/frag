@@ -854,7 +854,8 @@ fn uploadPeers(self: *Engine, uniforms: *const gfx_shaders.PeerUniforms) gfx_fra
         .index_buffer = self.peer_buffers.index_buffer,
         // Null when `caster_count == 0`, and then nothing binds it.
         .instance_buffer = peer_buffer orelse null,
-        .figure = self.peer_buffers.figure,
+        .beast = self.peer_buffers.beast,
+        .beast_count = self.peer_frame.beast_count,
         .instance_count = self.peer_frame.instance_count,
         .caster_count = self.peer_frame.caster_count,
         .uniforms = uniforms,
@@ -1192,6 +1193,7 @@ fn produceFxFrame(self: *Engine, now_ns: u64, camera: *const gfx_camera.Camera) 
 /// Peer poses blend between two snapshots (see `everyone` and
 /// `gfx_peers.produce`), so they move smoothly at any refresh rate.
 fn producePeerFrame(self: *Engine, now_ns: u64) void {
+    self.peer_frame.beast_count = 0;
     self.peer_frame.instance_count = 0;
     self.peer_frame.caster_count = 0;
     if (!self.sim.initialised) return;
@@ -1364,7 +1366,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64, view_proj: *const math.Mat4) void
         .view_proj = view_proj.*,
         .notice = if (client) |ns| switch (network.clientLink(ns)) {
             .joining => "CONNECTING TO THE SERVER",
-            .playing => null,
+            .playing => if (self.game.notice) |notice| notice(self.game.context, now_ns) else null,
             .rejoining => "CONNECTION LOST. RECONNECTING",
             .wrong_map => "THE SERVER PLAYS ANOTHER MAP. START THE GAME AGAIN",
         } else looks.notice(&self.look, now_ns) orelse if (self.game.notice) |notice| notice(self.game.context, now_ns) else null,

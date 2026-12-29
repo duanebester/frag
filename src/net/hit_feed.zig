@@ -10,7 +10,7 @@
 //! peer has confirmed one that carried them. Events are numbered, so a client
 //! that receives one several times counts it once.
 //!
-//! Layout, behind the snapshot delta and the match board, little-endian:
+//! Layout, behind the snapshot delta, the match board and the news, little-endian:
 //!
 //!   events : a hit, 9 B    (attacker u8, victim u8, kind and kill u8,
 //!                           where it came from 3 x i16 in 1/64 m)
@@ -36,7 +36,7 @@ const vitals = @import("../sim/health.zig");
 
 const HIT_BYTES: u32 = 9;
 const THROW_BYTES: u32 = 15;
-/// What a full server's largest snapshot and the match board leave room for,
+/// What a full server's largest snapshot, the match board and the news leave room for,
 /// within a hit or two.
 const EVENTS_BYTES_MAX: u32 = 5 * THROW_BYTES;
 const EVENTS_PER_PACKET: u32 = @divFloor(EVENTS_BYTES_MAX, HIT_BYTES);
@@ -146,7 +146,8 @@ pub const Received = struct {
     count: u32,
     /// Number of `events[0]`.
     first: u32,
-    /// What stood in front of the feed: the snapshot delta and the board.
+    /// What stood in front of the feed: the snapshot delta, the board and the
+    /// news.
     rest: []const u8,
 };
 

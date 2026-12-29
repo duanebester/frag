@@ -199,6 +199,9 @@ pub const MAX_HOGS: u32 = 8;
 /// People on one hunt server. They all start on the stand, which has no room
 /// for more.
 pub const MAX_HUNTERS: u32 = 8;
+/// What a game may add to every snapshot about itself (`hunt/news.zig`). No
+/// more fits behind the largest snapshot, the match board and the hit feed.
+pub const MAX_NEWS_BYTES: u32 = 27;
 
 /// Clumps of wheat on the hog field (`hunt/hog_field.zig`), at 16 bytes and
 /// 18 vertices each. A field with more would be drawn slower than all else.
@@ -786,6 +789,14 @@ comptime {
 /// Fingers followed at once on a phone. An iPhone reports five and an iPad
 /// ten; two thumbs and a stray palm fit easily.
 pub const MAX_TOUCHES: u32 = 10;
+
+/// Games shown that other people near have started. More would not fit on an
+/// iPhone's screen.
+pub const MAX_NEARBY_GAMES: u32 = 4;
+/// What the system may say about them at one look. The rest waits for the next.
+pub const MAX_NEARBY_ANSWERS: u32 = 16;
+/// Longest host name in DNS, written with escapes.
+pub const MAX_HOST_NAME_BYTES: u32 = 1008;
 
 /// Samples of an iPhone's motion sensors that wait for the next frame. They
 /// come 100 times a second, so this is more than half a second of them.

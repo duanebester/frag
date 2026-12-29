@@ -15,6 +15,7 @@ const map_bake = @import("geom/bake.zig");
 const net_cli = @import("net/cli.zig");
 const rifle = @import("geom/rifle.zig");
 const settings = @import("game/settings.zig");
+const socket = @import("platform/socket.zig");
 
 /// What a game's `main` settles.
 pub const Plan = struct {
@@ -26,6 +27,16 @@ pub const Plan = struct {
     /// of another kind than `gun`.
     spare_gun: ?[]const u8 = null,
     game: *const gameplay.Game,
+    /// Asked on an iPhone before the game starts, or null.
+    lobby: ?Lobby = null,
+};
+
+/// Lets the player start a game or join one nearby. `Plan.net_config` is for
+/// the one who starts it.
+pub const Lobby = struct {
+    title: [:0]const u8,
+    /// For a player who joins. The address comes from the lobby.
+    guest: net_cli.Config,
 };
 
 /// Play until the player quits. Never returns on an iPhone.
@@ -61,7 +72,7 @@ pub fn run(init: std.process.Init, plan: *const Plan) !void {
     // An iPhone has no window yet. UIKit calls back once it does, and this
     // stack stays underneath, because `launch` never returns.
     if (engine.on_phone) @import("platform/uikit.zig").launch(.{ .context = @constCast(&ready), .start = startOnPhone });
-    try start(&ready);
+    try start(&ready, &plan.net_config);
     // Note: `engine.deinit` is called *after* the disarm below; we
     // can't `defer` it ahead of `sentinel.armed = false` because
     // teardown frees memory and a still-armed sentinel would abort.
@@ -88,8 +99,9 @@ const Ready = struct {
 };
 
 /// Build the engine and run it: on a Mac until the player quits.
-fn start(ready: *const Ready) !void {
-    try engine.initInPlace(ready.engine, ready.sentinel.allocator(), ready.io, ready.plan.net_config, ready.plan.map, ready.gun, ready.spare_gun, ready.plan.game);
+fn start(ready: *const Ready, net_config: *const net_cli.Config) !void {
+    assert(net_config.bot_count == 0 or net_config.mode != .client);
+    try engine.initInPlace(ready.engine, ready.sentinel.allocator(), ready.io, net_config.*, ready.plan.map, ready.gun, ready.spare_gun, ready.plan.game);
     engine.useSettings(ready.engine, ready.saved);
 
     // From here on, any alloc/free through the sentinel aborts the process.
@@ -104,7 +116,21 @@ fn start(ready: *const Ready) !void {
 
 fn startOnPhone(context: *anyopaque) void {
     const ready: *const Ready = @ptrCast(@alignCast(context));
-    start(ready) catch |err| std.debug.panic("cannot start: {s}", .{@errorName(err)});
+    const lobby = if (ready.plan.lobby) |*wanted| wanted else return startOrPanic(ready, &ready.plan.net_config);
+    if (engine.on_phone) @import("platform/lobby.zig").open(.{ .title = lobby.title, .service = ready.plan.net_config.service.?, .context = context, .chosen = startChosen });
+}
+
+fn startChosen(context: *anyopaque, host: ?socket.Endpoint) void {
+    const ready: *const Ready = @ptrCast(@alignCast(context));
+    const endpoint = host orelse return startOrPanic(ready, &ready.plan.net_config);
+    assert(endpoint.host_port != 0);
+    var guest = ready.plan.lobby.?.guest;
+    guest.connect_endpoint = endpoint;
+    startOrPanic(ready, &guest);
+}
+
+fn startOrPanic(ready: *const Ready, net_config: *const net_cli.Config) void {
+    start(ready, net_config) catch |err| std.debug.panic("cannot start: {s}", .{@errorName(err)});
 }
 
 /// The gun called `name`, or the one in the file `name` if it ends in

@@ -130,8 +130,10 @@ pub const PeerContext = struct {
     vertex_buffer: objc.Id,
     index_buffer: objc.Id,
     instance_buffer: objc.Id,
-    /// What the peers look like. The local player's shadow is a runner's.
-    figure: peers.Figure,
+    /// What the first `beast_count` look like. The rest are runners, and so is
+    /// the local player's shadow.
+    beast: peers.Figure,
+    beast_count: u32,
     instance_count: u32,
     /// How many cast a shadow: those drawn, and then the local player.
     caster_count: u32,
@@ -800,7 +802,6 @@ fn encodePeers(encoder: objc.Id, ctx: ?*const anyopaque) void {
     assert(pc.vertex_buffer != null);
     assert(pc.index_buffer != null);
     assert(pc.instance_buffer != null);
-    assert(pc.figure.index_count > 0);
     assert(pc.instance_count > 0);
 
     // Bind the PSO + shared vertex stage: the capsule vertex buffer at
@@ -819,7 +820,7 @@ fn encodePeers(encoder: objc.Id, ctx: ?*const anyopaque) void {
         .uniforms_len = @sizeOf(shaders.PeerUniforms),
     });
 
-    drawFigures(encoder, pc, pc.figure, .{ .first = 0, .count = pc.instance_count });
+    drawFigures(encoder, pc, pc.instance_count);
 }
 
 /// Draw everyone as the sun sees them, for the level and the figures to look
@@ -835,14 +836,22 @@ fn castShadows(sun: *const sun_map.SunMap, command_buffer: objc.Id, pc: *const P
     const set_vertex_buffer = objc.sel("setVertexBuffer:offset:atIndex:");
     objc.msg(void, encoder, set_vertex_buffer, .{ pc.vertex_buffer, @as(c_ulong, 0), @as(c_ulong, 0) });
     objc.msg(void, encoder, set_vertex_buffer, .{ pc.instance_buffer, @as(c_ulong, 0), @as(c_ulong, 1) });
-    if (pc.instance_count > 0) drawFigures(encoder, pc, pc.figure, .{ .first = 0, .count = pc.instance_count });
-    const own = pc.caster_count - pc.instance_count;
-    if (own > 0) drawFigures(encoder, pc, peers.RUNNER, .{ .first = pc.instance_count, .count = own });
+    drawFigures(encoder, pc, pc.caster_count);
+}
+
+/// Draw the first `count` instances, each as what it is.
+fn drawFigures(encoder: objc.Id, pc: *const PeerContext, count: u32) void {
+    assert(count > 0);
+    assert(pc.beast_count <= pc.instance_count);
+    if (pc.beast_count > 0) drawFigure(encoder, pc, pc.beast, .{ .first = 0, .count = pc.beast_count });
+    const runners = count - pc.beast_count;
+    if (runners > 0) drawFigure(encoder, pc, peers.RUNNER, .{ .first = pc.beast_count, .count = runners });
 }
 
 /// One instanced indexed draw of some of the instances.
-fn drawFigures(encoder: objc.Id, pc: *const PeerContext, figure: peers.Figure, instances: struct { first: u32, count: u32 }) void {
+fn drawFigure(encoder: objc.Id, pc: *const PeerContext, figure: peers.Figure, instances: struct { first: u32, count: u32 }) void {
     assert(instances.count > 0);
+    assert(figure.index_count > 0);
     assert(instances.first + instances.count <= pc.caster_count);
     assert(pc.instance_buffer != null);
     const draw_indexed = objc.sel(

@@ -42,8 +42,18 @@ constant uint HOG_INKS[6] = { 0x34454f, 0xd9391e, 0xd98b84, 0xfff6e2, 0xffc83d, 
 // How warm each of them is to a thermal sight (`vision.metal`).
 constant float HOG_HEAT[6] = { 0.72, 0.50, 0.95, 0.45, 1.00, 0.55 };
 
-// The hunter is only drawn as a shadow, so what gets here is a hog.
-static void wear(thread VsPeerOut& out, float material, float dead) {
+// Another hunter: a dark suit, plates in a color of their own and a visor.
+static void wear_suit(thread VsPeerOut& out, float material, float3 color, float dead) {
+    bool visor = material == 2.0;
+    // `ink` colors are what a screen shows, and the tint is light.
+    float3 plates = pow(color, 1.0 / 2.2);
+    out.tint = material == 0.0 ? ink(0x26343d) : visor ? ink(0xfff6e2) : plates;
+    out.heat = visor ? 0.95 : 0.80;
+    out.glow = dead > 0.0 ? 0.9 * exp(-9.0 * dead) : visor ? 1.0 : 0.0;
+}
+
+static void wear(thread VsPeerOut& out, float material, float3 color, float dead) {
+    if (material < HOG_HIDE) return wear_suit(out, material, color, dead);
     uint part = uint(max(material - HOG_HIDE, 0.0));
     out.tint = ink(HOG_INKS[part]);
     out.heat = HOG_HEAT[part];

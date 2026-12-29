@@ -386,6 +386,23 @@ pub fn transportInitServer(
     assert(self.connection_high_water == 0);
 }
 
+/// Give a server a new socket on its old port and keep everybody connected.
+/// iOS takes an app's sockets away while it is in the background. The port is
+/// only free once the old socket is closed, so after an error nobody gets
+/// through, and the caller may try again.
+pub fn transportRenewServer(self: *Transport, listen: socket.Endpoint) InitError!void {
+    assert(self.role == .server);
+    assert(self.simulated == null);
+    assert(listen.host_port != 0);
+    const opened = try socket.open();
+    socket.close_(&self.socket);
+    self.socket = opened;
+    // First, because it is read every frame even if the port is taken.
+    try socket.setNonBlocking(&self.socket);
+    try socket.bindEndpoint(&self.socket, listen);
+    assert(isBound(self));
+}
+
 /// Bind a client transport to `0.0.0.0:0` (kernel picks an
 /// ephemeral port). Same error semantics as the server.
 ///

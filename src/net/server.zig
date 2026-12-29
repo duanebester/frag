@@ -225,6 +225,14 @@ pub fn serverNoteMatch(self: *NetState, state: *const match.MatchState, table: ?
     };
 }
 
+/// Keep what the game has to say for the next snapshot, like the match.
+pub fn serverNoteNews(self: *NetState, news: []const u8) void {
+    assert(self.mode == .server);
+    assert(news.len <= limits.MAX_NEWS_BYTES);
+    @memcpy(self.news[0..news.len], news);
+    self.news_len = @intCast(news.len);
+}
+
 /// Server's per-tick broadcast. Records the latest snapshot into
 /// the history, then walks the connection table; for every
 /// connected peer, picks a baseline, encodes a delta, sends it,
@@ -323,7 +331,11 @@ fn publishToPeer(
         }
     }
     match_board.write(&self.board, @intCast(latest_snapshot.tick), self.wire_buf[delta_bytes..][0..match_board.BOARD_BYTES]);
-    const feed_at = delta_bytes + match_board.BOARD_BYTES;
+    // The length comes last, because a reader starts at the end.
+    const news_at = delta_bytes + match_board.BOARD_BYTES;
+    @memcpy(self.wire_buf[news_at..][0..self.news_len], self.news[0..self.news_len]);
+    self.wire_buf[news_at + self.news_len] = self.news_len;
+    const feed_at = news_at + self.news_len + 1;
     const written = feed_at + feed.write(@intCast(latest_snapshot.tick), self.wire_buf[feed_at..]);
     assert(written <= limits.MAX_PACKET_PAYLOAD_BYTES);
 
