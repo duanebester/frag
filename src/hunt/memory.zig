@@ -17,10 +17,10 @@ pub const Tally = struct {
     tried: u32 = 0,
     /// Goods wrecked by raids, or hits that charges landed on the hunter.
     gained: u32 = 0,
-    /// Boars shot meanwhile.
+    /// Hogs shot meanwhile.
     lost: u32 = 0,
 
-    /// What a boar's life buys. One of each to start with, so that a side
+    /// What a hog's life buys. One of each to start with, so that a side
     /// nobody tried is worth a try.
     pub fn worth(self: *const Tally) f32 {
         assert(self.tried <= COUNT_MAX);
@@ -68,7 +68,7 @@ pub const Memory = struct {
     /// Levels played, and those the herd won.
     levels: u32 = 0,
     wins: u32 = 0,
-    /// Boars lost in all of them.
+    /// Hogs lost in all of them.
     kills: u32 = 0,
     /// By flank.
     raids: [FLANKS]Tally = @splat(.{}),
@@ -79,7 +79,7 @@ pub const Memory = struct {
     /// Set by every change, cleared by whoever saves it.
     changed: bool = false,
 
-    /// Lessons that every boar of a new level has already had.
+    /// Lessons that every hog of a new level has already had.
     pub fn skill(self: *const Memory) u32 {
         assert(self.wins <= self.levels);
         return @min(self.levels + self.kills / KILLS_PER_SKILL, SKILL_MAX);
@@ -122,7 +122,7 @@ pub const Memory = struct {
         assert(self.wins <= self.levels);
     }
 
-    /// Whether charging the stand has been a waste of boars lately.
+    /// Whether charging the stand has been a waste of hogs lately.
     pub fn chargesFail(self: *const Memory) bool {
         var tried: u32 = 0;
         var gained: u32 = 0;

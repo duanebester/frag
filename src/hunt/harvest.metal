@@ -1,6 +1,6 @@
 
 // The Harvest look: low-poly shapes in few colors, with one flat tone for each
-// facet, tinted shade and a haze that glows. The field, its wheat and the boars
+// facet, tinted shade and a haze that glows. The field, its wheat and the hogs
 // all share it.
 //
 // `night` goes from 0 at the start of a round to 1. The sun is gone half way,

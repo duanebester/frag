@@ -2,7 +2,7 @@
 //! what it has learned.
 //!
 //! The model only picks from the orders that `orders.zig` allows, and the
-//! boars carry them out by themselves, so a strange answer is at worst a poor
+//! hogs carry them out by themselves, so a strange answer is at worst a poor
 //! plan. Its lesson is only text, which it gets to read again on the next
 //! level (`memory.zig`). A courier (`platform/courier.zig`) waits for the reply, and
 //! the game never does.
@@ -23,14 +23,14 @@ const socket = @import("../platform/socket.zig");
 const TOKENS: u32 = 90;
 const REASON_CHARS: u32 = 80;
 
-const SETTING = "You lead a herd of wild boars, a pest in a farmer's wheat field at nightfall. A hunter with a rifle guards it from a wooden stand at the south end. " ++
-    std.fmt.comptimePrint("The herd wins a level when it has wrecked {d} of the {d} farm goods that stand in the lanes. It loses when time runs out or the last boar is dead, and a boar that was shot does not come back on this level, so do not waste lives. ", .{ farms.WRECKS_TO_WIN, plans.GOODS });
+const SETTING = "You lead a herd of wild hogs, a pest in a farmer's wheat field at nightfall. A hunter with a rifle guards it from a wooden stand at the south end. " ++
+    std.fmt.comptimePrint("The herd wins a level when it has wrecked {d} of the {d} farm goods that stand in the lanes. It loses when time runs out or the last hog is dead, and a hog that was shot does not come back on this level, so do not waste lives. ", .{ farms.WRECKS_TO_WIN, plans.GOODS });
 const ORDERS = "Orders:\n" ++
-    "forage: graze in the open and calm down. A stray boar may still break something.\n" ++
-    "hide: each boar stands still behind a bale of hay, out of sight. Good under fire, but it wins nothing.\n" ++
-    "raid: four boars, or six once the herd is experienced, run to the goods on 'side' and ram them, while the others stay hidden. A raid ends after two wrecks or three losses. The way to win. Pick the side the hunter does not look at, or where raids cost the fewest boars. Best while the hunter is down.\n" ++
+    "forage: graze in the open and calm down. A stray hog may still break something.\n" ++
+    "hide: each hog stands still behind a bale of hay, out of sight. Good under fire, but it wins nothing.\n" ++
+    "raid: four hogs, or six once the herd is experienced, run to the goods on 'side' and ram them, while the others stay hidden. A raid ends after two wrecks or three losses. The way to win. Pick the side the hunter does not look at, or where raids cost the fewest hogs. Best while the hunter is down.\n" ++
     "gather: the herd bands together unseen behind the rows of bales on 'side'. Every charge starts with it.\n" ++
-    "charge: up to three of the boars in cover rush up the stand and gore the hunter, and the others stay hidden. It takes many gores to bring him down, but then he cannot guard the farm for a while. The last boar always charges. Possible after gather, once three are in cover. Give it as soon as most are in cover.\n";
+    "charge: up to three of the hogs in cover rush up the stand and gore the hunter, and the others stay hidden. It takes many gores to bring him down, but then he cannot guard the farm for a while. The last hog always charges. Possible after gather, once three are in cover. Give it as soon as most are in cover.\n";
 const RULES = SETTING ++ ORDERS ++
     "Use what earlier levels taught you, and follow your plan unless it fails. Pick one of the orders that are possible now. Give the reason in at most ten words.";
 const REVIEW = SETTING ++ ORDERS ++
@@ -111,7 +111,7 @@ pub const Counsel = struct {
 
 fn report(outcome: *const Outcome, memory: *const memories.Memory, writer: *std.Io.Writer) !void {
     assert(outcome.wrecked <= plans.GOODS);
-    try writer.print("You {s} this level after {d} seconds: {d} goods wrecked, {d} boars lost, the hunter gored {d} times. ", .{ if (outcome.won) "won" else "lost", outcome.seconds, outcome.wrecked, outcome.kills, outcome.gored });
+    try writer.print("You {s} this level after {d} seconds: {d} goods wrecked, {d} hogs lost, the hunter gored {d} times. ", .{ if (outcome.won) "won" else "lost", outcome.seconds, outcome.wrecked, outcome.kills, outcome.gored });
     try orders.remember(memory, writer);
 }
 
@@ -234,7 +234,7 @@ test "counsel: the question after a level holds the record and the last plan" {
     var buffer: [limits.MAX_ADVISER_QUESTION_BYTES]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
     try report(&.{ .won = false, .kills = 6, .wrecked = 3, .gored = 1, .seconds = 720 }, &memory, &writer);
-    for ([_][]const u8{ "lost this level after 720 seconds", "played 1 levels against this hunter and won 0", "Raids in the east so far: 1 tried, 2 goods wrecked, 1 boars lost", "Raid the east twice." }) |part| {
+    for ([_][]const u8{ "lost this level after 720 seconds", "played 1 levels against this hunter and won 0", "Raids in the east so far: 1 tried, 2 goods wrecked, 1 hogs lost", "Raid the east twice." }) |part| {
         try testing.expect(std.mem.find(u8, writer.buffered(), part) != null);
     }
 }

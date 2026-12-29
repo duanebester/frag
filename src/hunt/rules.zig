@@ -1,10 +1,10 @@
-//! How a boar hunt differs from a fight between people (`sim/rules.zig`).
-//! Every peer is a boar, and the host hunts them.
+//! How a hog hunt differs from a fight between people (`sim/rules.zig`).
+//! Every peer is a hog, and the host hunts them.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
-const hog = @import("hog.zig");
+const anatomy = @import("hog.zig");
 const limits = @import("../limits.zig");
 const maps = @import("../maps/maps.zig");
 const math = @import("../core/math.zig");
@@ -16,7 +16,7 @@ const teams = @import("../sim/teams.zig");
 const vitals = @import("../sim/health.zig");
 const weapons = @import("../sim/weapons.zig");
 
-/// Five rounds into a boar's body kill it. With a player's numbers it would
+/// Five rounds into a hog's body kill it. With a player's numbers it would
 /// take fifteen, and it bolts at the first.
 const DAMAGE_PER_HIT: u16 = 24;
 /// Eight gores kill the hunter. With a player's numbers it would be two, and a
@@ -28,11 +28,11 @@ comptime {
     assert(5 * @as(u32, DAMAGE_PER_HIT) >= vitals.MAX_HP);
     assert(7 * @as(u32, DAMAGE_PER_GORE) < vitals.MAX_HP);
     assert(8 * @as(u32, DAMAGE_PER_GORE) >= vitals.MAX_HP);
-    assert(limits.MAX_HOGS * hog.VOLUME_COUNT <= limits.MAX_HIT_CAPSULES);
+    assert(limits.MAX_HOGS * anatomy.VOLUME_COUNT <= limits.MAX_HIT_CAPSULES);
 }
 
 pub const rules: rulebook.Rules = .{
-    // Boars wear no shield.
+    // Hogs wear no shield.
     .head_kills = true,
     .body_damage_min = DAMAGE_PER_HIT,
     .host_single_shots = true,
@@ -41,13 +41,13 @@ pub const rules: rulebook.Rules = .{
     .peers_heal = false,
     // A herd charges shoulder to shoulder.
     .peers_spare_peers = true,
-    .peer_touch_m = hog.TOUCH_M,
+    .peer_touch_m = anatomy.TOUCH_M,
     .host_has_two_guns = true,
     .spotFor = spotFor,
     .appendVolumes = appendVolumes,
 };
 
-/// The hunter always returns to the stand, the map's first spawn. Boars take
+/// The hunter always returns to the stand, the map's first spawn. Hogs take
 /// turns at the others, however near the hunter is: a hunt is no duel.
 pub fn spotFor(who: u32, turn: u32) teams.Spot {
     assert(who < vitals.HEALTH_TABLE_SIZE);
@@ -56,17 +56,17 @@ pub fn spotFor(who: u32, turn: u32) teams.Spot {
     return peers.peerSpawnForSlot(if (who == vitals.HOST_INDEX) 0 else 1 + (who +% turn) % herd);
 }
 
-/// A boar's volumes lie in a row along its body, so unlike a person's they
+/// A hog's volumes lie in a row along its body, so unlike a person's they
 /// turn with it.
-fn appendVolumes(out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u32, boar: *const pawn.Player, id: u32) void {
-    assert(count.* + hog.VOLUME_COUNT <= out.len);
+fn appendVolumes(out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u32, hog: *const pawn.Player, id: u32) void {
+    assert(count.* + anatomy.VOLUME_COUNT <= out.len);
     assert(id < snapshot.PLAYER_ID_HOST);
-    const ground = boar.position.z() + hog.GROUND_Z;
-    for (hog.volumes(hog.dipOf(boar.pitch))) |volume| {
+    const ground = hog.position.z() + anatomy.GROUND_Z;
+    for (anatomy.volumes(anatomy.dipOf(hog.pitch))) |volume| {
         out[count.*] = .{
             .centre = math.Vec3.init(
-                boar.position.x() + volume.x * @cos(boar.yaw),
-                boar.position.y() + volume.x * @sin(boar.yaw),
+                hog.position.x() + volume.x * @cos(hog.yaw),
+                hog.position.y() + volume.x * @sin(hog.yaw),
                 ground + (volume.low + volume.high) * 0.5,
             ),
             .height = volume.high - volume.low,
@@ -85,9 +85,9 @@ const driver = @import("../sim/tick.zig");
 const input_state = @import("../game/input_state.zig");
 const stand = @import("../sim/tick_test.zig");
 
-test "hunt: the host hits a boar along its whole length, whichever way it faces, and nothing beside it" {
+test "hunt: the host hits a hog along its whole length, whichever way it faces, and nothing beside it" {
     // Eight metres ahead, broadside or end on. Both sides of each end count:
-    // a volume that did not turn with the boar would pass half of these.
+    // a volume that did not turn with the hog would pass half of these.
     const Region = @TypeOf(@as(driver.SimState, undefined).host_last_hit_region);
     const right = std.math.pi / 2.0;
     const Case = struct { yaw: f32, aside: f32, height: f32, wanted: ?Region };
@@ -131,7 +131,7 @@ test "hunt: the host hits a boar along its whole length, whichever way it faces,
     }
 }
 
-test "hunt: a rifle kills a boar with one round to the head or five to the body" {
+test "hunt: a rifle kills a hog with one round to the head or five to the body" {
     // Broadside, eight metres ahead, so the head is on one side of the middle
     // and the rump on the other. Against a player the head shot would not kill
     // and the body would take fifteen.
@@ -229,8 +229,8 @@ fn alwaysSwing(_: *anyopaque, _: u32, _: u64) ?input_state.FrameCommand {
     return cmd;
 }
 
-test "hunt: boars that charge side by side gore the hunter and not one another" {
-    // One boar right in front of the other, both facing the hunter. In a match
+test "hunt: hogs that charge side by side gore the hunter and not one another" {
+    // One hog right in front of the other, both facing the hunter. In a match
     // the rear one would hit the one ahead of it.
     var rig = try stand.TestRig.init(testing.allocator);
     defer rig.deinit(testing.allocator);
@@ -255,7 +255,7 @@ test "hunt: boars that charge side by side gore the hunter and not one another" 
     try testing.expectEqual(vitals.MAX_HP, rig.sim.health.hp[1]);
 }
 
-test "hunt: a boar stops at another boar's length, and comes right up to the hunter" {
+test "hunt: a hog stops at another hog's length, and comes right up to the hunter" {
     // Both runs start 4 m short of whoever is in the way.
     const Runner = struct {
         fn lookup(context: *anyopaque, slot: u32, _: u64) ?input_state.FrameCommand {
@@ -265,7 +265,7 @@ test "hunt: a boar stops at another boar's length, and comes right up to the hun
             return command;
         }
     };
-    for ([_]bool{ true, false }) |boar_ahead| {
+    for ([_]bool{ true, false }) |hog_ahead| {
         var rig = try stand.TestRig.init(testing.allocator);
         defer rig.deinit(testing.allocator);
         const pp = try stand.allocPeerPlayers(testing.allocator);
@@ -273,12 +273,12 @@ test "hunt: a boar stops at another boar's length, and comes right up to the hun
         var runner: u32 = 0;
         driver.simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&runner), Runner.lookup);
         rig.sim.rules = &rules;
-        const ahead = if (boar_ahead) math.Vec3.init(8, 0, 1) else rig.sim.player.position;
+        const ahead = if (hog_ahead) math.Vec3.init(8, 0, 1) else rig.sim.player.position;
         peers.peerActivate(pp, 0, ahead.add(math.Vec3.init(4, 0, 0)), std.math.pi);
-        if (boar_ahead) peers.peerActivate(pp, 1, ahead, 0);
+        if (hog_ahead) peers.peerActivate(pp, 1, ahead, 0);
         for (0..2 * limits.SIM_HZ) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &input_state.zero_command);
-        const other = if (boar_ahead) pp.players[1].position else rig.sim.player.position;
+        const other = if (hog_ahead) pp.players[1].position else rig.sim.player.position;
         const gap = pp.players[0].position.sub(other);
-        try testing.expectApproxEqAbs(if (boar_ahead) hog.TOUCH_M else 2 * pawn.PLAYER_RADIUS, @sqrt(gap.x() * gap.x() + gap.y() * gap.y()), 0.02);
+        try testing.expectApproxEqAbs(if (hog_ahead) anatomy.TOUCH_M else 2 * pawn.PLAYER_RADIUS, @sqrt(gap.x() * gap.x() + gap.y() * gap.y()), 0.02);
     }
 }

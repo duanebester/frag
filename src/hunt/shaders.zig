@@ -2,7 +2,7 @@
 
 const std = @import("std");
 
-const hog = @import("hog.zig");
+const anatomy = @import("hog.zig");
 const hog_field = @import("hog_field.zig");
 const plans = @import("plan.zig");
 const shaders = @import("../gfx/shaders.zig");
@@ -18,10 +18,10 @@ const places = std.fmt.comptimePrint(
     .{ plans.LANE_SWAY, plans.LANE_BEND, hog_field.TRACK_HALF, hog_field.CLEARING.y, hog_field.CLEARING.radius },
 );
 
-/// The boars, and the hunter's shadow. The boar's joints come from its mesh,
+/// The hogs, and the hunter's shadow. The hog's joints come from its mesh,
 /// so the two cannot disagree.
-pub const figure_msl: [:0]const u8 = "#define OUTDOORS 1\n#define SPECIES 1\n" ++ sunlight ++ @embedFile("harvest.metal") ++ shaders.peer_common ++ joints ++ @embedFile("boar.metal");
+pub const figure_msl: [:0]const u8 = "#define OUTDOORS 1\n#define SPECIES 1\n" ++ sunlight ++ @embedFile("harvest.metal") ++ shaders.peer_common ++ joints ++ @embedFile("hog.metal");
 const joints = std.fmt.comptimePrint(
     "constant float2 HOG_FRONT_HIP = float2({d}, {d}), HOG_REAR_HIP = float2({d}, {d}), HOG_NECK = float2({d}, {d});\nconstant float HOG_KNEE_Z = {d};\n",
-    .{ hog.FRONT_HIP[0], hog.FRONT_HIP[1] + hog.GROUND_Z, hog.REAR_HIP[0], hog.REAR_HIP[1] + hog.GROUND_Z, hog.NECK[0], hog.NECK[1] + hog.GROUND_Z, hog.KNEE_Z + hog.GROUND_Z },
+    .{ anatomy.FRONT_HIP[0], anatomy.FRONT_HIP[1] + anatomy.GROUND_Z, anatomy.REAR_HIP[0], anatomy.REAR_HIP[1] + anatomy.GROUND_Z, anatomy.NECK[0], anatomy.NECK[1] + anatomy.GROUND_Z, anatomy.KNEE_Z + anatomy.GROUND_Z },
 );

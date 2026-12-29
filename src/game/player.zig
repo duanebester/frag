@@ -570,7 +570,7 @@ fn horizontalVelocity(forward: math.Vec3, right: math.Vec3, axis_forward: f32, a
     // Idle case is the common one; early-out keeps the sqrt out of
     // the no-input frame.
     if (len_sq < 1e-6) return math.Vec3.zero;
-    // Keys always ask for full speed. A boar at a walk asks for less.
+    // Keys always ask for full speed. A hog at a walk asks for less.
     if (len_sq < WALK_SHARE_MAX * WALK_SHARE_MAX) return summed.scale(WALK_SPEED_M_S);
     const inv = 1.0 / std.math.sqrt(len_sq);
     const result = summed.scale(WALK_SPEED_M_S * inv);

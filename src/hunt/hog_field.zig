@@ -1,7 +1,7 @@
 //! A wheat field with a hunter's stand at its south end.
 //!
 //! Three mown lanes cross the wheat from side to side, and a cart track runs
-//! through them from the stand. Boars graze in the lanes, where they can be
+//! through them from the stand. Hogs graze in the lanes, where they can be
 //! seen whole, and cross the wheat, where only their red ridge shows.
 //!
 //! `plan.zig` says where things stand, and that differs from level to level.
@@ -108,7 +108,7 @@ pub const Level = struct {
             solid.* = box(v(good.x - half.x(), good.y - half.y(), 0), v(good.x + half.x(), good.y + half.y(), half.z()), .timber);
         }
         for (&self.solids, &self.brushes) |*solid, *brush| brush.* = solid.brush;
-        // The hunter's, then the boars' (`rules.spotFor`).
+        // The hunter's, then the hogs' (`rules.spotFor`).
         self.spawns[0] = v(0, -0.6, DECK + 1);
         for (self.spawns[1..], 0..) |*spawn, index| {
             const at = plan.entry(index);
@@ -119,7 +119,7 @@ pub const Level = struct {
             .spawns = &self.spawns,
             .spawn_yaws = &spawn_yaws,
             // Low, over the hunter's left shoulder. With the sun behind them,
-            // boars would be black shapes.
+            // hogs would be black shapes.
             .sun_dir = v(0.7346, 0.4452, -0.5120),
             .look = .own,
             .death_below = -6,
@@ -620,8 +620,8 @@ const Built = struct {
 };
 
 test "hog field: on any field every spawn has room, goods are in sight and a band is not" {
-    // Against the real collision mesh: boars must start in the open, the
-    // hunter must be able to guard what the herd wrecks, and a boar behind
+    // Against the real collision mesh: hogs must start in the open, the
+    // hunter must be able to guard what the herd wrecks, and a hog behind
     // either row has to be hidden from the stand.
     const built = try testing.allocator.create(Built);
     defer testing.allocator.destroy(built);
@@ -641,14 +641,14 @@ test "hog field: on any field every spawn has room, goods are in sight and a ban
         }
         for (&plan.bales) |bale| if (bale.row != null) {
             const away = v(bale.x, bale.y + 0.6, 0).normalize();
-            const boar = v(bale.x, bale.y, 0).add(away.scale(2));
+            const hog = v(bale.x, bale.y, 0).add(away.scale(2));
             // Its middle and its ears.
-            for ([_]f32{ 0.5, 0.85 }) |height| try testing.expect(!built.sees(eye, v(boar.x(), boar.y(), height), 0));
+            for ([_]f32{ 0.5, 0.85 }) |height| try testing.expect(!built.sees(eye, v(hog.x(), hog.y(), height), 0));
         };
     }
 }
 
-test "hog field: a wreck lets shots and boars through, and leaves the rest standing" {
+test "hog field: a wreck lets shots and hogs through, and leaves the rest standing" {
     const built = try testing.allocator.create(Built);
     defer testing.allocator.destroy(built);
     const ambient = try testing.allocator.create(occlusion.AoPool);

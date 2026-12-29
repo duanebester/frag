@@ -1,7 +1,7 @@
 //! What the herd does together, and who says so.
 //!
-//! Boars start out naive: they forage, and now and then one rams what it
-//! happens to find. Every boar the hunter kills teaches the rest something:
+//! Hogs start out naive: they forage, and now and then one rams what it
+//! happens to find. Every hog the hunter kills teaches the rest something:
 //! first to hide behind the bales, then to raid the farm together, then to
 //! band together out of sight and rush the hunter. What a herd learned on one
 //! level it still knows on the next (`memory.zig`).
@@ -27,7 +27,7 @@ const LESSONS_TO_BAND: u32 = 3;
 /// Fewer than this do not dare to raid, or to charge.
 const RAID_MIN: u32 = 2;
 pub const BAND_MIN: u32 = 3;
-/// Alone, a boar can neither raid nor band together. It goes for the hunter,
+/// Alone, a hog can neither raid nor band together. It goes for the hunter,
 /// or he would search for it for minutes.
 const LAST_STAND: u32 = RAID_MIN - 1;
 /// A raid breaks off after this many losses or wrecks, or this long. Without
@@ -35,11 +35,11 @@ const LAST_STAND: u32 = RAID_MIN - 1;
 const RAID_LOSSES: u32 = 3;
 const RAID_WRECKS: u32 = 2;
 const RAID_TICKS: u32 = 35 * HZ;
-/// A charge goes on until its last boar falls, but not for longer than this.
+/// A charge goes on until its last hog falls, but not for longer than this.
 const CHARGE_TICKS: u32 = 25 * HZ;
 /// Between two attacks the hunter gets time to reload and heal.
 const REST_TICKS: u32 = 20 * HZ;
-/// How long a band waits for its last boars, and how long for enough.
+/// How long a band waits for its last hogs, and how long for enough.
 const LATE_TICKS: u32 = 15 * HZ;
 const GATHER_TICKS: u32 = 45 * HZ;
 /// A shot this recent keeps the herd in cover. After the longer time without
@@ -49,7 +49,7 @@ const CALM_S: f32 = 25;
 /// The rules take over when the model has said nothing for this long.
 const SILENCE_TICKS: u32 = 15 * HZ;
 /// The model may wait this long for a good moment to attack, and no longer. A
-/// boar that is shot stays dead, so it likes to hide the last ones for good.
+/// hog that is shot stays dead, so it likes to hide the last ones for good.
 const STALL_TICKS: u32 = 90 * HZ;
 /// A side has to be this many times better than the one the hunter leaves
 /// open before the herd attacks under his eyes.
@@ -87,7 +87,7 @@ pub const Sight = struct {
     charging: u32,
     /// What the herd has learned, on this level and before it.
     lessons: u32,
-    /// Boars killed on this level.
+    /// Hogs killed on this level.
     kills: u32,
     /// Goods that still stand, by flank.
     standing: [2]u32,
@@ -172,7 +172,7 @@ pub const Leader = struct {
             return !std.meta.eql(before, self.order);
         }
         if (self.attacking()) {
-            // Nobody calls off an attack halfway but the boars themselves.
+            // Nobody calls off an attack halfway but the hogs themselves.
             if (!self.spent(sight)) return false;
             const down = sight.hunter_hp == 0;
             self.rested = if (down) sight.tick else sight.tick + REST_TICKS;
@@ -246,7 +246,7 @@ pub const Leader = struct {
         assert(sight.tick >= self.rested);
         const charges = gathers and (!raids or (self.last == .raid and !sight.memory.chargesFail()));
         // A charge follows a raid sooner than a raid follows a charge, while
-        // enough boars live for one.
+        // enough hogs live for one.
         const wait = patience(sight.memory.skill());
         if (sight.tick - self.rested < if (charges) wait / 2 else wait) return null;
         if (charges) return .{ .kind = .gather, .side = chooseSide(sight, &sight.memory.charges) };
@@ -288,7 +288,7 @@ pub fn describe(self: *const Leader, sight: *const Sight, writer: *std.Io.Writer
     assert(sight.ready <= sight.living);
     assert(sight.night >= 0);
     try remember(sight.memory, writer);
-    try writer.print("Now: {d} boars live, {d} of them in cover. The hunter has killed {d} on this level, and those stay dead. ", .{ sight.living, sight.ready, sight.kills });
+    try writer.print("Now: {d} hogs live, {d} of them in cover. The hunter has killed {d} on this level, and those stay dead. ", .{ sight.living, sight.ready, sight.kills });
     try writer.print("You have wrecked {d} of the {d} farm goods you need. Still standing: {d} in the west, {d} in the east. ", .{ sight.wrecked, farms.WRECKS_TO_WIN, sight.standing[0], sight.standing[1] });
     // "For the last 0 seconds" read as a countdown to the model, which then hid.
     try writer.print("Your current order is {s}, side {s}, given {d} seconds ago. ", .{ @tagName(self.order.kind), @tagName(self.order.side), (sight.tick - self.since) / HZ });
@@ -311,7 +311,7 @@ pub fn remember(memory: *const memories.Memory, writer: *std.Io.Writer) !void {
     for ([_]Row{ .{ .name = "Raids", .gain = "goods wrecked", .tallies = &memory.raids }, .{ .name = "Charges", .gain = "times gored", .tallies = &memory.charges } }) |row| {
         for (row.tallies, std.enums.values(plans.Flank)) |*tally, flank| {
             if (tally.tried == 0) continue;
-            try writer.print("{s} in the {s} so far: {d} tried, {d} {s}, {d} boars lost. ", .{ row.name, @tagName(flank), tally.tried, tally.gained, row.gain, tally.lost });
+            try writer.print("{s} in the {s} so far: {d} tried, {d} {s}, {d} hogs lost. ", .{ row.name, @tagName(flank), tally.tried, tally.gained, row.gain, tally.lost });
         }
     }
     if (memory.plan_len > 0) try writer.print("Your plan from the last level: {s} ", .{memory.planText()});

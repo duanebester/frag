@@ -190,7 +190,7 @@ pub const FIGURE_CELLS: u32 = 128;
 /// sphere without visible texels, for 8 MiB at 16 bits per channel.
 pub const SKY_IMAGE_SIZE: u32 = 1024;
 
-/// Boars on the hog field. Each takes seven hit volumes (`hunt/hog.zig`) out
+/// Hogs on the hog field. Each takes seven hit volumes (`hunt/hog.zig`) out
 /// of `MAX_HIT_CAPSULES`.
 pub const MAX_HOGS: u32 = 8;
 

@@ -52,7 +52,7 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the frag executable");
     run_step.dependOn(&run_cmd.step);
 
-    // `zig build hunt`: the boar hunt, a second game on the same engine.
+    // `zig build hunt`: the hog hunt, a second game on the same engine.
     const hunt_exe = b.addExecutable(.{
         .name = "fraghunt",
         .root_module = b.createModule(.{
@@ -66,7 +66,7 @@ pub fn build(b: *std.Build) void {
     const run_hunt = b.addRunArtifact(hunt_exe);
     run_hunt.step.dependOn(b.getInstallStep());
     run_hunt.addPassthruArgs();
-    b.step("hunt", "Run the boar hunt").dependOn(&run_hunt.step);
+    b.step("hunt", "Run the hog hunt").dependOn(&run_hunt.step);
 
     // `zig build test` — only the executable's root module has tests in
     // Phase 1. Future phases will add test-only modules under `src/core/`

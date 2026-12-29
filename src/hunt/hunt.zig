@@ -1,14 +1,14 @@
-//! The boar hunt as a game on the engine (`engine/game.zig`): its boars, its
+//! The hog hunt as a game on the engine (`engine/game.zig`): its hogs, its
 //! field and its goggles, and how a hunt starts.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
-const boars = @import("boar.zig");
+const herds = @import("herd.zig");
 const counsels = @import("counsel.zig");
 const crop = @import("crop.zig");
 const farms = @import("farm.zig");
-const hog = @import("hog.zig");
+const anatomy = @import("hog.zig");
 const hog_field = @import("hog_field.zig");
 const rules = @import("rules.zig");
 const memories = @import("memory.zig");
@@ -44,9 +44,9 @@ const weapons = @import("../sim/weapons.zig");
 
 /// Night is complete this far into a round, to leave time to hunt in it.
 const FULL_NIGHT_AT: f32 = 0.75;
-/// Longer than a level and its scoreboard, so a boar that was shot only comes
+/// Longer than a level and its scoreboard, so a hog that was shot only comes
 /// back with the next herd.
-const BOAR_AWAY_TICKS: u32 = limits.HUNT_TIME_LIMIT_TICKS + 2 * limits.MATCH_OVER_TICKS;
+const HOG_AWAY_TICKS: u32 = limits.HUNT_TIME_LIMIT_TICKS + 2 * limits.MATCH_OVER_TICKS;
 /// The next field is built this long before the scoreboard goes, so that
 /// everybody comes to life on it. Longer than any frame takes ticks.
 const BUILD_AHEAD_TICKS: u32 = 4 * limits.MAX_SUBSTEPS_PER_FRAME;
@@ -55,12 +55,12 @@ const NOTE_NS: u64 = 1500 * std.time.ns_per_ms;
 
 /// Short steps at a walk and long ones at a gallop. What flies off is straw,
 /// not blood.
-const boar: figures.Species = .{
-    .mesh = figures.besideRunner(hog.bake()),
+const hog: figures.Species = .{
+    .mesh = figures.besideRunner(anatomy.bake()),
     .tint = .{ 1.0, 0.62, 0.18 },
     .step_m = 1.25,
     .bound_m = 2.8,
-    .dipOf = hog.dipOf,
+    .dipOf = anatomy.dipOf,
 };
 
 /// Where the herd's memory is written. `home` has to outlive the hunt.
@@ -81,7 +81,7 @@ pub const Hunt = struct {
     /// Set by `startBots`, so null without a herd.
     shooter: ?*engine.Engine,
     /// Set by `startBots`.
-    herd: boars.Herd,
+    herd: herds.Herd,
     /// Where a language model listens that may lead the herd, or null.
     adviser: ?socket.Endpoint,
     counsel: counsels.Counsel,
@@ -117,7 +117,7 @@ pub const Hunt = struct {
         self.counselled = false;
     }
 
-    /// Boars that live. None comes back before the next level.
+    /// Hogs that live. None comes back before the next level.
     fn herdLeft(self: *const Hunt) u32 {
         const shooter = self.shooter.?;
         assert(shooter.bot_count > 0);
@@ -131,7 +131,7 @@ pub const Hunt = struct {
         assert(self.changed_ns == 0);
         return .{
             .context = self,
-            .species = &boar,
+            .species = &hog,
             .rules = &rules.rules,
             .radar = false,
             .map_msl = shaders.field_msl,
@@ -166,7 +166,7 @@ fn initGraphics(context: *anyopaque, device: objc.Id, formats: pipelines.Formats
     try pipelines.hudInitInPlace(&self.goggles, device, vision.program, formats.color, formats.depth, formats.surface, formats.sample_count);
 }
 
-/// The bots are boars. `hunt.zig` in `src` made sure that nobody is online.
+/// The bots are hogs. `hunt.zig` in `src` made sure that nobody is online.
 fn startBots(context: *anyopaque, shooter: *engine.Engine) !void {
     const self: *Hunt = @ptrCast(@alignCast(context));
     assert(shooter.net == null);
@@ -176,7 +176,7 @@ fn startBots(context: *anyopaque, shooter: *engine.Engine) !void {
     sim.match.frag_limit = match.NO_FRAG_LIMIT;
     sim.match.time_limit_ticks = limits.HUNT_TIME_LIMIT_TICKS;
     sim.match.time_left_ticks = limits.HUNT_TIME_LIMIT_TICKS;
-    sim.peer_respawn_delay_ticks = BOAR_AWAY_TICKS;
+    sim.peer_respawn_delay_ticks = HOG_AWAY_TICKS;
     for (0..shooter.bot_count) |index| {
         const slot: u32 = @intCast(index);
         const spot = rules.spotFor(slot, 0);
@@ -205,7 +205,7 @@ fn startBots(context: *anyopaque, shooter: *engine.Engine) !void {
         .count = shooter.bot_count,
         .seed = engine.BOT_SEED_V1,
     });
-    tick.simAttachPeerPlayers(sim, shooter.peer_players, @ptrCast(&self.herd), boars.lookup);
+    tick.simAttachPeerPlayers(sim, shooter.peer_players, @ptrCast(&self.herd), herds.lookup);
 }
 
 /// One press goes on to the next goggles.
@@ -248,14 +248,14 @@ fn referee(self: *Hunt, shooter: *engine.Engine, now_ns: u64) void {
 }
 
 /// Who has won: the herd once it has wrecked enough, whose first slot stands
-/// for all of it, and otherwise the hunter once no boar is left or the time is
+/// for all of it, and otherwise the hunter once no hog is left or the time is
 /// up. Just before that, or whoever leads in kills would win first.
-fn winnerOf(farm: *const farms.Farm, boars_left: u32, state: *const match.MatchState) ?u32 {
+fn winnerOf(farm: *const farms.Farm, hogs_left: u32, state: *const match.MatchState) ?u32 {
     assert(state.phase == .live);
-    assert(boars_left <= limits.MAX_HOGS);
+    assert(hogs_left <= limits.MAX_HOGS);
     if (farm.lost()) return 0;
     comptime assert(vitals.HOST_INDEX >= limits.MAX_HOGS);
-    if (boars_left == 0) return vitals.HOST_INDEX;
+    if (hogs_left == 0) return vitals.HOST_INDEX;
     return if (state.time_left_ticks <= limits.MAX_SUBSTEPS_PER_FRAME) vitals.HOST_INDEX else null;
 }
 
@@ -351,12 +351,12 @@ test "hunt: night falls with the clock, and the last quarter is all night" {
     }
 }
 
-test "hunt: the herd wins with the farm, the hunter with the last boar or the clock" {
+test "hunt: the herd wins with the farm, the hunter with the last hog or the clock" {
     var state: match.MatchState = undefined;
     state.initInPlace(match.NO_FRAG_LIMIT, 0);
     var farm: farms.Farm = undefined;
     farm.initInPlace();
-    // A boar leads in kills, but the farm stands when the time is up.
+    // A hog leads in kills, but the farm stands when the time is up.
     state.recordFrag(2, vitals.HOST_INDEX);
     try testing.expectEqual(null, winnerOf(&farm, 1, &state));
     try testing.expectEqual(vitals.HOST_INDEX, winnerOf(&farm, 0, &state).?);

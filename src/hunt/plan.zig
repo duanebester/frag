@@ -31,7 +31,7 @@ pub fn laneY(lane: *const Lane, x: f32) f32 {
 pub const Flank = enum { west, east };
 
 /// A round bale on its end. Low enough to shoot over, and high enough to hide
-/// a boar from the stand.
+/// a hog from the stand.
 pub const Bale = struct {
     x: f32,
     y: f32,
@@ -39,12 +39,12 @@ pub const Bale = struct {
     row: ?Flank,
 };
 
-/// What a farm leaves in the lanes, and boars like to break.
+/// What a farm leaves in the lanes, and hogs like to break.
 pub const Ware = enum { crates, trough, hives, pumpkins };
 pub const Good = struct { x: f32, y: f32, ware: Ware };
 
 pub const Spot = struct { x: f32, y: f32 };
-/// The lane a boar comes from, and how far along. The first and the last graze
+/// The lane a hog comes from, and how far along. The first and the last graze
 /// in plain view. The others come in from the ends of a lane.
 const Entry = struct { lane: u32, x: f32 };
 pub const entries = [_]Entry{
@@ -67,16 +67,16 @@ pub const GOODS: u32 = 8;
 
 /// Where the hunter's eye is.
 const STAND: Spot = .{ .x = 0, .y = -0.6 };
-/// Between the middles of two things that a boar has to pass between.
+/// Between the middles of two things that a hog has to pass between.
 const PASS_M: f32 = 3.4;
-/// Around a good, so that a boar can get at it from any side.
+/// Around a good, so that a hog can get at it from any side.
 const REACH_M: f32 = 4;
 /// Two goods closer than this would fall to one visit.
 const APART_M: f32 = 7;
 /// How far the line of sight to a good stays clear of the middle of whatever
 /// stands before it. Bales and crates are the widest, at 0.8.
 const SIGHT_M: f32 = 1.2;
-/// Between two bales of a row. A boar behind them shows in no gap.
+/// Between two bales of a row. A hog behind them shows in no gap.
 const ROW_STEP_M: f32 = 1.72;
 /// Tries for a single thing, and for a whole field.
 const PLACE_TRIES: u32 = 24;

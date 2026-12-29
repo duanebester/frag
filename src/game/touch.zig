@@ -160,7 +160,7 @@ pub const Controls = struct {
 
     /// Whether turning the phone aims right now. A thumb on the open screen
     /// takes over, so that the player can swing the phone back meanwhile. One
-    /// on a button does not: whoever fires still follows the boar.
+    /// on a button does not: whoever fires still follows the hog.
     /// For motion only in the scope, also ask for `zoomed` here.
     pub fn motionAims(self: *const Controls) bool {
         for (self.fingers[0..self.finger_count]) |*finger| if (finger.role == .look) return false;

@@ -43,7 +43,7 @@ This repository holds two games on one engine:
 | Game | Mac | iPhone | Entry point | Its own code |
 | --- | --- | --- | --- | --- |
 | frag | `zig build run` | `zig build ios-device` | `src/main.zig` | `src/frag/` |
-| Boar Hunt | `zig build hunt` | `zig build ios-hunt` | `src/hunt.zig` | `src/hunt/` |
+| Hog Hunt | `zig build hunt` | `zig build ios-hunt` | `src/hunt.zig` | `src/hunt/` |
 
 A game tells the engine what its characters, its world and its matches are like
 (`src/engine/game.zig`). The engine never imports a game, and `zig build test`
@@ -94,7 +94,7 @@ zig build run -Doptimize=ReleaseFast
 # Four against four on Skyline: you and three blue bots against four red
 zig build run -Doptimize=ReleaseFast -- --skyline --windowed
 
-# Hunt a herd of boars in a wheat field, from dusk into the night: N switches between
+# Hunt a herd of hogs in a wheat field, from dusk into the night: N switches between
 # night vision, thermal and your own eyes
 zig build hunt -Doptimize=ReleaseFast
 
@@ -149,7 +149,7 @@ under Settings → General → VPN & Device Management.
 The left thumb walks: a stick appears where it lands. Any other finger aims,
 also while it holds a button, so the thumb that fires can follow a target.
 
-`zig build ios-hunt` takes the same flags and installs the boar hunt as an app
+`zig build ios-hunt` takes the same flags and installs the hog hunt as an app
 of its own beside frag. Its bundle ID ends in `.fraghunt`, so it needs a
 profile of its own. In the hunt, turning or tilting the phone aims as well:
 
@@ -163,26 +163,26 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
   the sniper. On a Mac, Q does.
 - Flicking the phone's right side away from you swings the gun, like F on a Mac.
 
-### Boar Hunt's flags
+### Hog Hunt's flags
 
 `zig build hunt` forwards what follows `--`. The hunt is offline and always on
-its own field. It starts with eight boars, or fewer with `--bots N`. A level
+its own field. It starts with eight hogs, or fewer with `--bots N`. A level
 lasts up to 12 minutes, from dusk into the night. You hold the `honey_badger`
 unless `--gun` names another. It fires one round for each pull of the trigger,
 as fast as you can pull it. There are no grenades and no radar. `--look`,
 `--screen`, `--windowed` and `--no-sync` work as below.
 
-Boars are pests. Eight things stand in the lanes: crates, troughs, beehives and
+Hogs are pests. Eight things stand in the lanes: crates, troughs, beehives and
 pumpkins. The herd wins the level when it has wrecked five of them. You win
-when you have shot every boar, or if the farm still stands when time runs out.
-A boar you shoot stays dead until the next level, and the last one comes for
+when you have shot every hog, or if the farm still stands when time runs out.
+A hog you shoot stays dead until the next level, and the last one comes for
 you instead of hiding. Every level after the first is a new field, made up
 while the scoreboard is showing.
 
-The herd learns from the boars you shoot, and one more lesson every two
+The herd learns from the hogs you shoot, and one more lesson every two
 minutes. After the first it hides behind the bales while you fire, and after
 the second it raids the farm. After the third it also gathers out of your sight
-and charges up the stand's ramp. Three boars charge at a time and four raid, or
+and charges up the stand's ramp. Three hogs charge at a time and four raid, or
 up to six once the herd is experienced. The others stay hidden. Eight hits from
 their tusks kill you, and then nobody guards the farm.
 

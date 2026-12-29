@@ -1,5 +1,5 @@
 //! `zig build ios-device`: the game as an iPhone app. `zig build ios-hunt` is
-//! the boar hunt, as an app beside it.
+//! the hog hunt, as an app beside it.
 //!
 //! It compiles a game's entry point for iOS, wraps it in an app with an Info.plist,
 //! signs it, then installs and starts it with `xcrun`. There is no Xcode
@@ -36,10 +36,10 @@ const APPS = [_]App{
     },
     .{
         .step = "ios-hunt",
-        .about = "The same for the boar hunt, which is an app beside frag",
+        .about = "The same for the hog hunt, which is an app beside frag",
         .id = "com.duanebester.fraghunt",
         .name = "fraghunt",
-        .title = "Boar Hunt",
+        .title = "Hog Hunt",
         .root = "src/hunt.zig",
     },
 };

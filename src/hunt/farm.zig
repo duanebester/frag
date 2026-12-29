@@ -1,6 +1,6 @@
 //! What the herd has wrecked on this level, and whether that is enough to win.
 //!
-//! The herd wins as a team: it does not matter which boar broke what. The
+//! The herd wins as a team: it does not matter which hog broke what. The
 //! goods stand where the plan says (`plan.zig`), and this counts how much each
 //! can still take.
 
@@ -9,7 +9,7 @@ const assert = std.debug.assert;
 
 const plans = @import("plan.zig");
 
-/// Rams that a good withstands, less one. One boar needs a few seconds for
+/// Rams that a good withstands, less one. One hog needs a few seconds for
 /// them, which is the hunter's chance to save it.
 const RAMS: u8 = 8;
 /// The farm is lost with this many goods. The others give the herd a choice
@@ -35,7 +35,7 @@ pub const Farm = struct {
         return self.left[index] > 0;
     }
 
-    /// A boar rams a good. Returns whether that broke it.
+    /// A hog rams a good. Returns whether that broke it.
     pub fn ram(self: *Farm, index: usize) bool {
         assert(self.stands(index));
         self.left[index] -= 1;

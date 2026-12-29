@@ -1,13 +1,13 @@
-//! The boar: the plates it is drawn from and the volumes that bullets test.
+//! The hog: the plates it is drawn from and the volumes that bullets test.
 //!
 //! It takes a player's slot, so its position is a player's: the centre of a
 //! standing capsule, `figure.PLAYER_HEIGHT / 2` above the ground. Everything
-//! here is measured from the ground instead, because a boar is about 1 m tall
+//! here is measured from the ground instead, because a hog is about 1 m tall
 //! and that is easier to picture; `bake` shifts the mesh down.
 //!
 //! Model space: +X is forward, +Y is left, +Z is up.
 //!
-//! A runner fits in two upright cylinders. A boar is long and low, so it gets
+//! A runner fits in two upright cylinders. A hog is long and low, so it gets
 //! a row of them along its back. They turn with it, and need no new ray test.
 
 const std = @import("std");
@@ -118,15 +118,15 @@ pub inline fn bake() plates.Mesh {
     return plates.bake(&lowered);
 }
 
-/// How far down the head is of a boar that looks along `pitch`.
+/// How far down the head is of a hog that looks along `pitch`.
 pub fn dipOf(pitch: f32) f32 {
     assert(std.math.isFinite(pitch));
     return std.math.clamp(-pitch, 0, DIP_MAX);
 }
 
-/// How close the middles of two boars may come. Behind one another, the
+/// How close the middles of two hogs may come. Behind one another, the
 /// snout of one then brushes the tail of the next. More would be too much: the
-/// bales of a row stand 1.72 m apart, and a boar has to fit behind each.
+/// bales of a row stand 1.72 m apart, and a hog has to fit behind each.
 pub const TOUCH_M: f32 = 1.7;
 
 /// An upright cylinder in model space.
@@ -137,7 +137,7 @@ pub const Volume = struct { x: f32, low: f32, high: f32, radius: f32, head: bool
 /// feet, which a gallop throws out under the chin.
 pub const VOLUME_COUNT: u32 = 7;
 
-/// Where bullets hit a boar whose head is turned down by `dip` radians.
+/// Where bullets hit a hog whose head is turned down by `dip` radians.
 pub fn volumes(dip: f32) [VOLUME_COUNT]Volume {
     assert(dip >= 0);
     assert(dip <= DIP_MAX);
@@ -166,7 +166,7 @@ fn dipped(point: math.Vec3, dip: f32) math.Vec3 {
     return math.Vec3.init(NECK[0] + x * @cos(dip) + z * @sin(dip), point.y(), NECK[1] - x * @sin(dip) + z * @cos(dip));
 }
 
-test "every plate of a boar can be hit, head up or down" {
+test "every plate of a hog can be hit, head up or down" {
     // A plate outside every volume is something you can see and not shoot.
     // The tail is the one exception: it is as thin as a finger.
     const mesh = comptime bake();
@@ -189,7 +189,7 @@ test "every plate of a boar can be hit, head up or down" {
     }
 }
 
-test "a boar stands on the ground and its volumes are not much larger than it" {
+test "a hog stands on the ground and its volumes are not much larger than it" {
     // The opposite lie: a volume so large that clear misses count. Nothing may
     // reach farther than a hand's width past the plates.
     const mesh = comptime bake();

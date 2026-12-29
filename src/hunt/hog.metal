@@ -1,8 +1,8 @@
 
-// The boar (`hog.zig`), for `gfx/peers.metal`, which declares the functions
+// The hog (`hog.zig`), for `gfx/peers.metal`, which declares the functions
 // here and comes first. `harvest.metal` comes before both.
 
-// A boar's materials start after the runner's.
+// A hog's materials start after the runner's.
 constant float HOG_HIDE = 3.0, HOG_EYE = 7.0, HOG_HEAD_JOINT = 11.0;
 // When each leg swings: front left, front right, rear left, rear right.
 // Walking, opposite corners go together. Galloping, front and rear take turns.
@@ -42,7 +42,7 @@ constant uint HOG_INKS[6] = { 0x34454f, 0xd9391e, 0xd98b84, 0xfff6e2, 0xffc83d, 
 // How warm each of them is to a thermal sight (`vision.metal`).
 constant float HOG_HEAT[6] = { 0.72, 0.50, 0.95, 0.45, 1.00, 0.55 };
 
-// The hunter is only drawn as a shadow, so what gets here is a boar.
+// The hunter is only drawn as a shadow, so what gets here is a hog.
 static void wear(thread VsPeerOut& out, float material, float dead) {
     uint part = uint(max(material - HOG_HIDE, 0.0));
     out.tint = ink(HOG_INKS[part]);
@@ -51,7 +51,7 @@ static void wear(thread VsPeerOut& out, float material, float dead) {
 }
 
 // Flat inks in the sun or out of it. Eyes keep their color in the shade and
-// shine at night, and a hit turns the whole boar to paper for a moment.
+// shine at night, and a hit turns the whole hog to paper for a moment.
 static float3 light_figure(VsPeerOut in, constant PeerUniforms& U, float direct) {
     float sun = direct > 0.0 ? saturate(direct / max(dot(normalize(in.normal), -U.sun_dir.xyz), 1e-3)) : 0.0;
     float night = U.eye.w;
