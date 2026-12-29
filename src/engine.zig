@@ -139,6 +139,8 @@ pub const on_phone = builtin.target.os.tag == .ios;
 const uikit = if (on_phone) @import("platform/uikit.zig") else struct {};
 const sensors = if (on_phone) @import("platform/motion.zig") else struct {};
 
+const GUN_KINDS: u32 = @typeInfo(snapshot.WeaponKind).@"enum".field_names.len;
+
 pub const Engine = struct {
     // Platform handles. `objc.Id` is `?*anyopaque`; non-null after init.
     ns_app: objc.Id,
@@ -413,7 +415,12 @@ pub const Engine = struct {
     /// The local player's rifle: its mesh, and the render-only recoil
     /// and sway that move it (`gfx/viewmodel.zig`).
     viewmodel_pso: gfx_pipelines.SolidPso,
-    viewmodel_mesh: gfx_buffers.StaticMesh,
+    /// One gun of each kind, of which a player may have both. Undefined where
+    /// `gun_fits` is null.
+    gun_meshes: [GUN_KINDS]gfx_buffers.StaticMesh,
+    gun_fits: [GUN_KINDS]?rifle.Fit,
+    /// The one in view. It follows what the simulation fires.
+    gun_held: snapshot.WeaponKind,
     viewmodel: gfx_viewmodel.Viewmodel,
 
     /// Pass 7.5 — audio. The mixer is heap-allocated alongside the
@@ -656,6 +663,7 @@ pub noinline fn initInPlace(
     net_config: net_cli.Config,
     description: *const map_bake.MapDesc,
     gun: *const rifle.Gun,
+    spare_gun: ?*const rifle.Gun,
     game: ?*const gameplay.Game,
 ) !void {
     if (description.look == .own) assert(game != null);
@@ -711,7 +719,7 @@ pub noinline fn initInPlace(
     try initHud(self);
     try initFx(self);
     try initPeerGraphics(self);
-    try initRifle(self, gpa, gun);
+    try initRifle(self, gpa, gun, spare_gun);
     try initLook(self, description, io, net_config.look);
 
     try initAudio(self, gpa);
@@ -1418,7 +1426,7 @@ fn initPeerGraphics(self: *Engine) !void {
     if (self.sun) |*sun| try gfx_sun_map.attachFigures(sun, self.renderer.device, self.peer_pso.library);
 }
 
-fn initRifle(self: *Engine, gpa: std.mem.Allocator, gun: *const rifle.Gun) !void {
+fn initRifle(self: *Engine, gpa: std.mem.Allocator, gun: *const rifle.Gun, spare_gun: ?*const rifle.Gun) !void {
     // 8d.2 The first-person rifle, drawn with the same kind of pipeline.
     try gfx_pipelines.solidInitInPlace(
         &self.viewmodel_pso,
@@ -1433,7 +1441,16 @@ fn initRifle(self: *Engine, gpa: std.mem.Allocator, gun: *const rifle.Gun) !void
         self.renderer.surface_format,
         limits.EDGE_SAMPLES,
     );
-    try gfx_viewmodel.meshInitInPlace(&self.viewmodel_mesh, self.renderer.device, gpa, gun);
+    self.gun_fits = @splat(null);
+    self.gun_held = gun.kind;
+    for ([_]?*const rifle.Gun{ gun, spare_gun }) |maybe| {
+        const one = maybe orelse continue;
+        const index = @backingInt(one.kind);
+        // Two of a kind could not be told apart.
+        assert(self.gun_fits[index] == null);
+        try gfx_viewmodel.meshInitInPlace(&self.gun_meshes[index], self.renderer.device, gpa, one);
+        self.gun_fits[index] = one.fit;
+    }
     gfx_viewmodel.initInPlace(&self.viewmodel, &gun.fit);
     // Every command says what the gun shoots like, for the server to apply.
     self.input_state.weapon = gun.kind;

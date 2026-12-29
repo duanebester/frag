@@ -15,6 +15,9 @@ pub const Rules = struct {
     head_kills: bool = false,
     /// What a hit to the body does at least, whatever the gun says.
     body_damage_min: u16 = 0,
+    /// Whether the host carries two guns and may change between them at any
+    /// time. Otherwise the choice is made before the first shot of a life.
+    host_has_two_guns: bool = false,
     /// Whether peers recover from wounds. The host always does.
     peers_heal: bool = true,
     /// Where `who` starts their life number `turn`. Null picks the safest of

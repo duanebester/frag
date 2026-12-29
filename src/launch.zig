@@ -22,6 +22,9 @@ pub const Plan = struct {
     map: *const map_bake.MapDesc,
     /// Held unless the command line names another.
     gun: []const u8,
+    /// The one Q changes to, in a game that gives the player two. It must be
+    /// of another kind than `gun`.
+    spare_gun: ?[]const u8 = null,
     /// Null for frag.
     game: ?*const gameplay.Game,
 };
@@ -31,6 +34,12 @@ pub fn run(init: std.process.Init, plan: *const Plan) !void {
     assert(plan.map.spawns.len > 0);
     assert(plan.gun.len > 0);
     const gun = try loadGun(init.io, init.gpa, init.arena.allocator(), plan.net_config.gun orelse plan.gun);
+    var spare_gun: ?rifle.Gun = null;
+    if (plan.spare_gun) |name| spare_gun = try loadGun(init.io, init.gpa, init.arena.allocator(), name);
+    // The player asked for a gun like the spare one, so the usual one is spare.
+    if (spare_gun) |spare| if (spare.kind == gun.kind) {
+        spare_gun = try loadGun(init.io, init.gpa, init.arena.allocator(), plan.gun);
+    };
 
     if (plan.net_config.look) |name| try checkLook(init.io, name);
 
@@ -49,7 +58,7 @@ pub fn run(init: std.process.Init, plan: *const Plan) !void {
     const eng = try gpa.create(engine.Engine);
     defer gpa.destroy(eng);
 
-    const ready: Ready = .{ .engine = eng, .sentinel = &sentinel, .io = init.io, .plan = plan, .gun = &gun, .saved = &saved };
+    const ready: Ready = .{ .engine = eng, .sentinel = &sentinel, .io = init.io, .plan = plan, .gun = &gun, .spare_gun = if (spare_gun) |*spare| spare else null, .saved = &saved };
     // An iPhone has no window yet. UIKit calls back once it does, and this
     // stack stays underneath, because `launch` never returns.
     if (engine.on_phone) @import("platform/uikit.zig").launch(.{ .context = @constCast(&ready), .start = startOnPhone });
@@ -75,12 +84,13 @@ const Ready = struct {
     io: std.Io,
     plan: *const Plan,
     gun: *const rifle.Gun,
+    spare_gun: ?*const rifle.Gun,
     saved: *const settings.Settings,
 };
 
 /// Build the engine and run it: on a Mac until the player quits.
 fn start(ready: *const Ready) !void {
-    try engine.initInPlace(ready.engine, ready.sentinel.allocator(), ready.io, ready.plan.net_config, ready.plan.map, ready.gun, ready.plan.game);
+    try engine.initInPlace(ready.engine, ready.sentinel.allocator(), ready.io, ready.plan.net_config, ready.plan.map, ready.gun, ready.spare_gun, ready.plan.game);
     engine.useSettings(ready.engine, ready.saved);
 
     // From here on, any alloc/free through the sentinel aborts the process.

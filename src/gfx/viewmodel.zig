@@ -225,6 +225,17 @@ pub fn initInPlace(self: *Viewmodel, fit: *const rifle.Fit) void {
     assert(self.kick == 0);
 }
 
+/// Hold another gun. It comes up from below, as after a respawn.
+pub fn takeUp(self: *Viewmodel, fit: *const rifle.Fit) void {
+    assert(fit.zoom >= 1);
+    self.fit = fit.*;
+    self.raised = 0;
+    self.aim = 0;
+    self.swap = .{};
+    self.tipped = 0;
+    assert(lensScale(self) == 1);
+}
+
 /// Build and upload the gun once at startup.
 pub noinline fn meshInitInPlace(self: *buffers.StaticMesh, device: objc.Id, gpa: std.mem.Allocator, gun: *const rifle.Gun) !void {
     assert(device != null);

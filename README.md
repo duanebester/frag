@@ -159,6 +159,8 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
 - A thumb on FIRE does not stop the phone from aiming.
 - A hard tap on the left or right side of the phone switches between bare eyes,
   night vision and thermal.
+- A hard tap on its upper or lower edge changes between the honey badger and
+  the sniper. On a Mac, Q does.
 
 ### Boar Hunt's flags
 

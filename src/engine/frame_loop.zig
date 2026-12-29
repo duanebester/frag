@@ -288,6 +288,8 @@ fn runInputPhase(self: *Engine) u64 {
     self.input_state.look_tapped = false;
     if (self.game) |game| game.press(game.context, &self.input_state, clock.nowNanoseconds());
     self.input_state.vision_tapped = false;
+    if (self.input_state.gun_tapped) changeGun(self);
+    self.input_state.gun_tapped = false;
     if (self.input_state.sync_tapped) switchSync(self, clock.nowNanoseconds());
     self.input_state.sync_tapped = false;
     assert(self.renderer.in_flight_command_buffer == null);
@@ -315,6 +317,20 @@ fn runInputPhase(self: *Engine) u64 {
     }
 
     return drain.newest_latency_input_ns;
+}
+
+/// Ask for the other gun, if there is one. The simulation makes the change.
+fn changeGun(self: *Engine) void {
+    const other: snapshot.WeaponKind = switch (self.input_state.weapon) {
+        .rifle => .sniper,
+        .sniper => .rifle,
+    };
+    if (self.gun_fits[@backingInt(other)] == null) return;
+    self.input_state.weapon = other;
+    // Or the new one would jump to its own, stronger zoom.
+    self.input_state.zoomed = false;
+    // Not compared with the gun in view: two presses can come before one tick.
+    assert(self.gun_fits[@backingInt(self.input_state.weapon)] != null);
 }
 
 fn switchSync(self: *Engine, now_ns: u64) void {
@@ -676,7 +692,7 @@ fn runRenderPhase(
     dimRifle(&viewmodel_uniforms, night);
     const viewmodel_ctx = gfx_frame.ViewmodelContext{
         .pso = &self.viewmodel_pso,
-        .mesh = &self.viewmodel_mesh,
+        .mesh = &self.gun_meshes[@backingInt(self.gun_held)],
         .uniforms = &viewmodel_uniforms,
         .visible = !host_dead and gfx_viewmodel.scopeShare(&self.viewmodel) == 0,
         .look = lookFor(self, .gun),
@@ -1070,6 +1086,11 @@ fn updateViewmodel(self: *Engine, now_ns: u64, host_dead: bool) void {
     const view = snapshot.renderClaim(self.snapshots);
     const ready = self.sim.initialised and view.latest.player_count > 0;
     const player = &view.latest.players[0];
+    const fired = self.sim.weapon.kind;
+    if (fired != self.gun_held) if (self.gun_fits[@backingInt(fired)]) |*fit| {
+        gfx_viewmodel.takeUp(&self.viewmodel, fit);
+        self.gun_held = fired;
+    };
     var inputs: gfx_viewmodel.UpdateInputs = .{
         .now_ns = now_ns,
         .last_fire_ns = self.last_fire_ns,

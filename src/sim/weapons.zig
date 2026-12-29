@@ -117,6 +117,8 @@ comptime {
         assert(spec.magazine_rounds % spec.burst_rounds == 0);
         assert(spec.magazine_rounds <= snapshot.PLAYER_ROUNDS_MAX);
         assert(spec.low_rounds < spec.magazine_rounds);
+        // `willFire` takes no gun to wait longer than after its own shots.
+        assert(TRADE_TICKS <= spec.recovery_ticks);
     }
 }
 
@@ -303,9 +305,12 @@ pub const Weapon = extern struct {
     /// rifle fires again, once this is at `RELOAD_SETTLE_TICKS`.
     reload_ticks: u8 = 0,
 
-    /// Set by `equip`.
+    /// Set by `equip` and `trade`.
     kind: snapshot.WeaponKind = .rifle,
-    _pad: [2]u8 = @splat(0),
+    /// Rounds missing from the gun that is put away (`trade`). Counted this way
+    /// round, a fresh weapon needs no word about its other gun.
+    spare_spent: u8 = 0,
+    _pad: [1]u8 = @splat(0),
 };
 
 /// Twelve whole bursts, enough for two kills with some misses.
@@ -316,6 +321,9 @@ pub const MAGAZINE_ROUNDS: u8 = 36;
 pub const RELOAD_SETTLE_TICKS: u8 = 60;
 /// 1.5 s without a shot, then the settling time.
 const RELOAD_TICKS: u8 = limits.SIM_HZ * 3 / 2 + RELOAD_SETTLE_TICKS;
+
+/// From one gun to the other: 0.25 s, until the new one is up.
+const TRADE_TICKS: u32 = limits.SIM_HZ / 4;
 
 pub const GRENADES_CARRIED: u8 = 2;
 /// Between two throws: 0.75 s. The rifle is back up after 0.3 s.
@@ -354,6 +362,7 @@ pub fn initInPlace(self: *Weapon) void {
     self.rounds = MAGAZINE_ROUNDS;
     self.reload_ticks = 0;
     self.kind = .rifle;
+    self.spare_spent = 0;
     self._pad = @splat(0);
     assert(self.fire_cooldown_ticks == 0);
     assert(self.shots_fired == 0);
@@ -370,6 +379,22 @@ pub fn equip(self: *Weapon, wanted: snapshot.WeaponKind) void {
     self.burst_remaining = 0;
     self.fire_cooldown_ticks = 0;
     assert(self.rounds > 0);
+    assert(reloadAge(self) == null);
+}
+
+/// Change to the other gun, which keeps the rounds it was put away with. A
+/// reload that was going on is lost, and an empty gun starts one by itself.
+pub fn trade(self: *Weapon, wanted: snapshot.WeaponKind) void {
+    if (self.kind == wanted) return;
+    assert(self.rounds <= specOf(self.kind).magazine_rounds);
+    assert(self.spare_spent <= specOf(wanted).magazine_rounds);
+    const spent = specOf(self.kind).magazine_rounds - self.rounds;
+    self.kind = wanted;
+    self.rounds = specOf(wanted).magazine_rounds - self.spare_spent;
+    self.spare_spent = spent;
+    self.reload_ticks = 0;
+    self.burst_remaining = 0;
+    self.fire_cooldown_ticks = TRADE_TICKS;
     assert(reloadAge(self) == null);
 }
 

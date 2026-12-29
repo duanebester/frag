@@ -31,6 +31,7 @@ pub const rules: rulebook.Rules = .{
     .head_kills = true,
     .body_damage_min = DAMAGE_PER_HIT,
     .peers_heal = false,
+    .host_has_two_guns = true,
     .spotFor = spotFor,
     .appendVolumes = appendVolumes,
 };
@@ -145,4 +146,31 @@ test "hunt: a rifle kills a boar with one round to the head or five to the body"
         try testing.expectEqual(0, rig.sim.health.hp[0]);
         try testing.expectEqual(case.rounds, rig.sim.host_capsule_hits_landed);
     }
+}
+
+test "hunt: each gun keeps its rounds while the other is out, and a change takes a moment" {
+    var rig = try stand.TestRig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    rig.sim.rules = &rules;
+    var cmd = input_state.zero_command;
+    for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+    // One burst, let go, then change with the trigger down again.
+    cmd.fire = 1;
+    for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+    cmd.fire = 0;
+    for (0..64) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+    try testing.expectEqual(33, rig.sim.weapon.rounds);
+    cmd.weapon = .sniper;
+    cmd.fire = 1;
+    for (0..24) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+    try testing.expectEqual(4, rig.sim.weapon.rounds);
+    for (0..16) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+    try testing.expectEqual(3, rig.sim.weapon.rounds);
+    cmd.fire = 0;
+    cmd.weapon = .rifle;
+    driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+    try testing.expectEqual(33, rig.sim.weapon.rounds);
+    cmd.weapon = .sniper;
+    driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+    try testing.expectEqual(3, rig.sim.weapon.rounds);
 }

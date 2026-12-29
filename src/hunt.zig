@@ -25,7 +25,7 @@ pub fn main(init: std.process.Init) !void {
     const hunt = try init.arena.allocator().create(hunts.Hunt);
     hunt.initInPlace();
     const game = hunt.game();
-    return launch.run(init, &.{ .net_config = net_config, .map = &hog_field.desc, .gun = "honey_badger", .game = &game });
+    return launch.run(init, &.{ .net_config = net_config, .map = &hog_field.desc, .gun = "honey_badger", .spare_gun = "fix", .game = &game });
 }
 
 /// A hunt starts with one boar, and is offline only: clients would draw and
@@ -46,7 +46,7 @@ fn printUsage(err: anyerror) void {
     std.debug.print(
         "error: {s}\nusage: fraghunt [--bots N] [--gun NAME] [--look NAME] [--screen N] [--windowed] [--no-sync]\n" ++
             "  Hunt boars in a wheat field from dusk into the night. N switches between\n" ++
-            "  your eyes, night vision and a thermal sight.\n" ++
+            "  your eyes, night vision and a thermal sight, and Q between your two guns.\n" ++
             "  --bots N      N boars, up to {d} (default 1)\n" ++
             "  --gun NAME    hold another gun: battle_rifle, carbine, honey_badger, fix or your own .zon file\n" ++
             "  --look NAME   start in another look: tron, noir or your own .metal file; L switches\n" ++
