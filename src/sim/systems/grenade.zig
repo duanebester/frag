@@ -177,6 +177,7 @@ pub const Grenades = struct {
 /// Throw if the button is down and there is one to throw. The rifle cannot
 /// fire while the hand is busy.
 pub fn handle(self: *SimState, id: u8, cmd: *input_state.FrameCommand) void {
+    if (!self.rules.grenades) return;
     const weapon = damage.weaponOf(self, id);
     const player = damage.playerOf(self, id);
     assert(weapon.grenades <= weapons.GRENADES_CARRIED);

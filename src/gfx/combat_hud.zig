@@ -193,8 +193,7 @@ pub const View = struct {
     /// Null on a network client that has not heard from its server yet.
     match: ?*const match.MatchState,
     teams: ?*const teams.Teams,
-    /// Left to throw.
-    /// Null where nobody can throw one.
+    /// Left to throw. Null in a game without them.
     grenades: ?u8,
     /// Left in the rifle. Shown only with the scope, which hides the
     /// rifle's own display.
@@ -204,6 +203,7 @@ pub const View = struct {
     scope: f32,
     /// Null before the first tick.
     world: ?*const snapshot.WorldSnapshot,
+    radar: bool,
     show_stats: bool,
     /// Something the player must know now, such as a lost server.
     notice: ?[]const u8,
@@ -269,7 +269,7 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
     if (self.health > 0) {
         appendHealth(self.health, &canvas);
         if (view.grenades) |count| appendGrenades(count, &canvas);
-        if (view.world) |world| appendRadar(self, &canvas, view, world);
+        if (view.radar) if (view.world) |world| appendRadar(self, &canvas, view, world);
     } else if (self.killer != NOBODY and !(view.match != null and view.match.?.phase == .over)) {
         // The result covers its place.
         if (self.fell and self.killer == vitals.HOST_INDEX)
@@ -737,6 +737,7 @@ const Rig = struct {
             .weapon = .rifle,
             .scope = 0,
             .world = null,
+            .radar = true,
             .show_stats = false,
             .notice = null,
             .side_note = null,
@@ -907,6 +908,13 @@ test "radar: friends green and always there, enemies red and only when they run 
     try testing.expectEqual(1, dots(&rig.frame, FRIEND, &found));
     try testing.expect(found[0][0] > 20);
     try testing.expectApproxEqAbs(0, found[0][1], 1e-2);
+
+    // A game may have no radar.
+    view.radar = false;
+    hud.initInPlace(&rig.frame);
+    append(&rig.combat, &rig.frame, &view);
+    try testing.expectEqual(0, dots(&rig.frame, FRIEND, &found));
+    view.radar = true;
 
     world.players[1].shots_fired = 1;
     rig.combat.listen(world, view.now_ns);

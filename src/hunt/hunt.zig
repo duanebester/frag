@@ -63,6 +63,8 @@ pub const Hunt = struct {
         return .{
             .context = self,
             .species = &boar,
+            .rules = &rules.rules,
+            .radar = false,
             .map_msl = shaders.field_msl,
             .figure_msl = shaders.figure_msl,
             .finishMap = hog_field.finish,
@@ -91,7 +93,6 @@ fn startBots(context: *anyopaque, shooter: *engine.Engine) void {
     assert(shooter.net == null);
     assert(shooter.bot_count <= limits.MAX_HOGS);
     const sim = &shooter.sim;
-    sim.rules = &rules.rules;
     // Night has to fall however good the hunter is, so kills end no round.
     sim.match.frag_limit = match.NO_FRAG_LIMIT;
     sim.match.time_limit_ticks = limits.HUNT_TIME_LIMIT_TICKS;

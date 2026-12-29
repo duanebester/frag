@@ -1366,11 +1366,12 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
         .yaw = self.view_yaw,
         .match = if (client != null and client.?.board_tick == 0) null else &self.sim.match,
         .teams = self.sim.teams,
-        .grenades = if (engine_root.on_phone and !self.touch.has(.grenade)) null else self.sim.weapon.grenades,
+        .grenades = if (self.sim.rules.grenades) self.sim.weapon.grenades else null,
         .rounds = self.sim.weapon.rounds,
         .weapon = self.sim.weapon.kind,
         .scope = gfx_viewmodel.scopeShare(&self.viewmodel),
         .world = world,
+        .radar = if (self.game) |game| game.radar else true,
         .show_stats = self.input_state.held_stats,
         .side_note = (if (self.game) |game| game.note(game.context, now_ns) else null) orelse syncNote(self, now_ns) orelse sensitivityNote(self, &note, now_ns) orelse sideNote(self, world, now_ns),
         .notice = if (client) |ns| switch (network.clientLink(ns)) {

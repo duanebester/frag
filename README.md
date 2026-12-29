@@ -167,8 +167,8 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
 `zig build hunt` forwards what follows `--`. The hunt is offline and always on
 its own field. It starts with one boar and takes up to 8 with `--bots N`. A
 round lasts 12 minutes, from dusk into the night. You hold the `honey_badger`
-unless `--gun` names another. `--look`, `--screen`, `--windowed` and `--no-sync`
-work as below.
+unless `--gun` names another. There are no grenades and no radar. `--look`,
+`--screen`, `--windowed` and `--no-sync` work as below.
 
 ### Command-line flags
 

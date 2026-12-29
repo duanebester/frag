@@ -16,11 +16,15 @@ const objc = @import("../platform/objc.zig");
 const occlusion = @import("../geom/ao.zig");
 const peers = @import("../gfx/peers.zig");
 const pipelines = @import("../gfx/pipelines.zig");
+const rulebook = @import("../sim/rules.zig");
 const skyline = @import("../maps/skyline.zig");
 
 pub const Game = struct {
     context: *anyopaque,
     species: *const peers.Species,
+    rules: *const rulebook.Rules,
+    /// Whether the HUD has a radar.
+    radar: bool,
     /// The shaders of a map whose look is `.own`, and of the figures on it.
     map_msl: [:0]const u8,
     figure_msl: [:0]const u8,

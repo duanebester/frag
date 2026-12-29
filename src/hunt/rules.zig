@@ -30,6 +30,7 @@ pub const rules: rulebook.Rules = .{
     // Boars wear no shield.
     .head_kills = true,
     .body_damage_min = DAMAGE_PER_HIT,
+    .grenades = false,
     .peers_heal = false,
     .host_has_two_guns = true,
     .spotFor = spotFor,
@@ -173,4 +174,19 @@ test "hunt: each gun keeps its rounds while the other is out, and a change takes
     cmd.weapon = .sniper;
     driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
     try testing.expectEqual(3, rig.sim.weapon.rounds);
+}
+
+test "hunt: the grenade key throws nothing" {
+    var rig = try stand.TestRig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    rig.sim.rules = &rules;
+    var cmd = input_state.zero_command;
+    for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+    cmd.grenade = 1;
+    for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+    try testing.expectEqual(0, rig.sim.grenades.throws.total);
+    // The same key in a match between people, so the rig can throw at all.
+    rig.sim.rules = &.{};
+    for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+    try testing.expect(rig.sim.grenades.throws.total > 0);
 }

@@ -704,6 +704,7 @@ pub noinline fn initInPlace(
     errdefer freeHistories(self, gpa);
 
     initSim(self);
+    if (game) |own| self.sim.rules = own.rules;
 
     // Before the window shows, so its first events land in a zeroed state.
     commands.initInPlace(&self.input_state);
