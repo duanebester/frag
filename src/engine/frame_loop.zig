@@ -642,7 +642,6 @@ fn runRenderPhase(
     const host_dead = self.sim.health.hp[vitals.HOST_INDEX] == 0;
     advanceOthers(self, now_ns);
     updateHud(self, now_ns, host_dead);
-    updateCombatHud(self, now_ns);
     if (self.sim.initialised) self.steps.listen(everyone(self, now_ns).latest, self.bvh.updrafts, self.sim.audio_events);
 
     // 6. The pass contexts live on this stack; the graph keeps their
@@ -656,6 +655,8 @@ fn runRenderPhase(
     const night = if (self.game.nightShare) |nightShare| nightShare(&self.sim.match) else 0;
     self.overlay = if (self.game.overlay) |overlay| overlay(self.game.context, .{ .night = night, .aspect = aspect, .now_ns = now_ns }) else null;
     const uniforms = buildFrameUniforms(camera.viewProj(aspect), night);
+    // Some of it floats over things in the world, so it needs the camera.
+    updateCombatHud(self, now_ns, &uniforms.view_proj);
     const opaque_ctx = levelContext(self, &uniforms, now_ns);
 
     // Effects face the eye the frame is drawn from.
@@ -1324,7 +1325,7 @@ fn hostRespawnRemaining(self: *const Engine, host_dead: bool) f32 {
 /// Add score, health, kill feed and hit direction to this frame's HUD, and
 /// play the hurt sound. The ring to the mixer has one producer, the main
 /// thread, and the simulation runs on it too, so pushing from here is safe.
-fn updateCombatHud(self: *Engine, now_ns: u64) void {
+fn updateCombatHud(self: *Engine, now_ns: u64, view_proj: *const math.Mat4) void {
     assert(now_ns > 0);
     const client: ?*const network.NetState = if (self.net) |ns| (if (ns.mode == .client) ns else null) else null;
     if (self.combat_hud.observe(&self.sim.combat, self.sim.health.hp[vitals.HOST_INDEX], now_ns)) {
@@ -1359,6 +1360,8 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
         .show_stats = self.input_state.held_stats,
         .side_note = (if (self.game.note) |line| line(self.game.context, now_ns) else null) orelse syncNote(self, now_ns) orelse sensitivityNote(self, &note, now_ns) orelse sideNote(self, world, now_ns),
         .verdict = if (self.game.verdict) |verdict| verdict(self.game.context) else null,
+        .marks = if (self.game.marks) |marks| marks(self.game.context) else &.{},
+        .view_proj = view_proj.*,
         .notice = if (client) |ns| switch (network.clientLink(ns)) {
             .joining => "CONNECTING TO THE SERVER",
             .playing => null,

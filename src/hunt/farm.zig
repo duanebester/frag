@@ -11,7 +11,7 @@ const plans = @import("plan.zig");
 
 /// Rams that a good withstands, less one. One hog needs a few seconds for
 /// them, which is the hunter's chance to save it.
-const RAMS: u8 = 8;
+pub const RAMS: u8 = 8;
 /// The farm is lost with this many goods. The others give the herd a choice
 /// of where to strike.
 pub const WRECKS_TO_WIN: u32 = 5;

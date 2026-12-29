@@ -17,6 +17,7 @@ const shaders = @import("shaders.zig");
 const vision = @import("vision.zig");
 
 const clock = @import("../platform/clock.zig");
+const combat_hud = @import("../gfx/combat_hud.zig");
 const commands = @import("../game/input_state.zig");
 const damage = @import("../sim/systems/damage.zig");
 const decal = @import("../sim/decal_ring.zig");
@@ -50,6 +51,8 @@ const HOG_AWAY_TICKS: u32 = limits.HUNT_TIME_LIMIT_TICKS + 2 * limits.MATCH_OVER
 /// The next field is built this long before the scoreboard goes, so that
 /// everybody comes to life on it. Longer than any frame takes ticks.
 const BUILD_AHEAD_TICKS: u32 = 4 * limits.MAX_SUBSTEPS_PER_FRAME;
+/// How high a good's bar floats, above the goods and the hogs that ram them.
+const MARK_Z: f32 = 1.8;
 /// How long the screen says which goggles are on.
 const NOTE_NS: u64 = 1500 * std.time.ns_per_ms;
 
@@ -73,6 +76,9 @@ pub const Hunt = struct {
     farm: farms.Farm,
     /// The farm as it was last drawn.
     shown: farms.Farm,
+    /// The same for the HUD, from west to east, and each good's place in it.
+    marks: [plans.GOODS]combat_hud.Mark,
+    places: [plans.GOODS]u8,
     /// What the herd knows from earlier levels, and where that is kept.
     memory: memories.Memory,
     shelf: ?Shelf,
@@ -103,6 +109,7 @@ pub const Hunt = struct {
         self.level_number = 1;
         self.farm.initInPlace();
         self.shown = self.farm;
+        setMarks(self);
         self.ready = false;
         self.shooter = null;
         self.adviser = adviser;
@@ -148,6 +155,7 @@ pub const Hunt = struct {
             .overlay = overlay,
             .note = note,
             .notice = null,
+            .marks = marksOf,
             .verdict = verdict,
         };
     }
@@ -227,6 +235,9 @@ fn referee(self: *Hunt, shooter: *engine.Engine, now_ns: u64) void {
     for (&self.shown.left, self.farm.left, &self.level.plan.goods, 0..) |*shown, left, *good, index| {
         if (shown.* == left) continue;
         shown.* = left;
+        const mark = &self.marks[self.places[index]];
+        mark.left = @as(f32, @floatFromInt(left)) / farms.RAMS;
+        mark.hit_ns = now_ns;
         damage.play(sim, sounds.SOUND_ID_PUNCH, weapons.FIRE_VOICE_PRIORITY, math.Vec3.init(good.x, good.y, 0.6));
         if (left > 0) continue;
         const patch = hog_field.wreck(&self.level, shooter.map_pool, shooter.bvh, @intCast(index));
@@ -257,6 +268,25 @@ fn winnerOf(farm: *const farms.Farm, hogs_left: u32, state: *const match.MatchSt
     comptime assert(vitals.HOST_INDEX >= limits.MAX_HOGS);
     if (hogs_left == 0) return vitals.HOST_INDEX;
     return if (state.time_left_ticks <= limits.MAX_SUBSTEPS_PER_FRAME) vitals.HOST_INDEX else null;
+}
+
+fn marksOf(context: *const anyopaque) []const combat_hud.Mark {
+    const self: *const Hunt = @ptrCast(@alignCast(context));
+    assert(self.level_number > 0);
+    return &self.marks;
+}
+
+/// A whole farm, from west to east as the hunter sees it from the stand.
+fn setMarks(self: *Hunt) void {
+    comptime assert(plans.GOODS <= limits.MAX_HUD_MARKS);
+    const goods = &self.level.plan.goods;
+    for (goods, 0..) |*good, index| {
+        var place: u8 = 0;
+        for (goods, 0..) |*other, at| place += @intFromBool(other.x < good.x or (other.x == good.x and at < index));
+        self.places[index] = place;
+        self.marks[place] = .{ .position = math.Vec3.init(good.x, good.y, MARK_Z), .left = 1, .hit_ns = 0 };
+    }
+    for (self.marks[1..], self.marks[0 .. plans.GOODS - 1]) |*mark, *before| assert(mark.position.x() >= before.position.x());
 }
 
 fn verdict(context: *const anyopaque) ?[]const u8 {
@@ -294,6 +324,7 @@ fn build(self: *Hunt, shooter: *engine.Engine, plan: *const plans.Plan) void {
     decal.clear(shooter.decal_ring);
     self.farm.initInPlace();
     self.shown = self.farm;
+    setMarks(self);
     assert(map.spawns.len == plans.entries.len + 1);
 }
 

@@ -375,7 +375,7 @@ A walk through the source tree (`src/`):
 | **Engine**    | `src/engine/`    | frame loop + diagnostics; `src/engine.zig` ties everything together              |
 | **Looks**     | `src/looks/`     | restyled shaders that either game can wear                                       |
 | **frag**      | `src/frag/`      | frag as a game: its maps and generator, the bots and their squad, the director on its own thread, its team plays, a language model as commander, building during play |
-| **Boar Hunt** | `src/hunt/`      | the hunt as a game: the herd and its mind, the farm, the fields, the goggles     |
+| **Hog Hunt**  | `src/hunt/`      | the hunt as a game: the herd and its mind, the farm, the fields, the goggles     |
 | **Benches**   | `src/bench/`     | the headless soak/stress harnesses (see below)                                   |
 
 The overall dependency shape is a strict layer DAG — lower layers never

@@ -190,6 +190,9 @@ pub const FIGURE_CELLS: u32 = 128;
 /// sphere without visible texels, for 8 MiB at 16 bits per channel.
 pub const SKY_IMAGE_SIZE: u32 = 1024;
 
+/// Things to protect that the HUD shows with a bar each.
+pub const MAX_HUD_MARKS: u32 = 8;
+
 /// Hogs on the hog field. Each takes seven hit volumes (`hunt/hog.zig`) out
 /// of `MAX_HIT_CAPSULES`.
 pub const MAX_HOGS: u32 = 8;

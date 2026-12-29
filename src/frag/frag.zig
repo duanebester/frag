@@ -88,6 +88,7 @@ pub const Frag = struct {
             .overlay = null,
             .note = null,
             .notice = notice,
+            .marks = null,
             .verdict = null,
         };
     }

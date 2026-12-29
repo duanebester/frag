@@ -44,6 +44,8 @@ const LAST_CALL_TICKS: u32 = 60 * limits.SIM_HZ;
 const WHITE = [3]f32{ 0.92, 0.95, 1.0 };
 const DIM = [3]f32{ 0.55, 0.60, 0.66 };
 const YELLOW = [3]f32{ 1.0, 0.78, 0.18 };
+/// Apart from the wheat and the red of the player's own wounds.
+const ORANGE = [3]f32{ 1.0, 0.22, 0.01 };
 const RED = [3]f32{ 1.0, 0.13, 0.08 };
 const BONE = [3]f32{ 0.90, 0.91, 0.88 };
 const PLATE = [3]f32{ 0.02, 0.03, 0.04 };
@@ -57,6 +59,15 @@ const BAR_BOTTOM: f32 = 40;
 
 /// The scope's circle.
 const SCOPE_RADIUS: f32 = 410;
+
+/// One bar for each thing that others may break, in a row above the note.
+const MARK_WIDTH: f32 = 40;
+const MARK_HEIGHT: f32 = 8;
+const MARK_STEP: f32 = 46;
+/// The bar over the thing itself, as large from any distance.
+const MARK_OVER_WIDTH: f32 = 84;
+/// Longer than the pause between two blows, so it lasts as long as they do.
+const MARK_NS: u64 = 2_500 * std.time.ns_per_ms;
 
 const RADAR_RADIUS: f32 = 84;
 const RADAR_MARGIN: f32 = 30;
@@ -183,6 +194,16 @@ pub const CombatHud = struct {
     }
 };
 
+/// Something that the player has to protect.
+pub const Mark = struct {
+    /// Where its bar floats in the world.
+    position: math.Vec3,
+    /// What is left of it, from 1 down to 0 for broken.
+    left: f32,
+    /// Its last damage, 0 for never.
+    hit_ns: u64,
+};
+
 pub const View = struct {
     now_ns: u64,
     width_px: f32,
@@ -211,6 +232,10 @@ pub const View = struct {
     side_note: ?[]const u8,
     /// Why the round ended as it did, or null to name its best player.
     verdict: ?[]const u8 = null,
+    /// In the order of their bars, from the left.
+    marks: []const Mark = &.{},
+    /// From the world to the screen, for what floats in the world.
+    view_proj: math.Mat4 = .identity,
     letters: *const glyphs.Letters,
     /// What a phone's camera and round corners take from each side.
     side_inset_px: f32 = 0,
@@ -279,6 +304,7 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
         else
             appendKiller(self.killer, &canvas, view.teams);
     }
+    if (view.marks.len > 0) appendMarks(&canvas, view);
     if (view.show_stats) appendFeed(self, &canvas, view);
     if (view.notice) |words| appendNotice(words, &canvas);
     if (view.side_note) |words| appendSideNote(words, &canvas, view.scope > 0);
@@ -304,6 +330,60 @@ fn appendNotice(words: []const u8, canvas: *const Canvas) void {
     canvas.centred(.body, words, canvas.width * 0.5, top + 17 * unit, paint(WHITE, 1));
 }
 
+fn noteTop(canvas: *const Canvas, scoped: bool) f32 {
+    const top = canvas.height - (BAR_BOTTOM + @as(f32, if (scoped) 122 else 56)) * canvas.unit;
+    assert(top > 0);
+    return top;
+}
+
+/// How much is left of everything the player protects. Whatever is being
+/// broken right now also has a bar in the world, or, out of view, an arc
+/// around the crosshair that says where to turn.
+fn appendMarks(canvas: *const Canvas, view: *const View) void {
+    assert(view.marks.len > 0);
+    assert(view.marks.len <= limits.MAX_HUD_MARKS);
+    const unit = canvas.unit;
+    const count: f32 = @floatFromInt(view.marks.len);
+    const top = noteTop(canvas, view.scope > 0) - (MARK_HEIGHT + 8) * unit;
+    var x = (canvas.width - (count * MARK_STEP - (MARK_STEP - MARK_WIDTH)) * unit) * 0.5;
+    for (view.marks) |*mark| {
+        const struck = fade(mark.hit_ns, view.now_ns, MARK_NS) > 0;
+        appendMarkBar(canvas, .{ .x = x, .y = top, .width = MARK_WIDTH * unit, .height = MARK_HEIGHT * unit }, mark.left, struck);
+        x += MARK_STEP * unit;
+        if (!struck) continue;
+        if (onScreen(canvas, &view.view_proj, mark.position)) |at| {
+            const width = MARK_OVER_WIDTH * unit;
+            appendMarkBar(canvas, .{ .x = at[0] - width * 0.5, .y = at[1], .width = width, .height = MARK_HEIGHT * unit }, mark.left, true);
+        } else {
+            // Outside the red arcs, so that both can show.
+            const angle = screenAngle(view.eye, view.yaw, mark.position);
+            appendArc(canvas, 240 * unit, angle, paint(PLATE, 0.6));
+            appendArc(canvas, 236 * unit, angle, paint(ORANGE, 1));
+        }
+    }
+}
+
+/// A broken thing keeps a red bar, so that the losses can be counted.
+fn appendMarkBar(canvas: *const Canvas, box: hud.Box, left: f32, struck: bool) void {
+    assert(left >= 0);
+    assert(left <= 1);
+    const edge = 2 * canvas.unit;
+    hud.appendRect(canvas.frame, .{ .x = box.x - edge, .y = box.y - edge, .width = box.width + 2 * edge, .height = box.height + 2 * edge }, paint(PLATE, 0.7));
+    const broken = left == 0;
+    const rgb = if (broken) RED else if (struck) ORANGE else BONE;
+    hud.appendRect(canvas.frame, .{ .x = box.x, .y = box.y, .width = if (broken) box.width else box.width * left, .height = box.height }, paint(rgb, if (broken) 0.8 else 1));
+}
+
+/// The pixel where a point of the world shows, or null if it is out of view.
+fn onScreen(canvas: *const Canvas, view_proj: *const math.Mat4, point: math.Vec3) ?[2]f32 {
+    assert(point.isFinite());
+    const clip = view_proj.mulVec4(math.Vec4.fromVec3(point, 1));
+    // The bar has to fit as well.
+    const most = 0.94 * clip.w();
+    if (clip.w() <= 0 or @abs(clip.x()) > most or @abs(clip.y()) > most) return null;
+    return .{ (clip.x() / clip.w() + 1) * 0.5 * canvas.width, (1 - clip.y() / clip.w()) * 0.5 * canvas.height };
+}
+
 /// Small, just above the health bar, clear of the score table. The scope has
 /// the round count there, so the note goes above that.
 fn appendSideNote(words: []const u8, canvas: *const Canvas, scoped: bool) void {
@@ -311,7 +391,7 @@ fn appendSideNote(words: []const u8, canvas: *const Canvas, scoped: bool) void {
     const unit = canvas.unit;
     const width = canvas.letters.widthOf(.small, words) + 32 * unit;
     assert(width < canvas.width);
-    const top = canvas.height - (BAR_BOTTOM + @as(f32, if (scoped) 122 else 56)) * unit;
+    const top = noteTop(canvas, scoped);
     hud.appendRect(canvas.frame, .{ .x = (canvas.width - width) * 0.5, .y = top, .width = width, .height = 38 * unit }, paint(PLATE, 0.78));
     canvas.centred(.small, words, canvas.width * 0.5, top + 11 * unit, paint(WHITE, 1));
 }
@@ -353,13 +433,20 @@ fn appendHurt(self: *const CombatHud, canvas: *const Canvas, view: *const View) 
     for (&self.arcs) |*arc| {
         const strength = fade(arc.at_ns, view.now_ns, ARC_NS);
         if (strength == 0) continue;
-        hud.appendShape(canvas.frame, .{
-            .x = canvas.width * 0.5 - radius,
-            .y = canvas.height * 0.5 - radius,
-            .width = radius * 2,
-            .height = radius * 2,
-        }, paint(RED, 0.95 * strength), .{ .kind = .arc, .angle = screenAngle(view.eye, view.yaw, arc.from) });
+        appendArc(canvas, radius, screenAngle(view.eye, view.yaw, arc.from), paint(RED, 0.95 * strength));
     }
+}
+
+/// Part of a circle around the crosshair, on the side that `angle` says.
+fn appendArc(canvas: *const Canvas, radius: f32, angle: f32, color: math.Vec4) void {
+    assert(radius > 0);
+    assert(std.math.isFinite(angle));
+    hud.appendShape(canvas.frame, .{
+        .x = canvas.width * 0.5 - radius,
+        .y = canvas.height * 0.5 - radius,
+        .width = radius * 2,
+        .height = radius * 2,
+    }, color, .{ .kind = .arc, .angle = angle });
 }
 
 /// Which way `target` is from the camera, in radians clockwise from
@@ -707,6 +794,7 @@ fn print(buffer: *[48]u8, comptime format: []const u8, values: anytype) []const 
 // =============================================================================
 
 const testing = std.testing;
+const cameras = @import("camera.zig");
 
 const Rig = struct {
     log: combat_log.CombatLog,
@@ -847,6 +935,7 @@ test "everything at once fits the instances set aside for it" {
     view.show_stats = true;
     view.scope = 1;
     view.side_note = "BLUE IS FULL. YOU JOIN WHEN IT HAS ROOM";
+    view.marks = &@as([limits.MAX_HUD_MARKS]Mark, @splat(.{ .position = math.Vec3.init(5, 0, 0), .left = 0.5, .hit_ns = 990 * MS }));
     for ([_]match.MatchPhase{ .live, .over }) |phase| {
         state.phase = phase;
         // Dead shows the killer, alive the radar with everyone on it.
@@ -857,6 +946,53 @@ test "everything at once fits the instances set aside for it" {
             try testing.expect(rig.frame.instance_count <= hud.HUD_COMBAT_INSTANCES);
         }
     }
+}
+
+test "marks: each keeps its bar, and what is being broken shows where it is" {
+    // The camera is a matrix that looks along +X. One thing is struck in view,
+    // one behind, one was struck long ago and one is broken.
+    const rig = try Rig.create();
+    defer testing.allocator.destroy(rig);
+    rig.combat.health = vitals.MAX_HP;
+    const camera = cameras.Camera.init(math.Vec3.zero, math.Vec3.x_axis, math.Vec3.z_axis, 1.3, 0.05, 400);
+    var view = rig.view();
+    view.radar = false;
+    view.view_proj = camera.viewProj(1920.0 / 1080.0);
+    view.now_ns = 60_000 * MS;
+    const now = view.now_ns;
+    view.marks = &.{
+        .{ .position = math.Vec3.init(30, 5, 0), .left = 0.75, .hit_ns = now - 100 * MS },
+        .{ .position = math.Vec3.init(-30, 0, 0), .left = 0.5, .hit_ns = now - 100 * MS },
+        .{ .position = math.Vec3.init(20, 0, 0), .left = 0.25, .hit_ns = now - MARK_NS },
+        .{ .position = math.Vec3.init(20, 0, 0), .left = 0, .hit_ns = now - MARK_NS },
+    };
+    append(&rig.combat, &rig.frame, &view);
+    var struck: u32 = 0;
+    var broken: u32 = 0;
+    var arcs: u32 = 0;
+    for (hud.instanceBytes(&rig.frame)) |instance| {
+        const width = instance.rect.z();
+        if (instance.shape.kind == .arc) {
+            arcs += 1;
+            // Behind is down.
+            try testing.expectApproxEqAbs(@as(f32, -1), @cos(instance.shape.angle), 1e-5);
+        }
+        if (instance.shape.kind != .solid) continue;
+        if (instance.color.y() == ORANGE[1]) {
+            struck += 1;
+            // Over the first one, which is left of the middle.
+            if (width > MARK_WIDTH) try testing.expect(instance.rect.x() + width < 960);
+            if (width > MARK_WIDTH) try testing.expectApproxEqAbs(0.75 * MARK_OVER_WIDTH * limits.HUD_SCALE, width, 1e-2);
+        }
+        if (instance.color.y() == RED[1] * 0.8) {
+            broken += 1;
+            try testing.expectApproxEqAbs(MARK_WIDTH * limits.HUD_SCALE, width, 1e-2);
+        }
+    }
+    try testing.expectEqual(3, struck);
+    try testing.expectEqual(1, broken);
+    // With its dark edge.
+    try testing.expectEqual(2, arcs);
 }
 
 /// A full server with everyone running, a metre away.

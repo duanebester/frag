@@ -2,13 +2,14 @@
 //! world looks like and how its match starts.
 //!
 //! Every game fills in a `Game` and hands it to `engine.initInPlace`: frag
-//! (`frag/frag.zig`) and the boar hunt (`hunt/hunt.zig`) alike. The engine
+//! (`frag/frag.zig`) and the hog hunt (`hunt/hunt.zig`) alike. The engine
 //! never imports one and plays nothing by itself; `check_layers` sees to that.
 //! Null leaves a part to the engine's own plain version of it. The game's own
 //! state stays behind `context`, and both must outlive the engine.
 
 const std = @import("std");
 
+const combat_hud = @import("../gfx/combat_hud.zig");
 const commands = @import("../game/input_state.zig");
 const engine = @import("../engine.zig");
 const frame = @import("../gfx/frame.zig");
@@ -59,6 +60,8 @@ pub const Game = struct {
     note: ?*const fn (context: *const anyopaque, now_ns: u64) ?[]const u8,
     /// A line across the screen when the engine has nothing to say there.
     notice: ?*const fn (context: *const anyopaque, now_ns: u64) ?[]const u8,
+    /// What the player protects, for the HUD, or null.
+    marks: ?*const fn (context: *const anyopaque) []const combat_hud.Mark,
     /// Why the round that just ended was won or lost, under the result. Null
     /// names its best player.
     verdict: ?*const fn (context: *const anyopaque) ?[]const u8,
