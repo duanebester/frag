@@ -39,13 +39,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
 
-const ai_bot = @import("ai/bot.zig");
-const advisers = @import("ai/adviser.zig");
-const dispatches = @import("ai/dispatch.zig");
-const drills = @import("ai/drill.zig");
-const squads = @import("ai/squad.zig");
 const teams = @import("sim/teams.zig");
-const tactics = @import("ai/tactics.zig");
 const occlusion = @import("geom/ao.zig");
 const rifle = @import("geom/rifle.zig");
 const app_delegate = @import("platform/app_delegate.zig");
@@ -56,7 +50,7 @@ const audio_event = @import("audio/event_ring.zig");
 const audio_mixer = @import("audio/mixer.zig");
 const archetype = @import("ecs/archetype.zig");
 const maps = @import("maps/maps.zig");
-const skyline = @import("maps/skyline.zig");
+const outdoor = @import("maps/outdoor.zig");
 const canvases = @import("geom/canvas.zig");
 const gfx_shaders = @import("gfx/shaders.zig");
 const gfx_smoke = @import("gfx/smoke.zig");
@@ -64,6 +58,7 @@ const looks = @import("gfx/look.zig");
 const gfx_sun_map = @import("gfx/sun_map.zig");
 const map_bake = @import("geom/bake.zig");
 const accel = @import("core/bvh.zig");
+const additions = @import("geom/addition.zig");
 const geom = @import("geom/comptime.zig");
 const clock = @import("platform/clock.zig");
 const cocoa = @import("platform/cocoa.zig");
@@ -113,13 +108,11 @@ const net_cli = @import("net/cli.zig");
 const network = @import("net/net.zig");
 const playback = @import("net/playback.zig");
 const peers = @import("sim/peer_players.zig");
-const vitals = @import("sim/health.zig");
 const input_log = @import("sim/input_history.zig");
 const pose_history = @import("sim/player_history.zig");
 const snapshot = @import("core/snapshot.zig");
 const stages = @import("sim/stage.zig");
-const architects = @import("ai/architect.zig");
-const builders = @import("engine/builder.zig");
+const team_spots = @import("sim/team_spots.zig");
 const tick = @import("sim/tick.zig");
 
 // The frame loop and the diagnostic /
@@ -328,8 +321,8 @@ pub const Engine = struct {
     opaque_pso: gfx_pipelines.OpaquePso,
     /// Plain maps have none; they are lit without shadows.
     sun: ?gfx_sun_map.SunMap,
-    /// The game being played, or null for frag.
-    game: ?*const gameplay.Game,
+    /// The game being played.
+    game: *const gameplay.Game,
     /// What the game paints over the frame being drawn.
     overlay: ?gfx_frame.Overlay,
     camera: gfx_camera.Camera,
@@ -551,13 +544,12 @@ pub const Engine = struct {
     /// intensity helper treats that as "never fired".
     last_fire_ns: u64,
 
-    /// What the bots know about the map, and the bots. Null without bots:
-    /// exploring a map takes most of a second.
-    ground: ?tactics.Ground,
-    squad: ?*squads.Squad,
     /// Who is on whose side. `sim.teams` points here in a match with teams,
     /// and on a client the server fills it in.
     teams: teams.Teams,
+    /// Where the bots' slots begin. Settled by the mode the player asked for,
+    /// which `net_config` no longer says once a server fell back to offline.
+    first_bot_slot: u32,
     /// When the player last asked for a side with the key, 0 for never.
     side_asked_ns: u64,
     /// The mouse sensitivity last seen, and when it changed, to say so on
@@ -568,20 +560,12 @@ pub const Engine = struct {
     /// switched it.
     display_sync: bool,
     sync_changed_ns: u64,
-    explore_ns: u64,
 
     /// `--director` only, on a map with parts that change. The stage moves
-    /// them, the architect tries out each new layout before that, and the
-    /// relighter lights the drawn map for it.
+    /// them, and the relighter lights the drawn map for each new layout, which
+    /// the game chooses (`lightLayout`, `showLayout`).
     stage: ?*stages.Stage,
-    architect: ?*architects.Architect,
-    relighter: ?skyline.Relighter,
-    /// Runs the director on its own thread.
-    dispatch: ?*dispatches.Dispatch,
-    /// Lets the player add to the map and take away again, with the director.
-    builder: builders.Builder,
-    /// `--adviser` only.
-    adviser: ?*advisers.Adviser,
+    relighter: ?outdoor.Relighter,
 
     /// Pass 7.6 — active bot count, mirroring
     /// `net_config.bot_count` but kept inline so the runtime
@@ -655,8 +639,7 @@ pub const Engine = struct {
 /// `gpa` is borrowed for the lifetime of the engine; `deinit` calls
 /// it back to free the heap allocations. After `initInPlace` returns,
 /// the caller arms its sentinel allocator and the engine touches the
-/// gpa no further until `deinit`. `description` is only read here. `game` is
-/// null for frag.
+/// gpa no further until `deinit`. `description` is only read here.
 pub noinline fn initInPlace(
     self: *Engine,
     gpa: std.mem.Allocator,
@@ -665,9 +648,9 @@ pub noinline fn initInPlace(
     description: *const map_bake.MapDesc,
     gun: *const rifle.Gun,
     spare_gun: ?*const rifle.Gun,
-    game: ?*const gameplay.Game,
+    game: *const gameplay.Game,
 ) !void {
-    if (description.look == .own) assert(game != null);
+    if (description.look == .own) assert(game.finishMap != null);
     // Field by field, to keep a struct literal off the stack. The clock
     // comes first because every other module asserts it runs.
     self.gpa = gpa;
@@ -705,7 +688,7 @@ pub noinline fn initInPlace(
     errdefer freeHistories(self, gpa);
 
     initSim(self);
-    if (game) |own| self.sim.rules = own.rules;
+    self.sim.rules = game.rules;
 
     // Before the window shows, so its first events land in a zeroed state.
     commands.initInPlace(&self.input_state);
@@ -732,7 +715,7 @@ pub noinline fn initInPlace(
 
     try initNet(self, gpa, net_config);
     initTeams(self, &net_config);
-    if (self.bot_count > 0) try initBots(self, gpa, &net_config, description);
+    if (self.bot_count > 0) try game.startBots(game.context, self);
 
     showAndCapture(self);
     diagnostics.logStartupBanner(self);
@@ -1003,7 +986,7 @@ fn lightMap(
     description: *const map_bake.MapDesc,
     director: bool,
     light: *[][2]f32,
-) !skyline.Surface {
+) !outdoor.Surface {
     assert(light.len == 0);
     assert(maps.active.vertices.len > 0);
     self.stage = null;
@@ -1013,7 +996,7 @@ fn lightMap(
     const moves = director and description.parts.len > 0;
     if (description.look == .own) {
         assert(!moves);
-        return self.game.?.finishMap(self.game.?.context, self.map_pool, self.ao);
+        return self.game.finishMap.?(self.game.context, self.map_pool, self.ao);
     }
     if (!description.look.outdoors()) {
         // Only that shader can draw a piece away from where it was baked.
@@ -1025,14 +1008,14 @@ fn lightMap(
     const canvas = try gpa.create(canvases.Canvas);
     // A map that moves needs it again for every new layout.
     defer if (self.relighter == null) gpa.destroy(canvas);
-    const surface = try skyline.finish(canvas, description, self.map_pool, self.bvh, self.ao);
+    const surface = try outdoor.finish(canvas, description, self.map_pool, self.bvh, self.ao);
     light.* = try gpa.alloc([2]f32, surface.vertices.len);
-    skyline.packLight(canvas, light.*);
+    outdoor.packLight(canvas, light.*);
     if (!moves) return surface;
     const stage = try gpa.create(stages.Stage);
     errdefer gpa.destroy(stage);
     stage.initInPlace(maps.active, self.map_pool.vertices[0..maps.active.vertices.len], self.map_pool.pieces[0..maps.active.pieces.len], self.bvh);
-    self.relighter = try skyline.Relighter.init(gpa, canvas, &surface, description);
+    self.relighter = try outdoor.Relighter.init(gpa, canvas, &surface, description);
     self.stage = stage;
     return surface;
 }
@@ -1049,18 +1032,30 @@ fn freeStage(self: *Engine, gpa: std.mem.Allocator) void {
     self.stage = null;
 }
 
-/// Light the drawn map for the next layout, into the buffer no frame reads.
-/// Runs on one of the architect's threads. Matches `architects.Light`.
-fn lightLayout(context: *anyopaque, tree: *const accel.Bvh, plan: *const architects.Plan, cancelled: *const std.atomic.Value(bool)) void {
-    const self: *Engine = @ptrCast(@alignCast(context));
+/// Light the drawn map for the next `layout`, into the buffer no frame reads.
+/// `added` is what the layout has that was never drawn before. Slow, so call it
+/// away from the main thread, and never from two threads at once.
+pub fn lightLayout(self: *Engine, tree: *const accel.Bvh, layout: *const geom.Layout, added: ?*const additions.Filling, cancelled: *const std.atomic.Value(bool)) void {
     assert(self.stage != null);
     assert(tree != self.bvh);
     self.relighter.?.run(tree, &.{
-        .layout = &plan.layout,
-        .added = if (plan.added) |*new| new else null,
+        .layout = layout,
+        .added = added,
         .out = gfx_buffers.spareLight(&self.mesh),
         .cancelled = cancelled,
     });
+}
+
+/// Draw the map with the light `lightLayout` made from now on, and with
+/// whatever it `added`.
+pub fn showLayout(self: *Engine, added: ?*const additions.Filling) void {
+    assert(self.stage != null);
+    assert(self.relighter != null);
+    if (added) |new| {
+        const canvas = self.relighter.?.canvas;
+        gfx_buffers.loadAddition(&self.mesh, self.relighter.?.slotPiece(new.slot), canvas.vertices, canvas.indices);
+    }
+    gfx_buffers.turnLight(&self.mesh);
 }
 
 /// Allocate everything the sim writes each tick.
@@ -1258,9 +1253,9 @@ fn outdoorSource(description: *const map_bake.MapDesc) ?[:0]const u8 {
 
 /// The shaders of the figures, which a sun map shades if there is one.
 fn figureSource(self: *const Engine) [:0]const u8 {
-    if (self.game) |game| {
+    if (self.game.figure_msl) |own| {
         assert(self.sun != null);
-        return game.figure_msl;
+        return own;
     }
     return if (self.sun != null) gfx_shaders.peer_outdoor_msl else gfx_shaders.peer_msl;
 }
@@ -1287,7 +1282,7 @@ fn initLook(self: *Engine, description: *const map_bake.MapDesc, io: std.Io, nam
 fn initLevelGraphics(
     self: *Engine,
     description: *const map_bake.MapDesc,
-    surface: *const skyline.Surface,
+    surface: *const outdoor.Surface,
     light: []const [2]f32,
 ) !void {
     // 8b. Phase 6.1 — GPU buffers, opaque PSO, camera. Order:
@@ -1315,7 +1310,7 @@ fn initLevelGraphics(
         self.renderer.depth_format,
         self.renderer.surface_format,
         limits.EDGE_SAMPLES,
-        if (description.look == .own) self.game.?.map_msl else outdoorSource(description) orelse gfx_shaders.opaque_msl,
+        if (description.look == .own) self.game.map_msl.? else outdoorSource(description) orelse gfx_shaders.opaque_msl,
     );
     self.pso_build_ns = clock.nowNanoseconds() - t_pso_start;
     self.opaque_pso.build_ns = self.pso_build_ns;
@@ -1334,8 +1329,8 @@ fn initLevelGraphics(
             .sun_dir = maps.active.sun_dir,
         });
     }
-    if (self.game) |game| {
-        try game.initGraphics(game.context, self.renderer.device, .{
+    if (self.game.initGraphics) |initGraphics| {
+        try initGraphics(self.game.context, self.renderer.device, .{
             .color = self.renderer.color_format,
             .depth = self.renderer.depth_format,
             .surface = self.renderer.surface_format,
@@ -1348,8 +1343,8 @@ fn initLevelGraphics(
 /// the next frame. For a game whose level changes; it changes the collision
 /// mesh itself. Waits for the frame that the GPU is still drawing.
 pub fn redrawLevel(self: *Engine, first: u32, vertices: []const mesh.Vertex, light: []const f32) void {
-    assert(self.game != null);
     assert(self.stage == null);
+    assert(vertices.len == light.len);
     _ = gfx_frame.waitForInFlightFrame(&self.renderer);
     gfx_buffers.rewrite(&self.mesh, first, vertices, light);
     if (self.sun) |*sun| sun.stale = true;
@@ -1434,7 +1429,7 @@ fn initPeerGraphics(self: *Engine) !void {
     self.peer_pso_build_ns = clock.nowNanoseconds() - t_peer_pso_start;
     self.peer_pso.build_ns = self.peer_pso_build_ns;
 
-    gfx_peers.peerBuffersInitInPlace(&self.peer_buffers, self.renderer.device, if (self.game) |game| game.species else null);
+    gfx_peers.peerBuffersInitInPlace(&self.peer_buffers, self.renderer.device, self.game.species);
     gfx_peers.peerFrameInitInPlace(&self.peer_frame);
     if (self.sun) |*sun| try gfx_sun_map.attachFigures(sun, self.renderer.device, self.peer_pso.library);
 }
@@ -1485,15 +1480,6 @@ fn initAudio(self: *Engine, gpa: std.mem.Allocator) !void {
 
 fn initCounters(self: *Engine) void {
     assert(self.running);
-    // `initBots` fills these in when there are bots.
-    self.ground = null;
-    self.squad = null;
-    self.explore_ns = 0;
-    self.architect = null;
-    self.builder = .{};
-    self.dispatch = null;
-    self.adviser = null;
-
     // 9. Counters. `running` was set in step 3a so the delegate had
     // a valid flag to point at; do not re-initialise here.
     self.frame_index = 0;
@@ -1617,44 +1603,17 @@ fn initNet(self: *Engine, gpa: std.mem.Allocator, net_config: net_cli.Config) !v
 
 fn initTeams(self: *Engine, net_config: *const net_cli.Config) void {
     assert(self.sim.teams == null);
+    self.first_bot_slot = if (net_config.mode == .client) 0 else net_cli.firstBotSlot(net_config);
     self.teams.initInPlace(.{
-        .first_slot = if (net_config.mode == .client) 0 else net_cli.firstBotSlot(net_config),
+        .first_slot = self.first_bot_slot,
         .enemies = net_config.bot_count,
         .teammates = net_config.teammate_count,
     });
     if (net_config.teammate_count == 0 and !net_config.has_teams) return;
     assert(net_config.mode != .client);
     // The host already stands on the first western spot.
-    ai_bot.findTeamSpots(&self.teams, self.bvh);
+    team_spots.findTeamSpots(&self.teams, self.bvh);
     self.sim.teams = &self.teams;
-}
-
-/// Bots take player slots that nobody else will, and the squad
-/// answers for them wherever sim asks for a peer's input. A server that
-/// failed to open its socket has fallen back to offline by now, but its
-/// bots keep the slots they were promised.
-fn initBots(
-    self: *Engine,
-    gpa: std.mem.Allocator,
-    net_config: *const net_cli.Config,
-    description: *const map_bake.MapDesc,
-) !void {
-    assert(self.bot_count > 0);
-    assert(net_config.mode != .client);
-    if (self.game) |game| return game.startBots(game.context, self);
-    const first_slot = net_cli.firstBotSlot(net_config);
-    activateBotPeerSlots(self, first_slot);
-    try initBotsInPlace(self, gpa, first_slot);
-    tick.simAttachPeerPlayers(&self.sim, self.peer_players, @ptrCast(self), lookupPeerInput);
-    self.sim.stage = self.stage;
-    if (net_config.director) try initDirectorInPlace(self, gpa, description.parts);
-    // Bots respawn on a short cadence (3 s) rather than the
-    // human delay (4 s), so they stay in the fight. The host
-    // keeps the human delay (resolved separately in
-    // `applyRespawns`). See `health.BOT_RESPAWN_DELAY_TICKS`
-    // for the rationale.
-    // On a server the delay also covers clients, so it stays human.
-    if (self.net == null) self.sim.peer_respawn_delay_ticks = vitals.BOT_RESPAWN_DELAY_TICKS;
 }
 
 fn showAndCapture(self: *Engine) void {
@@ -1720,7 +1679,9 @@ pub fn deinit(self: *Engine) void {
     // failed during init) still cleans up safely.
     mouse.release(&self.mouse_capture);
 
-    deinitBots(self);
+    // The game's threads read the map and light it, so they end first.
+    if (self.game.stop) |stop| stop(self.game.context);
+    freeStage(self, self.gpa);
     self.gpa.destroy(self.mixer);
     freeHistories(self, self.gpa);
     freeSimRings(self, self.gpa);
@@ -1755,166 +1716,11 @@ fn unbindGpu(self: *Engine) void {
     gfx_present_timer.unbind();
 }
 
-/// Free the bots, their director and the moving map.
-fn deinitBots(self: *Engine) void {
-    // The director's thread asks the adviser and reads the ground, so it
-    // ends first.
-    if (self.dispatch) |dispatch| {
-        dispatch.stop();
-        self.gpa.destroy(dispatch);
-    }
-    if (self.adviser) |adviser| {
-        adviser.stop();
-        self.gpa.destroy(adviser);
-    }
-    // Its light goes into the mesh's buffers, which are still there.
-    if (self.architect) |architect| {
-        architect.stop();
-        architect.deinit(self.gpa);
-        self.gpa.destroy(architect);
-    }
-    if (self.squad) |squad| self.gpa.destroy(squad);
-    if (self.ground) |*ground| ground.deinit(self.gpa);
-    freeStage(self, self.gpa);
-}
-
-/// What a peer presses this tick: a bot's squad decides for it, and a
-/// client's own packets do for the client.
-fn lookupPeerInput(context: *anyopaque, slot: u32, tick_index: u64) ?commands.FrameCommand {
-    const self: *Engine = @ptrCast(@alignCast(context));
-    assert(self.squad != null);
-    assert(slot < limits.MAX_NET_PLAYERS);
-    if (slot >= self.squad.?.first_slot) return squads.lookup(self.squad.?, slot, tick_index);
-    return network.netLookupInputForSim(self.net orelse return null, slot, tick_index);
-}
-
-/// Let the bots explore the map and set them up. Runs after the player and
-/// the health table exist, because the squad watches both.
-fn initBotsInPlace(self: *Engine, gpa: std.mem.Allocator, first_slot: u32) !void {
-    assert(self.bot_count > 0);
-    assert(self.bot_count <= ai_bot.MAX_BOTS);
-    const started = clock.nowNanoseconds();
-    self.ground = tactics.Ground.init(gpa, maps.active, self.bvh) catch |err| {
-        std.debug.print("frag: bots cannot use this map: {s}\n", .{@errorName(err)});
-        return err;
-    };
-    errdefer self.ground.?.deinit(gpa);
-    self.explore_ns = clock.nowNanoseconds() - started;
-
-    const squad = try gpa.create(squads.Squad);
-    squad.initInPlace(&.{
-        .ground = &self.ground.?,
-        .peer_players = self.peer_players,
-        .host = &self.sim.player,
-        .health = &self.sim.health,
-        .first_slot = first_slot,
-        .count = self.bot_count,
-        .teams = self.sim.teams,
-        .enemy_count = self.net_config.bot_count,
-        .seed = BOT_SEED_V1,
-    });
-    self.squad = squad;
-}
-
-/// Put someone in charge of the squad and, on a map that moves, the map.
-fn initDirectorInPlace(self: *Engine, gpa: std.mem.Allocator, parts: []const map_bake.Part) !void {
-    assert(self.squad != null);
-    assert(self.ground != null);
-    if (self.stage != null) {
-        const architect = try gpa.create(architects.Architect);
-        errdefer gpa.destroy(architect);
-        try architect.initInPlace(gpa, &self.ground.?);
-        errdefer architect.deinit(gpa);
-        try architect.start(.{ .context = @ptrCast(self), .run = lightLayout });
-        self.architect = architect;
-    }
-    const drill = if (self.net_config.drill) |path| try readDrill(path, &self.ground.?) else null;
-    if (self.net_config.adviser) |endpoint| {
-        const adviser = try gpa.create(advisers.Adviser);
-        errdefer gpa.destroy(adviser);
-        try adviser.start(endpoint);
-        self.adviser = adviser;
-    }
-    const dispatch = try gpa.create(dispatches.Dispatch);
-    errdefer gpa.destroy(dispatch);
-    dispatch.initInPlace(&.{
-        .squad = self.squad.?,
-        .match = &self.sim.match,
-        .ground = &self.ground.?,
-        .stage = self.stage,
-        .architect = self.architect,
-        .parts = if (self.stage != null) parts else &.{},
-        // Unlike the bots' seed this one is new every time, or the map would
-        // change in much the same way in every match.
-        .seed = clock.nowNanoseconds(),
-        .adviser = self.adviser,
-        .mason = self.adviser != null,
-        .drill = drill,
-    });
-    try dispatch.start();
-    self.dispatch = dispatch;
-}
-
-fn readDrill(path: []const u8, ground: *const tactics.Ground) !drills.Drill {
-    assert(ground.lane_count > 0);
-    return drills.Drill.parse(path, ground) catch |err| {
-        std.debug.print("error: --drill {s}: {s}. At most {d} of these, separated by commas:", .{ path, @errorName(err), limits.MAX_DRILL_LEGS });
-        for (ground.lanes[0..ground.lane_count]) |zone| {
-            assert(zone < ground.map.zones.len);
-            std.debug.print(" {s}", .{ground.map.zones[zone].name});
-        }
-        std.debug.print("\n", .{});
-        return err;
-    };
-}
-
 /// Fixed RNG seed for v1's bots. Mixed per-slot in
-/// `botInitInPlace`. A future `--bot-seed N` flag would
+/// the squad or the herd. A future `--bot-seed N` flag would
 /// replace this constant; for now the bots play the same
 /// match every run, which makes regression debugging easier.
 pub const BOT_SEED_V1: u64 = 0xB07_5EED_BEEF_C0DE;
-
-/// Pass 7.6 — activate the first `bot_count` peer slots so
-/// sim's `applyPeerInputs` walks them on every tick. Called
-/// once at init after the bot pool is up; bots never
-/// deactivate (no disconnect / death cycle gating slot
-/// lifecycle in offline mode).
-///
-/// Spawn poses come from `ai_bot.botSpawnPose`, which scatters
-/// bots across the arena at a deterministic-random spot kept at
-/// least `BOT_SPAWN_MIN_DISTANCE_M` from the host's spawn. This
-/// replaced the old `peerSpawnForSlot` round-robin, which put bot
-/// slot 0 *on* the host's own spawn point and lined every bot up
-/// 20 m away on the same axis — the "a bot shoots me the instant I
-/// spawn" report. The far, randomised opening pairs with the
-/// `BOT_SIGHT_ACQUIRE_TICKS` hold-fire window so the host gets a
-/// beat to move. Network peers still use `peerSpawnForSlot`.
-///
-/// CLAUDE rule 5: 16 lines.
-fn activateBotPeerSlots(self: *Engine, first_slot: u32) void {
-    assert(self.bot_count > 0);
-    assert(self.bot_count <= ai_bot.MAX_BOTS);
-
-    // The host spawns at box-map spawn 0; bots are placed far from
-    // it (see `botSpawnPose`). CLAUDE rule 10: read it once here.
-    const host_xy = maps.active.spawns[0];
-
-    var index: u32 = 0;
-    while (index < self.bot_count) : (index += 1) {
-        const slot = first_slot + index;
-        if (self.sim.teams) |table| {
-            const spot = table.spotFor(slot, 0);
-            peers.peerActivate(self.peer_players, slot, spot.position, spot.yaw);
-        } else {
-            const spawn = ai_bot.botSpawnPose(BOT_SEED_V1, index, host_xy, self.bvh);
-            peers.peerActivate(self.peer_players, slot, spawn.position, spawn.yaw);
-        }
-        // Mirror the per-slot HP reset the network path does
-        // in `reconcilePeerPlayers` so a fresh bot spawn
-        // starts at full HP. Symmetric idiom.
-        vitals.healthResetSlot(&self.sim.health, slot);
-    }
-}
 
 /// Forward one vsync tick to the frame loop. The `CADisplayLink` `step:`
 /// callback (`platform/display_link.zig`) calls this once per refresh via

@@ -17,19 +17,19 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const input_state = @import("../game/input_state.zig");
-const geom = @import("../geom/comptime.zig");
-const limits = @import("../limits.zig");
-const math = @import("../core/math.zig");
+const input_state = @import("../../game/input_state.zig");
+const geom = @import("../../geom/comptime.zig");
+const limits = @import("../../limits.zig");
+const math = @import("../../core/math.zig");
 const pathing = @import("routes.zig");
-const pawn = @import("../game/player.zig");
-const peers = @import("../sim/peer_players.zig");
+const pawn = @import("../../game/player.zig");
+const peers = @import("../../sim/peer_players.zig");
 const plays = @import("plays.zig");
-const rng = @import("../core/rng.zig");
+const rng = @import("../../core/rng.zig");
 const tactics = @import("tactics.zig");
-const teams = @import("../sim/teams.zig");
-const vitals = @import("../sim/health.zig");
-const weapons = @import("../sim/weapons.zig");
+const teams = @import("../../sim/teams.zig");
+const vitals = @import("../../sim/health.zig");
+const weapons = @import("../../sim/weapons.zig");
 
 const HZ = limits.SIM_HZ;
 pub const MAX_MEMBERS: u32 = limits.MAX_NET_PLAYERS;
@@ -603,8 +603,8 @@ const Drill = struct {
     fired: [MAX_MEMBERS]?u32,
     shortest_pause: u32,
 
-    const accel = @import("../core/bvh.zig");
-    const map_bake = @import("../geom/bake.zig");
+    const accel = @import("../../core/bvh.zig");
+    const map_bake = @import("../../geom/bake.zig");
 
     fn init(desc: *const map_bake.MapDesc, count: u32) !*Drill {
         const self = try testing.allocator.create(Drill);
@@ -646,7 +646,7 @@ const Drill = struct {
 };
 
 test "squad: bots find a player who stands still, and take turns shooting" {
-    const drill = try Drill.init(@import("../maps/maps.zig").default_desc, 4);
+    const drill = try Drill.init(@import("../maps/catalog.zig").default_desc, 4);
     defer drill.deinit();
     var shots: u32 = 0;
     for (0..40 * HZ) |_| {
@@ -678,7 +678,7 @@ test "squad: an ordered bot climbs to its post and an order runs out" {
 }
 
 test "squad: on a server, bots share the shooting and let go of someone who leaves" {
-    const drill = try Drill.init(@import("../maps/maps.zig").default_desc, 0);
+    const drill = try Drill.init(@import("../maps/catalog.zig").default_desc, 0);
     defer drill.deinit();
     const map = drill.ground.map;
     const first: u32 = 27;

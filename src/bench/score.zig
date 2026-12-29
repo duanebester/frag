@@ -32,7 +32,7 @@ const assert = std.debug.assert;
 const duel = @import("duel.zig");
 const limits = @import("../limits.zig");
 const rng = @import("../core/rng.zig");
-const tactics = @import("../ai/tactics.zig");
+const tactics = @import("../frag/ai/tactics.zig");
 
 const PAIRINGS: u32 = tactics.STYLE_COUNT * tactics.STYLE_COUNT;
 pub const MAX_ROUNDS: u32 = 1024;
@@ -382,8 +382,8 @@ test "score: each fault lowers its own score and no other" {
 }
 
 test "score: a duel replays exactly and the verdict ignores thread timing" {
-    const maps = @import("../maps/maps.zig");
-    var ground = try duel.Ground.init(testing.allocator, maps.default_desc);
+    const catalog = @import("../frag/maps/catalog.zig");
+    var ground = try duel.Ground.init(testing.allocator, catalog.default_desc);
     defer ground.deinit(testing.allocator);
     const first = try judge(testing.allocator, &ground, 2, 7);
     const second = try judge(testing.allocator, &ground, 2, 7);

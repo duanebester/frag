@@ -86,7 +86,8 @@ const input_state = @import("../game/input_state.zig");
 const tracer = @import("../sim/tracer_ring.zig");
 const transport = @import("../net/transport.zig");
 
-const ai_bot = @import("../ai/bot.zig");
+const ai_bot = @import("../frag/ai/bot.zig");
+const team_spots = @import("../sim/team_spots.zig");
 
 // =============================================================================
 // Constants
@@ -264,13 +265,13 @@ noinline fn soakPeerInitInPlaceOn(
     self.teams.initInPlace(.{ .first_slot = limits.MAX_NET_PLAYERS, .enemies = 0, .teammates = 0 });
     if (cfg.has_teams) {
         assert(cfg.mode == .server);
-        ai_bot.findTeamSpots(&self.teams, bvh);
+        team_spots.findTeamSpots(&self.teams, bvh);
         self.sim.teams = &self.teams;
     }
 
     // 6. Net + bot driver. Driver seeding is mixed with the slot
     // so each peer in the run produces an independent command
-    // stream from the same global seed (see `ai/bot.zig`).
+    // stream from the same global seed (see `frag/ai/bot.zig`).
     try soakPeerInitNet(self, gpa, cfg, simulated, start_tick);
     errdefer network.deinit(self.net);
 

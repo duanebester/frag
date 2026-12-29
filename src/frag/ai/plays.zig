@@ -13,11 +13,11 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const geom = @import("../geom/comptime.zig");
-const limits = @import("../limits.zig");
-const math = @import("../core/math.zig");
+const geom = @import("../../geom/comptime.zig");
+const limits = @import("../../limits.zig");
+const math = @import("../../core/math.zig");
 const squads = @import("squad.zig");
-const vitals = @import("../sim/health.zig");
+const vitals = @import("../../sim/health.zig");
 
 const HZ = limits.SIM_HZ;
 /// Waiting longer than this for a late bot gives the plan away.

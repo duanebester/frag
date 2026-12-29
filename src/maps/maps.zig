@@ -20,11 +20,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const geom = @import("../geom/comptime.zig");
-const map_bake = @import("../geom/bake.zig");
-const aerie = @import("aerie.zig");
 const arena = @import("arena.zig");
-const lift_yard = @import("lift_yard.zig");
-const skyline = @import("skyline.zig");
 
 /// The shape every map producer feeds into. An alias today
 /// (`geom.BakedMap`); kept as its own name so future producers can
@@ -37,34 +33,6 @@ pub const Map = geom.BakedMap;
 /// with zero setup. The game and the server replace it exactly once at init
 /// with their startup bake (`activate`).
 pub var active: *const Map = &arena.map;
-
-/// The map played when nobody names one.
-pub const default_desc: *const map_bake.MapDesc = &skyline.desc;
-
-/// The built-in maps, default first.
-pub const named = [_]struct { name: []const u8, desc: *const map_bake.MapDesc }{
-    .{ .name = "skyline", .desc = default_desc },
-    .{ .name = "skyline_shifting", .desc = &skyline.shifting },
-    .{ .name = "aerie", .desc = &aerie.desc },
-    .{ .name = "lift_yard", .desc = &lift_yard.desc },
-};
-
-/// The built-in map called `name`.
-pub fn find(name: []const u8) ?*const map_bake.MapDesc {
-    comptime assert(named[0].desc == default_desc);
-    for (named) |entry| {
-        assert(entry.name.len > 0);
-        if (std.mem.eql(u8, entry.name, name)) return entry.desc;
-    }
-    return null;
-}
-
-/// Whether teams can play `desc`: its spawns alternate between two ends.
-/// Generated maps are laid out like Skyline.
-pub fn hasTwoEnds(desc: *const map_bake.MapDesc) bool {
-    assert(desc.spawns.len > 0);
-    return desc == &skyline.desc or desc == &skyline.shifting or desc.look == .rooftop;
-}
 
 /// The same number on two machines means that people collide with the same
 /// walls, start in the same places, rise in the same lifts and fall to the

@@ -9,13 +9,13 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const limits = @import("../limits.zig");
+const limits = @import("../../limits.zig");
 
-const couriers = @import("courier.zig");
+const couriers = @import("../../platform/courier.zig");
 const masons = @import("mason.zig");
 const plays = @import("plays.zig");
 const tactics = @import("tactics.zig");
-const socket = @import("../platform/socket.zig");
+const socket = @import("../../platform/socket.zig");
 
 /// Enough thought to weigh a plan. Without a cap it took up to half a
 /// minute, and the fight had moved on.

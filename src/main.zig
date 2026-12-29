@@ -17,13 +17,14 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const choice = @import("map_choice.zig");
+const choice = @import("frag/map_choice.zig");
+const frags = @import("frag/frag.zig");
 const guns = @import("guns/guns.zig");
 const launch = @import("launch.zig");
 const limits = @import("limits.zig");
 const map_bake = @import("geom/bake.zig");
 const map_card = @import("net/map_card.zig");
-const maps = @import("maps/maps.zig");
+const catalog = @import("frag/maps/catalog.zig");
 const net_cli = @import("net/cli.zig");
 const socket = @import("platform/socket.zig");
 
@@ -53,7 +54,10 @@ pub fn main(init: std.process.Init) !void {
     if (net_config.director and net_config.mode == .offline and net_config.map == null) net_config.map = "skyline_shifting";
     const map = (try chooseMap(init.gpa, init.arena.allocator(), &net_config)).desc;
     try fillTeams(&net_config, map);
-    return launch.run(init, &.{ .net_config = net_config, .map = map, .gun = guns.named[0].name, .game = null });
+    const frag = try init.arena.allocator().create(frags.Frag);
+    frag.initInPlace(map);
+    const game = frag.game();
+    return launch.run(init, &.{ .net_config = net_config, .map = map, .gun = guns.named[0].name, .game = &game });
 }
 
 /// Fill in the bots the command line left open, and refuse teams that do
@@ -73,8 +77,8 @@ fn fillTeams(net_config: *net_cli.Config, map: *const map_bake.MapDesc) !void {
     }
     // On a server the people who join are the teammates, so it adds no bots
     // to their side by itself.
-    net_config.has_teams = net_config.mode == .server and maps.hasTwoEnds(map);
-    if (net_config.mode == .offline and maps.hasTwoEnds(map) and net_config.drill == null and net_config.bot_count > 0 and !net_config.teammates_explicit) {
+    net_config.has_teams = net_config.mode == .server and catalog.hasTwoEnds(map);
+    if (net_config.mode == .offline and catalog.hasTwoEnds(map) and net_config.drill == null and net_config.bot_count > 0 and !net_config.teammates_explicit) {
         net_config.teammate_count = @min(SKYLINE_TEAMMATES_DEFAULT, net_cli.MAX_TEAM_BOTS -| net_config.bot_count);
     }
     if (net_config.teammate_count > 0 and net_config.bot_count + net_config.teammate_count > net_cli.MAX_TEAM_BOTS) {
@@ -250,7 +254,7 @@ comptime {
     _ = @import("core/updraft.zig");
     _ = @import("geom/ao.zig");
     _ = @import("maps/box_map.zig");
-    _ = @import("map_choice.zig");
+    _ = @import("frag/map_choice.zig");
     _ = @import("gfx/look.zig");
     _ = @import("net/map_card.zig");
 
@@ -261,8 +265,8 @@ comptime {
     _ = @import("maps/maps.zig");
     _ = @import("maps/test_arena.zig");
     _ = @import("maps/arena.zig");
-    _ = @import("maps/skyline.zig");
-    _ = @import("maps/generate.zig");
+    _ = @import("frag/maps/skyline.zig");
+    _ = @import("frag/maps/generate.zig");
     _ = @import("gfx/sun_map.zig");
 
     // Phase 6.1 — lit static-mesh rendering. `shaders.zig` and
@@ -477,19 +481,20 @@ comptime {
     _ = @import("guns/guns.zig");
     _ = @import("gfx/viewmodel.zig");
 
-    // AI bots for offline play. `ai/bot.zig` owns the `BotDriver`
+    // AI bots for offline play. `frag/ai/bot.zig` owns the `BotDriver`
     // deterministic input generator plus the `Bot` / `BotContext` /
     // `botUpdate` AI surface that the engine wires into sim's per-peer
     // apply path in `--offline --bots N` mode; the soak harness drives
     // its peers off the same `BotDriver`.
-    _ = @import("ai/bot.zig");
-    _ = @import("ai/adviser.zig");
-    _ = @import("ai/mason.zig");
-    _ = @import("ai/director.zig");
-    _ = @import("ai/architect.zig");
-    _ = @import("ai/dispatch.zig");
-    _ = @import("ai/plays.zig");
-    _ = @import("ai/squad.zig");
+    _ = @import("frag/ai/bot.zig");
+    _ = @import("sim/team_spots.zig");
+    _ = @import("frag/ai/adviser.zig");
+    _ = @import("frag/ai/mason.zig");
+    _ = @import("frag/ai/director.zig");
+    _ = @import("frag/ai/architect.zig");
+    _ = @import("frag/ai/dispatch.zig");
+    _ = @import("frag/ai/plays.zig");
+    _ = @import("frag/ai/squad.zig");
     _ = @import("sim/teams.zig");
     _ = @import("sim/combat_log.zig");
     _ = @import("sim/systems/bodies.zig");

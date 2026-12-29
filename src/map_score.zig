@@ -15,14 +15,14 @@ const assert = std.debug.assert;
 
 const broken_maps = @import("bench/broken_maps.zig");
 const clock = @import("platform/clock.zig");
-const drafts = @import("ai/drafts.zig");
+const drafts = @import("frag/ai/drafts.zig");
 const duel = @import("bench/duel.zig");
 const limits = @import("limits.zig");
 const map_bake = @import("geom/bake.zig");
-const map_file = @import("maps/file.zig");
-const maps = @import("maps/maps.zig");
+const map_file = @import("frag/maps/file.zig");
+const catalog = @import("frag/maps/catalog.zig");
 const score = @import("bench/score.zig");
-const tactics = @import("ai/tactics.zig");
+const tactics = @import("frag/ai/tactics.zig");
 
 const DEFAULT_ROUNDS: u32 = 100;
 const MAX_FILE_BYTES: u32 = 1 << 20;
@@ -62,7 +62,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     for (names.items) |name| {
-        const desc = maps.find(name) orelse if (try drafts.fromName(arena, name)) |draft|
+        const desc = catalog.find(name) orelse if (try drafts.fromName(arena, name)) |draft|
             &draft.desc
         else
             loadMap(init.io, gpa, arena, name);

@@ -36,12 +36,12 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const bake = @import("../geom/bake.zig");
-const carve = @import("../geom/carve.zig");
-const geom = @import("../geom/comptime.zig");
-const limits = @import("../limits.zig");
-const math = @import("../core/math.zig");
-const rng = @import("../core/rng.zig");
+const bake = @import("../../geom/bake.zig");
+const carve = @import("../../geom/carve.zig");
+const geom = @import("../../geom/comptime.zig");
+const limits = @import("../../limits.zig");
+const math = @import("../../core/math.zig");
+const rng = @import("../../core/rng.zig");
 
 const Vec3 = math.Vec3;
 const v = Vec3.init;

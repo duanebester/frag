@@ -5,7 +5,7 @@
 //! -----------------------------------------------
 //! `core/capsule.zig`, `game/player.zig`, `sim/tick_test.zig`,
 //! `net/net_test.zig`, `sim/weapons.zig`, `net/reconcile.zig`,
-//! `ai/bot.zig`, and both bench harnesses (`bench/soak_peer.zig`,
+//! `frag/ai/bot.zig`, and both bench harnesses (`bench/soak_peer.zig`,
 //! `bot_soak.zig`) all build a fixture BVH from a known arena and
 //! assert exact numbers against it (wall positions, spawn points,
 //! triangle/node counts). Before this file existed, that fixture

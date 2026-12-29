@@ -3,11 +3,11 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const broken_maps = @import("bench/broken_maps.zig");
-const clock = @import("platform/clock.zig");
+const broken_maps = @import("../bench/broken_maps.zig");
+const clock = @import("../platform/clock.zig");
 const drafts = @import("ai/drafts.zig");
-const map_bake = @import("geom/bake.zig");
-const maps = @import("maps/maps.zig");
+const map_bake = @import("../geom/bake.zig");
+const catalog = @import("maps/catalog.zig");
 
 pub const Choice = struct {
     /// Finds the same map on another machine: never `random`, but the number
@@ -20,8 +20,8 @@ pub const Choice = struct {
 /// before it fails. What it makes lives as long as the process, so call it
 /// before the allocator is sealed.
 pub fn choose(gpa: std.mem.Allocator, init_arena: std.mem.Allocator, wanted: ?[]const u8) !Choice {
-    comptime assert(maps.named.len > 0);
-    const name = wanted orelse return .{ .name = maps.named[0].name, .desc = maps.default_desc };
+    comptime assert(catalog.named.len > 0);
+    const name = wanted orelse return .{ .name = catalog.named[0].name, .desc = catalog.default_desc };
     if (find(name)) |desc| return .{ .name = name, .desc = desc };
     if (name.len > 0) {
         clock.init();
@@ -37,7 +37,7 @@ pub fn choose(gpa: std.mem.Allocator, init_arena: std.mem.Allocator, wanted: ?[]
 /// The scoring's broken maps count too: only a person can tell whether some
 /// of them really are broken.
 fn find(name: []const u8) ?*const map_bake.MapDesc {
-    const found = maps.find(name) orelse broken_maps.find(name) orelse return null;
+    const found = catalog.find(name) orelse broken_maps.find(name) orelse return null;
     assert(found.brushes.len > 0);
     return found;
 }
@@ -45,15 +45,15 @@ fn find(name: []const u8) ?*const map_bake.MapDesc {
 fn printNames(unknown: []const u8) void {
     assert(find(unknown) == null);
     std.debug.print("error: no map named {s}\nmaps: random, any number (a seed),", .{unknown});
-    inline for (.{ &maps.named, &broken_maps.all, &broken_maps.unseen, &broken_maps.harmless }) |list| {
+    inline for (.{ &catalog.named, &broken_maps.all, &broken_maps.unseen, &broken_maps.harmless }) |list| {
         for (list) |entry| std.debug.print(" {s}", .{entry.name});
     }
     std.debug.print("\n", .{});
 }
 
 test "every map's name fits on a server's card" {
-    const card = @import("net/map_card.zig");
-    inline for (.{ &maps.named, &broken_maps.all, &broken_maps.unseen, &broken_maps.harmless }) |list| {
+    const card = @import("../net/map_card.zig");
+    inline for (.{ &catalog.named, &broken_maps.all, &broken_maps.unseen, &broken_maps.harmless }) |list| {
         for (list) |entry| {
             var shown: card.MapCard = .{};
             shown.setName(entry.name);

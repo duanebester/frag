@@ -13,7 +13,7 @@
 //! -----
 //!   zig build vopr                            16 random seeds on Skyline
 //!   zig build vopr -- --map skyline_shifting  another built-in map
-//!   zig build vopr -- --map my_map.zon        a map file (maps/file.zig)
+//!   zig build vopr -- --map my_map.zon        a map file (frag/maps/file.zig)
 //!   zig build vopr -- --map 1234              a generated map, by its seed
 //!   zig build vopr -- --scenario duel.zon     a scenario (bench/scenario.zig)
 //!   zig build vopr -- --seeds 200             200 random seeds
@@ -31,14 +31,14 @@ const assert = std.debug.assert;
 const additions = @import("geom/addition.zig");
 const clock = @import("platform/clock.zig");
 const crowds = @import("bench/crowd.zig");
-const drafts = @import("ai/drafts.zig");
+const drafts = @import("frag/ai/drafts.zig");
 const limits = @import("limits.zig");
 const map_bake = @import("geom/bake.zig");
 const math = @import("core/math.zig");
-const plays = @import("ai/plays.zig");
-const map_file = @import("maps/file.zig");
-const maps = @import("maps/maps.zig");
-const pathing = @import("ai/routes.zig");
+const plays = @import("frag/ai/plays.zig");
+const map_file = @import("frag/maps/file.zig");
+const catalog = @import("frag/maps/catalog.zig");
+const pathing = @import("frag/ai/routes.zig");
 const rng = @import("core/rng.zig");
 const script = @import("bench/scenario.zig");
 const team_match = @import("bench/team_match.zig");
@@ -104,11 +104,11 @@ pub fn main(init: std.process.Init) !void {
     if (options.scenario) |path| scenario = try loadScenario(init.io, gpa, arena, path);
     if (options.map != null and scenario.map != null) fail("the scenario already names its map", .{});
     const map_name = options.map orelse scenario.map orelse switch (options.match) {
-        .online => maps.named[0].name,
+        .online => catalog.named[0].name,
         .teams => DEFAULT_TEAM_MAP,
     };
 
-    const desc = maps.find(map_name) orelse if (try drafts.fromName(arena, map_name)) |draft|
+    const desc = catalog.find(map_name) orelse if (try drafts.fromName(arena, map_name)) |draft|
         &draft.desc
     else
         try loadMap(init.io, gpa, arena, map_name);
@@ -478,11 +478,11 @@ fn printReplay(seed: u64, options: Options) void {
 }
 
 test {
-    _ = @import("ai/routes.zig");
-    _ = @import("ai/drafts.zig");
+    _ = @import("frag/ai/routes.zig");
+    _ = @import("frag/ai/drafts.zig");
     _ = @import("bench/scenario.zig");
     _ = @import("bench/vopr.zig");
-    _ = @import("maps/file.zig");
+    _ = @import("frag/maps/file.zig");
 }
 
 test "vopr: parseOptions reads every flag and rejects bad input" {

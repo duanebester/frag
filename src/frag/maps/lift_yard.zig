@@ -8,8 +8,8 @@
 
 const std = @import("std");
 
-const bake = @import("../geom/bake.zig");
-const math = @import("../core/math.zig");
+const bake = @import("../../geom/bake.zig");
+const math = @import("../../core/math.zig");
 
 const v = math.Vec3.init;
 const Brush = bake.BrushDesc;

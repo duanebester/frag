@@ -30,7 +30,6 @@ const gfx_buffers = @import("../gfx/buffers.zig");
 const accel = @import("../core/bvh.zig");
 const maps = @import("../maps/maps.zig");
 const clock = @import("../platform/clock.zig");
-const directors = @import("../ai/director.zig");
 const cocoa = @import("../platform/cocoa.zig");
 const frame_stats = @import("../telemetry/frame_stats.zig");
 const gpu_stats = @import("../telemetry/gpu_stats.zig");
@@ -75,10 +74,8 @@ const snapshot = @import("../core/snapshot.zig");
 const teams = @import("../sim/teams.zig");
 const tick = @import("../sim/tick.zig");
 
-const builder = @import("builder.zig");
 const diagnostics = @import("diagnostics.zig");
 const log = @import("../core/log.zig");
-const dispatches = @import("../ai/dispatch.zig");
 
 const engine_root = @import("../engine.zig");
 const Engine = engine_root.Engine;
@@ -283,10 +280,11 @@ fn runInputPhase(self: *Engine) u64 {
     if (engine_root.on_phone) engine_root.feelPhone(self);
     const drain = drainInputRingIntoState(&self.input_ring, &self.input_state);
     if (self.input_state.quit_requested) self.running = false;
-    builder.press(self, clock.nowNanoseconds());
     if (self.input_state.look_tapped) self.look.worn = !self.look.worn;
     self.input_state.look_tapped = false;
-    if (self.game) |game| game.press(game.context, &self.input_state, clock.nowNanoseconds());
+    self.game.press(self.game.context, &self.input_state, clock.nowNanoseconds());
+    // Not every game knows these two.
+    self.input_state.build_tapped = null;
     self.input_state.vision_tapped = false;
     if (self.input_state.gun_tapped) changeGun(self);
     self.input_state.gun_tapped = false;
@@ -355,13 +353,7 @@ fn runTicks(self: *Engine, now_ns: u64, frame_cmd: *const commands.FrameCommand)
     const ticks_planned = tick.tickPlan(&self.sim, now_ns, frame_cmd, &per_tick_cmd);
     var ticks_run: u32 = 0;
     while (ticks_run < ticks_planned) : (ticks_run += 1) {
-        if (self.sim.tick_index % directors.THINK_TICKS == 0) if (self.dispatch) |dispatch| {
-            const beat = dispatch.exchange(@intCast(self.sim.tick_index));
-            // The new light is ready, and fades in as the pieces move.
-            if (beat.trial == .moves) showLayout(self, &beat);
-            builder.hear(&self.builder, &beat, now_ns);
-            diagnostics.logDirector(self, &beat);
-        };
+        if (self.game.think) |think| think(self.game.context, now_ns);
         tick.tickRunOne(&self.sim, &per_tick_cmd);
         const ns = self.net orelse continue;
         if (ns.mode != .server) continue;
@@ -373,17 +365,6 @@ fn runTicks(self: *Engine, now_ns: u64, frame_cmd: *const commands.FrameCommand)
     tick.tickFinish(&self.sim, now_ns, ticks_run);
     assert(ticks_run <= limits.MAX_SUBSTEPS_PER_FRAME);
     return ticks_run;
-}
-
-/// Draw the map in its new layout from now on, with whatever it adds.
-fn showLayout(self: *Engine, beat: *const dispatches.Beat) void {
-    assert(beat.trial == .moves);
-    assert(beat.plan != null);
-    if (beat.plan.?.added) |*new| {
-        const canvas = self.relighter.?.canvas;
-        gfx_buffers.loadAddition(&self.mesh, self.relighter.?.slotPiece(new.slot), canvas.vertices, canvas.indices);
-    }
-    gfx_buffers.turnLight(&self.mesh);
 }
 
 /// Bring the OS mouse capture in line with `input_state.look_captured`,
@@ -582,7 +563,7 @@ fn sensitivityNote(self: *Engine, buffer: *[48]u8, now_ns: u64) ?[]const u8 {
 /// The look's pipeline for `layer`. An overlay is made for the usual colors,
 /// so it takes the place of a look.
 fn lookFor(self: *const Engine, layer: looks.Layer) objc.Id {
-    if (self.overlay != null) assert(self.game != null);
+    if (self.overlay != null) assert(self.game.overlay != null);
     return if (self.overlay == null) self.look.stateFor(layer) else null;
 }
 
@@ -672,8 +653,8 @@ fn runRenderPhase(
     var camera = frameCamera(self, now_ns);
     gfx_viewmodel.moveHead(&self.viewmodel, &camera);
     const aspect: f32 = @floatCast(self.renderer.drawable_pixels.width / self.renderer.drawable_pixels.height);
-    const night = if (self.game) |game| game.nightShare(&self.sim.match) else 0;
-    self.overlay = if (self.game) |game| game.overlay(game.context, .{ .night = night, .aspect = aspect, .now_ns = now_ns }) else null;
+    const night = if (self.game.nightShare) |nightShare| nightShare(&self.sim.match) else 0;
+    self.overlay = if (self.game.overlay) |overlay| overlay(self.game.context, .{ .night = night, .aspect = aspect, .now_ns = now_ns }) else null;
     const uniforms = buildFrameUniforms(camera.viewProj(aspect), night);
     const opaque_ctx = levelContext(self, &uniforms, now_ns);
 
@@ -802,7 +783,7 @@ fn levelContext(
         .uniforms = uniforms,
         .sun = if (self.sun) |*sun| sun else null,
         .motions = pieceMotions(self, now_ns),
-        .scenery = if (self.game) |game| game.scenery else null,
+        .scenery = self.game.scenery,
         .now_ns = now_ns,
         .look = lookFor(self, .map),
     };
@@ -1225,7 +1206,7 @@ fn producePeerFrame(self: *Engine, now_ns: u64) void {
         .eye = gfx_camera.fromPlayerSnapshots(&view.prev.players[0], &view.latest.players[0], alpha).eye,
         .body_hp = vitals.BODY_HP,
         .teams = self.sim.teams,
-        .species = if (self.game) |game| game.species else null,
+        .species = self.game.species,
     });
 }
 
@@ -1373,16 +1354,16 @@ fn updateCombatHud(self: *Engine, now_ns: u64) void {
         .weapon = self.sim.weapon.kind,
         .scope = gfx_viewmodel.scopeShare(&self.viewmodel),
         .world = world,
-        .radar = if (self.game) |game| game.radar else true,
+        .radar = self.game.radar,
         .show_stats = self.input_state.held_stats,
-        .side_note = (if (self.game) |game| game.note(game.context, now_ns) else null) orelse syncNote(self, now_ns) orelse sensitivityNote(self, &note, now_ns) orelse sideNote(self, world, now_ns),
-        .verdict = if (self.game) |game| game.verdict(game.context) else null,
+        .side_note = (if (self.game.note) |line| line(self.game.context, now_ns) else null) orelse syncNote(self, now_ns) orelse sensitivityNote(self, &note, now_ns) orelse sideNote(self, world, now_ns),
+        .verdict = if (self.game.verdict) |verdict| verdict(self.game.context) else null,
         .notice = if (client) |ns| switch (network.clientLink(ns)) {
             .joining => "CONNECTING TO THE SERVER",
             .playing => null,
             .rejoining => "CONNECTION LOST. RECONNECTING",
             .wrong_map => "THE SERVER PLAYS ANOTHER MAP. START THE GAME AGAIN",
-        } else looks.notice(&self.look, now_ns) orelse builder.notice(&self.builder, now_ns),
+        } else looks.notice(&self.look, now_ns) orelse if (self.game.notice) |notice| notice(self.game.context, now_ns) else null,
         .letters = &self.glyph_atlas.letters,
         .side_inset_px = if (engine_root.on_phone) self.touch.area.left * @as(f32, @floatCast(self.window.scale_factor)) else 0,
     });

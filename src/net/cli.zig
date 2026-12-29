@@ -109,7 +109,7 @@ pub const Config = struct {
     /// `ConflictingModes`: the server runs the bots, and a client only
     /// draws them.
     ///
-    /// Capped at `ai/bot.zig:MAX_BOTS = MAX_NET_PLAYERS = 32` offline and
+    /// Capped at `frag/ai/bot.zig:MAX_BOTS = MAX_NET_PLAYERS = 32` offline and
     /// `MAX_SERVER_BOTS` on a server; more is `BadBotCount`.
     /// Stored as a value (not optional) so the default `0`
     /// flows through the offline path with no extra branches.

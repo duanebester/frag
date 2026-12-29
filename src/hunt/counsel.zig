@@ -4,13 +4,13 @@
 //! The model only picks from the orders that `orders.zig` allows, and the
 //! boars carry them out by themselves, so a strange answer is at worst a poor
 //! plan. Its lesson is only text, which it gets to read again on the next
-//! level (`memory.zig`). A courier (`ai/courier.zig`) waits for the reply, and
+//! level (`memory.zig`). A courier (`platform/courier.zig`) waits for the reply, and
 //! the game never does.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
-const couriers = @import("../ai/courier.zig");
+const couriers = @import("../platform/courier.zig");
 const farms = @import("farm.zig");
 const limits = @import("../limits.zig");
 const memories = @import("memory.zig");

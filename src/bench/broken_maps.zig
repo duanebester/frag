@@ -16,7 +16,7 @@ const geom = @import("../geom/comptime.zig");
 const map_bake = @import("../geom/bake.zig");
 const math = @import("../core/math.zig");
 const score = @import("score.zig");
-const skyline = @import("../maps/skyline.zig");
+const skyline = @import("../frag/maps/skyline.zig");
 
 const v = math.Vec3.init;
 const Brush = map_bake.BrushDesc;

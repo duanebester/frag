@@ -17,8 +17,6 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const ai_bot = @import("../ai/bot.zig");
-const dispatches = @import("../ai/dispatch.zig");
 const geom = @import("../geom/comptime.zig");
 const audio_event = @import("../audio/event_ring.zig");
 const audio_mixer = @import("../audio/mixer.zig");
@@ -40,51 +38,6 @@ const transport = @import("../net/transport.zig");
 
 const engine_root = @import("../engine.zig");
 const Engine = engine_root.Engine;
-
-/// One line per decision, so a run can be read back afterwards. A drill
-/// prints in every build: `--drill` is only good for what it reports.
-pub fn logDirector(self: *const Engine, beat: *const dispatches.Beat) void {
-    const zones = maps.active.zones;
-    const ground = &(self.ground orelse return);
-    assert(zones.len > 0);
-    assert(ground.lane_count > 0);
-    const seconds = @as(f32, @floatFromInt(self.sim.tick_index)) / limits.SIM_HZ;
-    switch (beat.trial) {
-        .none => {},
-        .refused => log.note("[map] {d:.1} s: refused: {s}\n", .{ seconds, @tagName(beat.plan.?.refusal.?) }),
-        .moves => logLayout(self, "moves to", &self.stage.?.target, seconds),
-    }
-    switch (beat.action orelse return) {
-        .play => |*orders| log.note("[director] {d:.1} s: {s} at {s} by {s}, {s}\n", .{
-            seconds,                                       @tagName(orders.plan.kind),                        zones[ground.lanes[orders.plan.place]].name,
-            zones[ground.lanes[orders.plan.by_lane]].name, if (orders.step == .gather) "gathering" else "go",
-        }),
-        .march => |march| {
-            if (march.leg.done) |*report| {
-                std.debug.print("[drill] {d:.1} s: {s}:", .{ seconds, zones[ground.lanes[report.lane]].name });
-                for (report.ticks[0..report.count], 0..) |ticks, bot| {
-                    if (ticks) |taken| std.debug.print(" bot {d} arrived in {d:.1} s;", .{ bot, @as(f32, @floatFromInt(taken)) / limits.SIM_HZ }) else std.debug.print(" bot {d} NEVER ARRIVED;", .{bot});
-                }
-                std.debug.print("\n", .{});
-            }
-            std.debug.print("[drill] {d:.1} s: everyone to {s}\n", .{ seconds, zones[ground.lanes[march.leg.lane]].name });
-        },
-        .reshape => |*layout| logLayout(self, "tries", layout, seconds),
-    }
-}
-
-/// Every part that is not as built.
-fn logLayout(self: *const Engine, verb: []const u8, layout: *const geom.Layout, seconds: f32) void {
-    const parts = self.dispatch.?.director.parts;
-    assert(parts.len > 0);
-    assert(parts.len <= layout.len);
-    log.note("[map] {d:.1} s: {s}", .{ seconds, verb });
-    for (parts, layout[0..parts.len]) |*part, state| if (state != 0) log.note(" {s}={s}", .{ part.name, part.states[state].name });
-    var added: u32 = 0;
-    for (layout[limits.MAX_MAP_PARTS..]) |state| added += state;
-    if (added > 0) log.note(" +{d} added", .{added});
-    log.note("{s}\n", .{if (std.meta.eql(layout.*, geom.AS_BUILT)) " the map as built" else ""});
-}
 
 /// Print the multi-phase startup banner to stderr. Called once from
 /// `Engine.initInPlace` after every subsystem is up.
@@ -112,24 +65,6 @@ pub fn logStartupBanner(self: *const Engine) void {
     // short line for symmetry so the banner block is consistent
     // across runs.
     logNetStartupBanner(self);
-    // Phase 7 Pass 7.6 banner — AI bots. Reports the bot count
-    // (0 in single-player or networked modes), the per-bot
-    // tunables, and the seeding policy. Stays silent on a
-    // zero-bot run to keep the banner block compact for the
-    // single-player case.
-    if (self.bot_count > 0) {
-        log.note(
-            "frag phase 7.6: bots={d} places={d} explore_ms={d:.0} aim_cap={d:.0}pts/tick fire_thresh={d:.3}rad seed=0x{x}\n",
-            .{
-                self.bot_count,
-                if (self.ground) |*ground| ground.routes.count else 0,
-                @as(f64, @floatFromInt(self.explore_ns)) / 1.0e6,
-                ai_bot.MAX_AIM_DELTA_POINTS_PER_TICK,
-                ai_bot.FIRE_ANGLE_THRESHOLD_RAD,
-                engine_root.BOT_SEED_V1,
-            },
-        );
-    }
 }
 
 fn logLevelBanner(self: *const Engine) void {

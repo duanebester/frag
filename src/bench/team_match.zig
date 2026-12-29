@@ -24,33 +24,34 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const accel = @import("../core/bvh.zig");
-const ai_bot = @import("../ai/bot.zig");
+const ai_bot = @import("../frag/ai/bot.zig");
+const team_spots = @import("../sim/team_spots.zig");
 const additions = @import("../geom/addition.zig");
-const architects = @import("../ai/architect.zig");
+const architects = @import("../frag/ai/architect.zig");
 const body_check = @import("body_check.zig");
 const geom = @import("../geom/comptime.zig");
 const damage = @import("../sim/systems/damage.zig");
-const directors = @import("../ai/director.zig");
-const dispatches = @import("../ai/dispatch.zig");
+const directors = @import("../frag/ai/director.zig");
+const dispatches = @import("../frag/ai/dispatch.zig");
 const hit_check = @import("hit_check.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const map_bake = @import("../geom/bake.zig");
-const masons = @import("../ai/mason.zig");
+const masons = @import("../frag/ai/mason.zig");
 const maps = @import("../maps/maps.zig");
 const math = @import("../core/math.zig");
-const pathing = @import("../ai/routes.zig");
+const pathing = @import("../frag/ai/routes.zig");
 const pawn = @import("../game/player.zig");
 const peers = @import("../sim/peer_players.zig");
-const plays = @import("../ai/plays.zig");
+const plays = @import("../frag/ai/plays.zig");
 const rng = @import("../core/rng.zig");
 const sim_network = @import("../net/sim_network.zig");
 const snapshot = @import("../core/snapshot.zig");
 const soak_peer = @import("soak_peer.zig");
 const socket = @import("../platform/socket.zig");
-const squads = @import("../ai/squad.zig");
+const squads = @import("../frag/ai/squad.zig");
 const stages = @import("../sim/stage.zig");
-const tactics = @import("../ai/tactics.zig");
+const tactics = @import("../frag/ai/tactics.zig");
 const teams = @import("../sim/teams.zig");
 const tick = @import("../sim/tick.zig");
 const vitals = @import("../sim/health.zig");
@@ -379,7 +380,7 @@ noinline fn matchInitInPlace(self: *Match, yard: *Yard, server: *soak_peer.SoakP
     sim.stage = yard.stage;
     if (conditions.teammates > 0) {
         self.table.initInPlace(.{ .first_slot = 0, .enemies = conditions.enemies, .teammates = conditions.teammates });
-        ai_bot.findTeamSpots(&self.table, yard.course.bvh);
+        team_spots.findTeamSpots(&self.table, yard.course.bvh);
         sim.teams = &self.table;
     }
     for (0..self.bots()) |index| {
@@ -803,7 +804,7 @@ fn atOwnEnd(self: *const Match, slot: u32) bool {
         const way = position.sub(pawn.standingAt(spawn));
         // On another floor, or put there without one.
         if (@abs(way.z()) > SPOT_TOLERANCE_M) continue;
-        const reach = if (teamed) 8 * ai_bot.TEAM_GAP_M + SPOT_TOLERANCE_M else SPOT_TOLERANCE_M;
+        const reach = if (teamed) 8 * team_spots.TEAM_GAP_M + SPOT_TOLERANCE_M else SPOT_TOLERANCE_M;
         if (@sqrt(way.x() * way.x() + way.y() * way.y()) <= reach) return true;
     }
     return false;

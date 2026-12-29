@@ -25,8 +25,7 @@ pub const Plan = struct {
     /// The one Q changes to, in a game that gives the player two. It must be
     /// of another kind than `gun`.
     spare_gun: ?[]const u8 = null,
-    /// Null for frag.
-    game: ?*const gameplay.Game,
+    game: *const gameplay.Game,
 };
 
 /// Play until the player quits. Never returns on an iPhone.

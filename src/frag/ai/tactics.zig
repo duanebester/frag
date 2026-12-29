@@ -10,18 +10,18 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const accel = @import("../core/bvh.zig");
+const accel = @import("../../core/bvh.zig");
 const ai_bot = @import("bot.zig");
-const geom = @import("../geom/comptime.zig");
-const input_state = @import("../game/input_state.zig");
-const limits = @import("../limits.zig");
-const melee = @import("../sim/systems/melee.zig");
-const math = @import("../core/math.zig");
+const geom = @import("../../geom/comptime.zig");
+const input_state = @import("../../game/input_state.zig");
+const limits = @import("../../limits.zig");
+const melee = @import("../../sim/systems/melee.zig");
+const math = @import("../../core/math.zig");
 const pathing = @import("routes.zig");
-const pawn = @import("../game/player.zig");
-const rng = @import("../core/rng.zig");
-const vitals = @import("../sim/health.zig");
-const weapons = @import("../sim/weapons.zig");
+const pawn = @import("../../game/player.zig");
+const rng = @import("../../core/rng.zig");
+const vitals = @import("../../sim/health.zig");
+const weapons = @import("../../sim/weapons.zig");
 
 const HZ = limits.SIM_HZ;
 const DT: f32 = 1.0 / @as(f32, HZ);

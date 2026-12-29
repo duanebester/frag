@@ -9,7 +9,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const limits = @import("../limits.zig");
+const limits = @import("../../limits.zig");
 const pathing = @import("routes.zig");
 const plays = @import("plays.zig");
 const squads = @import("squad.zig");

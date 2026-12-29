@@ -1,8 +1,10 @@
 //! What a game built on this engine brings along: who its peers are, what its
 //! world looks like and how its match starts.
 //!
-//! The engine by itself plays frag. Another game fills in a `Game` and hands
-//! it to `engine.initInPlace`, so the engine never imports one. The game's own
+//! Every game fills in a `Game` and hands it to `engine.initInPlace`: frag
+//! (`frag/frag.zig`) and the boar hunt (`hunt/hunt.zig`) alike. The engine
+//! never imports one and plays nothing by itself; `check_layers` sees to that.
+//! Null leaves a part to the engine's own plain version of it. The game's own
 //! state stays behind `context`, and both must outlive the engine.
 
 const std = @import("std");
@@ -13,44 +15,53 @@ const frame = @import("../gfx/frame.zig");
 const map_bake = @import("../geom/bake.zig");
 const match = @import("../game/match.zig");
 const objc = @import("../platform/objc.zig");
+const outdoor = @import("../maps/outdoor.zig");
 const occlusion = @import("../geom/ao.zig");
 const peers = @import("../gfx/peers.zig");
 const pipelines = @import("../gfx/pipelines.zig");
 const rulebook = @import("../sim/rules.zig");
-const skyline = @import("../maps/skyline.zig");
 
 pub const Game = struct {
     context: *anyopaque,
-    species: *const peers.Species,
+    /// Who the peers are, or null for people.
+    species: ?*const peers.Species,
     rules: *const rulebook.Rules,
     /// Whether the HUD has a radar.
     radar: bool,
     /// The shaders of a map whose look is `.own`, and of the figures on it.
-    map_msl: [:0]const u8,
-    figure_msl: [:0]const u8,
+    /// Both are null in a game that has no such map.
+    map_msl: ?[:0]const u8,
+    figure_msl: ?[:0]const u8,
 
     /// Draw a map whose look is `.own` into what is left of its pool.
-    finishMap: *const fn (context: *anyopaque, pool: *map_bake.MapPool, ambient: *occlusion.AoPool) skyline.Surface,
+    finishMap: ?*const fn (context: *anyopaque, pool: *map_bake.MapPool, ambient: *occlusion.AoPool) outdoor.Surface,
     /// Make what the game draws itself. Runs once, before the first frame.
-    initGraphics: *const fn (context: *anyopaque, device: objc.Id, formats: pipelines.Formats) anyerror!void,
+    initGraphics: ?*const fn (context: *anyopaque, device: objc.Id, formats: pipelines.Formats) anyerror!void,
     /// Put the bots in their slots and say who decides for them. Runs last,
     /// and only if there are any.
-    startBots: *const fn (context: *anyopaque, self: *engine.Engine) void,
+    startBots: *const fn (context: *anyopaque, self: *engine.Engine) anyerror!void,
+    /// End what `startBots` started that uses the engine's memory, and free
+    /// what it allocated. Runs before the engine frees anything of the map.
+    stop: ?*const fn (context: *anyopaque) void,
 
     /// Act on the keys that only this game knows, before each frame's ticks.
     press: *const fn (context: *anyopaque, state: *commands.InputState, now_ns: u64) void,
-    /// How much of the way to full night it is, from 0 to 1.
-    nightShare: *const fn (state: *const match.MatchState) f32,
+    /// Runs before every tick, in which the map and the bots stand still.
+    think: ?*const fn (context: *anyopaque, now_ns: u64) void,
+    /// How much of the way to full night it is, from 0 to 1. Null is day.
+    nightShare: ?*const fn (state: *const match.MatchState) f32,
     /// Drawn right after the map, with everything the map left bound.
-    scenery: frame.Scenery,
+    scenery: ?frame.Scenery,
     /// Painted over the finished scene and under the HUD, or null. What it
     /// returns has to last until the frame is encoded.
-    overlay: *const fn (context: *anyopaque, view: View) ?frame.Overlay,
+    overlay: ?*const fn (context: *anyopaque, view: View) ?frame.Overlay,
     /// A line beside the stats, or null.
-    note: *const fn (context: *const anyopaque, now_ns: u64) ?[]const u8,
+    note: ?*const fn (context: *const anyopaque, now_ns: u64) ?[]const u8,
+    /// A line across the screen when the engine has nothing to say there.
+    notice: ?*const fn (context: *const anyopaque, now_ns: u64) ?[]const u8,
     /// Why the round that just ended was won or lost, under the result. Null
     /// names its best player.
-    verdict: *const fn (context: *const anyopaque) ?[]const u8,
+    verdict: ?*const fn (context: *const anyopaque) ?[]const u8,
 };
 
 pub const View = struct { night: f32, aspect: f32, now_ns: u64 };

@@ -46,7 +46,7 @@ const math = @import("../core/math.zig");
 // origin, which breaks for any non-square or off-centre map. External
 // consumers now read `maps.active.bounds_min`/`.bounds_max` (computed
 // by `bake()` from the actual brush geometry) via `maps/maps.zig`
-// instead — see `ai/bot.zig` for the migration. This constant stays
+// instead — see `frag/ai/bot.zig` for the migration. This constant stays
 // private: it's just this file's own convenience for laying out six
 // symmetric brushes.
 // =============================================================================

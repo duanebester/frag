@@ -25,18 +25,18 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const drills = @import("drill.zig");
-const geom = @import("../geom/comptime.zig");
-const limits = @import("../limits.zig");
-const map_bake = @import("../geom/bake.zig");
-const math = @import("../core/math.zig");
+const geom = @import("../../geom/comptime.zig");
+const limits = @import("../../limits.zig");
+const map_bake = @import("../../geom/bake.zig");
+const math = @import("../../core/math.zig");
 const pathing = @import("routes.zig");
-const pawn = @import("../game/player.zig");
+const pawn = @import("../../game/player.zig");
 const plays = @import("plays.zig");
-const rng = @import("../core/rng.zig");
+const rng = @import("../../core/rng.zig");
 const squads = @import("squad.zig");
-const stages = @import("../sim/stage.zig");
+const stages = @import("../../sim/stage.zig");
 const tactics = @import("tactics.zig");
-const vitals = @import("../sim/health.zig");
+const vitals = @import("../../sim/health.zig");
 
 const HZ = limits.SIM_HZ;
 /// How often the game sends a state, and so how often the director thinks.
@@ -759,14 +759,14 @@ fn rankShelter(self: *Director) void {
 
 const testing = std.testing;
 const TEST_SEED: u64 = 0x5EED_1DEA;
-const accel = @import("../core/bvh.zig");
+const accel = @import("../../core/bvh.zig");
 const architects = @import("architect.zig");
-const decal = @import("../sim/decal_ring.zig");
-const input_state = @import("../game/input_state.zig");
+const decal = @import("../../sim/decal_ring.zig");
+const input_state = @import("../../game/input_state.zig");
 const dispatches = @import("dispatch.zig");
 const masons = @import("mason.zig");
-const match = @import("../game/match.zig");
-const peers = @import("../sim/peer_players.zig");
+const match = @import("../../game/match.zig");
+const peers = @import("../../sim/peer_players.zig");
 const skyline = @import("../maps/skyline.zig");
 
 /// The shifting Skyline with four bots that cannot shoot, stepped in the

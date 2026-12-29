@@ -10,9 +10,10 @@ const assert = std.debug.assert;
 
 const accel = @import("../core/bvh.zig");
 const additions = @import("../geom/addition.zig");
-const architects = @import("../ai/architect.zig");
-const dispatches = @import("../ai/dispatch.zig");
-const engine_root = @import("../engine.zig");
+const architects = @import("ai/architect.zig");
+const dispatches = @import("ai/dispatch.zig");
+const commands = @import("../game/input_state.zig");
+const Frag = @import("frag.zig").Frag;
 const geom = @import("../geom/comptime.zig");
 const math = @import("../core/math.zig");
 const pawn = @import("../game/player.zig");
@@ -51,11 +52,10 @@ pub fn notice(self: *const Builder, now_ns: u64) ?[]const u8 {
 }
 
 /// Carry out a building key pressed since the last frame. Between two ticks.
-pub fn press(self: *engine_root.Engine, now_ns: u64) void {
-    const key = self.input_state.build_tapped orelse return;
-    self.input_state.build_tapped = null;
+pub fn press(self: *Frag, key: commands.Build, now_ns: u64) void {
     const dispatch = self.dispatch orelse return;
-    const stage = self.stage orelse return;
+    const arena = self.arena.?;
+    const stage = arena.stage orelse return;
     if (stage.slot_count == 0) return;
     assert(now_ns > 0);
     const builder = &self.builder;
@@ -69,15 +69,15 @@ pub fn press(self: *engine_root.Engine, now_ns: u64) void {
             .bridge => "BRIDGE",
         }, now_ns);
     }
-    const player = &self.sim.player;
+    const player = &arena.sim.player;
     const way = pawn.lookDirection(player);
     const eye = pawn.eyePosition(player);
     const edit: architects.Edit = if (key == .add)
-        .{ .add = builder.shape.at(spotFor(eye, way, self.bvh) orelse return builder.say("LOOK AT THE MAP", now_ns), facingOf(way)) }
+        .{ .add = builder.shape.at(spotFor(eye, way, arena.bvh) orelse return builder.say("LOOK AT THE MAP", now_ns), facingOf(way)) }
     else
         .{ .remove = slotAt(stage, eye, way) orelse return builder.say("ONLY ADDED PIECES CAN GO", now_ns) };
     if (!dispatch.free()) return builder.say("THE MAP IS STILL CHANGING", now_ns);
-    if (dispatch.request(&edit, @intCast(self.sim.tick_index))) |why| return builder.say(wordsFor(why), now_ns);
+    if (dispatch.request(&edit, @intCast(arena.sim.tick_index))) |why| return builder.say(wordsFor(why), now_ns);
     builder.waiting = true;
     builder.say(CHECKING, now_ns);
 }

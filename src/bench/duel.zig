@@ -13,7 +13,7 @@
 //! the lane is worth.
 //!
 //! The bots are not good players. They stand in for people in the ways that
-//! make a map matter; `ai/tactics.zig` explains how they fight.
+//! make a map matter; `frag/ai/tactics.zig` explains how they fight.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -28,8 +28,8 @@ const melee = @import("../sim/systems/melee.zig");
 const limits = @import("../limits.zig");
 const map_bake = @import("../geom/bake.zig");
 const math = @import("../core/math.zig");
-const pathing = @import("../ai/routes.zig");
-const tactics = @import("../ai/tactics.zig");
+const pathing = @import("../frag/ai/routes.zig");
+const tactics = @import("../frag/ai/tactics.zig");
 const pawn = @import("../game/player.zig");
 const rng = @import("../core/rng.zig");
 const tracer = @import("../sim/tracer_ring.zig");

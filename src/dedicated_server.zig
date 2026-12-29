@@ -22,12 +22,13 @@ const assert = std.debug.assert;
 
 const accel = @import("core/bvh.zig");
 const arena = @import("core/arena.zig");
-const choice = @import("map_choice.zig");
+const choice = @import("frag/map_choice.zig");
 const input_state = @import("game/input_state.zig");
 const geom = @import("geom/comptime.zig");
 const limits = @import("limits.zig");
 const log = @import("core/log.zig");
 const map_bake = @import("geom/bake.zig");
+const catalog = @import("frag/maps/catalog.zig");
 const maps = @import("maps/maps.zig");
 const net_cli = @import("net/cli.zig");
 const network = @import("net/net.zig");
@@ -54,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("frag-server: {s} moves during a match, which only works offline so far\n", .{map.name});
         std.process.exit(2);
     }
-    config.has_teams = maps.hasTwoEnds(map.desc);
+    config.has_teams = catalog.hasTwoEnds(map.desc);
     clock.init();
 
     // Same rule as the game: allocate at init, then prove nothing does

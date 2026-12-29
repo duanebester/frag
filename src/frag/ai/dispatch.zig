@@ -26,23 +26,23 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const log = @import("../core/log.zig");
+const log = @import("../../core/log.zig");
 
-const additions = @import("../geom/addition.zig");
+const additions = @import("../../geom/addition.zig");
 const advisers = @import("adviser.zig");
-const couriers = @import("courier.zig");
+const couriers = @import("../../platform/courier.zig");
 const architects = @import("architect.zig");
 const directors = @import("director.zig");
 const drills = @import("drill.zig");
-const geom = @import("../geom/comptime.zig");
-const map_bake = @import("../geom/bake.zig");
-const limits = @import("../limits.zig");
+const geom = @import("../../geom/comptime.zig");
+const map_bake = @import("../../geom/bake.zig");
+const limits = @import("../../limits.zig");
 const masons = @import("mason.zig");
-const math = @import("../core/math.zig");
-const match = @import("../game/match.zig");
+const math = @import("../../core/math.zig");
+const match = @import("../../game/match.zig");
 const plays = @import("plays.zig");
 const squads = @import("squad.zig");
-const stages = @import("../sim/stage.zig");
+const stages = @import("../../sim/stage.zig");
 const tactics = @import("tactics.zig");
 
 pub const nap = couriers.nap;

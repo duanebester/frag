@@ -24,7 +24,7 @@ const math = @import("../core/math.zig");
 const occlusion = @import("../geom/ao.zig");
 const plans = @import("plan.zig");
 const rng = @import("../core/rng.zig");
-const skyline = @import("../maps/skyline.zig");
+const outdoor = @import("../maps/outdoor.zig");
 
 const Vec3 = math.Vec3;
 const v = Vec3.init;
@@ -254,7 +254,7 @@ const Ring = struct {
 pub const FIELD_VERTICES: u32 = 150_000;
 
 /// Draw the field into what is left of the map's pool.
-pub fn finish(level: *Level, pool: *bake.MapPool, ambient: *occlusion.AoPool) skyline.Surface {
+pub fn finish(level: *Level, pool: *bake.MapPool, ambient: *occlusion.AoPool) outdoor.Surface {
     assert(pool.map.vertices.len > 0);
     assert(pool.map.spawns.len == level.spawns.len);
     const plan = &level.plan;

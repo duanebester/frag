@@ -21,13 +21,13 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const accel = @import("../core/bvh.zig");
-const geom = @import("../geom/comptime.zig");
-const input_state = @import("../game/input_state.zig");
-const limits = @import("../limits.zig");
-const math = @import("../core/math.zig");
-const pawn = @import("../game/player.zig");
-const random = @import("../core/rng.zig");
+const accel = @import("../../core/bvh.zig");
+const geom = @import("../../geom/comptime.zig");
+const input_state = @import("../../game/input_state.zig");
+const limits = @import("../../limits.zig");
+const math = @import("../../core/math.zig");
+const pawn = @import("../../game/player.zig");
+const random = @import("../../core/rng.zig");
 
 const CELL_M: f32 = 0.5;
 const HEADINGS: u32 = 8;
@@ -1037,7 +1037,7 @@ fn extraCost(walker: *const Walker, from: u32, move: u32) u32 {
 // rises: the capsule's rounded foot slides up over an edge it meets.
 
 const testing = std.testing;
-const bake = @import("../geom/bake.zig");
+const bake = @import("../../geom/bake.zig");
 
 fn at(x: f32, y: f32, z: f32) math.Vec3 {
     return math.Vec3.init(x, y, z);

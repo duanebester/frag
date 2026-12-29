@@ -13,14 +13,14 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const log = @import("../core/log.zig");
+const log = @import("../../core/log.zig");
 
-const additions = @import("../geom/addition.zig");
+const additions = @import("../../geom/addition.zig");
 const architects = @import("architect.zig");
 const directors = @import("director.zig");
-const geom = @import("../geom/comptime.zig");
-const limits = @import("../limits.zig");
-const math = @import("../core/math.zig");
+const geom = @import("../../geom/comptime.zig");
+const limits = @import("../../limits.zig");
+const math = @import("../../core/math.zig");
 
 const HZ = limits.SIM_HZ;
 /// From the start to the first change, and between two. The fight needs

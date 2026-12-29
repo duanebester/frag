@@ -71,7 +71,7 @@ somebody a bug. Read the part you are about to touch.
   the host is one. A new client's slot starts with empty input and ack rings.
 - Peer slots in the snapshot are compact-packed; find players by
   `player_ids`, never by slot index.
-- The bots have two grounds (`ai/architect.zig`): one for the layout being
+- The bots have two grounds (`frag/ai/architect.zig`): one for the layout being
   played and one learning the next. They trade places when a move starts, so
   never keep a pointer to a ground across a move; ask `architect.ground()`.
 - A part of a map may not carry people somewhere they can jump off the roof.

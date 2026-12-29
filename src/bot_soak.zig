@@ -77,7 +77,7 @@ const assert = std.debug.assert;
 const builtin = @import("builtin");
 
 const bench_util = @import("bench/util.zig");
-const ai_bot = @import("ai/bot.zig");
+const ai_bot = @import("frag/ai/bot.zig");
 const geom = @import("geom/comptime.zig");
 const maps = @import("maps/maps.zig");
 const accel = @import("core/bvh.zig");

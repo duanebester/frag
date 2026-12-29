@@ -9,8 +9,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const limits = @import("../limits.zig");
-const socket = @import("../platform/socket.zig");
-const stream = @import("../platform/stream.zig");
+const socket = @import("socket.zig");
+const stream = @import("stream.zig");
 
 /// A thinking model on this machine takes three to eight seconds.
 const PATIENCE_S: u32 = 20;

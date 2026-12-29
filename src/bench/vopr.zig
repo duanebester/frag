@@ -35,7 +35,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const accel = @import("../core/bvh.zig");
-const ai_bot = @import("../ai/bot.zig");
+const ai_bot = @import("../frag/ai/bot.zig");
 const bodies = @import("../sim/systems/bodies.zig");
 const body_check = @import("body_check.zig");
 const combat_log = @import("../sim/combat_log.zig");
@@ -48,10 +48,11 @@ const input_log = @import("../sim/input_history.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const map_bake = @import("../geom/bake.zig");
+const catalog = @import("../frag/maps/catalog.zig");
 const maps = @import("../maps/maps.zig");
 const math = @import("../core/math.zig");
 const network = @import("../net/net.zig");
-const pathing = @import("../ai/routes.zig");
+const pathing = @import("../frag/ai/routes.zig");
 const peers = @import("../sim/peer_players.zig");
 const pawn = @import("../game/player.zig");
 const referee = @import("../sim/systems/match.zig");
@@ -120,7 +121,7 @@ pub const Course = struct {
     bvh: *accel.Bvh,
     routes: *pathing.Routes,
     visited: []bool,
-    /// See `maps.hasTwoEnds`. Online matches here have teams then.
+    /// See `catalog.hasTwoEnds`. Online matches here have teams then.
     two_ends: bool,
 
     pub fn init(gpa: std.mem.Allocator, desc: *const map_bake.MapDesc) !Course {
@@ -142,7 +143,7 @@ pub const Course = struct {
         maps.activate(map);
         assert(maps.active == map);
         assert(visited.len > 0);
-        return .{ .pool = pool, .map = map, .bvh = bvh, .routes = routes, .visited = visited, .two_ends = maps.hasTwoEnds(desc) };
+        return .{ .pool = pool, .map = map, .bvh = bvh, .routes = routes, .visited = visited, .two_ends = catalog.hasTwoEnds(desc) };
     }
 
     pub fn visitedCount(self: *const Course) u32 {

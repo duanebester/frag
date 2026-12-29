@@ -35,7 +35,7 @@ const objc = @import("../platform/objc.zig");
 const occlusion = @import("../geom/ao.zig");
 const peers = @import("../sim/peer_players.zig");
 const pipelines = @import("../gfx/pipelines.zig");
-const skyline = @import("../maps/skyline.zig");
+const outdoor = @import("../maps/outdoor.zig");
 const socket = @import("../platform/socket.zig");
 const sounds = @import("../audio/sounds.zig");
 const tick = @import("../sim/tick.zig");
@@ -139,17 +139,21 @@ pub const Hunt = struct {
             .finishMap = finishMap,
             .initGraphics = initGraphics,
             .startBots = startBots,
+            // Its thread is `deinit`'s to end, and only touches the hunt.
+            .stop = null,
+            .think = null,
             .press = press,
             .nightShare = nightShare,
             .scenery = .{ .ctx = &self.wheat, .draw = crop.draw },
             .overlay = overlay,
             .note = note,
+            .notice = null,
             .verdict = verdict,
         };
     }
 };
 
-fn finishMap(context: *anyopaque, pool: *map_bake.MapPool, ambient: *occlusion.AoPool) skyline.Surface {
+fn finishMap(context: *anyopaque, pool: *map_bake.MapPool, ambient: *occlusion.AoPool) outdoor.Surface {
     const self: *Hunt = @ptrCast(@alignCast(context));
     return hog_field.finish(&self.level, pool, ambient);
 }
@@ -163,7 +167,7 @@ fn initGraphics(context: *anyopaque, device: objc.Id, formats: pipelines.Formats
 }
 
 /// The bots are boars. `hunt.zig` in `src` made sure that nobody is online.
-fn startBots(context: *anyopaque, shooter: *engine.Engine) void {
+fn startBots(context: *anyopaque, shooter: *engine.Engine) !void {
     const self: *Hunt = @ptrCast(@alignCast(context));
     assert(shooter.net == null);
     assert(shooter.bot_count <= limits.MAX_HOGS);

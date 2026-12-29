@@ -42,7 +42,7 @@ This repository holds two games on one engine:
 
 | Game | Mac | iPhone | Entry point | Its own code |
 | --- | --- | --- | --- | --- |
-| frag | `zig build run` | `zig build ios-device` | `src/main.zig` | the engine plays it by default |
+| frag | `zig build run` | `zig build ios-device` | `src/main.zig` | `src/frag/` |
 | Boar Hunt | `zig build hunt` | `zig build ios-hunt` | `src/hunt.zig` | `src/hunt/` |
 
 A game tells the engine what its characters, its world and its matches are like
@@ -366,14 +366,16 @@ A walk through the source tree (`src/`):
 | **Jobs**      | `src/jobs/`      | work-stealing deques, fibers, atomic-counter sync, worker pool                   |
 | **ECS**       | `src/ecs/`       | archetype ECS with SoA chunks                                                    |
 | **Geometry**  | `src/geom/`      | comptime geometry generators, per-vertex AO bake, bot/figure proxies             |
-| **Maps**      | `src/maps/`      | map brushes, zones, spawn poses and fixed test fixtures                         |
+| **Maps**      | `src/maps/`      | the map being played, how a rooftop is drawn and lit, and fixed test fixtures    |
 | **Sim**       | `src/sim/`       | 128 Hz tick driver, physics (AABB sweep, capsule-vs-mesh), weapons, health, decal/tracer/spark rings, broadphase, history rings, replay |
 | **Graphics**  | `src/gfx/`       | tiny render graph, pipelines, camera, HUD (system font, baked at startup), FX, peer proxies, GPU timers |
 | **Audio**     | `src/audio/`     | comptime synth, mixer, SPSC event ring, sound table                              |
 | **Net**       | `src/net/`       | UDP transport, connection table, handshake, snapshot delta encode/decode, baseline + history rings, client prediction, reconciliation, quantisation |
-| **AI**        | `src/ai/`        | bots and their squad, the director on its own thread, its team plays, a language model as commander |
 | **Telemetry** | `src/telemetry/` | frame/GPU/pass stats, hitch counter, latency stats                               |
 | **Engine**    | `src/engine/`    | frame loop + diagnostics; `src/engine.zig` ties everything together              |
+| **Looks**     | `src/looks/`     | restyled shaders that either game can wear                                       |
+| **frag**      | `src/frag/`      | frag as a game: its maps and generator, the bots and their squad, the director on its own thread, its team plays, a language model as commander, building during play |
+| **Boar Hunt** | `src/hunt/`      | the hunt as a game: the herd and its mind, the farm, the fields, the goggles     |
 | **Benches**   | `src/bench/`     | the headless soak/stress harnesses (see below)                                   |
 
 The overall dependency shape is a strict layer DAG — lower layers never
@@ -382,13 +384,13 @@ test`) fails the build if that invariant is ever broken.
 
 ```mermaid
 graph TD
-    main[main.zig / engine.zig]:::accent0 --> gfx[gfx]:::accent1
-    main --> net[net]:::accent1
-    main --> ai[ai]:::accent1
-    main --> telemetry[telemetry]:::accent1
+    frag[frag]:::accent0 --> engine[engine]:::accent0
+    hunt[hunt]:::accent0 --> engine
+    engine --> gfx[gfx]:::accent1
+    engine --> net[net]:::accent1
+    engine --> telemetry[telemetry]:::accent1
     gfx --> sim[sim]:::accent2
     net --> sim
-    ai --> sim
     sim --> geom[geom]:::accent3
     sim --> ecs[ecs]:::accent3
     sim --> audio[audio]:::accent3

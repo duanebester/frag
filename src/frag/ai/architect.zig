@@ -21,15 +21,15 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const accel = @import("../core/bvh.zig");
-const additions = @import("../geom/addition.zig");
-const couriers = @import("courier.zig");
-const geom = @import("../geom/comptime.zig");
-const input_state = @import("../game/input_state.zig");
-const limits = @import("../limits.zig");
-const math = @import("../core/math.zig");
-const pawn = @import("../game/player.zig");
-const stages = @import("../sim/stage.zig");
+const accel = @import("../../core/bvh.zig");
+const additions = @import("../../geom/addition.zig");
+const couriers = @import("../../platform/courier.zig");
+const geom = @import("../../geom/comptime.zig");
+const input_state = @import("../../game/input_state.zig");
+const limits = @import("../../limits.zig");
+const math = @import("../../core/math.zig");
+const pawn = @import("../../game/player.zig");
+const stages = @import("../../sim/stage.zig");
 const tactics = @import("tactics.zig");
 
 /// How often the threads look for work, in milliseconds.
@@ -423,7 +423,7 @@ fn lighter(self: *Architect) void {
 // =============================================================================
 
 const testing = std.testing;
-const bake = @import("../geom/bake.zig");
+const bake = @import("../../geom/bake.zig");
 const pathing = @import("routes.zig");
 const v = math.Vec3.init;
 

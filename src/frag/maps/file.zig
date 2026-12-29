@@ -20,10 +20,10 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const bake = @import("../geom/bake.zig");
-const carve = @import("../geom/carve.zig");
-const geom = @import("../geom/comptime.zig");
-const math = @import("../core/math.zig");
+const bake = @import("../../geom/bake.zig");
+const carve = @import("../../geom/carve.zig");
+const geom = @import("../../geom/comptime.zig");
+const math = @import("../../core/math.zig");
 
 const Point = [3]f32;
 

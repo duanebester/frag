@@ -8,17 +8,17 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const accel = @import("../core/bvh.zig");
-const bake = @import("../geom/bake.zig");
-const clock = @import("../platform/clock.zig");
+const accel = @import("../../core/bvh.zig");
+const bake = @import("../../geom/bake.zig");
+const clock = @import("../../platform/clock.zig");
 const aerie = @import("../maps/aerie.zig");
 const generate = @import("../maps/generate.zig");
-const geom = @import("../geom/comptime.zig");
-const input_state = @import("../game/input_state.zig");
-const limits = @import("../limits.zig");
-const math = @import("../core/math.zig");
+const geom = @import("../../geom/comptime.zig");
+const input_state = @import("../../game/input_state.zig");
+const limits = @import("../../limits.zig");
+const math = @import("../../core/math.zig");
 const pathing = @import("routes.zig");
-const pawn = @import("../game/player.zig");
+const pawn = @import("../../game/player.zig");
 
 /// Why a layout was turned down.
 pub const Fault = enum { rejected_by_bake, too_big, escape, sealed_spawn, trap, unreachable_zone, spawn_in_view, leap_too_far, leap_too_easy };

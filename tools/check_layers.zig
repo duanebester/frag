@@ -22,8 +22,13 @@ const assert = std.debug.assert;
 //   rank 1  jobs, ecs, geom, audio                     (depend only on core)
 //   rank 2  maps, guns, game, platform                 (acyclic mid-tier)
 //   rank 3  sim, gfx, telemetry                         (sim core + sim-free consumers)
-//   rank 4  net, ai                                     (consumers that import sim)
-//   rank 5  engine, bench, main/bot_soak/bench mains  (top-level orchestration)
+//   rank 4  net                                         (consumes sim)
+//   rank 5  engine, launch                              (runs whatever game it is given)
+//   rank 6  frag, hunt, bench, every executable's root  (the games, and what plays them)
+//
+// The engine sits below the games, so it cannot import one, and `isAcrossGames`
+// keeps the games out of each other. The history below calls the bots `ai`;
+// they are `frag/ai` now.
 //
 // `geom` now sits at rank 1 with `jobs`/`ecs`: it depends only on `core` +
 // `limits`. It earned the promotion when the lone `geom → game` edge was cut
@@ -116,17 +121,14 @@ fn rankForDir(dir: []const u8) ?u8 {
         // they sit at rank 3 as `sim`'s peers, not above it.
         .{ .name = "gfx", .rank = 3 },
         .{ .name = "telemetry", .rank = 3 },
-        // `net` (snapshot replication) and `ai` (bot control) both import `sim`
-        // downward, so they rank one above it.
+        // `net` (snapshot replication) imports `sim` downward.
         .{ .name = "net", .rank = 4 },
-        .{ .name = "ai", .rank = 4 },
-        // `engine/` does not exist yet; pre-classified for item 4's split so
-        // the extracted frame_loop / diagnostics land at the right rank. It
-        // wires `net`/`ai` (rank 4), so it tops the DAG at rank 5.
         .{ .name = "engine", .rank = 5 },
-        // One game: what it alone knows, so nothing shared may import it.
-        .{ .name = "hunt", .rank = 5 },
-        .{ .name = "bench", .rank = 5 },
+        // One game each: what it alone knows, so nothing shared may import it.
+        .{ .name = "frag", .rank = 6 },
+        .{ .name = "hunt", .rank = 6 },
+        // The harnesses play frag, with its bots on its maps.
+        .{ .name = "bench", .rank = 6 },
     };
     for (table) |row| {
         if (std.mem.eql(u8, dir, row.name)) return row.rank;
@@ -144,17 +146,16 @@ fn rankForRootFile(name: []const u8) ?u8 {
     const table = [_]struct { name: []const u8, rank: u8 }{
         .{ .name = "limits.zig", .rank = 0 }, // pure caps, imported everywhere
         .{ .name = "engine.zig", .rank = 5 },
-        .{ .name = "main.zig", .rank = 5 },
-        .{ .name = "hunt.zig", .rank = 5 },
+        .{ .name = "main.zig", .rank = 6 },
+        .{ .name = "hunt.zig", .rank = 6 },
         .{ .name = "launch.zig", .rank = 5 },
-        .{ .name = "map_choice.zig", .rank = 5 },
-        .{ .name = "bot_soak.zig", .rank = 5 },
-        .{ .name = "vopr.zig", .rank = 5 },
-        .{ .name = "map_score.zig", .rank = 5 },
-        .{ .name = "dedicated_server.zig", .rank = 5 },
-        .{ .name = "parallel_for_bench.zig", .rank = 5 },
-        .{ .name = "stress_bench.zig", .rank = 5 },
-        .{ .name = "latency_bench.zig", .rank = 5 },
+        .{ .name = "bot_soak.zig", .rank = 6 },
+        .{ .name = "vopr.zig", .rank = 6 },
+        .{ .name = "map_score.zig", .rank = 6 },
+        .{ .name = "dedicated_server.zig", .rank = 6 },
+        .{ .name = "parallel_for_bench.zig", .rank = 6 },
+        .{ .name = "stress_bench.zig", .rank = 6 },
+        .{ .name = "latency_bench.zig", .rank = 6 },
     };
     for (table) |row| {
         if (std.mem.eql(u8, name, row.name)) return row.rank;
@@ -174,6 +175,17 @@ fn rankForPath(src_rel: []const u8) ?u8 {
     } else {
         return rankForRootFile(src_rel);
     }
+}
+
+/// Whether one game reaches into the other. They rank the same, so the ranks
+/// alone would allow it. Each game's root file counts as part of it.
+fn isAcrossGames(importer_rel: []const u8, target_rel: []const u8) bool {
+    assert(importer_rel.len > 0);
+    assert(target_rel.len > 0);
+    const hunts = std.mem.startsWith(u8, importer_rel, "hunt/") or std.mem.eql(u8, importer_rel, "hunt.zig");
+    if (hunts) return std.mem.startsWith(u8, target_rel, "frag/");
+    const frags = std.mem.startsWith(u8, importer_rel, "frag/") or std.mem.eql(u8, importer_rel, "main.zig");
+    return frags and std.mem.startsWith(u8, target_rel, "hunt/");
 }
 
 /// The `src/`-relative directory containing `src_rel`, or "" for a root file.
@@ -259,7 +271,7 @@ fn scanImports(
     content: []const u8,
 ) !u32 {
     assert(importer_rel.len > 0);
-    assert(importer_rank <= 5);
+    assert(importer_rank <= 6);
     const needle = "@import(\"";
     var violations: u32 = 0;
     var search_from: usize = 0;
@@ -274,6 +286,11 @@ fn scanImports(
 
         const target_rel = try resolveImport(gpa, importer_dir, import_str);
         const target_rank = rankForPath(target_rel) orelse continue; // out of tree
+        if (isAcrossGames(importer_rel, target_rel)) {
+            std.debug.print("layer violation: {s} imports {s} — one game must not import another\n", .{ importer_rel, target_rel });
+            violations += 1;
+            continue;
+        }
         if (target_rank <= importer_rank) continue; // same or lower layer: fine
         if (isAllowedException(importer_rel, target_rel)) continue;
 
