@@ -114,6 +114,7 @@ const snapshot = @import("core/snapshot.zig");
 const stages = @import("sim/stage.zig");
 const team_spots = @import("sim/team_spots.zig");
 const tick = @import("sim/tick.zig");
+const vitals = @import("sim/health.zig");
 
 // The frame loop and the diagnostic /
 // banner printers were extracted into `engine/` sub-modules so this
@@ -132,6 +133,7 @@ comptime {
 pub const on_phone = builtin.target.os.tag == .ios;
 const uikit = if (on_phone) @import("platform/uikit.zig") else struct {};
 const sensors = if (on_phone) @import("platform/motion.zig") else struct {};
+const haptics = if (on_phone) @import("platform/haptics.zig") else struct {};
 
 const GUN_KINDS: u32 = @typeInfo(snapshot.WeaponKind).@"enum".field_names.len;
 
@@ -149,6 +151,8 @@ pub const Engine = struct {
     /// The phone itself, as it turns. Hears nothing unless the game
     /// asks for it (`touches.Kit`).
     motion: if (on_phone) motions.Motion else void,
+    /// Hits the player's hands have felt already (`combat_log.jolt`).
+    hits_felt: if (on_phone) u64 else void,
 
     /// Held-state derived from the input ring. Engine drains the
     /// ring each frame, applies events to `input_state`, then
@@ -824,6 +828,8 @@ fn initPhone(self: *Engine, kit: touches.Kit) void {
     self.touch.initInPlace(phoneArea(self), kit);
     self.touch.aim_helps = uikit.isSwitchedOn(AIM_HELP_KEY);
     self.motion.initInPlace();
+    self.hits_felt = 0;
+    if (kit.vibrates) haptics.init();
 
     self.running = true;
     self.quit_owner = .{ .running = &self.running };
@@ -866,9 +872,10 @@ fn onTouch(context: *anyopaque, touch: uikit.Touch) void {
 }
 
 /// Before a frame reads its input: what the phone's sensors felt since the
-/// last one.
+/// last one, and what the player's hands should feel of it.
 pub fn feelPhone(self: *Engine) void {
     self.sim.host_aim_help_rad = self.touch.aimHelp(self.input_state.look_scale);
+    if (self.touch.kit.vibrates) vibrate(self);
     if (!self.touch.kit.motion) return;
     const right: f32 = switch (uikit.side()) {
         .bottom_right => -1,
@@ -886,6 +893,23 @@ pub fn feelPhone(self: *Engine) void {
             .right = math.Vec3.init(0, right, 0),
         }, self.touch.motionAims());
     }
+}
+
+/// A tap for a hit, a thud for a kill and a hard jolt for a wound.
+fn vibrate(self: *Engine) void {
+    assert(self.touch.kit.vibrates);
+    const jolt = self.sim.combat.jolt(&self.hits_felt, vitals.HOST_INDEX) orelse return;
+    // The sensors must not take it for a tap.
+    self.motion.expectBuzz(clock.nowNanoseconds());
+    switch (jolt) {
+        .hit => haptics.play(.light, 0.7),
+        .kill => haptics.play(.heavy, 0.8),
+        .hurt => {
+            haptics.play(.heavy, 1);
+            haptics.play(.rigid, 1);
+        },
+    }
+    assert(self.hits_felt == self.sim.combat.total);
 }
 
 /// UIKit runs the main loop from here on.

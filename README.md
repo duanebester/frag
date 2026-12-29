@@ -164,6 +164,8 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
 - Flicking the phone's right side away from you swings the gun, like F on a Mac.
 - A shot that narrowly misses a hog bends slightly onto it. To turn that off,
   open Settings → Apps → Hog Hunt → Aim help. A Mac never does it.
+- The phone taps when you hit a hog, thuds when you kill one and jolts hard when
+  one gores you.
 
 ### Hog Hunt's flags
 

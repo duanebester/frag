@@ -23,6 +23,10 @@
 //! goes back to where it was before the flick, so the swing lands on what the
 //! player was looking at, and waits there until the phone is back.
 //!
+//! The phone also vibrates, which its sensors feel as well. For that moment
+//! nothing is a tap, and the aim follows the average of the last few samples,
+//! in which a tremor cancels out. A flick goes too far to be mistaken for one.
+//!
 //! What comes out are the events of a mouse and a key, as from `touch.zig`.
 //! The scope slows the mouse down and the player's sensitivity applies.
 
@@ -63,6 +67,12 @@ const THUMB_NS: u64 = 40 * MS;
 const STILL_NS: u64 = 150 * MS;
 /// The phone shakes on for a while. One tap is one switch.
 const AGAIN_NS: u64 = 500 * MS;
+/// The phone may shake this long after it was told to vibrate. A guess: nobody
+/// has recorded it yet.
+const BUZZ_NS: u64 = 200 * MS;
+/// What a new sample adds to the average of the last ones. A tremor that turns
+/// around with every sample keeps a sixth of its size.
+const CALM_SHARE: f32 = 0.3;
 /// The samples whose turns a tap takes back.
 const TAKEN_BACK: u32 = 2;
 
@@ -113,6 +123,10 @@ pub const Motion = struct {
     /// The last sample, or 0 for none.
     felt_ns: u64,
     push: math.Vec3,
+    /// The average turn of the last few samples.
+    turn: math.Vec3,
+    /// Until when the phone's own vibration shakes it.
+    buzzes_until_ns: u64,
     /// The usual size of a jolt lately, in g.
     rumble: f32,
     tap: Tap,
@@ -133,6 +147,8 @@ pub const Motion = struct {
     pub fn initInPlace(self: *Motion) void {
         self.felt_ns = 0;
         self.push = math.Vec3.zero;
+        self.turn = math.Vec3.zero;
+        self.buzzes_until_ns = 0;
         self.rumble = 0;
         self.tap = .ready;
         self.tapped_ns = 0;
@@ -145,6 +161,13 @@ pub const Motion = struct {
         assert(self.felt_ns == 0);
     }
 
+    /// The phone is about to vibrate.
+    pub fn expectBuzz(self: *Motion, now_ns: u64) void {
+        assert(now_ns > 0);
+        self.buzzes_until_ns = now_ns + BUZZ_NS;
+        assert(self.buzzes_until_ns > now_ns);
+    }
+
     /// Turn one sample into aim, unless the phone does not aim right now.
     pub fn feel(self: *Motion, ring: *input.EventRing, feeling: *const Feeling, aims: bool) void {
         assert(feeling.timestamp_ns > 0);
@@ -154,12 +177,13 @@ pub const Motion = struct {
         const jolt = feeling.push.sub(self.push);
         self.felt_ns = feeling.timestamp_ns;
         self.push = feeling.push;
+        self.turn = if (follows) self.turn.lerp(feeling.turn, CALM_SHARE) else feeling.turn;
         self.settleTap(ring, feeling);
         if (!follows) return;
         self.feelJolt(ring, feeling, jolt, spent_ns);
         const seconds = @as(f32, @floatFromInt(spent_ns)) / std.time.ns_per_s;
         const still = feeling.timestamp_ns < self.still_ns or self.away > 0;
-        const step: Step = if (aims and !still) stepOf(turnOf(feeling), if (feeling.zoomed) SCOPE_GAIN else TURN_GAIN, seconds) else .{};
+        const step: Step = if (aims and !still) stepOf(turnOf(feeling, if (feeling.timestamp_ns < self.buzzes_until_ns) self.turn else feeling.turn), if (feeling.zoomed) SCOPE_GAIN else TURN_GAIN, seconds) else .{};
         self.steps = .{ step, self.steps[0] };
         sendStep(ring, step, feeling.timestamp_ns);
         self.feelFlick(ring, feeling, step, seconds);
@@ -206,7 +230,8 @@ pub const Motion = struct {
         const mostly = size * std.math.sqrt1_2;
         const side = sideways > SIDE_JOLT and sideways > mostly;
         const edge = upward > EDGE_JOLT and upward > mostly;
-        if ((side or edge) and size > TAP_CONTRAST * self.rumble and self.tap == .ready) {
+        const buzzes = now_ns < self.buzzes_until_ns;
+        if ((side or edge) and !buzzes and size > TAP_CONTRAST * self.rumble and self.tap == .ready) {
             assert(!(side and edge));
             self.tap = .waiting;
             self.tap_key = if (side) keys.KEY_N else keys.KEY_Q;
@@ -250,7 +275,7 @@ pub const Motion = struct {
 /// picture's right side points along.
 const Turn = struct { left: f32 = 0, raised: f32 = 0 };
 
-fn turnOf(feeling: *const Feeling) Turn {
+fn turnOf(feeling: *const Feeling, turn: math.Vec3) Turn {
     assert(@abs(feeling.right.length() - 1) < 1e-3);
     const weight = feeling.gravity.length();
     // In free fall there is no down.
@@ -259,9 +284,9 @@ fn turnOf(feeling: *const Feeling) Turn {
     // Level, even if the phone is held crooked.
     const side = feeling.right.sub(up.scale(feeling.right.dot(up)));
     return .{
-        .left = feeling.turn.dot(up),
+        .left = turn.dot(up),
         // On its end the phone has no level side, and only turning works.
-        .raised = if (side.length() > 0.2) feeling.turn.dot(side.normalize()) else 0,
+        .raised = if (side.length() > 0.2) turn.dot(side.normalize()) else 0,
     };
 }
 
@@ -553,6 +578,43 @@ test "motion: fast aiming, and a flick the other way, swing nothing" {
     hand.sweep(0.12, 7);
     hand.rest(60);
     try testing.expectEqual(0, hand.swings);
+}
+
+test "motion: the phone's own vibration is no tap, and the aim follows the hand through it" {
+    // As hard as a knuckle, and twisting the phone with every sample, while the
+    // hand turns 0.19 radians to the left.
+    var swings: [2]f32 = undefined;
+    for (&swings, [_]bool{ false, true }) |*most, told| {
+        var hand: Hand = undefined;
+        hand.initInPlace(0.3, 0);
+        hand.rest(20);
+        if (told) hand.motion.expectBuzz(hand.now_ns);
+        most.* = 0;
+        // One sample less than it may last.
+        for (0..BUZZ_NS / Hand.SAMPLE_NS - 1) |index| {
+            const way: f32 = if (index % 2 == 0) 1 else -1;
+            const before = hand.pitch;
+            hand.shake(v(1.5 * way, 0, 1), v(1.4 * way, 0.3 * way, 0));
+            most.* = @max(most.*, @abs(hand.pitch - before));
+        }
+        hand.rest(60);
+        // Untold, it takes the first jolt for a tap and holds the aim still.
+        try testing.expectEqual(@intFromBool(!told), hand.switches);
+        if (!told) continue;
+        try testing.expectApproxEqAbs(0.19 * TURN_GAIN, hand.yaw, 0.05);
+        // A tremor of 1.5 radians per second would swing it by 0.022 each time.
+        try testing.expect(most.* < 0.008);
+        // The vibration is over, and a tap is a tap again.
+        hand.knock();
+        hand.rest(60);
+        try testing.expectEqual(1, hand.switches);
+        // A flick swings even while it lasts.
+        hand.motion.expectBuzz(hand.now_ns);
+        hand.sweep(0.6, 7);
+        hand.sweep(-0.6, 4);
+        hand.rest(60);
+        try testing.expectEqual(1, hand.swings);
+    }
 }
 
 test "motion: the scope steadies the hand" {

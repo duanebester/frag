@@ -28,6 +28,9 @@ pub const Hit = struct {
     killed: bool,
 };
 
+/// What someone's hands feel of a fight, the weakest first.
+pub const Jolt = enum(u8) { hit, kill, hurt };
+
 /// One fighter lands at most one shot or swing per tick, so a reader that
 /// looks every frame has room to spare for a few blasts as well.
 pub const CAPACITY: u32 = 256;
@@ -67,6 +70,21 @@ pub const CombatLog = struct {
         assert(seen.* <= self.total);
         return hit;
     }
+
+    /// The strongest of the hits that `who` landed or took since `seen`, or
+    /// null for none. One frame can bring several, and a hand feels only one.
+    pub fn jolt(self: *const CombatLog, seen: *u64, who: u8) ?Jolt {
+        assert(who < vitals.HEALTH_TABLE_SIZE);
+        var strongest: ?Jolt = null;
+        for (0..CAPACITY) |_| {
+            const hit = self.next(seen) orelse break;
+            if (hit.attacker != who and hit.victim != who) continue;
+            const felt: Jolt = if (hit.victim == who) .hurt else if (hit.killed) .kill else .hit;
+            if (strongest == null or @backingInt(felt) > @backingInt(strongest.?)) strongest = felt;
+        }
+        assert(seen.* == self.total);
+        return strongest;
+    }
 };
 
 const testing = std.testing;
@@ -95,4 +113,24 @@ test "combat log: a reader sees every hit once, and skips only overwritten ones"
     var left: u32 = 0;
     while (log.next(&seen)) |_| left += 1;
     try testing.expectEqual(CAPACITY - 1, left);
+}
+
+test "combat log: a hand feels the strongest of its own hits, once" {
+    const log = try testing.allocator.create(CombatLog);
+    defer testing.allocator.destroy(log);
+    log.initInPlace();
+    var seen: u64 = 0;
+    const Case = struct { hits: []const [3]u8, felt: ?Jolt };
+    // Attacker, victim and whether it killed. The hand is number 5's.
+    for ([_]Case{
+        .{ .hits = &.{}, .felt = null },
+        .{ .hits = &.{.{ 1, 2, 1 }}, .felt = null },
+        .{ .hits = &.{.{ 5, 2, 0 }}, .felt = .hit },
+        .{ .hits = &.{ .{ 5, 2, 1 }, .{ 5, 3, 0 } }, .felt = .kill },
+        .{ .hits = &.{ .{ 1, 5, 0 }, .{ 5, 1, 1 }, .{ 1, 2, 0 } }, .felt = .hurt },
+    }) |case| {
+        for (case.hits) |hit| log.push(.{ .from = math.Vec3.zero, .attacker = hit[0], .victim = hit[1], .kind = .body, .killed = hit[2] == 1 });
+        try testing.expectEqual(case.felt, log.jolt(&seen, 5));
+        try testing.expectEqual(null, log.jolt(&seen, 5));
+    }
 }

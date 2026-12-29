@@ -38,6 +38,8 @@ const BUTTON_SLACK: f32 = 6;
 pub const Kit = struct {
     /// Turning the phone aims too (`motion.zig`).
     motion: bool = false,
+    /// Whether the phone vibrates when the player hits or is hit.
+    vibrates: bool = false,
     /// How far a near miss may bend onto a target, in radians, unless the player
     /// turns that off in the iPhone's settings (`build/ios.zig`).
     aim_help_rad: f32 = 0,
@@ -48,6 +50,7 @@ pub const Kit = struct {
 /// (`motion.zig`), and an empty gun reloads by itself.
 pub const HUNT: Kit = .{
     .motion = true,
+    .vibrates = true,
     // 20 cm at 20 m. A scripted hunter with unsteady hands then lands 36 shots
     // in a hundred instead of 26. Twice as much help makes it 50.
     .aim_help_rad = 0.01,
