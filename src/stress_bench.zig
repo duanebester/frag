@@ -966,6 +966,7 @@ fn buildUniforms() shaders.FrameUniforms {
         ),
         .sky = shaders.default_sky,
         .ground = shaders.default_ground,
+        .air = math.Vec4.init(0, 0, 0, 0),
     };
 }
 
