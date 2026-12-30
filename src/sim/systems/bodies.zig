@@ -31,11 +31,20 @@ const vitals = @import("../health.zig");
 pub const TOUCH_M: f32 = 2 * pawn.PLAYER_RADIUS;
 
 /// Arithmetic leaves this much of a step undone, and that is no reason to
-/// take back the rest.
+/// take back the rest. It is less than the skin that the sweep keeps off
+/// walls, so it needs no sweep of its own.
 const ROUNDING_M: f32 = 2e-5;
 /// Up a ramp the floor gives back part of the way out, at most half, so one
 /// try is not enough there. Neither is it between two enemies.
 const TRIES_MAX: u32 = 4;
+/// Whoever slips off a ledge onto somebody has the edge at their back, which
+/// gives back more than a ramp does, and they cannot stop where they are.
+const AIR_TRIES_MAX: u32 = 12;
+
+comptime {
+    assert(ROUNDING_M < capsule.SKIN_M);
+    assert(TRIES_MAX < AIR_TRIES_MAX);
+}
 
 /// Somebody in the way.
 pub const Body = struct {
@@ -83,11 +92,17 @@ pub fn enemiesOf(self: *const tick.SimState, slot: u32, room: *Room) []const Bod
 pub fn block(player: *pawn.Player, before: math.Vec3, enemies: []const Body, bvh: *const accel.Bvh) void {
     assert(before.isFinite());
     assert(enemies.len <= limits.MAX_PLAYERS);
-    for (0..TRIES_MAX) |_| {
+    const tries_max = if (player.on_ground) TRIES_MAX else AIR_TRIES_MAX;
+    for (0..tries_max) |_| {
         var clear = true;
         for (enemies) |*enemy| {
             const back = wayOut(player.position, before, enemy) orelse continue;
-            if (back.length() > ROUNDING_M) clear = false;
+            if (back.length() <= ROUNDING_M) {
+                // Beside a ledge a sweep would make millimetres of it.
+                player.position = player.position.add(back);
+                continue;
+            }
+            clear = false;
             shove(player, back, bvh);
         }
         if (clear) return;
@@ -224,12 +239,14 @@ test "bodies: a step beside an enemy does not press anybody into them" {
         .{ .position = at(9, 9, 0), .normal = up },     .{ .position = at(-9, 9, 0), .normal = up },
     }, &.{ 0, 1, 2, 0, 2, 3, 4, 5, 2, 4, 2, 3, 4, 5, 6, 4, 6, 7 });
 
-    const enemy = at(0.3, 0.9, 0.9);
     var command = input_state.zero_command;
     command.move_forward = 1;
-    for (0..20) |start| {
+    // From the floor and from on top of the step, and once almost head on, where
+    // it takes the most tries to get around.
+    for ([_]f32{ 0.1, 0.3 }) |aside| for ([_]f32{ 0.9, 1.1 }) |height| for (0..20) |start| {
+        const enemy = at(aside, 0.9, 0.9);
         var player: pawn.Player = undefined;
-        pawn.initInPlace(&player, at(0, 0.02 * @as(f32, @floatFromInt(start)), 0.9), std.math.pi / 2.0);
+        pawn.initInPlace(&player, at(0, 0.02 * @as(f32, @floatFromInt(start)), height), std.math.pi / 2.0);
         // The first tick only lifts them clear of the step.
         pawn.update(&player, &command, tick.TICK_PERIOD_S, bvh);
         for (0..limits.SIM_HZ) |_| {
@@ -240,5 +257,5 @@ test "bodies: a step beside an enemy does not press anybody into them" {
             const now = flatten(player.position.sub(enemy)).length();
             try testing.expect(now > allowed - 0.001);
         }
-    }
+    };
 }
