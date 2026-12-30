@@ -4,7 +4,7 @@
 .{
     .title = "PISTOL",
     .muzzle = .{ 0.17, 0, 0.009 },
-    .scope = .{ 0.03, 0, 0.0655 },
+    .scope = .{ 0.03, 0, 0.0618 },
     .sight = .holo,
     .zoom = 1.25,
     .shoots = .pistol,
@@ -34,12 +34,19 @@
         // The magazine fills the grip and shows its foot below it.
         .{ .box = .{ .from = .{ -0.004, 0, -0.04 }, .to = .{ -0.028, 0, -0.132 }, .from_half = .{ 0.016, 0.01 }, .to_half = .{ 0.016, 0.01 }, .material = .steel, .moves = .magazine } },
         .{ .box = .{ .from = .{ -0.028, 0, -0.131 }, .to = .{ -0.03, 0, -0.141 }, .from_half = .{ 0.026, 0.0155 }, .to_half = .{ 0.026, 0.0155 }, .material = .steel, .moves = .magazine } },
-        // Reflex sight: a low body with the ammo display on its back, and a
-        // hood of a sill, two walls and a roof.
-        .{ .box = .{ .from = .{ 0.01, 0, 0.0345 }, .to = .{ 0.054, 0, 0.0355 }, .from_half = .{ 0.0088, 0.0115 }, .to_half = .{ 0.0118, 0.0135 } } },
-        .{ .box = .{ .from = .{ 0.026, 0, 0.0492 }, .to = .{ 0.046, 0, 0.0492 }, .from_half = .{ 0.0018, 0.0182 }, .to_half = .{ 0.0018, 0.0182 } } },
-        .{ .box = .{ .from = .{ 0.028, 0.0173, 0.0645 }, .to = .{ 0.044, 0.0173, 0.0645 }, .from_half = .{ 0.0145, 0.0012 }, .to_half = .{ 0.0145, 0.0012 } } },
-        .{ .box = .{ .from = .{ 0.028, -0.0173, 0.0645 }, .to = .{ 0.044, -0.0173, 0.0645 }, .from_half = .{ 0.0145, 0.0012 }, .to_half = .{ 0.0145, 0.0012 } } },
-        .{ .box = .{ .from = .{ 0.028, 0, 0.0798 }, .to = .{ 0.044, 0, 0.0798 }, .from_half = .{ 0.0013, 0.0182 }, .to_half = .{ 0.0013, 0.0182 } } },
+        // Reflex sight, as wide as the slide so nothing sticks out past it: a
+        // low body with the ammo display on its back, and a hood of a sill, two
+        // walls, a roof and three facets round each upper corner.
+        .{ .box = .{ .from = .{ 0.01, 0, 0.0352 }, .to = .{ 0.054, 0, 0.0352 }, .from_half = .{ 0.0125, 0.0135 }, .to_half = .{ 0.0125, 0.0135 } } },
+        .{ .box = .{ .from = .{ 0.027, 0, 0.0492 }, .to = .{ 0.045, 0, 0.0492 }, .from_half = .{ 0.0018, 0.0135 }, .to_half = .{ 0.0018, 0.0135 } } },
+        .{ .box = .{ .from = .{ 0.027, 0.0123, 0.06 }, .to = .{ 0.045, 0.0123, 0.06 }, .from_half = .{ 0.01, 0.0012 }, .to_half = .{ 0.01, 0.0012 } } },
+        .{ .box = .{ .from = .{ 0.027, -0.0123, 0.06 }, .to = .{ 0.045, -0.0123, 0.06 }, .from_half = .{ 0.01, 0.0012 }, .to_half = .{ 0.01, 0.0012 } } },
+        .{ .box = .{ .from = .{ 0.027, 0.01192, 0.07061 }, .to = .{ 0.045, 0.01192, 0.07061 }, .from_half = .{ 0.00125, 0.0012 }, .to_half = .{ 0.00125, 0.0012 }, .roll_degrees = 22.5 } },
+        .{ .box = .{ .from = .{ 0.027, 0.01084, 0.07224 }, .to = .{ 0.045, 0.01084, 0.07224 }, .from_half = .{ 0.00125, 0.0012 }, .to_half = .{ 0.00125, 0.0012 }, .roll_degrees = 45 } },
+        .{ .box = .{ .from = .{ 0.027, 0.00921, 0.07332 }, .to = .{ 0.045, 0.00921, 0.07332 }, .from_half = .{ 0.00125, 0.0012 }, .to_half = .{ 0.00125, 0.0012 }, .roll_degrees = 67.5 } },
+        .{ .box = .{ .from = .{ 0.027, -0.01192, 0.07061 }, .to = .{ 0.045, -0.01192, 0.07061 }, .from_half = .{ 0.00125, 0.0012 }, .to_half = .{ 0.00125, 0.0012 }, .roll_degrees = -22.5 } },
+        .{ .box = .{ .from = .{ 0.027, -0.01084, 0.07224 }, .to = .{ 0.045, -0.01084, 0.07224 }, .from_half = .{ 0.00125, 0.0012 }, .to_half = .{ 0.00125, 0.0012 }, .roll_degrees = -45 } },
+        .{ .box = .{ .from = .{ 0.027, -0.00921, 0.07332 }, .to = .{ 0.045, -0.00921, 0.07332 }, .from_half = .{ 0.00125, 0.0012 }, .to_half = .{ 0.00125, 0.0012 }, .roll_degrees = -67.5 } },
+        .{ .box = .{ .from = .{ 0.027, 0, 0.0737 }, .to = .{ 0.045, 0, 0.0737 }, .from_half = .{ 0.0012, 0.0085 }, .to_half = .{ 0.0012, 0.0085 } } },
     },
 }
