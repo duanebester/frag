@@ -93,10 +93,32 @@ pub fn block(player: *pawn.Player, before: math.Vec3, enemies: []const Body, bvh
         if (clear) return;
     }
     // Between two enemies there may be no way around, so the whole step is
-    // off. Whoever is in the air keeps falling, or they would hang there.
-    const undo = before.sub(player.position);
-    shove(player, if (player.on_ground) undo else flatten(undo), bvh);
+    // off. A walker goes back to the very spot, without a sweep: whoever is
+    // wedged beside a ledge would be pushed off it, a little deeper into the
+    // enemy each tick.
+    if (player.on_ground) {
+        player.position = before;
+        return;
+    }
+    // Whoever is in the air keeps falling, or they would hang there. Lower
+    // down, a ledge may push them in deeper than the tries left them.
+    const tried = player.position;
+    shove(player, flatten(before.sub(tried)), bvh);
+    if (depth(player.position, before, enemies) > depth(tried, before, enemies)) player.position = tried;
     assert(player.position.isFinite());
+}
+
+/// How far a step from `before` to `position` went into the enemy it went
+/// into the most.
+fn depth(position: math.Vec3, before: math.Vec3, enemies: []const Body) f32 {
+    assert(position.isFinite());
+    var deepest: f32 = 0;
+    for (enemies) |*enemy| {
+        const back = wayOut(position, before, enemy) orelse continue;
+        deepest = @max(deepest, back.length());
+    }
+    assert(deepest >= 0);
+    return deepest;
 }
 
 /// How to get back out to where a step may end, or null if it already does.
@@ -181,4 +203,42 @@ test "bodies: nobody sinks into an enemy by pushing down a ramp" {
     const distance = flatten(player.position.sub(enemy)).length();
     try testing.expect(player.position.x() < 0);
     try testing.expectApproxEqAbs(TOUCH_M, distance, 0.005);
+}
+
+test "bodies: a step beside an enemy does not press anybody into them" {
+    // Whoever fought beside a low step was swept back into it each tick, and
+    // it pushed them out again on the enemy's side: 15 cm deep in a second.
+    // Everyone here starts pressed against the step at another height of its
+    // edge, and runs at an enemy who stands a little to one side.
+    const testing = std.testing;
+    const bvh = try testing.allocator.create(accel.Bvh);
+    defer testing.allocator.destroy(bvh);
+    accel.initInPlace(bvh);
+    const at = math.Vec3.init;
+    const up = math.Vec3.z_axis;
+    // 20 cm high up to y = 0, and the floor beyond it.
+    accel.buildFromMesh(bvh, &.{
+        .{ .position = at(-9, -9, 0.2), .normal = up }, .{ .position = at(9, -9, 0.2), .normal = up },
+        .{ .position = at(9, 0, 0.2), .normal = up },   .{ .position = at(-9, 0, 0.2), .normal = up },
+        .{ .position = at(-9, 0, 0), .normal = up },    .{ .position = at(9, 0, 0), .normal = up },
+        .{ .position = at(9, 9, 0), .normal = up },     .{ .position = at(-9, 9, 0), .normal = up },
+    }, &.{ 0, 1, 2, 0, 2, 3, 4, 5, 2, 4, 2, 3, 4, 5, 6, 4, 6, 7 });
+
+    const enemy = at(0.3, 0.9, 0.9);
+    var command = input_state.zero_command;
+    command.move_forward = 1;
+    for (0..20) |start| {
+        var player: pawn.Player = undefined;
+        pawn.initInPlace(&player, at(0, 0.02 * @as(f32, @floatFromInt(start)), 0.9), std.math.pi / 2.0);
+        // The first tick only lifts them clear of the step.
+        pawn.update(&player, &command, tick.TICK_PERIOD_S, bvh);
+        for (0..limits.SIM_HZ) |_| {
+            const before = player.position;
+            pawn.update(&player, &command, tick.TICK_PERIOD_S, bvh);
+            block(&player, before, &.{.{ .position = enemy }}, bvh);
+            const allowed = @min(flatten(before.sub(enemy)).length(), TOUCH_M);
+            const now = flatten(player.position.sub(enemy)).length();
+            try testing.expect(now > allowed - 0.001);
+        }
+    }
 }
