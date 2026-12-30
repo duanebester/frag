@@ -934,7 +934,7 @@ test "everything at once fits the instances set aside for it" {
     view.world = world;
     view.show_stats = true;
     view.scope = 1;
-    view.side_note = "BLUE IS FULL. YOU JOIN WHEN IT HAS ROOM";
+    view.side_note = "WRECKED 5 OF 5     8 HOGS LEFT     SUPPRESSOR WORN OUT";
     view.marks = &@as([limits.MAX_HUD_MARKS]Mark, @splat(.{ .position = math.Vec3.init(5, 0, 0), .left = 0.5, .hit_ns = 990 * MS }));
     for ([_]match.MatchPhase{ .live, .over }) |phase| {
         state.phase = phase;

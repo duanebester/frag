@@ -1,5 +1,6 @@
 //! What a hunt's server tells everybody besides the players and the match:
-//! which field is being played, what is left of the farm, and who squealed.
+//! which field is being played, what is left of the farm, who squealed, and whose
+//! suppressor is worn out.
 //!
 //! It goes out with every snapshot and says how things are, never what
 //! changed, so a lost packet costs nothing.
@@ -11,6 +12,7 @@
 //!   farm    : 4 x u8   (rams that each good still takes, two in a byte)
 //!   squeals : 8 x u8   (how often each hog has squealed, modulo 256)
 //!   field   : u32      (a hash of the finished field)
+//!   worn    : u8       (a bit for each guest whose suppressor is worn out)
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -19,12 +21,13 @@ const farms = @import("farm.zig");
 const limits = @import("../limits.zig");
 const plans = @import("plan.zig");
 
-pub const BYTES: u32 = 26;
+pub const BYTES: u32 = 27;
 
 comptime {
     assert(BYTES <= limits.MAX_NEWS_BYTES);
     assert(plans.GOODS == 8);
     assert(limits.MAX_HOGS == 8);
+    assert(limits.MAX_HUNTERS == 8);
     assert(farms.RAMS <= 15);
 }
 
@@ -34,6 +37,9 @@ pub const News = struct {
     farm: farms.Farm,
     squeals: [limits.MAX_HOGS]u8,
     field: u32,
+    /// Without the host, who knows. There is no room for how many shots are
+    /// left, so a guest counts its own.
+    worn: u8,
 };
 
 pub fn write(news: *const News) [BYTES]u8 {
@@ -50,6 +56,7 @@ pub fn write(news: *const News) [BYTES]u8 {
     }
     wire[14..22].* = news.squeals;
     std.mem.writeInt(u32, wire[22..26], news.field, .little);
+    wire[26] = news.worn;
     return wire;
 }
 
@@ -63,6 +70,7 @@ pub fn read(wire: []const u8) ?News {
         .farm = undefined,
         .squeals = wire[14..22].*,
         .field = std.mem.readInt(u32, wire[22..26], .little),
+        .worn = wire[26],
     };
     if (news.level == 0) return null;
     for (wire[10..14], 0..) |pair, index| {
@@ -76,7 +84,7 @@ pub fn read(wire: []const u8) ?News {
 const testing = std.testing;
 
 test "hunt news: what was written is read back, and a packet nobody would send is refused" {
-    var news: News = .{ .seed = 0xFEDC_BA98_7654_3210, .level = 513, .farm = .{ .left = .{ 8, 0, 1, 2, 3, 4, 5, 7 } }, .squeals = .{ 1, 2, 3, 4, 5, 6, 7, 255 }, .field = 0x89AB_CDEF };
+    var news: News = .{ .seed = 0xFEDC_BA98_7654_3210, .level = 513, .farm = .{ .left = .{ 8, 0, 1, 2, 3, 4, 5, 7 } }, .squeals = .{ 1, 2, 3, 4, 5, 6, 7, 255 }, .field = 0x89AB_CDEF, .worn = 0b0100_0001 };
     var wire = write(&news);
     try testing.expectEqualDeep(news, read(&wire).?);
     try testing.expectEqual(null, read(wire[0 .. BYTES - 1]));

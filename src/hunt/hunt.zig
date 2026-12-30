@@ -16,6 +16,7 @@ const memories = @import("memory.zig");
 const plans = @import("plan.zig");
 const shaders = @import("shaders.zig");
 const vision = @import("vision.zig");
+const wears = @import("wear.zig");
 
 const combat_hud = @import("../gfx/combat_hud.zig");
 const commands = @import("../game/input_state.zig");
@@ -90,6 +91,10 @@ pub const Hunt = struct {
     /// What the hunter sees through, and when they last changed it.
     seeing: vision.Vision,
     changed_ns: u64,
+    /// How the farm, the herd and the suppressor are doing, in words. Here
+    /// because a note has to outlast the call.
+    score: [SCORE_BYTES]u8,
+    score_len: u32,
     /// What the goggles paint this frame with.
     painted: vision.Context,
 
@@ -105,6 +110,7 @@ pub const Hunt = struct {
         self.seeing = .eyes;
         self.changed_ns = 0;
         self.pattered_ns = 0;
+        self.score_len = 0;
     }
 
     /// Ends the counsel's thread, which uses this memory.
@@ -197,7 +203,7 @@ fn hear(self: *Hunt, server: *const network.NetState) void {
     assert(self.shared);
     assert(server.mode == .client);
     const news = newspaper.read(server.news[0..server.news_len]) orelse return;
-    self.round.hear(&news, server.latest_decoded.?);
+    self.round.hear(&news, server.latest_decoded.?, server.client_handshake.response.client_id);
     // Whatever squealed before we came is over.
     if (!self.informed) self.heard = news.squeals;
     self.informed = true;
@@ -216,6 +222,7 @@ fn press(context: *anyopaque, state: *commands.InputState, now_ns: u64) void {
     if (self.shooter) |shooter| {
         if (shooter.bot_count > 0) lead(self, shooter, now_ns) else hear(self, shooter.net.?);
         show(self, shooter, now_ns);
+        self.score_len = @intCast(writeScore(&self.score, &.{ .wrecks = self.round.farm.wrecked(), .hogs = self.round.living, .quiet = if (state.settings.suppressor) self.round.wear.left[0] else null }).len);
     }
     const has_lamp = state.settings.flashlight;
     if (!has_lamp and self.seeing == .lamp) self.seeing = .eyes;
@@ -364,20 +371,26 @@ fn note(context: *const anyopaque, now_ns: u64) ?[]const u8 {
     const self: *const Hunt = @ptrCast(@alignCast(context));
     assert(self.changed_ns <= now_ns);
     if (self.changed_ns == 0 or now_ns - self.changed_ns >= NOTE_NS) {
-        return if (self.shooter == null) null else scores[@min(self.round.farm.wrecked(), farms.WRECKS_TO_WIN)][self.round.living];
+        return if (self.score_len == 0) null else self.score[0..self.score_len];
     }
     return self.seeing.note();
 }
 
-/// Written out ahead, because a note has to outlast the call.
-const scores = scores: {
-    @setEvalBranchQuota(20_000);
-    var words: [farms.WRECKS_TO_WIN + 1][limits.MAX_HOGS + 1][]const u8 = undefined;
-    for (&words, 0..) |*row, wrecks| for (row, 0..) |*line, left| {
-        line.* = std.fmt.comptimePrint("WRECKED {d} OF {d}     {d} HOG{s} LEFT", .{ wrecks, farms.WRECKS_TO_WIN, left, if (left == 1) "" else "S" });
-    };
-    break :scores words;
-};
+const SCORE_BYTES: u32 = 64;
+/// `quiet` is what the suppressor still muffles, or null for a hunter without.
+const Score = struct { wrecks: u32, hogs: u32, quiet: ?u8 };
+
+fn writeScore(buffer: *[SCORE_BYTES]u8, score: *const Score) []const u8 {
+    assert(score.hogs <= limits.MAX_HOGS);
+    var writer: std.Io.Writer = .fixed(buffer);
+    // The longest line has 54 letters.
+    writer.print("WRECKED {d} OF {d}     {d} HOG{s} LEFT", .{ @min(score.wrecks, farms.WRECKS_TO_WIN), farms.WRECKS_TO_WIN, score.hogs, if (score.hogs == 1) "" else "S" }) catch unreachable;
+    if (score.quiet) |left| {
+        assert(left <= wears.SHOTS);
+        if (left == 0) writer.writeAll("     SUPPRESSOR WORN OUT") catch unreachable else writer.print("     {d} QUIET SHOT{s}", .{ left, if (left == 1) "" else "S" }) catch unreachable;
+    }
+    return writer.buffered();
+}
 
 const testing = std.testing;
 
@@ -427,4 +440,11 @@ test "hunt: one press changes the light or the goggles once, says so for a momen
     state.vision_tapped = true;
     press(&self, &state, 70);
     try testing.expectEqual(.night, self.seeing);
+}
+
+test "hunt: the line on the farm and the herd names the suppressor only for who wears one" {
+    var buffer: [SCORE_BYTES]u8 = undefined;
+    try testing.expectEqualStrings("WRECKED 0 OF 5     1 HOG LEFT", writeScore(&buffer, &.{ .wrecks = 0, .hogs = 1, .quiet = null }));
+    try testing.expectEqualStrings("WRECKED 2 OF 5     8 HOGS LEFT     43 QUIET SHOTS", writeScore(&buffer, &.{ .wrecks = 2, .hogs = 8, .quiet = 43 }));
+    try testing.expectEqualStrings("WRECKED 5 OF 5     8 HOGS LEFT     SUPPRESSOR WORN OUT", writeScore(&buffer, &.{ .wrecks = 7, .hogs = 8, .quiet = 0 }));
 }

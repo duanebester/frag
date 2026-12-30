@@ -822,7 +822,7 @@ pub fn readyWeapon(rules: *const rulebook.Rules, weapon: *weapons.Weapon, comman
     assert(player.position.isFinite());
     // First, because how many rounds may be pending depends on it.
     weapon.automatic = rules.full_auto;
-    weapon.suppressed = rules.suppressors and command.handling.suppressor;
+    weapon.suppressed = rules.suppressors and command.handling.suppressor and !weapon.suppressor_worn;
     if (rules.two_guns) weapons.trade(weapon, command.weapon) else weapons.equip(weapon, command.weapon);
     weapons.holsterForSwing(weapon, command, player);
     if (rules.two_guns) assert(weapon.kind == command.weapon);

@@ -48,6 +48,10 @@ const NOD_RAD_S: f32 = 1.4;
 const NEAR_MISS_M: f32 = 5;
 /// From a gun with a suppressor it hears only the bullet, and only this close.
 const QUIET_MISS_M: f32 = 1.5;
+/// A hog minds a hunter with a suppressor as if he were this much farther off
+/// than one it can hear. So one who shoots loud can drive the herd to another
+/// who does not.
+const QUIET_M: f32 = 30;
 const HUNTER_NEAR_M: f32 = 9;
 /// How far shots are followed. Past the far hedge there is no hog.
 const SHOT_REACH_M: f32 = 140;
@@ -328,7 +332,7 @@ pub fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.Fram
     if (before == 0 or moved > TELEPORT_M) {
         hog.bale = null;
         settle(hog, me.position, t);
-    } else if (hog.mood != .charge) startle(self, hog, hp < before, t);
+    } else if (hog.mood != .charge) startle(self, hog, if (hp < before) attackerOf(self, slot) else null, t);
     follow(self, hog);
     ram(self, hog, me);
     decide(self, hog, t);
@@ -344,27 +348,50 @@ pub fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.Fram
 }
 
 /// Run from a wound, or from what is frightening. One in cover stays there
-/// unless the hunter comes for it, because it cannot be seen.
-fn startle(self: *const Herd, hog: *Hog, hurt: bool, t: u32) void {
+/// unless the hunter comes for it, because it cannot be seen. `wounder` is who
+/// has just hit it, if anybody.
+fn startle(self: *const Herd, hog: *Hog, wounder: ?u8, t: u32) void {
     assert(hog.hp > 0);
     assert(hog.mood != .charge);
     if (hog.mood == .fight) return;
-    if (provoked(self, hog, hurt)) |hunter| {
+    if (provoked(self, hog, wounder != null)) |hunter| {
         hog.prey = hunter;
         hog.bale = null;
         return rouse(self, hog, .fight);
     }
-    if (hurt) return bolt(self, hog, t);
+    const near = hunterNear(self, hog.position, HUNTER_NEAR_M);
+    if (wounder) |hunter| return bolt(self, hog, near orelse knownShooter(self, hunter), t);
     // A herd that raids together keeps its nerve. A stray hog does not.
     if (self.leader.order.kind == .raid) return;
     // One that already runs keeps its way, or a burst would turn it on the
     // spot.
     if (hog.mood == .bolt) return;
-    if (hunterNear(self, hog.position, HUNTER_NEAR_M) != null or (hog.mood != .cover and shotNear(self, hog.position))) bolt(self, hog, t);
+    if (near) |hunter| return bolt(self, hog, hunter, t);
+    if (hog.mood == .cover) return;
+    if (shotNear(self, hog.position)) |hunter| bolt(self, hog, knownShooter(self, hunter), t);
+}
+
+/// Who hit the hog in `slot` last. Somebody who has left since counts as the
+/// one it minds.
+fn attackerOf(self: *const Herd, slot: u32) u8 {
+    assert(slot < self.options.count);
+    const attacker = self.options.health.last_attacker[slot];
+    for (0..HUNTERS) |index| {
+        if (slotOf(@intCast(index)) == attacker) return @intCast(index);
+    }
+    assert(self.hogs[slot].prey < HUNTERS);
+    return self.hogs[slot].prey;
+}
+
+/// The hunter himself if a hog can tell where he shoots from, and otherwise
+/// null.
+fn knownShooter(self: *const Herd, hunter: u8) ?u8 {
+    assert(hunter < HUNTERS);
+    return if (self.hunters[hunter].quiet) null else hunter;
 }
 
 /// Keep to the hunter who matters most to a hog, which is the nearest one that
-/// lives. It does not turn from one to another for a few steps' difference, and
+/// lives, but rather one without a suppressor. It does not turn from one to another for a few steps' difference, and
 /// one that attacks stays with whom it chose.
 fn watch(self: *const Herd, hog: *Hog) void {
     assert(hog.hp > 0);
@@ -373,7 +400,7 @@ fn watch(self: *const Herd, hog: *Hog) void {
     var best = std.math.inf(f32);
     for (&self.hunters, 0..) |*hunter, index| {
         if (!hunter.present) continue;
-        const away = flatDistance(hog.position, hunter.position) - @as(f32, if (index == kept) SWITCH_M else 0);
+        const away = flatDistance(hog.position, hunter.position) + @as(f32, if (hunter.quiet) QUIET_M else 0) - @as(f32, if (index == kept) SWITCH_M else 0);
         // Farther than the field is long, so the living come first.
         const cost = if (hunter.hp > 0) away else away + 1000;
         if (cost >= best) continue;
@@ -450,7 +477,18 @@ fn provoked(self: *const Herd, hog: *const Hog, hurt: bool) ?u8 {
     var count: u32 = 0;
     for (self.hogs[0..self.options.count]) |*other| count += @intFromBool(other.hp > 0 and (other.mood == .fight or other.mood == .charge));
     if (count >= CHARGERS_MAX) return null;
-    return hunterNear(self, hog.position, if (hurt or count > 0) FIGHT_JOIN_M else FIGHT_M);
+    var nearest: ?u8 = null;
+    var limit: f32 = FIGHT_JOIN_M;
+    for (&self.hunters, 0..) |*hunter, index| {
+        // A hog has to come across one with a suppressor by itself. A wound
+        // does not tell it where he is, and a fight elsewhere even less.
+        const reach: f32 = if ((hurt or count > 0) and !hunter.quiet) FIGHT_JOIN_M else FIGHT_M;
+        if (!onFoot(self, @intCast(index), hog.position, @min(reach, limit))) continue;
+        nearest = @intCast(index);
+        // Nobody can be nearer than no distance at all.
+        limit = @max(flatDistance(hunter.position, hog.position), 1e-3);
+    }
+    return nearest;
 }
 
 /// Bring a hog's mood in line with the herd's order.
@@ -1015,16 +1053,21 @@ fn hunterNear(self: *const Herd, position: math.Vec3, reach: f32) ?u8 {
     return nearest;
 }
 
-fn shotNear(self: *const Herd, position: math.Vec3) bool {
+/// Whose bullet has just passed close by, or null. One that a hog can hear
+/// comes before one that it cannot.
+fn shotNear(self: *const Herd, position: math.Vec3) ?u8 {
     assert(position.isFinite());
-    for (&self.hunters) |*hunter| {
+    var quiet: ?u8 = null;
+    for (&self.hunters, 0..) |*hunter, index| {
         const line = hunter.shot orelse continue;
         const along = std.math.clamp(position.sub(line.origin).dot(line.direction), 0, hunter.shot_length);
         const nearest = line.origin.add(line.direction.scale(along));
         assert(nearest.isFinite());
-        if (nearest.sub(position).length() < @as(f32, if (hunter.quiet) QUIET_MISS_M else NEAR_MISS_M)) return true;
+        if (nearest.sub(position).length() >= @as(f32, if (hunter.quiet) QUIET_MISS_M else NEAR_MISS_M)) continue;
+        if (!hunter.quiet) return @intCast(index);
+        quiet = @intCast(index);
     }
-    return false;
+    return quiet;
 }
 
 /// Graze where it stands, for a while that differs each time.
@@ -1039,11 +1082,12 @@ fn settle(hog: *Hog, position: math.Vec3, t: u32) void {
 }
 
 /// Pick, out of a few places all over the field, the one that is most
-/// directly away from the hunter.
-fn bolt(self: *const Herd, hog: *Hog, t: u32) void {
+/// directly away from `hunter`. Null if it cannot tell where the danger is.
+/// Then it runs anywhere.
+fn bolt(self: *const Herd, hog: *Hog, hunter: ?u8, t: u32) void {
     assert(hog.hp > 0);
     const from = hog.position;
-    const away = headingTo(preyOf(self, hog), from);
+    const away = if (hunter) |index| headingTo(self.hunters[index].position, from) else rng.next_range_f32(&hog.random, -std.math.pi, std.math.pi);
     var best = -std.math.inf(f32);
     for (0..GOAL_TRIES) |_| {
         const place = math.Vec3.init(rng.next_range_f32(&hog.random, -44, 44), rng.next_range_f32(&hog.random, 14, 69), from.z());
@@ -1107,7 +1151,7 @@ fn decide(self: *const Herd, hog: *Hog, t: u32) void {
         // Those who charge jostle around the stand or keep their distance, and
         // that sorts itself out.
         const jostling = hog.mood == .charge and (hog.position.y() < STAND_Y or chargePace(self, hog) < 1);
-        if (stuck and !waiting and !jostling) return if (hog.mood == .wander) settle(hog, hog.position, t) else bolt(self, hog, t);
+        if (stuck and !waiting and !jostling) return if (hog.mood == .wander) settle(hog, hog.position, t) else bolt(self, hog, hog.prey, t);
     }
     // The herd's orders end these, and a wreck ends a raid.
     if (hog.mood == .cover or hog.mood == .charge or hog.mood == .fight) return;
@@ -1349,6 +1393,54 @@ test "hog: of two hunters it turns on the one who walks up to it, and runs from 
     meadow.health.hp[Meadow.FRIEND] = 0;
     meadow.step();
     try testing.expect(hog.mood != .fight);
+}
+
+test "hog: a wound from a quiet gun far off does not turn it on the hunter, a loud one does" {
+    for ([_]bool{ true, false }) |quiet| {
+        const meadow = try Meadow.init(1, 5);
+        defer testing.allocator.destroy(meadow);
+        const hog = &meadow.herd.hogs[0];
+        const player = &meadow.peer_players.players[0];
+        meadow.weapon.suppressed = quiet;
+        for (0..HZ) |_| meadow.step();
+        // On foot, too far off to be noticed and near enough for revenge.
+        meadow.hunter.position = player.position.add(math.Vec3.init(0, -0.5 * (FIGHT_M + FIGHT_JOIN_M), 0));
+        meadow.step();
+        try testing.expectEqual(.graze, hog.mood);
+        meadow.health.hp[0] -= 60;
+        meadow.health.last_attacker[0] = vitals.HOST_INDEX;
+        meadow.step();
+        try testing.expectEqual(@as(Mood, if (quiet) .bolt else .fight), hog.mood);
+    }
+}
+
+test "hog: loud shots drive hogs to the quiet hunter, from whichever side they come" {
+    // Both hunters are equally far from the hogs, one to the west and one to
+    // the east. Whoever shoots loud has them run to the other.
+    for ([_]f32{ -1, 1 }) |side| {
+        var toward: u32 = 0;
+        for (0..12) |seed| {
+            const meadow = try Meadow.init(1, seed);
+            defer testing.allocator.destroy(meadow);
+            const player = &meadow.peer_players.players[0];
+            player.position = math.Vec3.init(0, 40, player.position.z());
+            const loud = meadow.join(player.position.add(math.Vec3.init(25 * side, 0, 0)));
+            meadow.hunter.position = player.position.add(math.Vec3.init(-25 * side, 0, 0));
+            meadow.weapon.suppressed = true;
+            for (0..4) |_| meadow.step();
+            try testing.expectEqual(1, meadow.herd.hogs[0].prey);
+            const way = player.position.add(math.Vec3.init(0, 2, 0)).sub(pawn.eyePosition(loud));
+            loud.yaw = std.math.atan2(way.y(), way.x());
+            loud.pitch = std.math.atan2(way.z(), flatDistance(way, math.Vec3.zero));
+            meadow.peer_players.weapons[Meadow.FRIEND].shots_fired += 1;
+            const from = player.position.x();
+            meadow.step();
+            try testing.expectEqual(.bolt, meadow.herd.hogs[0].mood);
+            for (0..2 * HZ) |_| meadow.step();
+            toward += @intFromBool((player.position.x() - from) * side < 0);
+        }
+        try testing.expect(toward >= 11);
+    }
 }
 
 test "hog: a charge splits up between two hunters, and goes on to the other when one is down" {

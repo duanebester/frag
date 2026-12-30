@@ -31,6 +31,7 @@ const socket = @import("../platform/socket.zig");
 const tick = @import("../sim/tick.zig");
 const vitals = @import("../sim/health.zig");
 const skies = @import("weather.zig");
+const wears = @import("wear.zig");
 
 /// A day is this many levels long. The first starts by day and the last is
 /// played at night, and then a new day begins.
@@ -78,6 +79,9 @@ pub const Round = struct {
     night: f32,
     /// What the sky does on this level (`darken`).
     weather: skies.Weather,
+    /// How worn everybody's suppressor is. A client knows only its own, which
+    /// is the first.
+    wear: wears.Wear,
     /// Hogs that live. None comes back before the next level.
     living: u32,
     /// Whether the field for the next level stands already.
@@ -113,6 +117,7 @@ pub const Round = struct {
         self.squeals = @splat(0);
         self.night = nightOn(1, 0);
         self.weather = skies.over(0, 0);
+        self.wear.initInPlace();
         self.living = 0;
         self.ready = false;
         self.astray = false;
@@ -171,6 +176,7 @@ pub const Round = struct {
         defer darken(self);
         for (0..limits.MAX_HOGS) |_| self.squeals[self.herd.nextSqueal() orelse break] +%= 1;
         clearWrecks(self);
+        countShots(self);
         self.living = 0;
         for (sim.health.hp[0..self.hogs]) |hp| self.living += @intFromBool(hp > 0);
         if (self.memory.changed and sim.match.phase == .over) keep(self);
@@ -183,6 +189,7 @@ pub const Round = struct {
         if (self.ready or shown_ticks + BUILD_AHEAD_TICKS < limits.MATCH_OVER_TICKS) return;
         self.ready = true;
         self.level_number += 1;
+        if (isMorning(self.level_number)) self.wear.renew();
         plant(self, seed);
         log.note("hunt: level {d}, seed {d}\n", .{ self.level_number, seed });
     }
@@ -190,12 +197,12 @@ pub const Round = struct {
     /// What a server has to say about this round.
     pub fn tell(self: *const Round) newspaper.News {
         assert(self.level_number > 0);
-        return .{ .seed = self.seed, .level = @truncate(@max(self.level_number, 1)), .farm = self.farm, .squeals = self.squeals, .field = self.field };
+        return .{ .seed = self.seed, .level = @truncate(@max(self.level_number, 1)), .farm = self.farm, .squeals = self.squeals, .field = self.field, .worn = wornGuests(&self.wear) };
     }
 
     /// Follow what the server says, in its news and in the snapshot they came
-    /// with.
-    pub fn hear(self: *Round, news: *const newspaper.News, world: *const snapshot.WorldSnapshot) void {
+    /// with. `slot` is the one it gave to this client.
+    pub fn hear(self: *Round, news: *const newspaper.News, world: *const snapshot.WorldSnapshot, slot: u32) void {
         assert(self.hogs == 0);
         assert(world.player_count <= limits.MAX_PLAYERS);
         defer darken(self);
@@ -209,9 +216,13 @@ pub const Round = struct {
         }
         if (!over) self.ready = false;
         self.astray = news.field != self.field;
+        if (news.level != self.level_number and isMorning(news.level)) self.wear.renew();
         self.level_number = news.level;
         self.farm = news.farm;
         self.squeals = news.squeals;
+        // The packet decides the slot too.
+        const known = slot >= limits.MAX_HOGS and slot < limits.MAX_HOGS + limits.MAX_HUNTERS;
+        self.wear.countAsGuest(&self.ground.?.sim.weapon, known and news.worn >> @intCast(slot - limits.MAX_HOGS) & 1 != 0);
         self.living = 0;
         for (world.player_ids[0..world.player_count], world.players[0..world.player_count]) |id, *player| {
             self.living += @intFromBool(id < limits.MAX_HOGS and player.health > 0);
@@ -285,6 +296,19 @@ fn plant(self: *Round, seed: u64) void {
     assert(map.spawns.len == plans.entries.len + 1);
 }
 
+/// Wear down the suppressors of everybody who hunts here.
+fn countShots(self: *Round) void {
+    const ground = &self.ground.?;
+    assert(self.hogs > 0);
+    self.wear.count(0, &ground.sim.weapon);
+    const everybody = ground.peer_players;
+    for (1..wears.HUNTERS) |index| {
+        const slot = limits.MAX_HOGS + index - 1;
+        assert(slot < limits.MAX_NET_PLAYERS);
+        self.wear.count(@intCast(index), if (everybody.state[slot] == .active) &everybody.weapons[slot] else null);
+    }
+}
+
 fn clearWrecks(self: *Round) void {
     const ground = &self.ground.?;
     for (&self.cleared, 0..) |*gone, index| {
@@ -316,6 +340,21 @@ fn keep(self: *Round) void {
     const shelf = self.shelf orelse return;
     assert(shelf.home.len > 0);
     memories.save(shelf.io, shelf.home, &self.memory) catch |err| std.debug.print("warning: the herd forgets this level: {s}\n", .{@errorName(err)});
+}
+
+/// Whether a day begins with this level, and everybody gets a new suppressor.
+fn isMorning(level_number: u32) bool {
+    assert(level_number > 0);
+    return (level_number - 1) % DAY_LEVELS == 0;
+}
+
+/// A bit for each guest whose suppressor is worn out.
+fn wornGuests(wear: *const wears.Wear) u8 {
+    comptime assert(limits.MAX_HUNTERS == 8);
+    var worn: u8 = 0;
+    for (wear.left[1..], 0..) |left, guest| worn |= @as(u8, @intFromBool(left == 0)) << @intCast(guest);
+    assert(@popCount(worn) <= limits.MAX_HUNTERS);
+    return worn;
 }
 
 /// How dark it is on this level: -1 by day, 0 at dusk and 1 at night.

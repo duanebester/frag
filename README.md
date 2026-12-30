@@ -191,6 +191,10 @@ goes on.
   hog within five metres of the bullet and sends the herd into cover, which also
   keeps it off the farm. A suppressed one frightens only those within a metre and a
   half, so the others stay in the open and go on wrecking. It hits just as hard.
+  A hog that a suppressed shot wounds cannot tell where you are: it runs off
+  anywhere, and does not come for you unless you are within 16 metres. Everybody
+  gets one suppressor for each day of four levels, and it muffles 60 shots. The line at the
+  bottom shows how many are left, so save some for the night.
 - Flashlight. Off, N and the side tap skip it.
 
 Everybody in a game needs the same version of the app, or others may see and hear
@@ -203,6 +207,8 @@ somebody on the same Wi-Fi has started. iOS asks once whether the app may use th
 local network, and without that nobody finds anybody. Whoever starts the game
 runs the herd for up to eight guests. All of you defend one farm, but watch your
 fire: shots and swings hurt other hunters too, and killing one costs you a kill.
+Hogs run from whoever shoots at them loudly and pay less heed to a hunter with a
+suppressor, so one of you can drive them to the other.
 You may join in the middle of a level.
 
 A game lasts as long as its host's app is in front. Guests wait while it is not,

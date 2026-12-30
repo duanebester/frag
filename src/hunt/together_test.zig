@@ -81,7 +81,7 @@ const Phone = struct {
     fn follow(self: *Phone) void {
         self.hold();
         const net = self.peer.net;
-        if (newspaper.read(net.news[0..net.news_len])) |news| self.round.hear(&news, net.latest_decoded.?);
+        if (newspaper.read(net.news[0..net.news_len])) |news| self.round.hear(&news, net.latest_decoded.?, net.client_handshake.response.client_id);
         soak_peer.soakPeerClientStep(&self.peer, &commands.zero_command);
         const sim = &self.peer.sim;
         var room: bodies.Room = undefined;
@@ -153,6 +153,13 @@ test "hunt: guests share the host's field, farm, herd and victory, and one may c
     try testing.expect(!party.guests[1].?.round.farm.stands(3));
     try party.expectOneHunt();
 
+    // The first guest wears his suppressor out, and nobody else's.
+    party.host.round.wear.left[1] = 0;
+    party.run(limits.SIM_HZ / 2);
+    try testing.expect(sim.peer_players.?.weapons[limits.MAX_HOGS].suppressor_worn);
+    try testing.expect(first.peer.sim.weapon.suppressor_worn);
+    try testing.expect(!party.guests[1].?.peer.sim.weapon.suppressor_worn);
+
     // A dead guest is back on the stand, and a dead hog stays dead.
     for ([_]u32{ 0, limits.MAX_HOGS }) |slot| {
         sim.health.hp[slot] = 0;
@@ -166,6 +173,8 @@ test "hunt: guests share the host's field, farm, herd and victory, and one may c
     try testing.expect(@abs(back.x()) < 0.5);
     try testing.expect(@abs(back.y()) < 0.5);
     try testing.expectEqual(limits.MAX_HOGS - 1, first.round.living);
+    // With a new gun, and the same suppressor.
+    try testing.expect(first.peer.sim.weapon.suppressor_worn);
 
     // With the last hog everybody has won, not just the host.
     for (0..limits.MAX_HOGS) |slot| {

@@ -342,7 +342,9 @@ pub const Weapon = extern struct {
     /// Whether the gun wears a suppressor. It changes who hears a shot and not
     /// what the shot does. Decided like `automatic`.
     suppressed: bool = false,
-    _pad: [1]u8 = @splat(0),
+    /// Whether it muffles nothing any more, however much the player wants it to.
+    /// Only a game that lets suppressors wear out sets this, between ticks.
+    suppressor_worn: bool = false,
 };
 
 /// Twelve whole bursts, enough for two kills with some misses.
@@ -397,7 +399,7 @@ pub fn initInPlace(self: *Weapon) void {
     self.automatic = false;
     self.suppressed = false;
     self.spent = @splat(0);
-    self._pad = @splat(0);
+    self.suppressor_worn = false;
     assert(self.fire_cooldown_ticks == 0);
     assert(self.shots_fired == 0);
 }
