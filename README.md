@@ -487,6 +487,9 @@ zig build vopr -Doptimize=ReleaseSafe -- --match teams --seed 1234 --ticks 15360
 # Exercise disconnects and returns on the rooftop generated from seed 42
 zig build vopr -Doptimize=ReleaseSafe -- --map 42 --connections messy --seed 1234
 
+# Crowd people together among low steps, where enemies could sink into each other
+zig build vopr -Doptimize=ReleaseSafe -- --scenario scenarios/step_fight.zon
+
 # Compare reference arenas with deliberately broken variants
 zig build map-score -Doptimize=ReleaseFast
 ```

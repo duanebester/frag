@@ -1,0 +1,17 @@
+// A crowd fights hand to hand among low steps, on a bad connection. Beside a
+// step the way back from an enemy is blocked by the floor, which once pressed
+// people into each other. On a normal map that place and an enemy hardly ever
+// come together.
+//
+//   zig build vopr -Doptimize=ReleaseSafe -- --scenario scenarios/step_fight.zon
+.{
+    .map = "scenarios/step_yard.zon",
+    .clients = .{ .min = 5, .max = 9 },
+    .steps = .{
+        // Everyone is in the match before the first grenade flies: whoever joins
+        // hears nothing of those already in the air.
+        .{ .go_to = "steps" },
+        .{ .fight = .{ .seconds = 20 } },
+    },
+    .must_visit = .{"steps"},
+}
