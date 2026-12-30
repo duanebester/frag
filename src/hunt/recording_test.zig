@@ -44,13 +44,15 @@ const recordings = [_]Recording{
     .{ .version = 1, .rows = @embedFile("recordings/v1.bin") },
 };
 
-const STEPS: u32 = 7 * limits.SIM_HZ;
+const STEPS: u32 = 8 * limits.SIM_HZ + QUIET;
 /// By then the guest has joined and its clock runs with the host's.
 const SETTLED: u32 = 2 * limits.SIM_HZ;
-/// The last shots have to reach the other side before they are compared.
+/// The last shots have to reach the host before they are counted.
 const QUIET: u32 = limits.SIM_HZ / 2;
 const HEAD_BYTES: u32 = 5;
 const ROWS_MAX: u32 = 8 * STEPS;
+/// Ticks that a guest's shots are kept for, more than it is ever ahead.
+const AHEAD_MAX: u32 = 64;
 
 /// What the guest's player does. Every recording was made with this, so it can
 /// never change: add another script for something new.
@@ -66,10 +68,11 @@ fn script(step: u32) commands.FrameCommand {
     command.mouse_delta_x = if (part < 64) 6 else -2;
     command.mouse_delta_y = if (part < 32) 1 else 0;
     command.jump = if (part == 20 or part == 90) 1 else 0;
-    command.melee = @intFromBool(second == 3 and part == 70);
-    command.weapon = if (second < 2) .rifle else if (second < 3) .sniper else .pistol;
+    command.melee = @intFromBool(second == 5 and part == 70);
+    // Each gun shoots long enough to show how fast it is, the sniper twice.
+    command.weapon = if (second < 2) .rifle else if (second < 4) .sniper else .pistol;
     command.handling = .{ .reload = second == 1 and part > 100, .suppressor = second > 0 };
-    if (step + QUIET < STEPS and part % 40 < 30) command.fire = 1;
+    if (step + QUIET < STEPS) command.fire = 1;
     return command;
 }
 
@@ -152,7 +155,7 @@ const Rewrite = *const fn (bytes: []const u8, out: *[limits.MAX_PACKET_BYTES]u8)
 /// A whole game between two phones of this build. `rows` gets every packet as
 /// it was sent, and `rewrite` may put another in its place.
 fn play(host: *const End, guest: *const End, rows: ?*std.ArrayList(u8), rewrite: ?Rewrite) !void {
-    var settled: u64 = 0;
+    var watch: Watch = .{};
     for (0..STEPS) |index| {
         const step: u32 = @intCast(index);
         host.advance(step);
@@ -161,10 +164,10 @@ fn play(host: *const End, guest: *const End, rows: ?*std.ArrayList(u8), rewrite:
         try carry(host, guest, step, rows, rewrite);
         guest.phone.follow(&script(step));
         try carry(guest, host, step, rows, rewrite);
-        if (step == SETTLED) settled = guest.phone.peer.net.reconcile_counters.snapped_total;
+        try watch.look(guest, step);
         if (step > SETTLED) try testing.expect(guest.phone.peer.sim.player.position.z() > 3);
     }
-    try expectFollowed(guest, settled);
+    try watch.finish(guest);
     try expectHeard(host, guest.phone.peer.sim.weapon.shots_fired);
     try testing.expectEqualDeep(host.phone.round.level.plan, guest.phone.round.level.plan);
 }
@@ -187,21 +190,41 @@ fn carry(from: *const End, to: *const End, step: u32, rows: ?*std.ArrayList(u8),
     return error.TooManyRows;
 }
 
-/// The guest read all it was sent, stands on the host's field, and moved and
-/// shot as the host says it did. `settled` is how often it had been corrected
-/// when its clock was right.
-fn expectFollowed(guest: *const End, settled: u64) !void {
-    const peer = &guest.phone.peer;
-    const net = peer.net;
-    try testing.expectEqual(0, net.counters.delta_decode_errors_total);
-    try testing.expect(net.counters.deltas_decoded_total > STEPS - SETTLED);
-    try testing.expectEqual(limits.MAX_HOGS, guest.phone.round.living);
-    try testing.expect(!guest.phone.round.astray);
-    try testing.expect(net.reconcile_counters.in_sync_total > STEPS - SETTLED - QUIET);
-    try testing.expectEqual(settled, net.reconcile_counters.snapped_total);
-    try testing.expect(peer.sim.weapon.shots_fired > 10);
-    try testing.expectEqual(network.clientPlayer(net).?.shots_fired, peer.sim.weapon.shots_fired);
-}
+/// Compares what the guest predicts with what the host says about it.
+const Watch = struct {
+    /// How often it had been corrected when its clock was right.
+    settled: u64 = 0,
+    /// Shots it had fired after each of the last ticks.
+    shots: [AHEAD_MAX]u32 = @splat(0),
+
+    /// Call after every step of the guest.
+    fn look(self: *Watch, guest: *const End, step: u32) !void {
+        const peer = &guest.phone.peer;
+        const net = peer.net;
+        if (step <= SETTLED) self.settled = net.reconcile_counters.snapped_total;
+        const newest: u32 = @intCast(peer.sim.tick_index - 1);
+        self.shots[newest % AHEAD_MAX] = peer.sim.weapon.shots_fired;
+        if (step <= SETTLED) return;
+        const said = net.counters.latest_decoded_tick;
+        try testing.expect(said <= newest);
+        try testing.expect(newest - said < AHEAD_MAX);
+        // Tick by tick, because a gun that is a little faster may well end with
+        // as many shots.
+        try testing.expectEqual(network.clientPlayer(net).?.shots_fired, self.shots[said % AHEAD_MAX]);
+        try testing.expectEqual(self.settled, net.reconcile_counters.snapped_total);
+    }
+
+    /// The guest read all it was sent, and stands on the host's field.
+    fn finish(_: *const Watch, guest: *const End) !void {
+        const net = guest.phone.peer.net;
+        try testing.expectEqual(0, net.counters.delta_decode_errors_total);
+        try testing.expect(net.counters.deltas_decoded_total > STEPS - SETTLED);
+        try testing.expectEqual(limits.MAX_HOGS, guest.phone.round.living);
+        try testing.expect(!guest.phone.round.astray);
+        try testing.expect(net.reconcile_counters.in_sync_total > STEPS - SETTLED - QUIET);
+        try testing.expect(guest.phone.peer.sim.weapon.shots_fired > 20);
+    }
+};
 
 /// The host read all that the guest sent, and let it shoot as often as the
 /// guest thinks it did.
@@ -217,15 +240,15 @@ fn expectGuestFollows(rows: []const u8) !void {
     const guest = try End.guest();
     defer guest.deinit();
     var old: Rows = .{ .rest = rows };
-    var settled: u64 = 0;
+    var watch: Watch = .{};
     for (0..STEPS) |index| {
         const step: u32 = @intCast(index);
         guest.advance(step);
         try old.deliver(&guest, step);
         guest.phone.follow(&script(step));
-        if (step == SETTLED) settled = guest.phone.peer.net.reconcile_counters.snapped_total;
+        try watch.look(&guest, step);
     }
-    try expectFollowed(&guest, settled);
+    try watch.finish(&guest);
 }
 
 fn expectHostHears(rows: []const u8, shots: u32) !void {
