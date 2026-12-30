@@ -129,12 +129,6 @@ pub fn dipOf(pitch: f32) f32 {
 /// when it grazes, so only its pitch tells the two apart.
 pub const BRACED_PITCH: f32 = -(DIP_MAX + 0.2);
 
-pub fn isBraced(pitch: f32) bool {
-    comptime assert(BRACED_PITCH < -DIP_MAX);
-    assert(std.math.isFinite(pitch));
-    return pitch < (BRACED_PITCH - DIP_MAX) / 2;
-}
-
 /// How large the hog in each slot is, where 1 is the mesh as it is baked. The
 /// slot decides, because the server, everybody who joined and the rewinding of
 /// shots all know it, so none of them can take a hog for another size. The

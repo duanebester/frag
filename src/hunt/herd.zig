@@ -62,6 +62,9 @@ const FIGHT_JOIN_M: f32 = 35;
 const FIGHT_LOST_M: f32 = 45;
 /// Share of a player's run. Nobody gets away from it by walking backwards.
 const FIGHT_PACE: f32 = if (ON_PHONE) 1.1 else 1.45;
+/// A wounded hog gets no faster than this share of a player's run, whatever it
+/// does. A hunter who hit it once can then hit it again, or walk away from it.
+const LIMP: f32 = 0.5;
 /// Before it goes for him, a hog squeals and lowers its head for this long, so
 /// that he can turn around. The nod is quick, or he would not see it.
 const WARN_TICKS: u32 = 3 * HZ / 4;
@@ -1183,7 +1186,7 @@ fn press(self: *const Herd, hog: *const Hog, me: *const pawn.Player, t: u32) inp
     if (placed) return command;
     if (hog.mood == .charge) command.melee = @intFromBool(gores(me, hunter, melee.REACH_M));
     if (hog.mood == .fight) command.melee = @intFromBool(gores(me, hunter, FIGHT_DASH_M));
-    const pace: f32 = switch (hog.mood) {
+    const sound: f32 = switch (hog.mood) {
         .graze => unreachable,
         .wander => if (left > FAR_M) TROT else AMBLE,
         .raid => if (self.leader.order.kind == .raid) 1 else TROT,
@@ -1192,6 +1195,7 @@ fn press(self: *const Herd, hog: *const Hog, me: *const pawn.Player, t: u32) inp
         .charge => chargePace(self, hog),
         .cover => std.math.clamp(left / BRAKE_M, AMBLE, 1),
     };
+    const pace = if (hog.hp < vitals.MAX_HP) @min(sound, LIMP) else sound;
     // It walks where it faces, so it slows down until it faces its way.
     command.move_forward = if (@abs(turn) < 0.6) pace else pace * 0.4;
     assert(command.move_forward <= pawn.SPRINT_MAX);
@@ -1433,6 +1437,11 @@ test "hog: a shot close by or a wound makes it bolt, a shot far off does not" {
     meadow.health.hp[0] -= 10;
     meadow.step();
     try testing.expectEqual(.bolt, hog.mood);
+    // Half as fast as before, once it has turned.
+    for (0..HZ) |_| meadow.step();
+    const limps = player.position;
+    for (0..HZ) |_| meadow.step();
+    try testing.expectApproxEqAbs(0.5 * pawn.WALK_SPEED_M_S, flatDistance(limps, player.position), 0.3);
 }
 
 test "hog: one that the hunter walks up to turns on him, wounded or not, and never more than three do" {
@@ -1454,7 +1463,7 @@ test "hog: one that the hunter walks up to turns on him, wounded or not, and nev
     try testing.expect(flatDistance(first, squeal) < 0.1);
     for (0..WARN_TICKS - 2) |_| meadow.step();
     try testing.expect(flatDistance(squeal, players[0].position) < 0.3);
-    try testing.expect(anatomy.isBraced(players[0].pitch));
+    try testing.expect(players[0].pitch < -anatomy.DIP_MAX);
     try testing.expect(@abs(std.math.wrap(headingTo(players[0].position, meadow.hunter.position) - players[0].yaw, std.math.pi)) < 0.1);
     for (0..HZ / 2) |_| meadow.step();
     try testing.expect(flatDistance(squeal, players[0].position) > 1);

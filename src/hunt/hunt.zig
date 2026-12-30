@@ -118,7 +118,7 @@ pub const Hunt = struct {
         return .{
             .context = self,
             .species = &hog,
-            .rules = if (self.shared) &rules.shared_rules else &rules.rules,
+            .rules = &rules.rules,
             .radar = false,
             .map_msl = shaders.field_msl,
             .figure_msl = shaders.figure_msl,

@@ -3,7 +3,6 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const builtin = @import("builtin");
 
 const anatomy = @import("hog.zig");
 const limits = @import("../limits.zig");
@@ -17,27 +16,17 @@ const teams = @import("../sim/teams.zig");
 const vitals = @import("../sim/health.zig");
 const weapons = @import("../sim/weapons.zig");
 
-/// A round to the head kills a hog, except where `HARD_SKULL` says otherwise.
-/// So many rounds into the body kill a hog of the usual size, which is 0.6 s of
-/// steady fire. A larger one takes more and a smaller one fewer. With a player's
-/// numbers it would take fifteen, and it bolts at the first. When the rifle
-/// fired once for each pull it was five, and with that a rifle that fires on
-/// and on made the herd harmless.
-const ROUNDS_TO_KILL: f32 = 9;
+/// Rounds into the body that kill a hog of any size, from any gun. The first
+/// wounds it, and from then on it limps (`herd.zig`). One to the head is enough.
+const ROUNDS_TO_KILL: u16 = 2;
+const WOUND: u16 = std.math.divCeil(u16, vitals.MAX_HP, ROUNDS_TO_KILL) catch unreachable; // it is not 0
 /// Eight gores kill the hunter. With a player's numbers it would be two, and a
 /// charge was over before he could turn around.
 const DAMAGE_PER_GORE: u16 = 15;
 
-/// Faster than this a hog runs, with its skull in front. A trotting one is
-/// slower.
-const RUN_M_S: f32 = 4;
-/// Whether that skull stops a round, so that a head hit counts as one to the
-/// body. A hog that charges shows nothing but its head, and with a mouse every
-/// charge ended at the first shot. Aiming with a phone is hard enough.
-const HARD_SKULL = builtin.target.os.tag != .ios;
-
 comptime {
-    assert(RUN_M_S < pawn.WALK_SPEED_M_S);
+    assert(WOUND < vitals.MAX_HP);
+    assert(ROUNDS_TO_KILL * WOUND >= vitals.MAX_HP);
     assert(7 * @as(u32, DAMAGE_PER_GORE) < vitals.MAX_HP);
     assert(8 * @as(u32, DAMAGE_PER_GORE) >= vitals.MAX_HP);
     // Every hog, and every hunter but the one who fires.
@@ -56,15 +45,7 @@ pub const rules: rulebook.Rules = .{
     .beast_melee_damage = DAMAGE_PER_GORE,
     .beast_touch_m = anatomy.TOUCH_M,
     .spotFor = spotFor,
-    .appendVolumes = volumesWith(HARD_SKULL),
-};
-
-/// The same for people who hunt together over a network. A Mac's server may
-/// have only phones in it, so its hogs have the soft skull that phones need.
-pub const shared_rules: rulebook.Rules = shared: {
-    var changed = rules;
-    changed.appendVolumes = volumesWith(false);
-    break :shared changed;
+    .appendVolumes = appendVolumes,
 };
 
 /// Hunters always return to the stand, the map's first spawn, side by side.
@@ -94,33 +75,21 @@ comptime {
     }
 }
 
-/// Every hog has the same health, so its size changes what a round takes of it.
+/// The least that a round into the body does. A stronger gun keeps its own
+/// damage, which is still too little to kill at once.
 fn bodyDamageMin(target: u32) u16 {
     assert(target < vitals.HEALTH_TABLE_SIZE);
     // Another hunter takes what the gun does to anybody.
     if (target >= limits.MAX_HOGS) return 0;
-    const rounds: u16 = @intFromFloat(@round(ROUNDS_TO_KILL * anatomy.sizeOf(target)));
-    assert(rounds > 0);
-    return std.math.divCeil(u16, vitals.MAX_HP, rounds) catch unreachable; // `rounds` is not 0
-}
-
-fn volumesWith(comptime hard_skull: bool) *const fn (*[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, *u32, *const rulebook.Stance, u32) void {
-    return struct {
-        fn append(out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u32, hog: *const rulebook.Stance, id: u32) void {
-            appendVolumes(out, count, hog, id, hard_skull);
-        }
-    }.append;
+    return WOUND;
 }
 
 /// A hog's volumes lie in a row along its body, so unlike a person's they
 /// turn with it.
-fn appendVolumes(out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u32, hog: *const rulebook.Stance, id: u32, hard_skull: bool) void {
+fn appendVolumes(out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u32, hog: *const rulebook.Stance, id: u32) void {
     assert(count.* + anatomy.VOLUME_COUNT <= out.len);
     assert(id < snapshot.PLAYER_ID_HOST);
     const ground = hog.position.z() + anatomy.GROUND_Z;
-    const speed = @sqrt(hog.velocity.x() * hog.velocity.x() + hog.velocity.y() * hog.velocity.y());
-    // One that lowers its head to charge shows him the same bone.
-    const skull = hard_skull and (speed > RUN_M_S or anatomy.isBraced(hog.pitch));
     for (anatomy.volumes(anatomy.dipOf(hog.pitch), anatomy.sizeOf(id))) |volume| {
         out[count.*] = .{
             .centre = math.Vec3.init(
@@ -131,7 +100,7 @@ fn appendVolumes(out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u
             .height = volume.high - volume.low,
             .radius = volume.radius,
             .id = id,
-            .region = if (volume.head and !skull) .head else .body,
+            .region = if (volume.head) .head else .body,
             .shape = .cylinder,
         };
         count.* += 1;
@@ -229,16 +198,23 @@ test "hunt: with aim help a near miss hits the hog and the tracer shows it, and 
     }
 }
 
-test "hunt: a hog dies of one round to the head, or of nine from the rifle or five from the pistol to the body" {
+test "hunt: a hog of any size dies of one round to the head or two to the body, whatever the gun and however it moves" {
     // Broadside, eight metres ahead, so the head is on one side of the middle
     // and the rump on the other. Against a player the head shot would not kill
     // and the body would take fifteen.
-    const Case = struct { gun: snapshot.WeaponKind = .rifle, aside: f32, rounds: u32 };
+    const Case = struct { gun: snapshot.WeaponKind = .rifle, slot: u32 = 0, pitch: f32 = 0, aside: f32, rounds: u32 };
     for ([_]Case{
         .{ .aside = 0.80, .rounds = 1 },
-        .{ .aside = -0.80, .rounds = 9 },
+        .{ .aside = -0.80, .rounds = 2 },
         .{ .gun = .pistol, .aside = 0.80, .rounds = 1 },
-        .{ .gun = .pistol, .aside = -0.80, .rounds = 5 },
+        .{ .gun = .pistol, .aside = -0.80, .rounds = 2 },
+        .{ .gun = .sniper, .aside = 0.80, .rounds = 1 },
+        .{ .gun = .sniper, .aside = -0.80, .rounds = 2 },
+        // The smallest and the largest.
+        .{ .slot = 1, .aside = -0.60, .rounds = 2 },
+        .{ .slot = 7, .aside = -0.80, .rounds = 2 },
+        // About to charge, with its head down.
+        .{ .pitch = anatomy.BRACED_PITCH, .aside = 0.70, .rounds = 1 },
     }) |case| {
         var rig = try stand.TestRig.init(testing.allocator);
         defer rig.deinit(testing.allocator);
@@ -247,27 +223,28 @@ test "hunt: a hog dies of one round to the head, or of nine from the rifle or fi
         var stub: stand.FireWithViewTickStub = .{ .target_slot = 999, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
         driver.simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), stand.fireWithViewTickLookupFn);
         rig.sim.rules = &rules;
-        peers.peerActivate(pp, 0, math.Vec3.init(8, 0, 1), std.math.pi / 2.0);
+        peers.peerActivate(pp, case.slot, math.Vec3.init(8, 0, 1), std.math.pi / 2.0);
+        pp.players[case.slot].pitch = case.pitch;
         var cmd = input_state.zero_command;
         cmd.weapon = case.gun;
         for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
 
-        for (0..2 * limits.SIM_HZ) |index| {
+        for (0..3 * limits.SIM_HZ) |index| {
             // Eight taps a second.
             cmd.fire = if (index % 16 < 8) 1 else 0;
-            if (rig.sim.health.hp[0] == 0) break;
+            if (rig.sim.health.hp[case.slot] == 0) break;
             stand.aimLookAt(&rig.sim.player, math.Vec3.init(8, case.aside, 0.60));
             driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
         }
-        try testing.expectEqual(0, rig.sim.health.hp[0]);
+        try testing.expectEqual(0, rig.sim.health.hp[case.slot]);
         try testing.expectEqual(case.rounds, rig.sim.host_capsule_hits_landed);
     }
 }
 
-test "hunt: a hog can be hit as far as it reaches, and the larger it is the more rounds it takes" {
+test "hunt: a hog can be hit as far as it reaches, whatever its size" {
     // The usual hog reaches 0.99 m forward and 1.10 m up. The others are
     // measured against that, with their feet on the same ground.
-    for ([_]struct { slot: u32, size: f32, rounds: u32 }{ .{ .slot = 1, .size = 0.75, .rounds = 7 }, .{ .slot = 0, .size = 1, .rounds = 9 }, .{ .slot = 7, .size = 1.25, .rounds = 11 } }) |hog| {
+    for ([_]struct { slot: u32, size: f32 }{ .{ .slot = 1, .size = 0.75 }, .{ .slot = 0, .size = 1 }, .{ .slot = 7, .size = 1.25 } }) |hog| {
         const stance: rulebook.Stance = .{ .position = math.Vec3.init(8, 0, -anatomy.GROUND_Z), .velocity = math.Vec3.zero, .yaw = std.math.pi / 2.0, .pitch = 0 };
         var volumes: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
         var count: u32 = 0;
@@ -282,35 +259,6 @@ test "hunt: a hog can be hit as far as it reaches, and the larger it is the more
         }
         try testing.expectApproxEqAbs(0.99 * hog.size, front, 0.02);
         try testing.expectApproxEqAbs(1.10 * hog.size, top, 0.02);
-        const damage = rules.bodyDamageMin.?(hog.slot);
-        try testing.expect(damage * hog.rounds >= vitals.MAX_HP);
-        try testing.expect(damage * (hog.rounds - 1) < vitals.MAX_HP);
-    }
-}
-
-test "hunt: the skull of a hog that runs or is about to stops a round, and that of any other does not" {
-    // Whichever way it runs. A trot is 45 percent of a run, and one that grazes
-    // has its head as low as one that threatens.
-    var hog: pawn.Player = undefined;
-    pawn.initInPlace(&hog, math.Vec3.init(8, 0, 1), 0);
-    const Case = struct { velocity: math.Vec3, pitch: f32 = 0, heads: u32 };
-    for ([_]Case{
-        .{ .velocity = math.Vec3.zero, .heads = 1 },
-        .{ .velocity = math.Vec3.zero, .pitch = -anatomy.DIP_MAX, .heads = 1 },
-        .{ .velocity = math.Vec3.zero, .pitch = anatomy.BRACED_PITCH, .heads = 0 },
-        .{ .velocity = math.Vec3.init(0.45 * pawn.WALK_SPEED_M_S, 0, 0), .heads = 1 },
-        .{ .velocity = math.Vec3.init(0, 0, -pawn.WALK_SPEED_M_S), .heads = 1 },
-        .{ .velocity = math.Vec3.init(0, -pawn.WALK_SPEED_M_S, 0), .heads = 0 },
-    }) |case| {
-        hog.velocity = case.velocity;
-        hog.pitch = case.pitch;
-        var volumes: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
-        var count: u32 = 0;
-        rules.appendVolumes.?(&volumes, &count, &.of(&hog), 3);
-        try testing.expectEqual(anatomy.VOLUME_COUNT, count);
-        var heads: u32 = 0;
-        for (volumes[0..count]) |*volume| heads += @intFromBool(volume.region == .head);
-        try testing.expectEqual(case.heads > 0, heads > 0);
     }
 }
 
@@ -404,7 +352,7 @@ fn alwaysSwing(_: *anyopaque, _: u32, _: u64) ?input_state.FrameCommand {
 
 test "hunt: hunters can shoot one another, which costs a kill, but aim help never bends a shot onto a friend" {
     // A guest stands 6 m ahead, where a hog would die of one round to the head
-    // and nine to the body. His shield takes it instead, like a player's. The
+    // and two to the body. His shield takes it instead, like a player's. The
     // near miss is one that aim help turns into a hit on a hog.
     const Case = struct { aside: f32 = 0, height: f32, help: f32 = 0, shots: u32 = 1, left: u16, deaths: u16 = 0 };
     const one = vitals.MAX_HP - vitals.DAMAGE_PER_HIT;
@@ -421,7 +369,7 @@ test "hunt: hunters can shoot one another, which costs a kill, but aim help neve
         defer testing.allocator.destroy(pp);
         var stub: stand.FireWithViewTickStub = .{ .target_slot = 999, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
         driver.simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), stand.fireWithViewTickLookupFn);
-        rig.sim.rules = &shared_rules;
+        rig.sim.rules = &rules;
         rig.sim.host_aim_help_rad = case.help;
         rig.sim.match.frags[vitals.HOST_INDEX] = 3;
         const guest = limits.MAX_HOGS;

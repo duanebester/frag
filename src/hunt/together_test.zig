@@ -46,7 +46,7 @@ const Phone = struct {
         config.listen_endpoint.host_port = 24816;
         if (host) |endpoint| config.connect_endpoint = endpoint else config.beast_slots = limits.MAX_HOGS;
         try soak_peer.soakPeerInitInPlaceSimulated(&self.peer, testing.allocator, &self.bvh, config, 0, 1, wire, 0);
-        self.peer.sim.rules = &rules.shared_rules;
+        self.peer.sim.rules = &rules.rules;
         const ground: rounds.Ground = .{ .sim = &self.peer.sim, .peer_players = self.peer.peer_players, .pool = &self.pool, .bvh = &self.bvh };
         if (host == null) {
             self.round.start(&ground, .{ .context = self.peer.net, .lookup = network.netLookupInputForSim }, limits.MAX_HOGS);
