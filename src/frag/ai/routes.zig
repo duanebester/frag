@@ -635,8 +635,9 @@ pub const Walker = struct {
     straight: bool,
     jumped: bool,
     jump_cost: u32,
+    /// The last moves that failed on the way to this goal.
     failed: [FAILED_MOVES_MAX]Step,
-    failed_count: u32,
+    failed_total: u32,
     /// Had to plan and got no planner, or not for long enough.
     waiting: bool,
     /// A planner may still hold a search that is of use.
@@ -651,7 +652,7 @@ pub const Walker = struct {
         self.straight = true;
         self.jumped = false;
         self.jump_cost = 0;
-        self.failed_count = 0;
+        self.failed_total = 0;
         self.waiting = false;
         self.searching = false;
         assert(self.goal == null);
@@ -662,7 +663,7 @@ pub const Walker = struct {
         self.goal = goal;
         self.step_count = 0;
         self.step_index = 0;
-        self.failed_count = 0;
+        self.failed_total = 0;
         self.straight = true;
         self.searching = false;
         self.jump_cost = JUMP_COST_TICKS[random.next_u32_below(rng, JUMP_COST_TICKS.len)];
@@ -691,9 +692,11 @@ pub fn steer(walker: *Walker, planner: ?*Planner, self: *const Routes, player: *
             // The move itself was never tried, only the short way to it.
             if (cut) {
                 walker.straight = false;
-            } else if (walker.failed_count < FAILED_MOVES_MAX) {
-                walker.failed[walker.failed_count] = step;
-                walker.failed_count += 1;
+            } else {
+                // The oldest makes room, or a walker with a full memory would
+                // plan the move that just failed again, for good.
+                walker.failed[walker.failed_total % FAILED_MOVES_MAX] = step;
+                walker.failed_total += 1;
             }
             walker.step_count = 0;
             walker.step_index = 0;
@@ -1020,8 +1023,8 @@ fn spread(walker: *const Walker, planner: *Planner, self: *const Routes, from: u
 
 fn extraCost(walker: *const Walker, from: u32, move: u32) u32 {
     assert(move < MOVES);
-    assert(walker.failed_count <= FAILED_MOVES_MAX);
-    for (walker.failed[0..walker.failed_count]) |step| {
+    const remembered = @min(walker.failed_total, FAILED_MOVES_MAX);
+    for (walker.failed[0..remembered]) |step| {
         if (step.from == from and step.move == move) return FAILED_COST_TICKS;
     }
     return if (move >= HEADINGS) walker.jump_cost else 0;
@@ -1222,6 +1225,34 @@ test "walker: crosses open floor in a straight line, and still goes round a wall
         try testing.expect(walker.straight); // Nothing got in the way.
         if (rig == &open) try testing.expect(drift < 0.25) else try testing.expect(drift > 1);
     }
+}
+
+test "walker: finds a way round what blocks it, however often it failed before" {
+    // The end of a round holds everyone still for seconds, which a walker
+    // takes for one failed move after another. With its memory full of those
+    // it then has to learn about a wall that its routes know nothing of.
+    const known = try Rig.init(&yard(4), &.{});
+    defer known.deinit();
+    const real = try Rig.init(&(yard(4) ++ .{block(at(-0.25, -1.5, 0), at(0.25, 1.5, 4))}), &.{});
+    defer real.deinit();
+    const planner = try testing.allocator.create(Planner);
+    defer testing.allocator.destroy(planner);
+    planner.initInPlace(limits.MAX_ROUTE_PLACES);
+    var rng = random.init(7);
+    var walker: Walker = undefined;
+    walker.initInPlace();
+    walker.setGoal(nearestPlace(known.routes, at(2.5, 0, 0.9)), &rng);
+    var player: pawn.Player = undefined;
+    pawn.initInPlace(&player, at(-1, 0, 0.9), 0);
+    player.on_ground = true;
+    while (walker.failed_total < FAILED_MOVES_MAX) _ = steer(&walker, planner, known.routes, &player);
+    for (0..limits.SIM_HZ * 20) |_| {
+        const push = steer(&walker, planner, known.routes, &player);
+        if (push.arrived) break;
+        var command = input_state.zero_command;
+        steerCommand(&command, &player, push);
+        pawn.update(&player, &command, DT, real.bvh);
+    } else return error.NeverArrived;
 }
 
 test "walker: a turn to plan that comes while it is off the floor is not lost" {
