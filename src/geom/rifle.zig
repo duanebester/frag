@@ -24,7 +24,8 @@ const MATERIAL_COUNT = @typeInfo(Material).@"enum".field_names.len;
 /// Written to `position.w`. The bolt slides back on each shot. Flash
 /// pieces grow out of the muzzle and vanish within a few frames. The
 /// magazine drops out during a reload, and the front hand brings a new one.
-pub const Joint = enum(u8) { none = 0, bolt = 1, flash = 2, magazine = 3, hand = 4 };
+/// The suppressor is there only while the player has one on.
+pub const Joint = enum(u8) { none = 0, bolt = 1, flash = 2, magazine = 3, hand = 4, suppressor = 5 };
 
 pub const Piece = plates.Piece(Material, Joint);
 
@@ -196,6 +197,16 @@ const front_hand = [_]Piece{
     .{ .from = .{ -0.02, 0.150, -0.204 }, .to = .{ 0.140, 0.067, -0.104 }, .from_half = .{ 0.012, 0.030 }, .to_half = .{ 0.008, 0.022 }, .material = .shell, .joint = .hand },
 };
 
+/// How far a suppressor reaches past the muzzle. The flash and the tracers then
+/// start at its end.
+pub const SUPPRESSOR_M: f32 = 0.13;
+
+/// The same one for every gun, screwed on over the muzzle: a dark tube with a
+/// steel collar.
+const suppressor =
+    plates.rod(4, Piece{ .from = .{ -0.012, 0, 0 }, .to = .{ SUPPRESSOR_M, 0, 0 }, .from_half = @splat(0.018), .to_half = @splat(0.018), .joint = .suppressor }) ++
+    plates.rod(4, Piece{ .from = .{ -0.018, 0, 0 }, .to = .{ 0.004, 0, 0 }, .from_half = @splat(0.0192), .to_half = @splat(0.0192), .material = .steel, .joint = .suppressor });
+
 /// A star of thin spikes from the muzzle: solid geometry, so the flash needs
 /// no blending and no pass of its own.
 const flash_spikes = [_]Piece{
@@ -215,7 +226,7 @@ fn flashSpike(reach: [3]f32, half: f32) Piece {
 // Mesh
 // =============================================================================
 
-const PIECES_MAX = limits.MAX_GUN_PIECES + back_hand.len + front_hand.len + flash_spikes.len + 1;
+const PIECES_MAX = limits.MAX_GUN_PIECES + back_hand.len + front_hand.len + suppressor.len + flash_spikes.len + 1;
 
 /// Room to build one gun: about 640 KB, so it goes on the heap.
 pub const Workbench = struct {
@@ -233,6 +244,7 @@ pub noinline fn build(bench: *Workbench, gun: *const Gun) plates.Mesh {
     count = append(bench, count, gun.pieces, math.Vec3.zero);
     count = append(bench, count, &back_hand, math.Vec3.zero);
     count = append(bench, count, &front_hand, gun.fit.front_hand.sub(FRONT_HAND));
+    count = append(bench, count, &suppressor, gun.fit.muzzle);
     count = append(bench, count, &flash_spikes, gun.fit.muzzle);
     count = append(bench, count, &.{displayFace(&gun.fit)}, math.Vec3.zero);
     const vertices = bench.vertices[0 .. count * plates.PIECE_VERTS];

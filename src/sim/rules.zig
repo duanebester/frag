@@ -33,6 +33,8 @@ pub const Rules = struct {
     /// Whether a rifle fires for as long as the trigger is held, and not in
     /// bursts.
     full_auto: bool = false,
+    /// Whether anybody may put a suppressor on their gun.
+    suppressors: bool = false,
     /// How many of the first slots belong to beasts. Beasts do not heal, and
     /// do not hurt their own kind.
     beasts: u32 = 0,

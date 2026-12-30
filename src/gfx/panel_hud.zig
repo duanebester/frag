@@ -58,6 +58,7 @@ fn appendRow(frame: *hud.HudFrame, view: *const View, row: panels.Row) void {
         .tilt => "TILT TO AIM",
         .first_gun => "FIRST GUN",
         .second_gun => "SECOND GUN",
+        .suppressor => "SUPPRESSOR",
         .flashlight => "FLASHLIGHT",
     }, label, .left, paint(WHITE, 1));
     for (0..panels.CELLS) |place| {
@@ -74,7 +75,7 @@ fn appendCell(frame: *hud.HudFrame, view: *const View, cell: panels.Cell) void {
             1 => std.fmt.bufPrint(&number, "{d:.2}", .{view.chosen.sensitivity}) catch unreachable, // At most 10.00
             else => "+",
         },
-        .tilt, .flashlight => if (cell.place == 0) "ON" else "OFF",
+        .tilt, .suppressor, .flashlight => if (cell.place == 0) "ON" else "OFF",
         .first_gun, .second_gun => view.panel.offer.titles[cell.place].?,
     };
     assert(words.len > 0);
@@ -121,7 +122,7 @@ test "panel: with every row and the longest gun names it stays within its share 
     const frame = try testing.allocator.create(hud.HudFrame);
     defer testing.allocator.destroy(frame);
     var panel: panels.Panel = undefined;
-    panel.initInPlace(.{ .has_settings = true, .tilts = true, .titles = @splat("WWWWWWWWWWWW"), .flashlight = true });
+    panel.initInPlace(.{ .has_settings = true, .tilts = true, .titles = @splat("WWWWWWWWWWWW"), .suppressor = true, .flashlight = true });
     panel.open = true;
     // A small window and a large screen. `append` asserts the rest.
     for ([_]f32{ 600, 2234 }) |height_px| {

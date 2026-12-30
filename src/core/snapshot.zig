@@ -247,6 +247,8 @@ pub const WEAPON_KINDS: u32 = @typeInfo(WeaponKind).@"enum".field_names.len;
 pub const PLAYER_FLAG_ON_GROUND: u16 = 1 << 0;
 pub const PLAYER_FLAG_CROUCHED: u16 = 1 << 1;
 pub const PLAYER_FLAG_FIRING: u16 = 1 << 2;
+/// The gun wears a suppressor, so others hear its shots as such.
+pub const PLAYER_FLAG_SUPPRESSED: u16 = 1 << 13;
 /// Bits 3 and 4 hold the grenades a player has left. A client cannot work
 /// that out alone, because only the server knows when it died or respawned.
 const PLAYER_GRENADES_SHIFT: u4 = 3;

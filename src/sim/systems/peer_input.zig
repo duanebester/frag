@@ -112,7 +112,7 @@ fn applyOnePeerInput(
         cmd.fire = 0;
         cmd.melee = 0;
         cmd.grenade = 0;
-        cmd.reload = 0;
+        cmd.handling.reload = false;
         pp.weapons[slot].burst_remaining = 0;
     }
     const before = pp.players[slot].position;

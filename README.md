@@ -187,6 +187,10 @@ goes on.
   the flick still work.
 - The two guns you carry, out of honey badger, sniper and pistol. The pistol holds
   twelve rounds.
+- Suppressor, on whichever gun you hold. Off at first. A loud shot frightens every
+  hog within five metres of the bullet and sends the herd into cover, which also
+  keeps it off the farm. A suppressed one frightens only those within a metre and a
+  half, so the others stay in the open and go on wrecking. It hits just as hard.
 - Flashlight. Off, N and the side tap skip it.
 
 Everybody in a game needs the same version of the app, or others may see and hear

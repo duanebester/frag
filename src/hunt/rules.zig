@@ -39,6 +39,7 @@ pub const rules: rulebook.Rules = .{
     .bodyDamageMin = bodyDamageMin,
     .full_auto = true,
     .two_guns = true,
+    .suppressors = true,
     .grenades = false,
     .beasts = limits.MAX_HOGS,
     .friendly_fire = true,

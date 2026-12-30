@@ -356,7 +356,7 @@ const Vandal = struct {
             .melee = @intCast(rng.next_u32_below(random, 2)),
             .weapon = if (rng.next_u32_below(random, 2) == 0) .rifle else .sniper,
             .grenade = @intCast(rng.next_u32_below(random, 2)),
-            .reload = @intCast(rng.next_u32_below(random, 2)),
+            .handling = .{ .reload = rng.next_u32_below(random, 2) == 1 },
         };
     }
 

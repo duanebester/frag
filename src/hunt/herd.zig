@@ -46,6 +46,8 @@ const BOLT_TURN_RAD_S: f32 = 5.0;
 const NOD_RAD_S: f32 = 1.4;
 /// A bullet this close to a hog frightens it, and so does a hunter.
 const NEAR_MISS_M: f32 = 5;
+/// From a gun with a suppressor it hears only the bullet, and only this close.
+const QUIET_MISS_M: f32 = 1.5;
 const HUNTER_NEAR_M: f32 = 9;
 /// How far shots are followed. Past the far hedge there is no hog.
 const SHOT_REACH_M: f32 = 140;
@@ -203,10 +205,12 @@ const Hunter = struct {
     /// The line of a shot fired since the last tick.
     shot: ?math.Ray,
     shot_length: f32,
+    /// Whether that gun wears a suppressor.
+    quiet: bool,
 
     /// An empty place counts as the stand, which is what the herd watches
     /// while nobody hunts it.
-    const absent: Hunter = .{ .present = false, .position = hog_field.STAND, .yaw = std.math.pi / 2.0, .hp = 0, .shots = 0, .shot = null, .shot_length = 0 };
+    const absent: Hunter = .{ .present = false, .position = hog_field.STAND, .yaw = std.math.pi / 2.0, .hp = 0, .shots = 0, .shot = null, .shot_length = 0, .quiet = false };
 };
 
 /// The hunter at this machine.
@@ -250,7 +254,7 @@ pub const Herd = struct {
     /// until the model has been asked about it.
     closed: bool,
     outcome: ?counsels.Outcome,
-    /// The ticks of anybody's last shot and of the model's last answer.
+    /// The ticks of the last shot the herd heard and of the model's last answer.
     shot_at: ?u32,
     advised_at: u32,
     /// The tick being decided.
@@ -768,7 +772,9 @@ fn beginTick(self: *Herd, t: u32) void {
     for (&self.hunters, 0..) |*hunter, index| {
         notice(self, hunter, @intCast(index));
         present += @intFromBool(hunter.present);
-        if (hunter.shot != null) self.shot_at = t;
+        // The herd hides from guns it hears. Quiet ones leave it on the farm,
+        // where it is easier to hit and does more harm.
+        if (hunter.shot != null and !hunter.quiet) self.shot_at = t;
     }
     assert(present <= HUNTERS);
     if (t % THINK_TICKS == 0) lead(self, t);
@@ -793,7 +799,7 @@ fn notice(self: *Herd, hunter: *Hunter, index: u32) void {
         return;
     };
     const before = hunter.*;
-    hunter.* = .{ .present = true, .position = who.player.position, .yaw = who.player.yaw, .hp = self.options.health.hp[slot], .shots = who.weapon.shots_fired, .shot = null, .shot_length = 0 };
+    hunter.* = .{ .present = true, .position = who.player.position, .yaw = who.player.yaw, .hp = self.options.health.hp[slot], .shots = who.weapon.shots_fired, .shot = null, .shot_length = 0, .quiet = who.weapon.suppressed };
     if (!before.present) return;
     // Every hit counts. Few charges bring anybody down, and a herd that only
     // counted those would give up charging. What another hunter did teaches it
@@ -1016,7 +1022,7 @@ fn shotNear(self: *const Herd, position: math.Vec3) bool {
         const along = std.math.clamp(position.sub(line.origin).dot(line.direction), 0, hunter.shot_length);
         const nearest = line.origin.add(line.direction.scale(along));
         assert(nearest.isFinite());
-        if (nearest.sub(position).length() < NEAR_MISS_M) return true;
+        if (nearest.sub(position).length() < @as(f32, if (hunter.quiet) QUIET_MISS_M else NEAR_MISS_M)) return true;
     }
     return false;
 }
@@ -1426,9 +1432,19 @@ test "hog: a shot close by or a wound makes it bolt, a shot far off does not" {
     const way = start.add(math.Vec3.init(2, 0, 0)).sub(pawn.eyePosition(&meadow.hunter));
     meadow.hunter.yaw = std.math.atan2(way.y(), way.x());
     meadow.hunter.pitch = std.math.atan2(way.z(), @sqrt(way.x() * way.x() + way.y() * way.y()));
+    // Two metres off, it does not hear a gun with a suppressor, nor does the
+    // herd.
+    const heard = meadow.herd.shot_at;
+    meadow.weapon.suppressed = true;
+    meadow.weapon.shots_fired += 1;
+    meadow.step();
+    try testing.expectEqual(.graze, hog.mood);
+    try testing.expectEqual(heard, meadow.herd.shot_at);
+    meadow.weapon.suppressed = false;
     meadow.weapon.shots_fired += 1;
     meadow.step();
     try testing.expectEqual(.bolt, hog.mood);
+    try testing.expect(meadow.herd.shot_at.? > heard.?);
     for (0..2 * HZ) |_| meadow.step();
     // At a player's run, less the turn it had to make first.
     try testing.expect(flatDistance(start, player.position) > 7);

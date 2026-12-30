@@ -1500,7 +1500,7 @@ fn initPanel(self: *Engine, guns: []const rifle.Gun, has_settings: bool) void {
     assert(guns.len <= GUN_KINDS);
     var titles: [GUN_KINDS]?[]const u8 = @splat(null);
     for (guns) |*gun| titles[@backingInt(gun.kind)] = gun.title;
-    self.panel.initInPlace(.{ .has_settings = has_settings, .tilts = on_phone and self.touch.kit.motion, .titles = titles, .flashlight = self.game.light != null });
+    self.panel.initInPlace(.{ .has_settings = has_settings, .tilts = on_phone and self.touch.kit.motion, .titles = titles, .suppressor = self.game.rules.suppressors, .flashlight = self.game.light != null });
 }
 
 /// The first of `guns` is held at the start.

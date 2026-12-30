@@ -274,7 +274,7 @@ test "the reload key: ignored when full, waits for the burst, and a throw cancel
     var range: Range = undefined;
     try range.initInPlace();
     defer testing.allocator.destroy(range.bvh);
-    range.cmd.reload = 1;
+    range.cmd.handling.reload = true;
     range.step();
     try testing.expectEqual(null, reloadAge(&range.weapon));
 
@@ -286,7 +286,7 @@ test "the reload key: ignored when full, waits for the burst, and a throw cancel
     try testing.expectEqual(3, range.weapon.shots_fired);
     try testing.expectEqual(33, range.weapon.rounds);
 
-    range.cmd.reload = 0;
+    range.cmd.handling.reload = false;
     for (0..100) |_| range.step();
     range.weapon.throw_ticks = THROW_TICKS;
     range.step();

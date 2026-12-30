@@ -486,7 +486,7 @@ fn returnUnusedInput(state: *commands.InputState, frame_cmd: *const commands.Fra
     // A trigger still held needs no reminder, and one would outlast it.
     if (frame_cmd.fire > 0.5 and !state.held_mouse_left) state.fire_tapped = true;
     if (frame_cmd.grenade != 0) state.grenade_tapped = true;
-    if (frame_cmd.reload != 0) state.reload_tapped = true;
+    if (frame_cmd.handling.reload) state.reload_tapped = true;
     if (frame_cmd.jump != 0) state.jump_tapped = true;
 }
 
@@ -901,7 +901,8 @@ fn updateHud(self: *Engine, now_ns: u64, host_dead: bool) void {
     const firing = readFiringFlag(self);
 
     noteShots(self, now_ns);
-    const flash_intensity = gfx_hud.computeFlashIntensity(self.last_fire_ns, now_ns);
+    // A suppressor keeps the flash off the shooter's eyes.
+    const flash_intensity = if (self.sim.weapon.suppressed) 0 else gfx_hud.computeFlashIntensity(self.last_fire_ns, now_ns);
     noteHits(self, now_ns);
     const hitmarker_intensity = if (self.last_hit_killed)
         gfx_hud.computeKillMarkerIntensity(self.last_hit_ns, now_ns)
@@ -1118,6 +1119,7 @@ fn updateViewmodel(self: *Engine, now_ns: u64, host_dead: bool) void {
         .aiming = false,
         .rounds = self.sim.weapon.rounds,
         .weapon = self.sim.weapon.kind,
+        .suppressed = self.sim.weapon.suppressed,
     };
     // It stays off after a reload or a throw until the next click, so the
     // view never jumps closer by itself.

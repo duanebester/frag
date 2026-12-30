@@ -669,7 +669,7 @@ pub fn hostCommandForLiveness(
     out.fire = 0;
     out.melee = 0;
     out.grenade = 0;
-    out.reload = 0;
+    out.handling.reload = false;
     out.mouse_delta_x = 0;
     out.mouse_delta_y = 0;
     // Negative space (CLAUDE rule 11): the carry-along fields are
@@ -822,6 +822,7 @@ pub fn readyWeapon(rules: *const rulebook.Rules, weapon: *weapons.Weapon, comman
     assert(player.position.isFinite());
     // First, because how many rounds may be pending depends on it.
     weapon.automatic = rules.full_auto;
+    weapon.suppressed = rules.suppressors and command.handling.suppressor;
     if (rules.two_guns) weapons.trade(weapon, command.weapon) else weapons.equip(weapon, command.weapon);
     weapons.holsterForSwing(weapon, command, player);
     if (rules.two_guns) assert(weapon.kind == command.weapon);

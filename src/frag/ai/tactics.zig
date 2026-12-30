@@ -347,7 +347,7 @@ pub const Mind = struct {
             command.mouse_delta_y = aim.dy / 3;
             // In a quiet moment, so the next fight starts with a full rifle.
             const quiet = scene.t >= self.alert_until;
-            command.reload = @intFromBool(quiet and scene.rounds <= RELOAD_BELOW_ROUNDS);
+            command.handling.reload = quiet and scene.rounds <= RELOAD_BELOW_ROUNDS;
         }
         pathing.steerCommand(&command, scene.me, push);
         return command;

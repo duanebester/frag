@@ -30,7 +30,7 @@ pub const Box = struct {
     }
 };
 
-pub const Row = enum { sensitivity, tilt, first_gun, second_gun, flashlight };
+pub const Row = enum { sensitivity, tilt, first_gun, second_gun, suppressor, flashlight };
 const ROWS = @typeInfo(Row).@"enum".field_names.len;
 /// Next to one another in a row. One for every gun.
 pub const CELLS: u32 = 3;
@@ -62,6 +62,7 @@ pub const Offer = struct {
     tilts: bool,
     /// What each gun is called, or null for one that nobody can choose.
     titles: [snapshot.WEAPON_KINDS]?[]const u8,
+    suppressor: bool,
     flashlight: bool,
 };
 
@@ -135,6 +136,7 @@ pub const Panel = struct {
                 for (self.offer.titles) |title| count += @intFromBool(title != null);
                 break :titles count > 1;
             },
+            .suppressor => self.offer.suppressor,
             .flashlight => self.offer.flashlight,
         };
     }
@@ -144,7 +146,7 @@ pub const Panel = struct {
         if (!self.offers(cell.row)) return false;
         return switch (cell.row) {
             .sensitivity => true,
-            .tilt, .flashlight => cell.place < 2,
+            .tilt, .suppressor, .flashlight => cell.place < 2,
             .first_gun, .second_gun => cell.place < snapshot.WEAPON_KINDS and self.offer.titles[cell.place] != null,
         };
     }
@@ -200,6 +202,7 @@ pub fn isChosen(chosen: *const settings.Settings, cell: Cell) bool {
     return switch (cell.row) {
         .sensitivity => false,
         .tilt => chosen.tilt_aims == (cell.place == 0),
+        .suppressor => chosen.suppressor == (cell.place == 0),
         .flashlight => chosen.flashlight == (cell.place == 0),
         .first_gun => @backingInt(chosen.guns[0]) == cell.place,
         .second_gun => @backingInt(chosen.guns[1]) == cell.place,
@@ -216,6 +219,7 @@ fn choose(state: *keys.InputState, cell: Cell) void {
             for (0..2) |_| chosen.sensitivity = settings.nudged(chosen.sensitivity, if (cell.place == 0) .down else .up);
         },
         .tilt => chosen.tilt_aims = cell.place == 0,
+        .suppressor => chosen.suppressor = cell.place == 0,
         .flashlight => chosen.flashlight = cell.place == 0,
         .first_gun, .second_gun => {
             const kind: snapshot.WeaponKind = @fromBackingInt(@intCast(cell.place));
@@ -239,7 +243,7 @@ const Desk = struct {
     state: keys.InputState,
 
     fn initInPlace(self: *Desk, area: touch.Area) void {
-        self.panel.initInPlace(.{ .has_settings = true, .tilts = true, .titles = .{ "A", "B", "C" }, .flashlight = true });
+        self.panel.initInPlace(.{ .has_settings = true, .tilts = true, .titles = .{ "A", "B", "C" }, .suppressor = true, .flashlight = true });
         self.area = area;
         keys.initInPlace(&self.state);
         self.state.look_captured = true;
@@ -308,6 +312,10 @@ test "panel: every cell sets what it says" {
     try testing.expect(!desk.state.settings.flashlight);
     desk.choosing(.tilt, 0);
     try testing.expect(desk.state.settings.tilt_aims);
+    try testing.expect(!desk.state.settings.flashlight);
+    try testing.expect(!keys.takeFrame(&desk.state).handling.suppressor);
+    desk.choosing(.suppressor, 0);
+    try testing.expect(keys.takeFrame(&desk.state).handling.suppressor);
     try testing.expect(!desk.state.settings.flashlight);
     // Pistol second, then first, where the rifle was: they trade places.
     desk.choosing(.second_gun, 2);

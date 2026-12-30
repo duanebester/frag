@@ -6,7 +6,7 @@
 using namespace metal;
 
 struct Vertex {
-    float4 position; // w = joint: 1 bolt, 2 flash, 3 magazine, 4 hand
+    float4 position; // w = joint: 1 bolt, 2 flash, 3 magazine, 4 hand, 5 suppressor
     float4 normal;   // w = material
 };
 
@@ -15,7 +15,7 @@ struct ViewmodelUniforms {
     float4x4 hand;     // the front hand's move away from the handguard
     float4x4 magazine; // and the magazine's out of the rifle
     float4 sun;   // xyz = unit direction from the sun, w = ambient floor
-    float4 up;    // xyz = world up
+    float4 up;    // xyz = world up, w = length of the suppressor, 0 for none
     float4 eye;   // xyz = camera position, w = low round count
     float4 state; // flash size, flash roll, bolt travel in metres, rounds
     float4 muzzle;  // xyz, w = how much sun reaches the rifle
@@ -80,15 +80,19 @@ vertex VsRifleOut viewmodel_vertex(
     Vertex v = vertices[vid];
     float3 p = v.position.xyz;
     if (v.position.w == 1.0) p.x -= U.state.z;
+    // The mesh is built around the gun's own muzzle.
+    float3 bare = U.muzzle.xyz - float3(U.up.w, 0.0, 0.0);
+    // All in one point, which draws nothing.
+    if (v.position.w == 5.0 && U.up.w == 0.0) p = bare;
     if (v.position.w == 2.0) {
         // At size 0 the whole star is one point, which draws nothing.
         float c = cos(U.state.y), s = sin(U.state.y);
-        float3 spike = p - U.muzzle.xyz;
+        float3 spike = p - bare;
         spike.yz = float2(c * spike.y - s * spike.z, s * spike.y + c * spike.z);
         p = U.muzzle.xyz + spike * U.state.x;
     }
     float3 n = v.normal.xyz;
-    if (v.position.w >= 3.0) {
+    if (v.position.w == 3.0 || v.position.w == 4.0) {
         float4x4 move = v.position.w == 3.0 ? U.magazine : U.hand;
         p = (move * float4(p, 1.0)).xyz;
         n = (move * float4(n, 0.0)).xyz;

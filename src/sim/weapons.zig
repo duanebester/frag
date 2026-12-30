@@ -264,6 +264,8 @@ pub const SOUND_ID_KILL: u8 = 5;
 pub const SOUND_ID_RELOAD: u8 = 13;
 pub const SOUND_ID_SNIPER: u8 = 18;
 pub const SOUND_ID_PISTOL: u8 = 22;
+/// Any gun with a suppressor.
+pub const SOUND_ID_SUPPRESSED: u8 = 23;
 
 /// Voice priority for the gunshot, on the 0..255 scale used by
 /// `AudioEvent.voice_priority`. The mixer (Phase 7.5) will evict
@@ -337,7 +339,10 @@ pub const Weapon = extern struct {
     /// Rounds missing from each gun that is put away (`trade`). Counted this way
     /// round, a fresh weapon needs no word about the others.
     spent: [snapshot.WEAPON_KINDS]u8 = @splat(0),
-    _pad: [2]u8 = @splat(0),
+    /// Whether the gun wears a suppressor. It changes who hears a shot and not
+    /// what the shot does. Decided like `automatic`.
+    suppressed: bool = false,
+    _pad: [1]u8 = @splat(0),
 };
 
 /// Twelve whole bursts, enough for two kills with some misses.
@@ -390,6 +395,7 @@ pub fn initInPlace(self: *Weapon) void {
     self.reload_ticks = 0;
     self.kind = .rifle;
     self.automatic = false;
+    self.suppressed = false;
     self.spent = @splat(0);
     self._pad = @splat(0);
     assert(self.fire_cooldown_ticks == 0);
@@ -1138,7 +1144,7 @@ fn stepReload(weapon: *Weapon, inputs: UpdateInputs, out: *UpdateOutputs) void {
         return emitReloadClick(inputs, out);
     }
     weapon.reload_ticks -|= 1;
-    const wanted = weapon.rounds == 0 or (inputs.cmd.reload != 0 and weapon.rounds < full);
+    const wanted = weapon.rounds == 0 or (inputs.cmd.handling.reload and weapon.rounds < full);
     if (!wanted or hand_busy or weapon.burst_remaining > 0) return;
     weapon.reload_ticks = RELOAD_TICKS;
     emitReloadClick(inputs, out);
@@ -1213,7 +1219,7 @@ pub fn tryFireShot(
     const from_viewer = rings.hit_sparks != null;
     emitShotTracer(rings.tracers, inputs.player.yaw, eye, dir, shot, .{ .tick = tick_u32, .from_viewer = from_viewer, .radius_m = spec.tracer_radius_m });
     emitShotImpactFx(weapon, rings, shot, tick_u32);
-    emitShotAudio(out, spec.sound_id, eye, shot, inputs.tick_index);
+    emitShotAudio(out, if (weapon.suppressed) SOUND_ID_SUPPRESSED else spec.sound_id, eye, shot, inputs.tick_index);
 }
 
 /// Push the shot's tracer streak from the visual gun muzzle to the

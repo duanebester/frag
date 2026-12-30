@@ -121,6 +121,7 @@ fn writePlayerZero(self: *const SimState, buf: *snapshot.WorldSnapshot) void {
     var flags: u16 = 0;
     if (p.on_ground) flags |= snapshot.PLAYER_FLAG_ON_GROUND;
     flags |= snapshot.packGrenades(self.weapon.grenades) | snapshot.packRounds(self.weapon.rounds) | snapshot.packWeapon(self.weapon.kind);
+    if (self.weapon.suppressed) flags |= snapshot.PLAYER_FLAG_SUPPRESSED;
     if (self.weapon.event_flags & weapons.EVENT_FIRED_THIS_TICK != 0) {
         flags |= snapshot.PLAYER_FLAG_FIRING;
     }
@@ -269,6 +270,7 @@ fn writePeerSnapshotSlot(
     var flags: u16 = 0;
     if (p.on_ground) flags |= snapshot.PLAYER_FLAG_ON_GROUND;
     flags |= snapshot.packGrenades(w.grenades) | snapshot.packRounds(w.rounds) | snapshot.packWeapon(w.kind);
+    if (w.suppressed) flags |= snapshot.PLAYER_FLAG_SUPPRESSED;
     // Pass 8.7.5 — surface this tick's fire pulse so remote
     // clients can drive an edge-triggered muzzle flash on the
     // peer's body. CLAUDE rule 11: positive form ("the bit is

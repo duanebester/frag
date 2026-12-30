@@ -879,7 +879,7 @@ pub fn fightCommand(me: *const pawn.Player, target: ?math.Vec3) input_state.Fram
     assert(me.position.isFinite());
     var command = input_state.zero_command;
     const point = target orelse {
-        command.reload = 1;
+        command.handling.reload = true;
         return command;
     };
     const aim = ai_bot.aimAt(me, point);

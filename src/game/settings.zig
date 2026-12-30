@@ -24,6 +24,8 @@ pub const Settings = struct {
     /// What the player carries in a game that gives them two guns: the one in
     /// hand at first, and the other. Never the same twice.
     guns: [2]snapshot.WeaponKind = .{ .rifle, .sniper },
+    /// Whether their guns wear a suppressor, in a game that has them.
+    suppressor: bool = false,
     /// Whether they carry a flashlight, in a game that has one.
     flashlight: bool = true,
 
@@ -127,7 +129,7 @@ test "settings: what is written reads back, and nonsense is refused" {
     defer arena.deinit();
     var diagnostics: std.zon.parse.Diagnostics = undefined;
     var buffer: [256]u8 = undefined;
-    const chosen: Settings = .{ .sensitivity = 2.35, .tilt_aims = false, .guns = .{ .pistol, .rifle }, .flashlight = false };
+    const chosen: Settings = .{ .sensitivity = 2.35, .tilt_aims = false, .guns = .{ .pistol, .rifle }, .suppressor = true, .flashlight = false };
     const text = try write(&buffer, &chosen);
     const back = try parse(testing.allocator, arena.allocator(), try arena.allocator().dupeSentinel(u8, text, 0), &diagnostics);
     try testing.expectEqual(chosen, back);

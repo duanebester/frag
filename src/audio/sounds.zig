@@ -99,6 +99,16 @@ const sniper_pcm: [synth.samplesFor(0.800)]i16 = synth.gunshot(0x534E_4950, 0.80
 /// The pistol: the rifle's shot without its long tail.
 const pistol_pcm: [synth.samplesFor(0.200)]i16 = synth.gunshot(0x5049_5354, 0.200, 1); // seed "PIST"
 
+/// Any gun with a suppressor: a short breath of gas over a dull knock, without
+/// the crack and the echoes.
+const suppressed_pcm: [synth.samplesFor(0.140)]i16 = synth.envelope(
+    synth.mix(
+        synth.mix(synth.sine(165.0, 0.140, 0.34), synth.rumble(0x5355_5050, 0.140)), // seed "SUPP"
+        synth.noise(0x4841_5348, 0.140, 0.26), // seed "HASH"
+    ),
+    .{ .attack_ms = 1, .decay_ms = 125, .peak_gain = 1.0, .sustain_gain = 1.0 },
+);
+
 /// Bullet impact — softer 60 ms thunk at 600 Hz with a noise tail.
 /// The lower fundamental + slightly slower attack reads as "thump
 /// against something hard" rather than the high "pop" of fire.
@@ -294,7 +304,7 @@ const rain_pcm: [synth.samplesFor(1.600)]i16 = synth.envelope(
 pub fn pitchSpread(sound_id: u8) f32 {
     assert(sound_id < limits.MAX_SOUND_IDS);
     return switch (sound_id) {
-        FIRE, SNIPER, PISTOL => 0.035,
+        FIRE, SNIPER, PISTOL, SUPPRESSED => 0.035,
         IMPACT, SOUND_ID_CLINK => 0.08,
         SOUND_ID_STEP, SOUND_ID_OWN_STEP, SOUND_ID_JUMP, SOUND_ID_LAND, SOUND_ID_SQUEAL => 0.10,
         else => 0,
@@ -305,6 +315,7 @@ const FIRE: u8 = 1;
 const IMPACT: u8 = 2;
 const SNIPER: u8 = 18;
 const PISTOL: u8 = 22;
+const SUPPRESSED: u8 = 23;
 
 // =============================================================================
 // Sound metadata
@@ -380,6 +391,7 @@ const sounds: [limits.MAX_SOUND_IDS]Sound = .{
     .{ .pcm_ptr = &squeal_pcm, .pcm_len = squeal_pcm.len, .gain = 0.8 }, // 20 squeal
     .{ .pcm_ptr = &rain_pcm, .pcm_len = rain_pcm.len, .gain = 0.10 }, // 21 rain
     .{ .pcm_ptr = &pistol_pcm, .pcm_len = pistol_pcm.len, .gain = 0.8 }, // 22 pistol
+    .{ .pcm_ptr = &suppressed_pcm, .pcm_len = suppressed_pcm.len, .gain = 0.45 }, // 23 any gun, suppressed
 };
 
 /// Look up a sound by `sound_id`. Returns the silence sentinel for
@@ -499,7 +511,8 @@ test "totalBytes: sums all PCM lengths" {
         @as(u32, lift_pcm.len * @sizeOf(i16)) + // slot 19
         @as(u32, squeal_pcm.len * @sizeOf(i16)) + // slot 20
         @as(u32, rain_pcm.len * @sizeOf(i16)) + // slot 21
-        @as(u32, pistol_pcm.len * @sizeOf(i16)); // slot 22
+        @as(u32, pistol_pcm.len * @sizeOf(i16)) + // slot 22
+        @as(u32, suppressed_pcm.len * @sizeOf(i16)); // slot 23
     try testing.expectEqual(expected, totalBytes());
 }
 

@@ -95,6 +95,7 @@ pub const Gunfire = struct {
         var weapon: weapons.Weapon = undefined;
         weapons.initInPlace(&weapon);
         weapon.kind = snapshot.unpackWeapon(from.flags);
+        weapon.suppressed = from.flags & snapshot.PLAYER_FLAG_SUPPRESSED != 0;
         var targets: [limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget = undefined;
         const target_count = lagcomp.packShownCapsules(&self.shown, stage.sides, id, &targets);
         assert(target_count <= targets.len);
@@ -215,6 +216,11 @@ test "gunfire: a round shows once, from its shooter to whoever is in the way" {
     try testing.expect(tracers.tracers[1].end.y() < -6);
     try testing.expectEqual(1, scene.stage.rings.decals.count);
     try testing.expectEqual(weapons.SOUND_ID_SNIPER, scene.soundId().?);
+    try testing.expectEqual(weapons.SOUND_ID_IMPACT, scene.soundId().?);
+    shooter.shots_fired = 43;
+    shooter.flags |= snapshot.PLAYER_FLAG_SUPPRESSED;
+    scene.show();
+    try testing.expectEqual(weapons.SOUND_ID_SUPPRESSED, scene.soundId().?);
 }
 
 test "gunfire: a respawn, a stranger and the client's own rounds are silent" {

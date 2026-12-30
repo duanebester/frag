@@ -37,7 +37,7 @@
 //!     melee          : u8    (0 or 1)
 //!     weapon         : u8    (`WeaponKind`)
 //!     grenade        : u8    (0 or 1)
-//!     reload         : u8    (0 or 1)
+//!     handling       : u8    (bit 0 reload, bit 1 suppressor)
 //!
 //!   [ Wish (1 B) ]
 //!     side           : u8    (0 none, 1 west, 2 east)
@@ -184,7 +184,7 @@ pub const EncodeInputError = error{
 /// delta encoder (`snapshot_delta.encodeDelta` does the same).
 ///
 /// Field order is locked: forward, right, jump, fire, mouse_x,
-/// mouse_y, view_tick, melee, weapon, grenade, reload. Changing the order would silently
+/// mouse_y, view_tick, melee, weapon, grenade, handling. Changing the order would silently
 /// break every deployed client — pinned by the test
 /// `encode/decode round-trip` below plus the offset assertions
 /// inside `writeFloat32`.
@@ -210,9 +210,9 @@ pub fn encodeInput(cmd: input_state.FrameCommand, out: []u8) EncodeInputError!u3
     assert(cmd.grenade <= 1);
     out[28] = cmd.melee;
     out[29] = @backingInt(cmd.weapon);
-    assert(cmd.reload <= 1);
+    assert(cmd.handling._pad == 0);
     out[30] = cmd.grenade;
-    out[31] = cmd.reload;
+    out[31] = @bitCast(cmd.handling);
 
     return INPUT_PAYLOAD_BYTES;
 }
@@ -254,7 +254,7 @@ pub fn decodeInput(payload: []const u8) DecodeInputError!input_state.FrameComman
         // A newer client may know weapons this build does not.
         .weapon = std.enums.fromInt(snapshot.WeaponKind, payload[29]) orelse .rifle,
         .grenade = @intFromBool(payload[30] != 0),
-        .reload = @intFromBool(payload[31] != 0),
+        .handling = .{ .reload = payload[31] & 1 != 0, .suppressor = payload[31] & 2 != 0 },
     };
 
     // Validate every f32 field is finite. NaN propagation through
@@ -349,7 +349,7 @@ test "encode/decode round-trip preserves every field bit-exactly" {
         .melee = 1,
         .weapon = .sniper,
         // Differs from its neighbour `grenade`, so a swap shows.
-        .reload = 1,
+        .handling = .{ .suppressor = true },
     };
 
     var buf: [INPUT_PAYLOAD_BYTES]u8 = undefined;
@@ -370,7 +370,7 @@ test "encode/decode round-trip preserves every field bit-exactly" {
     buf[29] = 200;
     try testing.expectEqual(.rifle, (try decodeInput(&buf)).weapon);
     try testing.expectEqual(original.grenade, decoded.grenade);
-    try testing.expectEqual(original.reload, decoded.reload);
+    try testing.expectEqual(original.handling, decoded.handling);
 }
 
 test "a wish for a side survives the wire, and nonsense is no wish" {

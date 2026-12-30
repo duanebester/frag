@@ -115,6 +115,8 @@ const RELOAD_SETTLE: f32 = 13.0;
 const RELOAD_TURN_RAD: f32 = 0.45;
 const RELOAD_ROLL_RAD: f32 = 0.50;
 const RELOAD_RAISE_RAD: f32 = 0.10;
+/// The same with a suppressor on, whose far end would cover the crosshair.
+const RELOAD_RAISE_LONG_RAD: f32 = 0;
 /// Where that puts the underside of the magazine from the eye. Fixed on the
 /// screen and not on the rifle, because guns carry their magazines in front
 /// of the grip or behind it.
@@ -145,6 +147,9 @@ const SEAT_SETTLE: f32 = 14.0;
 /// A swing or a throw ends the reload at once, but the hand still has to
 /// travel back.
 const CANCEL_SETTLE: f32 = 20.0;
+
+/// Share of the flash that still leaves a suppressor.
+const SUPPRESSED_FLASH: f32 = 0.25;
 
 const AIM_SECONDS: f32 = 0.12;
 /// How far up the rifle is when the view through the scope takes over. It
@@ -209,6 +214,8 @@ pub const Viewmodel = struct {
     aim: f32,
     rounds: u8,
     low_rounds: u8,
+    /// Whether the gun wears a suppressor.
+    suppressed: bool,
 };
 
 /// How far a reload has moved the parts it moves. All 0 while the rifle is
@@ -279,6 +286,7 @@ pub const UpdateInputs = struct {
     /// Shown on the rifle.
     rounds: u8,
     weapon: snapshot.WeaponKind,
+    suppressed: bool,
 };
 
 /// Step the motion by one rendered frame.
@@ -325,6 +333,7 @@ pub fn update(self: *Viewmodel, inputs: UpdateInputs) void {
     self.tipped += (tip_target - self.tipped) * settled(RELOAD_SETTLE, step_s);
     self.shade += (@as(f32, if (inputs.shaded) 1 else 0) - self.shade) * settled(SHADE_SETTLE, step_s);
     self.rounds = inputs.rounds;
+    self.suppressed = inputs.suppressed;
     self.low_rounds = weapons.specOf(inputs.weapon).low_rounds;
 
     const aim_step = step_s / AIM_SECONDS;
@@ -410,6 +419,12 @@ pub fn feelBlasts(self: *Viewmodel, snap: *const snapshot.WorldSnapshot, eye: ma
     assert(@abs(self.shake_punch) <= BLAST_PUNCH);
 }
 
+/// Where shots leave the gun, in its own space.
+fn muzzleOf(self: *const Viewmodel) math.Vec3 {
+    assert(self.fit.muzzle.isFinite());
+    return if (self.suppressed) self.fit.muzzle.add(math.Vec3.x_axis.scale(rifle.SUPPRESSOR_M)) else self.fit.muzzle;
+}
+
 /// How far the barrel is from where the sim starts tracers, in the world.
 /// The sim does not know who is aiming, how the rifle swings, or where the
 /// barrel of this one ends.
@@ -417,7 +432,7 @@ pub fn barrelShift(self: *const Viewmodel, camera: *const gfx_camera.Camera) mat
     assert(self.aim >= 0);
     assert(self.aim <= 1);
     const axes = viewAxes(camera);
-    const move = aimMove(self).scale(ramp(self.aim)).add(self.carry.scale(looseness(self))).add(self.fit.muzzle.sub(rifle.MUZZLE));
+    const move = aimMove(self).scale(ramp(self.aim)).add(self.carry.scale(looseness(self))).add(muzzleOf(self).sub(rifle.MUZZLE));
     return axes.forward.scale(move.x()).add(axes.left.scale(move.y())).add(axes.up.scale(move.z()));
 }
 
@@ -450,11 +465,11 @@ pub fn uniforms(self: *const Viewmodel, camera: *const gfx_camera.Camera, aspect
         .hand = handMove(self),
         .magazine = math.Mat4.translation(math.Vec3.z_axis.scale(-self.swap.magazine_m)),
         .sun = math.Vec4.fromVec3(back.rotate(sun), shaders.default_ambient),
-        .up = math.Vec4.fromVec3(back.rotate(world_up), 0),
+        .up = math.Vec4.fromVec3(back.rotate(world_up), if (self.suppressed) rifle.SUPPRESSOR_M else 0),
         .eye = math.Vec4.fromVec3(back.rotate(pose.offset.neg()), @floatFromInt(self.low_rounds)),
         // A new roll each shot, by the golden angle so no two look alike.
-        .state = math.Vec4.init(@sqrt(flash), @as(f32, @floatFromInt(self.shots % 64)) * 2.4, @min(self.kick, 1.0) * BOLT_TRAVEL_M, @floatFromInt(self.rounds)),
-        .muzzle = math.Vec4.fromVec3(self.fit.muzzle, 1.0 - self.shade),
+        .state = math.Vec4.init(@sqrt(flash) * @as(f32, if (self.suppressed) SUPPRESSED_FLASH else 1), @as(f32, @floatFromInt(self.shots % 64)) * 2.4, @min(self.kick, 1.0) * BOLT_TRAVEL_M, @floatFromInt(self.rounds)),
+        .muzzle = math.Vec4.fromVec3(muzzleOf(self), 1.0 - self.shade),
         .display = self.fit.display,
         .tints = self.fit.tints,
     };
@@ -633,7 +648,7 @@ fn currentPose(self: *const Viewmodel) Pose {
     const bob_drop = @cos(2.0 * self.bob_angle) * BOB_DROP_M * self.bob_size * loose;
     const sway_yaw = self.sway_yaw * loose;
     // Turning about +Y by a positive angle points the barrel down.
-    const climb = kick * KICK_CLIMB_RAD + self.sway_pitch * loose - lowered * LOWER_RAD - self.toss * TOSS_DROP_RAD + self.tipped * RELOAD_RAISE_RAD;
+    const climb = kick * KICK_CLIMB_RAD + self.sway_pitch * loose - lowered * LOWER_RAD - self.toss * TOSS_DROP_RAD + self.tipped * @as(f32, if (self.suppressed) RELOAD_RAISE_LONG_RAD else RELOAD_RAISE_RAD);
     const roll = kick * KICK_ROLL_RAD * shotSide(self) + sway_yaw * 0.8 + self.swing * SWING_ROLL_RAD + self.toss * TOSS_ROLL_RAD + self.tipped * RELOAD_ROLL_RAD;
     const turn = math.Quat.fromAxisAngle(math.Vec3.z_axis, sway_yaw + self.swing * SWING_TURN_RAD + self.tipped * RELOAD_TURN_RAD)
         .mul(math.Quat.fromAxisAngle(math.Vec3.y_axis, -climb))
@@ -669,6 +684,7 @@ fn testInputs(now_ms: u64) UpdateInputs {
         .shaded = false,
         .rounds = 36,
         .weapon = .rifle,
+        .suppressed = false,
     };
 }
 
@@ -812,8 +828,8 @@ test "a reload shows the magazine leave and the hand bring one, on every gun" {
     const bench = try arena.allocator().create(rifle.Workbench);
     const camera = testCamera(0.7, -0.2);
     const exchange: usize = @intFromFloat(@ceil(MAGAZINE_NEW_S * 100.0));
-    for (guns.named) |entry| {
-        errdefer std.debug.print("gun: {s}\n", .{entry.name});
+    for (guns.named) |entry| for ([_]bool{ false, true }) |suppressed| {
+        errdefer std.debug.print("gun: {s} suppressed: {}\n", .{ entry.name, suppressed });
         var diagnostics: std.zon.parse.Diagnostics = undefined;
         var fault: guns.Fault = undefined;
         const gun = try guns.parse(testing.allocator, arena.allocator(), entry.source, &diagnostics, &fault);
@@ -821,6 +837,7 @@ test "a reload shows the magazine leave and the hand bring one, on every gun" {
         var self = restingViewmodel();
         self.fit = gun.fit;
         var inputs = testInputs(2000);
+        inputs.suppressed = suppressed;
         // Frames that show the whole magazine before and after the exchange.
         var shown = [_]u32{ 0, 0 };
         for (0..180) |step| {
@@ -833,7 +850,7 @@ test "a reload shows the magazine leave and the hand bring one, on every gun" {
             var at: usize = 0;
             while (at < model.vertices.len) : (at += 24) {
                 const joint: rifle.Joint = @fromBackingInt(@as(u8, @intFromFloat(model.vertices[at].position.v[3])));
-                if (joint == .flash) continue;
+                if (joint == .flash or (joint == .suppressor and !suppressed)) continue;
                 const seen = Seen.of(&drawn, model.vertices[at..][0..24]);
                 try testing.expect(!std.mem.allEqual(bool, &seen.beside, false));
                 if (joint == .magazine) whole = whole and seen.inside;
@@ -846,7 +863,7 @@ test "a reload shows the magazine leave and the hand bring one, on every gun" {
         // At least 50 ms each, so three frames at 60 Hz.
         try testing.expect(shown[0] >= 5);
         try testing.expect(shown[1] >= 5);
-    }
+    };
 }
 
 test "a swing during a reload sends the hand and the magazine home smoothly" {

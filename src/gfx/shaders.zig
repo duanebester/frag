@@ -968,7 +968,8 @@ pub const ViewmodelUniforms = extern struct {
     magazine: math.Mat4,
     /// `xyz` = unit direction from the sun. `.w` = ambient floor in [0,1].
     sun: math.Vec4,
-    /// `xyz` = world up; `.w` is 0.
+    /// `xyz` = world up; `.w` = how far a suppressor reaches past the gun's own
+    /// muzzle, 0 without one.
     up: math.Vec4,
     /// `xyz` = camera position; `.w` = the rounds from which the display is red.
     eye: math.Vec4,
@@ -976,7 +977,8 @@ pub const ViewmodelUniforms = extern struct {
     /// metres, rounds to show on the display.
     state: math.Vec4,
     /// The rest is `rifle.Fit`, which no frame changes, but for `muzzle.w`:
-    /// the share of the sun that reaches the rifle.
+    /// the share of the sun that reaches the rifle. The muzzle is the
+    /// suppressor's end while there is one.
     muzzle: math.Vec4,
     display: math.Vec4,
     tints: [rifle.TINTS.len]math.Vec4,

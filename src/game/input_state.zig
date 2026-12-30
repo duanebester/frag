@@ -432,6 +432,17 @@ fn applyKeyUp(self: *InputState, ke: input.KeyEvent) void {
 // Per-frame command snapshot
 // =============================================================================
 
+/// What the player does with the gun besides firing it. One byte, because the
+/// command has no other left.
+pub const Handling = packed struct(u8) {
+    /// The reload button. Read by `sim/weapons.zig`.
+    reload: bool = false,
+    /// Whether the gun wears a suppressor. It rides in every command like
+    /// `weapon`, and the game's rules say whether there are any.
+    suppressor: bool = false,
+    _pad: u6 = 0,
+};
+
 /// One frame's worth of input handed to the sim. Lives one step
 /// downstream of `InputState`: the engine snapshots `InputState`
 /// into `FrameCommand` once per frame, then `tickAdvance` divides
@@ -488,8 +499,7 @@ pub const FrameCommand = extern struct {
     weapon: snapshot.WeaponKind = .rifle,
     /// Throw button: 0 or 1. Read by `sim/systems/grenade.zig`.
     grenade: u8 = 0,
-    /// Reload button: 0 or 1. Read by `sim/weapons.zig`.
-    reload: u8 = 0,
+    handling: Handling = .{},
 };
 
 comptime {
@@ -503,7 +513,7 @@ comptime {
     assert(@offsetOf(FrameCommand, "melee") == 28);
     assert(@offsetOf(FrameCommand, "weapon") == 29);
     assert(@offsetOf(FrameCommand, "grenade") == 30);
-    assert(@offsetOf(FrameCommand, "reload") == 31);
+    assert(@offsetOf(FrameCommand, "handling") == 31);
 }
 
 /// All-zero frame command. Used by tests + the replay determinism
@@ -541,7 +551,7 @@ pub fn takeFrame(self: *InputState) FrameCommand {
         .melee = @intFromBool(self.held_melee or self.melee_tapped),
         .weapon = self.weapon,
         .grenade = @intFromBool(self.grenade_tapped),
-        .reload = @intFromBool(self.held_reload or self.reload_tapped),
+        .handling = .{ .reload = self.held_reload or self.reload_tapped, .suppressor = self.settings.suppressor },
     };
     self.melee_tapped = false;
     self.fire_tapped = false;
@@ -875,14 +885,14 @@ test "a reload tap is sent once, and holding the key keeps asking" {
     var s: InputState = undefined;
     initInPlace(&s);
     applyEvent(&s, keyDown(KEY_R));
-    try testing.expectEqual(1, takeFrame(&s).reload);
-    try testing.expectEqual(1, takeFrame(&s).reload);
+    try testing.expect(takeFrame(&s).handling.reload);
+    try testing.expect(takeFrame(&s).handling.reload);
     applyEvent(&s, keyUp(KEY_R));
-    try testing.expectEqual(0, takeFrame(&s).reload);
+    try testing.expect(!takeFrame(&s).handling.reload);
     applyEvent(&s, keyDown(KEY_R));
     applyEvent(&s, keyUp(KEY_R));
-    try testing.expectEqual(1, takeFrame(&s).reload);
-    try testing.expectEqual(0, takeFrame(&s).reload);
+    try testing.expect(takeFrame(&s).handling.reload);
+    try testing.expect(!takeFrame(&s).handling.reload);
 }
 
 test "FrameCommand size and alignment are wire-format-stable" {
