@@ -40,6 +40,7 @@ const input_packet = @import("input_packet.zig");
 const input_state = @import("../game/input_state.zig");
 const match_board = @import("match_board.zig");
 const packet = @import("packet.zig");
+const sections = @import("sections.zig");
 const snapshot_delta = @import("snapshot_delta.zig");
 const snapshot_history = @import("snapshot_history.zig");
 const teams = @import("../sim/teams.zig");
@@ -161,6 +162,7 @@ pub fn forgetConnection(self: *NetState) void {
     match_board.clear(&self.board);
     self.board_tick = 0;
     self.news_len = 0;
+    self.terrain_len = 0;
     // They name slots of the old connection.
     self.hits_taken = self.hits_heard.total;
     self.throws_taken = self.throws_heard.total;
@@ -197,10 +199,15 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
     const dst = self.decode_scratch orelse return;
     assert(self.latest_decoded != null);
 
+    const parts = sections.read(payload) catch {
+        self.counters.delta_decode_errors_total += 1;
+        return;
+    };
+    const delta = parts.get(.players);
     // Peek the baseline_tick from the header to look up our own
     // history. CLAUDE rule 18: this exact field offset is pinned
     // in `snapshot_delta.zig`'s wire format doc.
-    if (payload.len < snapshot_delta.HEADER_BYTES) {
+    if (delta.len < snapshot_delta.HEADER_BYTES) {
         self.counters.delta_decode_errors_total += 1;
         return;
     }
@@ -212,29 +219,28 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
     // exactly that as a `BaselineMissing` decode error (seed
     // 0xB1ED52617467A76B, 37-90 ms latency). Duplicates take this path
     // too, so they no longer use up history slots.
-    const delta_tick = std.mem.readInt(u32, payload[0..4], .little);
+    const delta_tick = std.mem.readInt(u32, delta[0..4], .little);
     if (delta_tick <= self.counters.latest_decoded_tick) {
         self.counters.deltas_dropped_stale_total += 1;
         return;
     }
     assert(delta_tick != 0);
     var feed: hit_feed.Received = undefined;
-    hit_feed.read(payload, delta_tick, &feed) catch {
+    hit_feed.read(parts.get(.hits), delta_tick, &feed) catch {
         self.counters.delta_decode_errors_total += 1;
         return;
     };
+    // From a newer server they may be longer than anything we could read.
+    const news = parts.get(.news)[0..@min(parts.get(.news).len, limits.MAX_NEWS_BYTES)];
+    const terrain = parts.get(.terrain)[0..@min(parts.get(.terrain).len, limits.MAX_TERRAIN_BYTES)];
     // Before the delta, which may fail for want of its baseline: the
-    // server takes this packet as proof that its hits arrived.
+    // server takes this packet as proof that its hits and terrain arrived.
     hearHits(self, &feed);
-    const around_news = snapshot_delta.HEADER_BYTES + match_board.BOARD_BYTES + 1;
-    const news_len: u8 = if (feed.rest.len > 0) feed.rest[feed.rest.len - 1] else 0;
-    if (news_len > limits.MAX_NEWS_BYTES or feed.rest.len < around_news + news_len) {
-        self.counters.delta_decode_errors_total += 1;
-        return;
+    if (terrain.len > 0) {
+        @memcpy(self.terrain[0..terrain.len], terrain);
+        self.terrain_len = @intCast(terrain.len);
     }
-    const news = feed.rest[feed.rest.len - 1 - news_len ..][0..news_len];
-    const delta_bytes = feed.rest.len - 1 - news_len - match_board.BOARD_BYTES;
-    const baseline_tick = std.mem.readInt(u32, payload[4..8], .little);
+    const baseline_tick = std.mem.readInt(u32, delta[4..8], .little);
     const baseline_opt: ?*const snapshot.WorldSnapshot = if (baseline_tick == 0)
         null
     else
@@ -245,17 +251,17 @@ fn clientDecodeSnapshot(self: *NetState, payload: []const u8) void {
     // means the server is delta-encoding against a baseline we
     // don't have — counter it and drop, the next snapshot's
     // larger delta will recover us.
-    snapshot_delta.decodeDelta(feed.rest[0..delta_bytes], baseline_opt, dst) catch {
+    snapshot_delta.decodeDelta(delta, baseline_opt, dst) catch {
         self.counters.delta_decode_errors_total += 1;
         return;
     };
-    match_board.read(feed.rest[delta_bytes..][0..match_board.BOARD_BYTES], delta_tick, &self.board) catch {
+    match_board.read(parts.get(.match), delta_tick, &self.board) catch {
         self.counters.delta_decode_errors_total += 1;
         return;
     };
     self.board_tick = delta_tick;
-    @memcpy(self.news[0..news_len], news);
-    self.news_len = news_len;
+    @memcpy(self.news[0..news.len], news);
+    self.news_len = @intCast(news.len);
 
     // Fully decoded: publish it. The old snapshot becomes the next
     // decode's scratch, so this is a pointer swap, not a 75 KiB copy.
@@ -285,6 +291,7 @@ fn hearHits(self: *NetState, feed: *const hit_feed.Received) void {
         switch (event) {
             .hit => |hit| self.hits_heard.push(hit),
             .throw => |throw| self.throws_heard.push(throw),
+            .unknown => {},
         }
     }
 }

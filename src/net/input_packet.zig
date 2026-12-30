@@ -51,11 +51,12 @@
 //! and the first 24 bytes are identical to v1.0 — a v1.0 server
 //! parsing a v1.1 packet would see the same six floats it always
 //! saw and a previously-ignored "pad" value at offset 24,
-//! which v1.0 also ignored. The version is bumped here in the
-//! doc but no wire-version byte is added — the rewind is a
-//! pure server-side capability and a v1.0 server that doesn't
-//! understand `view_tick` simply degenerates to the pre-8.7.7
-//! "no rewind" behaviour.
+//! which v1.0 also ignored. No packet says its version: the two
+//! builds compared theirs when the client joined (`core/version.zig`).
+//!
+//! A newer client may say more behind the wish, and the server
+//! passes over it (`serverRecordInput`). Nothing before that may
+//! move or change its meaning.
 //!
 //! Why a fixed 32-byte body (no change mask)
 //! -----------------------------------------
@@ -152,9 +153,8 @@ comptime {
 /// from genuine wire-corruption).
 pub const DecodeInputError = error{
     /// Payload was not exactly `INPUT_PAYLOAD_BYTES` bytes long.
-    /// Decoder rejects both shorter and longer — fixed-size body
-    /// has no future-extension story in v1 (CLAUDE rule 12,
-    /// CLAUDE rule 16 always-say-why).
+    /// The caller cuts the body out of the packet, whose end may
+    /// hold more from a newer client, so any other size is a bug.
     PayloadSizeMismatch,
     /// At least one field decoded to a non-finite value (NaN or
     /// infinity). A well-behaved client never produces these; a
@@ -417,10 +417,9 @@ test "decode rejects payload smaller than INPUT_PAYLOAD_BYTES" {
 }
 
 test "decode rejects payload larger than INPUT_PAYLOAD_BYTES" {
-    // 33 bytes is one over — the most likely future-extension
-    // case. v1 has no extension story so we refuse; a future
-    // major version bump would change `INPUT_PAYLOAD_BYTES` and
-    // both sides simultaneously.
+    // 33 bytes is one over: a caller that did not cut the body out
+    // of the packet. More from a newer client belongs behind the
+    // wish, and is cut off before this.
     var buf: [33]u8 = @splat(0);
     const err = decodeInput(&buf);
     try testing.expectError(DecodeInputError.PayloadSizeMismatch, err);

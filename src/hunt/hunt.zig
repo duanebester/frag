@@ -15,6 +15,7 @@ const rules = @import("rules.zig");
 const memories = @import("memory.zig");
 const plans = @import("plan.zig");
 const shaders = @import("shaders.zig");
+const terrains = @import("terrain.zig");
 const vision = @import("vision.zig");
 const wears = @import("wear.zig");
 
@@ -197,14 +198,20 @@ fn lead(self: *Hunt, shooter: *engine.Engine, now_ns: u64) void {
     const server = shooter.net orelse return;
     assert(self.shared);
     network.serverNoteNews(server, &newspaper.write(&self.round.tell()));
+    network.serverNoteTerrain(server, &terrains.write(&self.round.describe()));
 }
 
 /// Take in the server's newest word, if it has said anything.
 fn hear(self: *Hunt, server: *const network.NetState) void {
     assert(self.shared);
     assert(server.mode == .client);
-    const news = newspaper.read(server.news[0..server.news_len]) orelse return;
-    self.round.hear(&news, server.latest_decoded.?, server.client_handshake.response.client_id);
+    if (server.news_len == 0) return;
+    const news = newspaper.read(server.news[0..server.news_len]) orelse {
+        self.round.astray = true;
+        return;
+    };
+    const terrain = terrains.read(server.terrain[0..server.terrain_len]);
+    self.round.hear(&news, if (terrain) |*sent| sent else null, server.latest_decoded.?, server.client_handshake.response.client_id);
     // Whatever squealed before we came is over.
     if (!self.informed) self.heard = news.squeals;
     self.informed = true;
@@ -341,6 +348,8 @@ fn progress(context: *const anyopaque) ?[]const u8 {
     assert(self.round.level_number > 0);
     // It is the next level's number already, a moment before the result goes.
     if (self.round.ready) return null;
+    // A newer host may have more levels.
+    if (self.round.level_number > limits.HUNT_LEVELS) return null;
     return level_words[self.round.level_number - 1];
 }
 

@@ -10,18 +10,18 @@
 //! peer has confirmed one that carried them. Events are numbered, so a client
 //! that receives one several times counts it once.
 //!
-//! Layout, behind the snapshot delta, the match board and the news, little-endian:
+//! Layout, little-endian, and nothing at all without events:
 //!
-//!   events : a hit, 9 B    (attacker u8, victim u8, kind and kill u8,
-//!                           where it came from 3 x i16 in 1/64 m)
-//!            a throw, 15 B (thrower u8 with the top bit set, low half of
-//!                           its tick u16, position 3 x i16 in 1/64 m,
-//!                           velocity 3 x i16 in 1/1024 m/s)
-//!   first  : u32           (number of the first event; absent without any)
-//!   length : u8            (bytes of events)
+//!   first  : u32            (number of the first event)
+//!   events : a hit, 10 B    (head, attacker u8, victim u8, kind and kill u8,
+//!                            where it came from 3 x i16 in 1/64 m)
+//!            a throw, 16 B  (head, thrower u8, low half of its tick u16,
+//!                            position 3 x i16 in 1/64 m,
+//!                            velocity 3 x i16 in 1/1024 m/s)
 //!
-//! The length comes last so that a reader can cut the feed off without
-//! knowing where the delta ends. Without events the feed is a single byte.
+//! The head is a byte: the type of event in the top three bits, and in the
+//! others how many bytes follow. So a client can count an event of a type it
+//! has not heard of, and go on to the next.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -34,17 +34,20 @@ const snapshot = @import("../core/snapshot.zig");
 const snapshot_delta = @import("snapshot_delta.zig");
 const vitals = @import("../sim/health.zig");
 
-const HIT_BYTES: u32 = 9;
-const THROW_BYTES: u32 = 15;
-/// What a full server's largest snapshot, the match board and the news leave room for,
+const HIT_BYTES: u32 = 10;
+const THROW_BYTES: u32 = 16;
+/// What a full server's largest snapshot and the match board leave room for,
 /// within a hit or two.
-const EVENTS_BYTES_MAX: u32 = 5 * THROW_BYTES;
-const EVENTS_PER_PACKET: u32 = @divFloor(EVENTS_BYTES_MAX, HIT_BYTES);
+const EVENTS_BYTES_MAX: u32 = 2 * THROW_BYTES + 5 * HIT_BYTES;
+/// Events that a client takes from one packet. A newer server may have smaller
+/// ones than we do.
+const EVENTS_READ_MAX: u32 = 32;
 const FIRST_BYTES: u32 = 4;
-pub const MAX_FEED_BYTES: u32 = EVENTS_BYTES_MAX + FIRST_BYTES + 1;
+pub const MAX_FEED_BYTES: u32 = FIRST_BYTES + EVENTS_BYTES_MAX;
 
-/// In the first byte, which otherwise is a slot.
-const THROW_BIT: u8 = 1 << 7;
+/// The top bits of the head, never used for anything else.
+const Type = enum(u3) { hit = 0, throw = 1 };
+const Head = packed struct(u8) { bytes: u5, type: u3 };
 
 const KIND_MASK: u8 = 7;
 const KILLED_BIT: u8 = 1 << 3;
@@ -53,15 +56,17 @@ const KINDS: u8 = std.enums.values(combat_log.Kind).len;
 const STEPS_PER_M: f32 = 64;
 
 comptime {
-    assert(HIT_BYTES == 3 + 3 * @sizeOf(i16));
-    assert(THROW_BYTES == 1 + @sizeOf(u16) + 6 * @sizeOf(i16));
+    assert(HIT_BYTES == 1 + 3 + 3 * @sizeOf(i16));
+    assert(THROW_BYTES == 1 + 1 + @sizeOf(u16) + 6 * @sizeOf(i16));
     assert(THROW_BYTES > HIT_BYTES);
     assert(KINDS <= KIND_MASK + 1);
-    assert(vitals.HEALTH_TABLE_SIZE <= THROW_BIT);
+    assert(THROW_BYTES - 1 <= std.math.maxInt(u5));
+    assert(EVENTS_BYTES_MAX < EVENTS_READ_MAX * HIT_BYTES);
     assert(snapshot_delta.MAX_DELTA_BYTES + MAX_FEED_BYTES <= limits.MAX_PACKET_PAYLOAD_BYTES);
 }
 
-pub const Event = union(enum) { hit: combat_log.Hit, throw: grenade.Throw };
+/// `unknown` is one of a type that only a newer server has.
+pub const Event = union(enum) { hit: combat_log.Hit, throw: grenade.Throw, unknown };
 
 const Pending = struct {
     /// Only the first `eventBytes` count.
@@ -111,28 +116,25 @@ pub const HitFeed = struct {
         }
     }
 
-    /// Append the oldest events to the snapshot of `tick`. Returns the size.
+    /// Write the oldest events for the snapshot of `tick`. Returns the size, 0
+    /// if there are none.
     pub fn write(self: *HitFeed, tick: u32, out: []u8) u32 {
         assert(tick > 0);
         assert(out.len >= MAX_FEED_BYTES);
-        var events_bytes: u32 = 0;
+        if (self.first == self.next) return 0;
+        std.mem.writeInt(u32, out[0..FIRST_BYTES], self.first, .little);
+        var length = FIRST_BYTES;
         // What fits now still fits once older ones are confirmed, so an event
         // that was sent is in every later snapshot, as `sent_tick` needs.
         for (self.first..self.next) |number| {
             const entry = &self.pending[number % limits.HITS_PENDING_MAX];
             const size = eventBytes(entry.wire[0]);
-            if (events_bytes + size > EVENTS_BYTES_MAX) break;
+            if (length + size > MAX_FEED_BYTES) break;
             if (entry.sent_tick == 0) entry.sent_tick = tick;
-            @memcpy(out[events_bytes..][0..size], entry.wire[0..size]);
-            events_bytes += size;
+            @memcpy(out[length..][0..size], entry.wire[0..size]);
+            length += size;
         }
-        var length = events_bytes;
-        if (events_bytes > 0) {
-            std.mem.writeInt(u32, out[length..][0..FIRST_BYTES], self.first, .little);
-            length += FIRST_BYTES;
-        }
-        out[length] = @intCast(events_bytes);
-        length += 1;
+        assert(length > FIRST_BYTES);
         assert(length <= MAX_FEED_BYTES);
         return length;
     }
@@ -142,44 +144,41 @@ pub const ReadError = error{ FeedTruncated, BadEvent };
 
 /// A feed as received. Every event in it has been checked.
 pub const Received = struct {
-    events: [EVENTS_PER_PACKET]Event,
+    events: [EVENTS_READ_MAX]Event,
     count: u32,
     /// Number of `events[0]`.
     first: u32,
-    /// What stood in front of the feed: the snapshot delta, the board and the
-    /// news.
-    rest: []const u8,
 };
 
 /// `snapshot_tick` is the tick of the snapshot that carries the feed.
-pub fn read(payload: []const u8, snapshot_tick: u32, out: *Received) ReadError!void {
-    if (payload.len == 0) return ReadError.FeedTruncated;
-    const events_bytes: u32 = payload[payload.len - 1];
+pub fn read(feed: []const u8, snapshot_tick: u32, out: *Received) ReadError!void {
     out.count = 0;
     out.first = 0;
-    if (events_bytes > EVENTS_BYTES_MAX) return ReadError.BadEvent;
-    const length = 1 + if (events_bytes > 0) events_bytes + FIRST_BYTES else 0;
-    if (payload.len < length) return ReadError.FeedTruncated;
-    out.rest = payload[0 .. payload.len - length];
-    if (events_bytes == 0) return;
-    const events = payload[out.rest.len..][0..events_bytes];
-    var at: u32 = 0;
-    while (at < events_bytes) {
-        const size = eventBytes(events[at]);
-        if (at + size > events_bytes) return ReadError.BadEvent;
-        out.events[out.count] = try unpack(events[at..][0..size], snapshot_tick);
-        out.count += 1;
-        at += size;
-    }
-    out.first = std.mem.readInt(u32, payload[out.rest.len + events_bytes ..][0..FIRST_BYTES], .little);
+    if (feed.len == 0) return;
+    if (feed.len <= FIRST_BYTES) return ReadError.FeedTruncated;
+    out.first = std.mem.readInt(u32, feed[0..FIRST_BYTES], .little);
     // No server counts this far, and the client adds to it.
-    if (out.first > std.math.maxInt(u32) - EVENTS_PER_PACKET) return ReadError.BadEvent;
-    assert(out.count <= EVENTS_PER_PACKET);
-    assert(out.rest.len + length == payload.len);
+    if (out.first > std.math.maxInt(u32) - EVENTS_READ_MAX) return ReadError.BadEvent;
+    var rest = feed[FIRST_BYTES..];
+    while (rest.len > 0) {
+        const size = eventBytes(rest[0]);
+        if (size > rest.len) return ReadError.FeedTruncated;
+        if (out.count == EVENTS_READ_MAX) return ReadError.BadEvent;
+        out.events[out.count] = try unpack(rest[0..size], snapshot_tick);
+        out.count += 1;
+        rest = rest[size..];
+    }
+    assert(out.count > 0);
 }
 
-fn eventBytes(first_byte: u8) u32 {
-    return if (first_byte & THROW_BIT != 0) THROW_BYTES else HIT_BYTES;
+/// With the head itself.
+fn eventBytes(head: u8) u32 {
+    return 1 + @as(u32, @as(Head, @bitCast(head)).bytes);
+}
+
+fn headOf(what: Type, bytes: u32) u8 {
+    assert(bytes > 1);
+    return @bitCast(Head{ .bytes = @intCast(bytes - 1), .type = @backingInt(what) });
 }
 
 fn pack(event: *const Event) [THROW_BYTES]u8 {
@@ -188,49 +187,58 @@ fn pack(event: *const Event) [THROW_BYTES]u8 {
         .hit => |*hit| {
             assert(hit.attacker < vitals.HEALTH_TABLE_SIZE);
             assert(hit.victim < vitals.HEALTH_TABLE_SIZE);
-            wire[0] = hit.attacker;
-            wire[1] = hit.victim;
-            wire[2] = @backingInt(hit.kind) | if (hit.killed) KILLED_BIT else 0;
-            writeSteps(wire[3..9], snapshot.toSteps(hit.from, STEPS_PER_M));
+            wire[0] = headOf(.hit, HIT_BYTES);
+            wire[1] = hit.attacker;
+            wire[2] = hit.victim;
+            wire[3] = @backingInt(hit.kind) | if (hit.killed) KILLED_BIT else 0;
+            writeSteps(wire[4..10], snapshot.toSteps(hit.from, STEPS_PER_M));
         },
         .throw => |*throw| {
             assert(throw.owner < vitals.HEALTH_TABLE_SIZE);
-            wire[0] = throw.owner | THROW_BIT;
-            std.mem.writeInt(u16, wire[1..3], @truncate(throw.tick), .little);
-            writeSteps(wire[3..9], snapshot.toSteps(throw.position, grenade.POSITION_STEPS));
-            writeSteps(wire[9..15], snapshot.toSteps(throw.velocity, grenade.VELOCITY_STEPS));
+            wire[0] = headOf(.throw, THROW_BYTES);
+            wire[1] = throw.owner;
+            std.mem.writeInt(u16, wire[2..4], @truncate(throw.tick), .little);
+            writeSteps(wire[4..10], snapshot.toSteps(throw.position, grenade.POSITION_STEPS));
+            writeSteps(wire[10..16], snapshot.toSteps(throw.velocity, grenade.VELOCITY_STEPS));
         },
+        // Only a client meets one.
+        .unknown => unreachable,
     }
     return wire;
 }
 
-/// The packet decides every byte, so nothing here is asserted.
+/// The packet decides every byte, so nothing here is asserted. More may stand
+/// behind what we know of an event.
 fn unpack(wire: []const u8, snapshot_tick: u32) ReadError!Event {
-    const slot = wire[0] & ~THROW_BIT;
+    const head: Head = @bitCast(wire[0]);
+    const what = std.enums.fromInt(Type, head.type) orelse return .unknown;
+    if (wire.len < @as(u32, if (what == .hit) HIT_BYTES else THROW_BYTES)) return ReadError.BadEvent;
+    const slot = wire[1];
     if (slot >= vitals.HEALTH_TABLE_SIZE) return ReadError.BadEvent;
-    if (wire[0] & THROW_BIT != 0) {
+    if (what == .throw) {
         // Thrown at most 65,535 ticks before the snapshot, over 8 minutes.
-        const age = @as(u16, @truncate(snapshot_tick)) -% std.mem.readInt(u16, wire[1..3], .little);
+        const age = @as(u16, @truncate(snapshot_tick)) -% std.mem.readInt(u16, wire[2..4], .little);
         return .{ .throw = .{
-            .position = snapshot.fromSteps(readSteps(wire[3..9]), grenade.POSITION_STEPS),
-            .velocity = snapshot.fromSteps(readSteps(wire[9..15]), grenade.VELOCITY_STEPS),
+            .position = snapshot.fromSteps(readSteps(wire[4..10]), grenade.POSITION_STEPS),
+            .velocity = snapshot.fromSteps(readSteps(wire[10..16]), grenade.VELOCITY_STEPS),
             .owner = slot,
             .tick = snapshot_tick -| age,
         } };
     }
-    if (wire[1] >= vitals.HEALTH_TABLE_SIZE) return ReadError.BadEvent;
-    if (wire[2] & ~(KIND_MASK | KILLED_BIT) != 0) return ReadError.BadEvent;
-    if (wire[2] & KIND_MASK >= KINDS) return ReadError.BadEvent;
-    const kind: combat_log.Kind = @fromBackingInt(wire[2] & KIND_MASK);
+    const victim = wire[2];
+    if (victim >= vitals.HEALTH_TABLE_SIZE) return ReadError.BadEvent;
+    // A newer server may know more ways to be hurt. Any will do to show it.
+    const other: combat_log.Kind = if (slot == victim) .grenade else .body;
+    const kind = std.enums.fromInt(combat_log.Kind, wire[3] & KIND_MASK) orelse other;
     // Only a grenade hurts whoever used it, and only a fall has nobody else
     // to blame.
-    if (slot == wire[1] and kind != .grenade and kind != .fall) return ReadError.BadEvent;
+    if (slot == victim and kind != .grenade and kind != .fall) return ReadError.BadEvent;
     return .{ .hit = .{
-        .from = snapshot.fromSteps(readSteps(wire[3..9]), STEPS_PER_M),
+        .from = snapshot.fromSteps(readSteps(wire[4..10]), STEPS_PER_M),
         .attacker = slot,
-        .victim = wire[1],
+        .victim = victim,
         .kind = kind,
-        .killed = wire[2] & KILLED_BIT != 0,
+        .killed = wire[3] & KILLED_BIT != 0,
     } };
 }
 
@@ -269,17 +277,15 @@ fn sampleThrow(number: u32, tick: u32) Event {
     } };
 }
 
-test "hit feed: a full packet arrives as it was sent, in front of nothing else" {
+test "hit feed: a full packet arrives as it was sent, and nothing is nothing" {
     var feed: HitFeed = undefined;
     feed.init();
-    var buffer: [3 + MAX_FEED_BYTES]u8 = undefined;
-    @memcpy(buffer[0..3], "abc");
+    var buffer: [MAX_FEED_BYTES]u8 = undefined;
     var received: Received = undefined;
 
-    try testing.expectEqual(1, feed.write(5, buffer[3..]));
-    try read(buffer[0..4], 5, &received);
+    try testing.expectEqual(0, feed.write(5, &buffer));
+    try read("", 5, &received);
     try testing.expectEqual(0, received.count);
-    try testing.expectEqualStrings("abc", received.rest);
 
     // Two throws and five hits fill it. The low half of the tick wraps
     // between the first throw and the snapshot.
@@ -289,12 +295,33 @@ test "hit feed: a full packet arrives as it was sent, in front of nothing else" 
         sampleHit(4), sampleHit(5),             sampleHit(6), sampleHit(7),
     };
     for (&sent) |*event| feed.push(event);
-    try testing.expectEqual(MAX_FEED_BYTES, feed.write(now, buffer[3..]));
+    try testing.expectEqual(MAX_FEED_BYTES, feed.write(now, &buffer));
     try read(&buffer, now, &received);
-    try testing.expectEqualStrings("abc", received.rest);
     try testing.expectEqual(0, received.first);
     try testing.expectEqual(7, received.count);
     for (sent[0..7], received.events[0..7]) |expected, event| try testing.expectEqualDeep(expected, event);
+}
+
+test "hit feed: what a newer server adds to events costs a client nothing else" {
+    // A type nobody knows yet, then a hit that has grown by two bytes and was
+    // dealt in a new way, then one as we know it.
+    var wire: [4 + 3 + 12 + 10]u8 = undefined;
+    std.mem.writeInt(u32, wire[0..4], 40, .little);
+    wire[4..7].* = .{ @bitCast(Head{ .bytes = 2, .type = 7 }), 0xAA, 0xBB };
+    wire[7..17].* = pack(&sampleHit(1))[0..10].*;
+    wire[7] = headOf(.hit, 12);
+    wire[10] |= KIND_MASK;
+    wire[17..19].* = .{ 0xCC, 0xDD };
+    wire[19..29].* = pack(&sampleHit(2))[0..10].*;
+    var received: Received = undefined;
+    try read(&wire, 9, &received);
+    try testing.expectEqual(40, received.first);
+    try testing.expectEqual(3, received.count);
+    try testing.expectEqual(.unknown, received.events[0]);
+    var grown = sampleHit(1);
+    grown.hit.kind = .body;
+    try testing.expectEqualDeep(grown, received.events[1]);
+    try testing.expectEqualDeep(sampleHit(2), received.events[2]);
 }
 
 test "hit feed: an event is repeated until a snapshot that carried it is confirmed" {
@@ -316,7 +343,7 @@ test "hit feed: an event is repeated until a snapshot that carried it is confirm
     try testing.expectEqual(1, received.first);
     try testing.expectEqualDeep(sampleThrow(2, 11), received.events[0]);
     feed.confirm(11);
-    try testing.expectEqual(1, feed.write(13, &buffer));
+    try testing.expectEqual(0, feed.write(13, &buffer));
 
     // Nobody listens: the oldest go, and the numbers show the gap.
     for (0..limits.HITS_PENDING_MAX + 5) |number| feed.push(&sampleHit(@intCast(number)));
@@ -352,12 +379,13 @@ test "hit feed: damaged bytes are refused, or read as an event that can be shown
             for (received.events[0..received.count]) |event| switch (event) {
                 .hit => |hit| log.push(hit),
                 .throw => |throw| throws.push(throw),
+                .unknown => {},
             };
         }
     }
     try testing.expect(refused > 256);
     try testing.expect(log.total > 256);
     try testing.expect(throws.total > 256);
-    try testing.expectError(ReadError.FeedTruncated, read("", 1, &received));
-    try testing.expectError(ReadError.FeedTruncated, read(clean[length - 6 .. length], 1, &received));
+    for (1..5) |cut| try testing.expectError(ReadError.FeedTruncated, read(clean[0..cut], 1, &received));
+    try testing.expectError(ReadError.FeedTruncated, read(clean[0 .. length - 1], 1, &received));
 }

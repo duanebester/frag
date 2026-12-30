@@ -9,6 +9,7 @@ const farms = @import("farm.zig");
 const newspaper = @import("news.zig");
 const rounds = @import("round.zig");
 const rules = @import("rules.zig");
+const terrains = @import("terrain.zig");
 
 const accel = @import("../core/bvh.zig");
 const bodies = @import("../sim/systems/bodies.zig");
@@ -29,13 +30,13 @@ const vitals = @import("../sim/health.zig");
 
 /// One phone. Every phone has one active map, and a test has one for them all,
 /// so each takes its turn with `hold`.
-const Phone = struct {
+pub const Phone = struct {
     pool: map_bake.MapPool,
     bvh: accel.Bvh,
     round: rounds.Round,
     peer: soak_peer.SoakPeer,
 
-    fn init(wire: *sim_network.SimNetwork, host: ?socket.Endpoint) !*Phone {
+    pub fn init(wire: *sim_network.SimNetwork, host: ?socket.Endpoint) !*Phone {
         const self = try testing.allocator.create(Phone);
         errdefer testing.allocator.destroy(self);
         self.round.initInPlace(null, &.{}, null);
@@ -54,7 +55,7 @@ const Phone = struct {
         return self;
     }
 
-    fn deinit(self: *Phone) void {
+    pub fn deinit(self: *Phone) void {
         self.round.deinit();
         soak_peer.soakPeerDeinit(&self.peer);
         testing.allocator.destroy(self);
@@ -65,10 +66,11 @@ const Phone = struct {
     }
 
     /// As the engine drives a host. Nobody touches the screen.
-    fn lead(self: *Phone, seed: u64) void {
+    pub fn lead(self: *Phone, seed: u64) void {
         self.hold();
         self.round.step(seed);
         network.serverNoteNews(self.peer.net, &newspaper.write(&self.round.tell()));
+        network.serverNoteTerrain(self.peer.net, &terrains.write(&self.round.describe()));
         tick.tickOnce(&self.peer.sim, tick.TICK_PERIOD_S, &commands.zero_command);
         network.serverNoteFight(self.peer.net, &self.peer.sim.combat, &self.peer.sim.grenades.throws);
         network.serverNoteMatch(self.peer.net, &self.peer.sim.match, null);
@@ -77,17 +79,20 @@ const Phone = struct {
         _ = soak_peer.soakPeerDrainAudio(&self.peer);
     }
 
-    /// As the engine drives a guest.
-    fn follow(self: *Phone) void {
+    /// As the engine drives a guest, whose player does as `command` says.
+    pub fn follow(self: *Phone, command: *const commands.FrameCommand) void {
         self.hold();
         const net = self.peer.net;
-        if (newspaper.read(net.news[0..net.news_len])) |news| self.round.hear(&news, net.latest_decoded.?, net.client_handshake.response.client_id);
-        soak_peer.soakPeerClientStep(&self.peer, &commands.zero_command);
+        const terrain = terrains.read(net.terrain[0..net.terrain_len]);
+        if (newspaper.read(net.news[0..net.news_len])) |news| self.round.hear(&news, if (terrain) |*sent| sent else null, net.latest_decoded.?, net.client_handshake.response.client_id);
+        soak_peer.soakPeerClientStep(&self.peer, command);
         const sim = &self.peer.sim;
         var room: bodies.Room = undefined;
         _ = network.netReconcileLocal(net, self.peer.input_history.?, &sim.player, sim.tick_index, &self.bvh, bodies.enemiesOf(sim, vitals.HOST_INDEX, &room));
         if (network.clientPlayer(net)) |player| respawn.adoptOwnPlayer(&self.peer.sim, player, net.counters.latest_decoded_tick);
         if (network.clientBoard(net)) |board| referee.adopt(&self.peer.sim, &self.peer.teams, &board);
+        // Others are solid where they are shown.
+        soak_peer.soakPeerShowOthers(&self.peer, self.peer.net.transport.simulated.?.now_ns);
         _ = soak_peer.soakPeerDrainAudio(&self.peer);
     }
 };
@@ -103,7 +108,7 @@ const Party = struct {
             self.ticks += 1;
             sim_network.advance(self.wire, self.ticks * tick.TICK_PERIOD_NS);
             self.host.lead(1000 + self.ticks);
-            for (self.guests) |guest| if (guest) |phone| phone.follow();
+            for (self.guests) |guest| if (guest) |phone| phone.follow(&commands.zero_command);
         }
     }
 
@@ -112,7 +117,8 @@ const Party = struct {
         const host = &self.host.round;
         for (self.guests) |guest| if (guest) |phone| {
             try testing.expect(!phone.round.astray);
-            try testing.expectEqual(host.seed, phone.round.seed);
+            try testing.expectEqualDeep(host.level.plan, phone.round.level.plan);
+            try testing.expectEqual(host.forecast, phone.round.forecast);
             try testing.expectEqual(host.level_number, phone.round.level_number);
             try testing.expectEqual(host.farm.left, phone.round.farm.left);
             try testing.expectEqual(host.living, phone.round.living);
@@ -141,6 +147,7 @@ test "hunt: guests share the host's field, farm, herd and victory, and one may c
     try testing.expectEqual(limits.MAX_HOGS, first.peer.net.client_handshake.response.client_id);
     try testing.expectEqual(limits.MAX_HOGS, party.host.round.living);
     try party.expectOneHunt();
+    const first_field = party.host.round.field;
     // The clock runs down from the hunt's own limit, so night falls for all.
     try testing.expectEqual(limits.HUNT_TIME_LIMIT_TICKS, first.peer.sim.match.time_limit_ticks);
     try testing.expect(first.peer.sim.match.time_left_ticks < limits.HUNT_TIME_LIMIT_TICKS);
@@ -192,7 +199,7 @@ test "hunt: guests share the host's field, farm, herd and victory, and one may c
     // The next level is another field, whole and with a whole herd.
     party.run(limits.MATCH_OVER_TICKS);
     try testing.expectEqual(2, party.host.round.level_number);
-    try testing.expect(party.host.round.seed != 0);
+    try testing.expect(party.host.round.field != first_field);
     try testing.expectEqual(limits.MAX_HOGS, party.host.round.living);
     try testing.expectEqual(.live, first.peer.sim.match.phase);
     try party.expectOneHunt();

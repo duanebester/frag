@@ -6,7 +6,7 @@
 //! Each snapshot carries the rows of `ROWS` players, and the tick says whose,
 //! so the whole table goes around every nine snapshots (70 ms).
 //!
-//! Layout, between the snapshot delta and the game's news, little-endian:
+//! Layout, little-endian, and a newer server may add to the end:
 //!
 //!   round start : u32      (tick)
 //!   time left   : u32      (ticks)
@@ -21,10 +21,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const hit_feed = @import("hit_feed.zig");
 const limits = @import("../limits.zig");
 const match = @import("../game/match.zig");
-const snapshot_delta = @import("snapshot_delta.zig");
 const teams = @import("../sim/teams.zig");
 const vitals = @import("../sim/health.zig");
 
@@ -45,7 +43,6 @@ comptime {
     // Steps of `ROWS` reach every row whatever the slot count is, since the
     // two share no factor.
     assert(std.math.gcd(ROWS * limits.SNAPSHOT_SEND_INTERVAL_TICKS, SLOTS) == 1);
-    assert(snapshot_delta.MAX_DELTA_BYTES + BOARD_BYTES + limits.MAX_NEWS_BYTES + 1 + hit_feed.MAX_FEED_BYTES <= limits.MAX_PACKET_PAYLOAD_BYTES);
 }
 
 /// The slot of row `index` in the snapshot of `tick`.
@@ -87,15 +84,16 @@ pub const ReadError = error{BadBoard};
 /// Bring `board`, which holds what earlier snapshots said, up to the
 /// snapshot of `tick`. A refused packet leaves it as it was. The packet
 /// decides every byte, so nothing in it is asserted.
-pub fn read(wire: *const [BOARD_BYTES]u8, tick: u32, board: *teams.Board) ReadError!void {
+pub fn read(wire: []const u8, tick: u32, board: *teams.Board) ReadError!void {
+    if (wire.len < BOARD_BYTES) return ReadError.BadBoard;
     const started = std.mem.readInt(u32, wire[0..4], .little);
     const frag_limit = std.mem.readInt(u16, wire[8..10], .little);
     const leader = wire[10] & ~OVER_BIT;
     const east = std.mem.readInt(u32, wire[12..16], .little);
     if (frag_limit == 0) return ReadError.BadBoard;
     if (leader >= SLOTS) return ReadError.BadBoard;
-    if (wire[11] & ~(SIDES_BIT | HOST_EAST_BIT) != 0) return ReadError.BadBoard;
-    if (wire[11] & SIDES_BIT == 0 and (wire[11] != 0 or east != 0)) return ReadError.BadBoard;
+    // The other bits are for newer servers to use.
+    if (wire[11] & SIDES_BIT == 0 and (wire[11] & HOST_EAST_BIT != 0 or east != 0)) return ReadError.BadBoard;
 
     const phase: match.MatchPhase = if (wire[10] & OVER_BIT != 0) .over else .live;
     // The rows of the last round would linger until their turn comes.
@@ -214,7 +212,10 @@ test "match board: damaged bytes are refused, or read as a match that can be sho
             try testing.expect(heard.state.frag_limit > 0);
         }
     }
-    // Slots 33 to 127, twice; all but two ways to write the sides; and a
-    // limit of no kills.
-    try testing.expectEqual(2 * 95 + 254 + 1, refused);
+    // Slots 33 to 127, twice; all ways to say that there are no sides, with
+    // somebody in the east; and a limit of no kills.
+    try testing.expectEqual(2 * 95 + 128 + 1, refused);
+    var heard: teams.Board = undefined;
+    clear(&heard);
+    try testing.expectError(ReadError.BadBoard, read(clean[0 .. BOARD_BYTES - 1], 9, &heard));
 }

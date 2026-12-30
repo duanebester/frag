@@ -41,6 +41,7 @@ const input_state = @import("../game/input_state.zig");
 const match = @import("../game/match.zig");
 const match_board = @import("match_board.zig");
 const packet = @import("packet.zig");
+const sections = @import("sections.zig");
 const snapshot_delta = @import("snapshot_delta.zig");
 const snapshot_history = @import("snapshot_history.zig");
 const teams = @import("../sim/teams.zig");
@@ -93,6 +94,7 @@ pub fn serverHandler(
                     baseline_ring.init(&self.baseline_rings[slot]);
                     input_ring.inputRingInitInPlace(&self.input_rings[slot]);
                     self.hit_feeds[slot].init();
+                    self.terrain_told[slot] = .{};
                     self.peer_wishes[slot] = .{ .side = null, .tick = 0 };
                     self.peer_seen_ticks[slot] = 0;
                 }
@@ -146,7 +148,8 @@ fn serverRecordInput(
     // Decode the command and the wish after it. NonFinite / size mismatch → drop
     // and bump the counter. CLAUDE rule 17: every error is
     // handled, never silently swallowed.
-    if (payload.len != input_packet.PACKET_PAYLOAD_BYTES) {
+    // A newer client may say more behind it.
+    if (payload.len < input_packet.PACKET_PAYLOAD_BYTES) {
         self.counters.input_decode_errors_total += 1;
         return;
     }
@@ -233,6 +236,18 @@ pub fn serverNoteNews(self: *NetState, news: []const u8) void {
     self.news_len = @intCast(news.len);
 }
 
+/// Keep what the game is played on for whoever does not have it yet. Call it
+/// as often as `serverNoteNews`: only a change is sent.
+pub fn serverNoteTerrain(self: *NetState, terrain: []const u8) void {
+    assert(self.mode == .server);
+    assert(terrain.len > 0);
+    assert(terrain.len <= limits.MAX_TERRAIN_BYTES);
+    if (std.mem.eql(u8, terrain, self.terrain[0..self.terrain_len])) return;
+    @memcpy(self.terrain[0..terrain.len], terrain);
+    self.terrain_len = @intCast(terrain.len);
+    self.terrain_told = @splat(.{});
+}
+
 /// Server's per-tick broadcast. Records the latest snapshot into
 /// the history, then walks the connection table; for every
 /// connected peer, picks a baseline, encodes a delta, sends it,
@@ -311,7 +326,7 @@ fn publishToPeer(
     const delta_bytes = snapshot_delta.encodeDelta(
         latest_snapshot,
         decision.baseline,
-        &self.wire_buf,
+        self.wire_buf[sections.HEAD_BYTES..],
     ) catch {
         // Encode failures are programming errors (buffer too
         // small, too many players). Bump the counter; the
@@ -323,20 +338,9 @@ fn publishToPeer(
     // budget (CLAUDE rule 3/21), mirroring its own internal
     // `write_at <= MAX_DELTA_BYTES` post-check.
     assert(delta_bytes <= snapshot_delta.MAX_DELTA_BYTES);
-    const feed = &self.hit_feeds[peer];
-    if (c.latest_acked_received_anything) {
-        if (baseline_ring.lookup(&self.baseline_rings[peer], c.latest_acked_outgoing_sequence)) |tick| {
-            feed.confirm(tick);
-            self.peer_seen_ticks[peer] = @max(self.peer_seen_ticks[peer], tick);
-        }
-    }
-    match_board.write(&self.board, @intCast(latest_snapshot.tick), self.wire_buf[delta_bytes..][0..match_board.BOARD_BYTES]);
-    // The length comes last, because a reader starts at the end.
-    const news_at = delta_bytes + match_board.BOARD_BYTES;
-    @memcpy(self.wire_buf[news_at..][0..self.news_len], self.news[0..self.news_len]);
-    self.wire_buf[news_at + self.news_len] = self.news_len;
-    const feed_at = news_at + self.news_len + 1;
-    const written = feed_at + feed.write(@intCast(latest_snapshot.tick), self.wire_buf[feed_at..]);
+    const players_end = sections.close(&self.wire_buf, 0, .players, delta_bytes);
+    const written = appendSections(self, peer, players_end, @intCast(latest_snapshot.tick));
+    // By the sums in `net.zig`.
     assert(written <= limits.MAX_PACKET_PAYLOAD_BYTES);
 
     // Snapshot the sequence we'll send under so we can record
@@ -364,6 +368,35 @@ fn publishToPeer(
     self.counters.deltas_sent_total += 1;
     self.counters.delta_bytes_sent_total += written;
     self.last_send_tick = now_tick;
+}
+
+/// Write what follows the players in the snapshot of `tick` for one peer, from
+/// `start` on. Returns where it ends.
+fn appendSections(self: *NetState, peer: u32, start: u32, tick: u32) u32 {
+    assert(tick > 0);
+    assert(peer < limits.MAX_NET_CONNECTIONS);
+    const out: []u8 = &self.wire_buf;
+    const feed = &self.hit_feeds[peer];
+    const told = &self.terrain_told[peer];
+    const c = &self.transport.connections[peer];
+    if (c.latest_acked_received_anything) {
+        if (baseline_ring.lookup(&self.baseline_rings[peer], c.latest_acked_outgoing_sequence)) |seen| {
+            feed.confirm(seen);
+            self.peer_seen_ticks[peer] = @max(self.peer_seen_ticks[peer], seen);
+            if (told.sent_tick > 0 and seen >= told.sent_tick) told.known = true;
+        }
+    }
+
+    match_board.write(&self.board, tick, out[start + sections.HEAD_BYTES ..][0..match_board.BOARD_BYTES]);
+    var end = sections.close(out, start, .match, match_board.BOARD_BYTES);
+    const feed_bytes = feed.write(tick, out[end + sections.HEAD_BYTES ..]);
+    if (feed_bytes > 0) end = sections.close(out, end, .hits, feed_bytes);
+    if (self.news_len > 0) end = sections.append(out, end, .news, self.news[0..self.news_len]);
+    if (self.terrain_len > 0 and !told.known) {
+        if (told.sent_tick == 0) told.sent_tick = tick;
+        end = sections.append(out, end, .terrain, self.terrain[0..self.terrain_len]);
+    }
+    return end;
 }
 
 // =============================================================================

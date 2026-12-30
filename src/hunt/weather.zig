@@ -1,8 +1,8 @@
 //! The weather over a level: clear, clouded, rain or fog.
 //!
-//! It comes from the level's seed and its clock, like the field and the time of
-//! day. So it differs from level to level, may come up or pass in the middle of
-//! one, and is the same for everybody in a game without a byte sent about it.
+//! The level's seed says what it will do, and its clock how far it has got. So it
+//! differs from level to level, and may come up or pass in the middle of one.
+//! A guest hears the forecast once (`terrain.zig`), and has the same clock.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -41,21 +41,41 @@ const LASTS: [2]f32 = .{ 0.20, 0.80 };
 /// About 20 seconds to come up, and as long to pass.
 const TURN: f32 = 0.03;
 
-/// The weather on the level of `seed` after `spent` of its time. The first
-/// level, whose seed is 0, is always clear, as its field is always the same.
-pub fn over(seed: u64, spent: f32) Weather {
-    assert(spent >= 0);
-    assert(spent <= 1);
-    if (seed == 0) return none;
+/// What the weather does on one level.
+pub const Forecast = struct {
+    /// At its height, between `from` and `to`, in shares of the level's time.
+    most: Weather,
+    from: f32,
+    to: f32,
+
+    /// Whether it can be shown, for one that may have come from anybody.
+    pub fn isSane(self: *const Forecast) bool {
+        // Written this way round, it refuses a NaN as well.
+        for ([_]f32{ self.most.cloud, self.most.rain, self.most.mist }) |share| if (!(share >= 0 and share <= 1)) return false;
+        for ([_]f32{ self.from, self.to }) |moment| if (!(@abs(moment) <= 10)) return false;
+        return true;
+    }
+
+    /// The weather after `spent` of the level's time.
+    pub fn at(self: *const Forecast, spent: f32) Weather {
+        assert(spent >= 0);
+        assert(spent <= 1);
+        const share = std.math.clamp((spent - self.from) / TURN, 0, 1) * std.math.clamp((self.to - spent) / TURN, 0, 1);
+        return .{ .cloud = self.most.cloud * share, .rain = self.most.rain * share, .mist = self.most.mist * share };
+    }
+};
+
+/// What the weather does on the level of `seed`. The first level, whose seed is
+/// 0, is always clear, as its field is always the same.
+pub fn forecastFor(seed: u64) Forecast {
+    if (seed == 0) return .{ .most = none, .from = 0, .to = 0 };
     // Not the numbers that the field is made of.
     var state = seed ^ 0x5EA_50ED;
     var random = rng.init(rng.splitMix64(&state));
     const kind = kindFor(rng.next_f32(&random));
     const from = rng.next_range_f32(&random, STARTS[0], STARTS[1]);
     const to = from + rng.next_range_f32(&random, LASTS[0], LASTS[1]);
-    const share = std.math.clamp((spent - from) / TURN, 0, 1) * std.math.clamp((to - spent) / TURN, 0, 1);
-    const most = heightOf(kind);
-    return .{ .cloud = most.cloud * share, .rain = most.rain * share, .mist = most.mist * share };
+    return .{ .most = heightOf(kind), .from = from, .to = to };
 }
 
 fn kindFor(luck: f32) Kind {
@@ -64,7 +84,7 @@ fn kindFor(luck: f32) Kind {
     var sum: f32 = 0;
     for (SHARES, 0..) |share, index| {
         sum += share;
-        if (luck < sum) return @enumFromInt(index);
+        if (luck < sum) return @fromBackingInt(@intCast(index));
     }
     return .fog;
 }
@@ -72,14 +92,15 @@ fn kindFor(luck: f32) Kind {
 const testing = std.testing;
 
 test "hunt weather: the first level is clear, and later ones see all of it, come up slowly" {
-    for (0..11) |step| try testing.expectEqual(none, over(0, @as(f32, @floatFromInt(step)) / 10));
+    for (0..11) |step| try testing.expectEqual(none, forecastFor(0).at(@as(f32, @floatFromInt(step)) / 10));
     const Seen = struct { rain: u32 = 0, fog: u32 = 0, clear: u32 = 0, passed: u32 = 0 };
     var seen: Seen = .{};
     for (1..1001) |seed| {
         var most = none;
-        var last = over(seed, 0);
+        const forecast = forecastFor(seed);
+        var last = forecast.at(0);
         for (1..1001) |step| {
-            const now = over(seed, @as(f32, @floatFromInt(step)) / 1000);
+            const now = forecast.at(@as(f32, @floatFromInt(step)) / 1000);
             // Nobody sees it jump: this step is 0.7 seconds.
             try testing.expect(@abs(now.rain - last.rain) < 0.05);
             try testing.expect(@abs(now.mist - last.mist) < 0.05);

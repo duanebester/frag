@@ -82,6 +82,7 @@ const snapshot_delta = @import("snapshot_delta.zig");
 const snapshot_history = @import("snapshot_history.zig");
 const reconcile = @import("reconcile.zig");
 const transport = @import("transport.zig");
+const sections = @import("sections.zig");
 const sim_network = @import("sim_network.zig");
 
 // Role-specific orchestration lives in sibling files; `net.zig`
@@ -282,6 +283,25 @@ pub const InputTiming = struct {
 /// pointers; CLAUDE rule 14 (no >50 KiB structs on the stack).
 pub const PeerWish = struct { side: ?teams.Side, tick: u32 };
 
+const HEADS_BYTES: u32 = sections.HEAD_BYTES * std.enums.values(sections.Kind).len;
+const WIRE_BYTES: u32 = snapshot_delta.MAX_DELTA_BYTES + match_board.BOARD_BYTES + hit_feed.MAX_FEED_BYTES + limits.MAX_NEWS_BYTES + limits.MAX_TERRAIN_BYTES + HEADS_BYTES;
+
+comptime {
+    // A full server has no room for what a game adds. A game that adds
+    // something has fewer players: all the hogs, their host and the guests.
+    const spare = limits.MAX_PACKET_PAYLOAD_BYTES - match_board.BOARD_BYTES - hit_feed.MAX_FEED_BYTES - HEADS_BYTES;
+    assert(snapshot_delta.MAX_DELTA_BYTES <= spare);
+    assert(snapshot_delta.deltaBytesMax(limits.MAX_HOGS + 1 + limits.MAX_HUNTERS) + limits.MAX_NEWS_BYTES + limits.MAX_TERRAIN_BYTES <= spare);
+}
+
+/// How far a peer is with something that is sent until it has arrived.
+/// `sent_tick` is the snapshot that first carried it, 0 before that. Every
+/// later one carries it too, so confirming any of them will do.
+pub const Told = struct {
+    sent_tick: u32 = 0,
+    known: bool = false,
+};
+
 pub const NetState = struct {
     // -- Identity --------------------------------------------------------
     mode: cli.Mode,
@@ -340,6 +360,13 @@ pub const NetState = struct {
     /// the first. A game without news leaves it empty.
     news: [limits.MAX_NEWS_BYTES]u8,
     news_len: u8,
+    /// What the game is played on, for a game that changes that. It is too
+    /// long to say again and again. Server: as of the last tick. Client: the
+    /// newest received, which may be a little ahead of the news.
+    terrain: [limits.MAX_TERRAIN_BYTES]u8,
+    terrain_len: u16,
+    /// Server: how far each peer is with it, by connection slot.
+    terrain_told: [limits.MAX_NET_CONNECTIONS]Told,
 
     /// The side the player at this machine wishes for, on a client or a
     /// server. It outlives a lost connection.
@@ -374,8 +401,9 @@ pub const NetState = struct {
 
     // -- Reusable wire buffers (avoid `[1400]u8` stack frames on the   -
     //    hot path; CLAUDE rule 14) -------------------------------------
-    /// Buffer for the encoded snapshot delta, the match, the news and the hits.
-    wire_buf: [snapshot_delta.MAX_DELTA_BYTES + match_board.BOARD_BYTES + limits.MAX_NEWS_BYTES + 1 + hit_feed.MAX_FEED_BYTES]u8 align(8),
+    /// Buffer for a snapshot's sections. It would hold all of them at their
+    /// largest, which no packet does (see the `comptime` block above).
+    wire_buf: [WIRE_BYTES]u8 align(8),
 
     // -- Counters -------------------------------------------------------
     counters: Counters,
@@ -518,6 +546,7 @@ noinline fn initInPlaceOn(
         baseline_ring.init(&self.baseline_rings[i]);
         self.hit_feeds[i].init();
     }
+    self.terrain_told = @splat(.{});
     self.fight_seen = 0;
     self.throws_seen = 0;
     self.hits_heard.initInPlace();
@@ -758,6 +787,7 @@ pub fn netTick(
 pub const serverNoteFight = server.serverNoteFight;
 pub const serverNoteMatch = server.serverNoteMatch;
 pub const serverNoteNews = server.serverNoteNews;
+pub const serverNoteTerrain = server.serverNoteTerrain;
 pub const serverPassWishes = server.serverPassWishes;
 pub const serverPublishToPeers = server.serverPublishToPeers;
 pub const netLookupInputForSim = server.netLookupInputForSim;

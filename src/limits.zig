@@ -200,9 +200,11 @@ pub const MAX_HOGS: u32 = 8;
 /// People on one hunt server. They all start on the stand, which has no room
 /// for more.
 pub const MAX_HUNTERS: u32 = 8;
-/// What a game may add to every snapshot about itself (`hunt/news.zig`). No
-/// more fits behind the largest snapshot, the match board and the hit feed.
-pub const MAX_NEWS_BYTES: u32 = 27;
+/// What a game may add to every snapshot about itself (`hunt/news.zig`), and
+/// about what it is played on (`hunt/terrain.zig`). There is room because a hunt
+/// has only so many players (`net/net.zig`).
+pub const MAX_NEWS_BYTES: u32 = 64;
+pub const MAX_TERRAIN_BYTES: u32 = 448;
 
 /// Clumps of wheat on the hog field (`hunt/hog_field.zig`), at 16 bytes and
 /// 18 vertices each. A field with more would be drawn slower than all else.

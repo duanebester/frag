@@ -437,6 +437,7 @@ comptime {
     _ = @import("net/gunfire.zig");
     _ = @import("net/hit_feed.zig");
     _ = @import("net/match_board.zig");
+    _ = @import("net/sections.zig");
 
     // Zig runs a file's tests only when a test block refers to it, and for
     // these none did.

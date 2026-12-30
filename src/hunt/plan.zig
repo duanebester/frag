@@ -7,12 +7,22 @@
 //! not touch, a band can hide behind each row of bales, and the hunter sees
 //! all the goods from the stand.
 //!
-//! This only says where things are. `hog_field.zig` builds them.
+//! This only says where things are. `hog_field.zig` builds them. Every number
+//! is a whole count of steps, so a server can tell a guest exactly where
+//! everything stands (`terrain.zig`).
 
 const std = @import("std");
 const assert = std.debug.assert;
 
 const rng = @import("../core/rng.zig");
+
+/// Finer than anyone can see. An i16 of them reaches 128 m.
+pub const STEP_M: f32 = 1.0 / 256.0;
+
+fn stepped(value: f32) f32 {
+    assert(@abs(value) < 128);
+    return @round(value / STEP_M) * STEP_M;
+}
 
 /// Where a lane's middle runs, and half its width. It winds, so that nobody
 /// sees all of one from its end.
@@ -97,6 +107,21 @@ pub const Plan = struct {
     goods: [GOODS]Good,
     shrubs: [SHRUBS]Shrub,
 
+    /// Whether a field can be made of this, which may have come from anybody.
+    /// It need not be a good one.
+    pub fn canBeBuilt(self: *const Plan) bool {
+        for (&self.lanes) |*lane| if (lane.half < 2 or lane.half > 6 or lane.y < 8 or lane.y > 66) return false;
+        // Two lanes in one would leave more wheat than there is room for.
+        for (self.lanes[0 .. LANES - 1], self.lanes[1..]) |*near, *far| {
+            if (far.y - near.y < far.half + near.half + 2 * LANE_SWAY) return false;
+        }
+        for (&self.bales) |*bale| if (!isInside(bale.x, bale.y)) return false;
+        for (&self.trees) |*tree| if (!isInside(tree.x, tree.y)) return false;
+        for (&self.goods) |*good| if (!isInside(good.x, good.y)) return false;
+        for (&self.shrubs) |*shrub| if (!isInside(shrub.x, shrub.y) or shrub.radius < 0.25 or shrub.radius > 4) return false;
+        return true;
+    }
+
     pub fn entry(self: *const Plan, index: usize) Spot {
         assert(index < entries.len);
         const at = entries[index];
@@ -104,13 +129,24 @@ pub const Plan = struct {
     }
 };
 
+/// Between the hedges, and off the stand.
+fn isInside(x: f32, y: f32) bool {
+    return @abs(x) <= 47 and y >= 4 and y <= 72;
+}
+
+/// The row that bale number `index` belongs to, if any.
+pub fn rowOf(index: u32) ?Flank {
+    assert(index < BALES);
+    return if (index < LOOSE) null else @fromBackingInt(@intCast((index - LOOSE) / ROW));
+}
+
 /// The field of the first level.
 pub fn harvest() Plan {
     var plan: Plan = undefined;
     plan.lanes = .{
-        .{ .y = 16, .half = 2.7, .turn = 0 },
-        .{ .y = 34, .half = 3.4, .turn = 2 },
-        .{ .y = 58, .half = 4.6, .turn = 4 },
+        .{ .y = 16, .half = stepped(2.7), .turn = 0 },
+        .{ .y = 34, .half = stepped(3.4), .turn = 2 },
+        .{ .y = 58, .half = stepped(4.6), .turn = 4 },
     };
     const Place = struct { lane: u32, x: f32, aside: f32 };
     for (plan.bales[0..LOOSE], [LOOSE]Place{
@@ -120,7 +156,7 @@ pub fn harvest() Plan {
         .{ .lane = 2, .x = 17, .aside = 0.5 },
         .{ .lane = 2, .x = -22, .aside = -1 },
         .{ .lane = 2, .x = 4.2, .aside = 2.2 },
-    }) |*bale, at| bale.* = .{ .x = at.x, .y = laneY(&plan.lanes[at.lane], at.x) + at.aside, .row = null };
+    }) |*bale, at| bale.* = .{ .x = stepped(at.x), .y = stepped(laneY(&plan.lanes[at.lane], at.x) + at.aside), .row = null };
     setRow(&plan, .west, .{ .x = -20, .y = 14 });
     setRow(&plan, .east, .{ .x = 20, .y = 18 });
     plan.trees = .{ .{ .x = -17, .y = 45 }, .{ .x = 21, .y = 25 }, .{ .x = -24, .y = 22 }, .{ .x = 33, .y = 47 }, .{ .x = -37, .y = 26 }, .{ .x = 13, .y = 68 } };
@@ -133,7 +169,7 @@ pub fn harvest() Plan {
         .{ .lane = 1, .x = 25, .aside = 0 },
         .{ .lane = 2, .x = -9, .aside = 0 },
         .{ .lane = 2, .x = 30, .aside = 0 },
-    }, 0..) |*good, at, index| good.* = .{ .x = at.x, .y = laneY(&plan.lanes[at.lane], at.x) + at.aside, .ware = wareOf(index) };
+    }, 0..) |*good, at, index| good.* = .{ .x = stepped(at.x), .y = stepped(laneY(&plan.lanes[at.lane], at.x) + at.aside), .ware = wareOf(index) };
     var random = rng.init(HARVEST_BRUSH);
     // Always the same bushes, so a test sees that they fit.
     if (!growShrubs(&plan, &random)) unreachable;
@@ -159,7 +195,7 @@ fn attempt(random: *rng.Rng) ?Plan {
     var plan: Plan = undefined;
     // Even at their widest, these leave wheat between the lanes.
     for (&plan.lanes, [LANES][4]f32{ .{ 14.5, 17.5, 2.6, 3.2 }, .{ 31, 38, 2.8, 4 }, .{ 54, 62, 3.8, 5 } }) |*lane, most| {
-        lane.* = .{ .y = rng.next_range_f32(random, most[0], most[1]), .half = rng.next_range_f32(random, most[2], most[3]), .turn = rng.next_range_f32(random, 0, 2 * std.math.pi) };
+        lane.* = .{ .y = stepped(rng.next_range_f32(random, most[0], most[1])), .half = stepped(rng.next_range_f32(random, most[2], most[3])), .turn = stepped(rng.next_range_f32(random, 0, 2 * std.math.pi)) };
     }
     for ([_]Flank{ .west, .east }) |flank| {
         const side: f32 = if (flank == .west) -1 else 1;
@@ -188,7 +224,7 @@ fn growShrubs(plan: *Plan, random: *rng.Rng) bool {
         plan.shrubs[index] = for (0..PLACE_TRIES) |_| {
             const side: f32 = if (rng.next_f32(random) < 0.5) -1 else 1;
             // The cart track winds through the middle.
-            const shrub: Shrub = .{ .x = side * rng.next_range_f32(random, 8, 46), .y = rng.next_range_f32(random, 12, 71), .radius = rng.next_range_f32(random, 1.0, 1.7) };
+            const shrub: Shrub = .{ .x = side * stepped(rng.next_range_f32(random, 8, 46)), .y = stepped(rng.next_range_f32(random, 12, 71)), .radius = stepped(rng.next_range_f32(random, 1.0, 1.7)) };
             if (growsAt(plan, plan.shrubs[0..index], &shrub)) break shrub;
         } else return false;
     }
@@ -224,7 +260,8 @@ fn setRow(plan: *Plan, flank: Flank, middle: Spot) void {
     const first = LOOSE + ROW * @as(u32, @backingInt(flank));
     for (plan.bales[first..][0..ROW], 0..) |*bale, index| {
         const step = (@as(f32, @floatFromInt(index)) - (ROW - 1) / 2) * ROW_STEP_M;
-        bale.* = .{ .x = middle.x + along.x * step, .y = middle.y + along.y * step, .row = flank };
+        bale.* = .{ .x = stepped(middle.x + along.x * step), .y = stepped(middle.y + along.y * step), .row = flank };
+        assert(rowOf(@intCast(first + index)) == flank);
     }
 }
 
@@ -234,7 +271,7 @@ const Thing = enum { bale, tree, good };
 
 fn findPlace(plan: *const Plan, random: *rng.Rng, placed: Placed, thing: Thing) ?Spot {
     for (0..PLACE_TRIES) |_| {
-        const at: Spot = switch (thing) {
+        const wish: Spot = switch (thing) {
             // In the wheat or beside a lane, but not over the middle of the
             // field, where it would stand in the hunter's view of everything.
             .tree => tree: {
@@ -249,6 +286,7 @@ fn findPlace(plan: *const Plan, random: *rng.Rng, placed: Placed, thing: Thing) 
                 break :lane .{ .x = x, .y = laneY(lane, x) + aside };
             },
         };
+        const at: Spot = .{ .x = stepped(wish.x), .y = stepped(wish.y) };
         if (fits(plan, placed, thing, at)) return at;
     }
     return null;
@@ -301,6 +339,7 @@ const testing = std.testing;
 
 /// What has to hold on every field, read off the finished plan.
 fn expectPlayable(plan: *const Plan) !void {
+    try testing.expect(plan.canBeBuilt());
     for (0..401) |step| {
         const x = @as(f32, @floatFromInt(step)) * 0.25 - 50;
         for (plan.lanes[0 .. LANES - 1], plan.lanes[1..]) |*near, *far| {

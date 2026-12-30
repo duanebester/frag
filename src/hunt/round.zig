@@ -2,8 +2,8 @@
 //! herd, and who wins.
 //!
 //! Whoever hosts a game runs it for everybody. A client has one too, but no
-//! herd in it. It follows what the server says (`hear`), and builds the same
-//! field from the same seed.
+//! herd in it. It follows what the server says (`hear`), and builds the field
+//! that the server describes.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -16,6 +16,7 @@ const memories = @import("memory.zig");
 const newspaper = @import("news.zig");
 const plans = @import("plan.zig");
 const rules = @import("rules.zig");
+const terrains = @import("terrain.zig");
 
 const accel = @import("../core/bvh.zig");
 const geom = @import("../geom/comptime.zig");
@@ -65,11 +66,11 @@ pub const Ground = struct {
 pub const People = struct { context: *anyopaque, lookup: tick.PeerInputLookupFn };
 
 pub const Round = struct {
-    /// The field being played, its seed (0 for the first), and which one it
-    /// is, from 1.
+    /// The field being played, and which one it is, from 1.
     level: hog_field.Level,
-    seed: u64,
     level_number: u32,
+    /// What the sky will do on this level.
+    forecast: skies.Forecast,
     /// Fields built so far. Whoever draws them sees by this that one is new.
     planted: u32,
     /// A hash of the field as it was built, before anything broke.
@@ -90,9 +91,12 @@ pub const Round = struct {
     living: u32,
     /// Whether the field for the next level stands already.
     ready: bool,
-    /// Whether this client built another field than the server plays, from the
-    /// same seed. It would run into other walls.
+    /// Whether this client cannot tell what the server plays on, or built
+    /// something else from its description. It would run into other walls.
     astray: bool,
+    /// A field that this client tried to build as described and got wrong, by
+    /// the server's hash. 0 for none.
+    refused: u32,
     /// What the herd knows from earlier levels, and where that is kept.
     memory: memories.Memory,
     shelf: ?Shelf,
@@ -111,8 +115,8 @@ pub const Round = struct {
     pub fn initInPlace(self: *Round, adviser: ?socket.Endpoint, memory: *const memories.Memory, shelf: ?Shelf) void {
         self.memory = memory.*;
         self.shelf = shelf;
-        self.level.initInPlace(&planOf(0));
-        self.seed = 0;
+        self.level.initInPlace(&plans.harvest());
+        self.forecast = skies.forecastFor(0);
         self.level_number = 1;
         self.planted = 1;
         self.field = 0;
@@ -120,11 +124,12 @@ pub const Round = struct {
         self.cleared = @splat(false);
         self.squeals = @splat(0);
         self.night = nightOn(1, 0);
-        self.weather = skies.over(0, 0);
+        self.weather = self.forecast.at(0);
         self.wear.initInPlace();
         self.living = 0;
         self.ready = false;
         self.astray = false;
+        self.refused = 0;
         self.adviser = adviser;
         self.counselled = false;
         self.ground = null;
@@ -196,19 +201,27 @@ pub const Round = struct {
         // herd that remembers.
         self.level_number = self.level_number % limits.HUNT_LEVELS + 1;
         if (isMorning(self.level_number)) self.wear.renew();
-        plant(self, seed);
+        self.forecast = skies.forecastFor(seed);
+        plant(self, &plans.fromSeed(seed));
         log.note("hunt: level {d}, seed {d}\n", .{ self.level_number, seed });
     }
 
     /// What a server has to say about this round.
     pub fn tell(self: *const Round) newspaper.News {
         assert(self.level_number > 0);
-        return .{ .seed = self.seed, .level = @intCast(self.level_number), .farm = self.farm, .squeals = self.squeals, .field = self.field, .worn = wornGuests(&self.wear) };
+        return .{ .level = @intCast(self.level_number), .farm = self.farm, .squeals = self.squeals, .field = self.field, .worn = wornGuests(&self.wear) };
+    }
+
+    /// The same about what it is played on, which is worth saying once.
+    pub fn describe(self: *const Round) terrains.Terrain {
+        assert(self.ground != null);
+        return .{ .field = self.field, .forecast = self.forecast, .plan = self.level.plan };
     }
 
     /// Follow what the server says, in its news and in the snapshot they came
-    /// with. `slot` is the one it gave to this client.
-    pub fn hear(self: *Round, news: *const newspaper.News, world: *const snapshot.WorldSnapshot, slot: u32) void {
+    /// with. `terrain` is the last it described, or null if it made no sense.
+    /// `slot` is the one it gave to this client.
+    pub fn hear(self: *Round, news: *const newspaper.News, terrain: ?*const terrains.Terrain, world: *const snapshot.WorldSnapshot, slot: u32) void {
         assert(self.hogs == 0);
         assert(world.player_count <= limits.MAX_PLAYERS);
         defer darken(self);
@@ -216,9 +229,16 @@ pub const Round = struct {
         // A server that started over has the first field again, and whole.
         var mended = false;
         for (self.cleared, 0..) |gone, index| mended = mended or (gone and news.farm.stands(index));
-        if (news.seed != self.seed or mended) {
-            plant(self, news.seed);
-            self.ready = over;
+        // It may be ahead of the news, and then its turn is still to come.
+        const described = if (terrain) |sent| (if (sent.field == news.field) sent else null) else null;
+        if (described) |sent| self.forecast = sent.forecast;
+        if (news.field != self.field or mended) {
+            if (described) |sent| if (sent.field != self.refused) {
+                plant(self, &sent.plan);
+                // Building it again would not help.
+                if (self.field != sent.field) self.refused = sent.field;
+                self.ready = over;
+            };
         }
         if (!over) self.ready = false;
         self.astray = news.field != self.field;
@@ -238,11 +258,6 @@ pub const Round = struct {
         clearWrecks(self);
     }
 };
-
-/// The field that belongs to a seed. The first level's is made by hand.
-fn planOf(seed: u64) plans.Plan {
-    return if (seed == 0) plans.harvest() else plans.fromSeed(seed);
-}
 
 fn settleOn(self: *Round, ground: *const Ground) void {
     assert(maps.active == &ground.pool.map);
@@ -287,11 +302,10 @@ fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.FrameCom
 }
 
 /// Put another field in place of this one, in the memory it already has.
-fn plant(self: *Round, seed: u64) void {
+fn plant(self: *Round, plan: *const plans.Plan) void {
     const ground = &self.ground.?;
     assert(maps.active == &ground.pool.map);
-    self.seed = seed;
-    self.level.initInPlace(&planOf(seed));
+    self.level.initInPlace(plan);
     // The same pool, so `maps.active` is the new field from here on.
     const map = map_bake.bake(ground.pool, &self.level.desc) catch |err| std.debug.panic("a field that cannot be built: {s}", .{@errorName(err)});
     geom.buildTree(ground.bvh, map);
@@ -372,8 +386,8 @@ fn nightOn(level_number: u32, spent: f32) f32 {
     return @min(-1 + LEVEL_NIGHT * (past + spent), 1);
 }
 
-/// Read the clock. A server and those who joined it know the same level, seed
-/// and time, so it is as dark for all of them, and rains on all.
+/// Read the clock. A server and those who joined it know the same level,
+/// forecast and time, so it is as dark for all of them, and rains on all.
 fn darken(self: *Round) void {
     const state = &self.ground.?.sim.match;
     assert(state.time_limit_ticks > 0);
@@ -382,7 +396,7 @@ fn darken(self: *Round) void {
     // The next field stands already while the last round's clock is still up.
     const spent = if (self.ready) 0 else past / @as(f32, @floatFromInt(state.time_limit_ticks));
     self.night = nightOn(self.level_number, spent);
-    self.weather = skies.over(self.seed, spent);
+    self.weather = self.forecast.at(spent);
 }
 
 const testing = std.testing;

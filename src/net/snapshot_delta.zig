@@ -145,8 +145,13 @@ const MAX_PLAYER_BLOCK_BYTES: u32 = 1 + 12 + 6 + 6 + 2 + 2 + 2 + 2 + 4;
 
 /// Hard cap on an encoded delta blob. Pinned for the per-packet
 /// budget assertion below. CLAUDE rule 4.
-pub const MAX_DELTA_BYTES: u32 = PLAYER_BLOCKS_OFFSET +
-    limits.MAX_PLAYERS * MAX_PLAYER_BLOCK_BYTES;
+pub const MAX_DELTA_BYTES: u32 = deltaBytesMax(limits.MAX_PLAYERS);
+
+/// The same for a game with fewer players.
+pub fn deltaBytesMax(player_count: u32) u32 {
+    assert(player_count <= limits.MAX_PLAYERS);
+    return PLAYER_BLOCKS_OFFSET + player_count * MAX_PLAYER_BLOCK_BYTES;
+}
 
 comptime {
     // Sized the per-player block by hand; assert the maths still
