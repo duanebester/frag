@@ -149,8 +149,8 @@ pub const Engine = struct {
     // Input
     input_ring: input.EventRing,
     input_owner: input.Owner,
-    /// Fingers on the glass, which feed the same ring. On a Mac only its
-    /// buttons in the corners, for the mouse.
+    /// Fingers on the glass, which feed the same ring. A Mac has none, and only
+    /// uses the area, to place the panel.
     touch: touches.Controls,
     /// The settings, and what the player last saved of them.
     panel: panels.Panel,
@@ -719,7 +719,7 @@ pub noinline fn initInPlace(
     try initFx(self);
     try initPeerGraphics(self);
     try initRifle(self, gpa, guns);
-    initPanel(self, guns);
+    initPanel(self, guns, net_config.phone.buttons.contains(.settings));
     try initLook(self, description, io, net_config.look);
 
     try initAudio(self, gpa);
@@ -822,7 +822,7 @@ fn initView(self: *Engine, net_config: *const net_cli.Config) void {
     self.display_sync = net_config.display_sync;
     self.sync_changed_ns = 0;
     metal.setDisplaySync(&self.renderer, self.display_sync);
-    self.touch.initInPlace(.{ .width = @floatCast(content_size.width), .height = @floatCast(content_size.height) }, touches.cornersOf(&net_config.phone));
+    self.touch.initInPlace(.{ .width = @floatCast(content_size.width), .height = @floatCast(content_size.height) }, .{ .buttons = .empty });
 
     // perf lever 3: arm the one-shot fullscreen latch. Consumed on
     // the first display-link tick (`stepThunk`) so the toggle fires
@@ -1494,12 +1494,13 @@ fn initPeerGraphics(self: *Engine) !void {
     if (self.sun) |*sun| try gfx_sun_map.attachFigures(sun, self.renderer.device, self.peer_pso.library);
 }
 
-fn initPanel(self: *Engine, guns: []const rifle.Gun) void {
+/// `has_settings` is whether the game has any. A Mac opens them with a key.
+fn initPanel(self: *Engine, guns: []const rifle.Gun, has_settings: bool) void {
     assert(guns.len > 0);
     assert(guns.len <= GUN_KINDS);
     var titles: [GUN_KINDS]?[]const u8 = @splat(null);
     for (guns) |*gun| titles[@backingInt(gun.kind)] = gun.title;
-    self.panel.initInPlace(.{ .tilts = on_phone and self.touch.kit.motion, .titles = titles, .flashlight = self.game.light != null });
+    self.panel.initInPlace(.{ .has_settings = has_settings, .tilts = on_phone and self.touch.kit.motion, .titles = titles, .flashlight = self.game.light != null });
 }
 
 /// The first of `guns` is held at the start.

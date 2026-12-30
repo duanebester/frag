@@ -178,9 +178,9 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
 
 ### Settings in the hunt
 
-Tap the gear on an iPhone. On a Mac press `,`, or press `Esc` to free the cursor
-and click the gear. Offline, and while nobody has joined your game, the hunt waits
-until you close the panel. With others in it, it goes on.
+Tap the gear on an iPhone, or press `,` on a Mac. Offline, and while nobody has
+joined your game, the hunt waits until you close the panel. With others in it, it
+goes on.
 
 - Sensitivity, for the mouse and for the thumb and the phone.
 - Tilt to aim, only on an iPhone. Off, only your thumb aims. Taps on the phone and

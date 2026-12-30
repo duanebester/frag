@@ -1,5 +1,5 @@
-//! Shows where the thumbs go: the buttons, and the stick while it is held. On a
-//! Mac only the two in the corners are left, for the mouse.
+//! Shows where the thumbs go: the buttons, and the stick while it is held. A
+//! Mac has none of them.
 //! `game/touch.zig` decides where they are and what they do.
 
 const std = @import("std");
@@ -12,8 +12,6 @@ const touch = @import("../game/touch.zig");
 
 const PLATE = [3]f32{ 0.02, 0.03, 0.04 };
 const WHITE = [3]f32{ 0.92, 0.95, 1.0 };
-/// The same share of a button on a phone as on a Mac, whose HUD is smaller.
-const ICONS: glyphs.Style = if (@import("builtin").target.os.tag == .ios) .heading else .body;
 /// Faint enough to see an enemy through.
 const PLATE_ALPHA: f32 = 0.30;
 /// In the corners there is only sky, and a white icon has to show on a cloud.
@@ -34,7 +32,7 @@ pub fn append(controls: *const touch.Controls, frame: *hud.HudFrame, letters: *c
         appendDisc(frame, disc, scale, if (held) paint(WHITE, 0.45) else paint(PLATE, if (in_corner) CORNER_ALPHA else PLATE_ALPHA));
         appendRing(frame, disc, scale, 0.6);
         const words = labelOf(button);
-        const style = if (in_corner) ICONS else .small;
+        const style: glyphs.Style = if (in_corner) .heading else .small;
         const x = disc.center.x * scale - letters.widthOf(style, words) * 0.5;
         const y = disc.center.y * scale - letters.capHeight(style) * 0.5;
         hud.appendText(frame, letters, style, words, x, y, paint(WHITE, 0.9));

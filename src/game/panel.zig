@@ -1,10 +1,11 @@
 //! The settings panel: where everything on it is, and what a click or a finger
 //! there changes. `gfx/panel_hud.zig` draws it.
 //!
-//! Only a game that has the settings button has a panel (`touch.Kit`). While it
-//! is open it keeps every event to itself, so nothing behind it moves or fires.
-//! What it changes is in `InputState.settings`, and the engine writes that down
-//! once it closes.
+//! Only a game with a settings button on the phone has a panel (`touch.Kit`). A
+//! Mac shows no button for it and opens it with the comma key. While it is open
+//! it keeps every event to itself, so nothing behind it moves or fires. What it
+//! changes is in `InputState.settings`, and the engine writes that down once it
+//! closes.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -55,6 +56,8 @@ comptime {
 
 /// What there is to set in this game on this device.
 pub const Offer = struct {
+    /// Whether the game has the panel at all.
+    has_settings: bool,
     /// Whether turning the device can aim.
     tilts: bool,
     /// What each gun is called, or null for one that nobody can choose.
@@ -65,31 +68,22 @@ pub const Offer = struct {
 pub const Panel = struct {
     offer: Offer,
     open: bool,
-    /// Whether the mouse holds the info button.
-    peeks: bool,
 
     pub fn initInPlace(self: *Panel, offer: Offer) void {
         self.offer = offer;
         self.open = false;
-        self.peeks = false;
         assert(self.offers(.sensitivity));
     }
 
-    /// Whether the panel, or a button in a corner of the screen, kept `event`.
-    /// Otherwise it is the game's.
-    pub fn take(self: *Panel, state: *keys.InputState, controls: *const touch.Controls, event: *const input.Event) bool {
-        if (!controls.has(.settings)) {
+    /// Whether the panel kept `event`. Otherwise it is the game's.
+    pub fn take(self: *Panel, state: *keys.InputState, area: *const touch.Area, event: *const input.Event) bool {
+        if (!self.offer.has_settings) {
             assert(!self.open);
             return false;
         }
         switch (event.tag) {
             // What was held when the panel opened may be let go later.
-            .key_up => return false,
-            .mouse_button_up => {
-                if (self.peeks) state.held_stats = false;
-                self.peeks = false;
-                return false;
-            },
+            .key_up, .mouse_button_up => return false,
             .key_down => {
                 const key = &event.data.key;
                 const turns = key.key_code == keys.KEY_COMMA or (self.open and key.key_code == keys.KEY_ESC);
@@ -97,11 +91,9 @@ pub const Panel = struct {
                 return turns or self.open;
             },
             .mouse_button_down => {
+                if (!self.open) return false;
                 const button = &event.data.mouse_button;
-                if (button.button != .left) return self.open;
-                const at: touch.Point = .{ .x = @floatCast(button.x), .y = @floatCast(button.y) };
-                if (!self.open) return self.pressCorner(state, controls, at);
-                self.press(state, &controls.area, at);
+                if (button.button == .left) self.press(state, area, .{ .x = @floatCast(button.x), .y = @floatCast(button.y) });
                 return true;
             },
             .mouse_move, .scroll, .stick => return self.open,
@@ -111,25 +103,9 @@ pub const Panel = struct {
     /// Open it or close it.
     fn turn(self: *Panel, state: *keys.InputState) void {
         self.open = !self.open;
-        self.peeks = false;
         keys.letGo(state);
         // A Mac's cursor is free while the panel is open, to click on it.
         state.look_captured = !self.open;
-    }
-
-    /// A Mac's cursor can only be over a corner while it does not steer.
-    fn pressCorner(self: *Panel, state: *keys.InputState, controls: *const touch.Controls, at: touch.Point) bool {
-        assert(!self.open);
-        if (state.look_captured) return false;
-        switch (controls.buttonAt(at) orelse return false) {
-            .settings => self.turn(state),
-            .stats => {
-                state.held_stats = true;
-                self.peeks = true;
-            },
-            else => return false,
-        }
-        return true;
     }
 
     fn press(self: *Panel, state: *keys.InputState, area: *const touch.Area, at: touch.Point) void {
@@ -259,19 +235,19 @@ const testing = std.testing;
 
 const Desk = struct {
     panel: Panel,
-    controls: touch.Controls,
+    area: touch.Area,
     state: keys.InputState,
 
     fn initInPlace(self: *Desk, area: touch.Area) void {
-        self.panel.initInPlace(.{ .tilts = true, .titles = .{ "A", "B", "C" }, .flashlight = true });
-        self.controls.initInPlace(area, touch.HUNT);
+        self.panel.initInPlace(.{ .has_settings = true, .tilts = true, .titles = .{ "A", "B", "C" }, .flashlight = true });
+        self.area = area;
         keys.initInPlace(&self.state);
         self.state.look_captured = true;
     }
 
     /// The way the engine handles an event.
     fn send(self: *Desk, event: input.Event) void {
-        if (!self.panel.take(&self.state, &self.controls, &event)) keys.applyEvent(&self.state, event);
+        if (!self.panel.take(&self.state, &self.area, &event)) keys.applyEvent(&self.state, event);
     }
 
     fn key(self: *Desk, tag: input.EventTag, code: u16) void {
@@ -283,24 +259,22 @@ const Desk = struct {
     }
 
     fn choosing(self: *Desk, row: Row, place: u32) void {
-        const target = self.panel.boxOf(&self.controls.area, row, place);
+        const target = self.panel.boxOf(&self.area, row, place);
         self.click(.{ .x = target.x + target.width * 0.5, .y = target.y + target.height * 0.5 });
     }
 };
 
 const PHONE: touch.Area = .{ .width = 667, .height = 375 };
 
-test "panel: a free cursor opens it from the corner, and it keeps everything until it closes" {
+test "panel: the comma key opens it, and it keeps everything until it closes" {
     var desk: Desk = undefined;
     desk.initInPlace(.{ .width = 1728, .height = 1080 });
-    const corner = desk.controls.place(.settings).center;
-    // A captured mouse fires, wherever its cursor stands.
-    desk.click(corner);
+    // Until then a click is a shot, wherever the cursor stands.
+    desk.click(.{ .x = 44, .y = 40 });
     try testing.expect(!desk.panel.open);
     try testing.expectEqual(1, keys.takeFrame(&desk.state).fire);
-    desk.key(.key_down, keys.KEY_ESC);
     desk.key(.key_down, keys.KEY_SPACE);
-    desk.click(corner);
+    desk.key(.key_down, keys.KEY_COMMA);
     try testing.expect(desk.panel.open);
     try testing.expect(!desk.state.look_captured);
     // The key that was down when it opened is not still down afterwards.
@@ -346,7 +320,7 @@ test "panel: every cell sets what it says" {
     try testing.expect(!desk.panel.open);
 }
 
-test "panel: it fits the smallest phone, nothing on it overlaps, and a game without the button has none" {
+test "panel: it fits the smallest phone, nothing on it overlaps, and a game without settings has none" {
     var desk: Desk = undefined;
     desk.initInPlace(PHONE);
     const whole = desk.panel.box(&PHONE);
@@ -361,7 +335,7 @@ test "panel: it fits the smallest phone, nothing on it overlaps, and a game with
         below = first.y + first.height;
     }
     try testing.expect(below <= whole.y + whole.height);
-    desk.controls.kit = touch.cornersOf(&.{});
+    desk.panel.offer.has_settings = false;
     desk.key(.key_down, keys.KEY_COMMA);
     try testing.expect(!desk.panel.open);
 }

@@ -58,14 +58,6 @@ pub const HUNT: Kit = .{
     .buttons = .initMany(&.{ .fire, .zoom, .jump, .reload, .stats, .settings }),
 };
 
-/// What a Mac shows of a game's buttons: only those in the corners, for the
-/// mouse, and only in a game that has settings (`panel.zig`).
-pub fn cornersOf(kit: *const Kit) Kit {
-    const corners: std.EnumSet(Button) = .initMany(&.{ .stats, .settings });
-    assert(corners.count() == 2);
-    return .{ .buttons = if (kit.buttons.contains(.settings)) corners else .empty };
-}
-
 /// The usable part of the screen.
 pub const Area = struct {
     width: f32,
@@ -220,7 +212,7 @@ pub const Controls = struct {
         };
     }
 
-    pub fn buttonAt(self: *const Controls, at: Point) ?Button {
+    fn buttonAt(self: *const Controls, at: Point) ?Button {
         assert(std.math.isFinite(at.x));
         assert(std.math.isFinite(at.y));
         for (std.enums.values(Button)) |button| {

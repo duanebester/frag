@@ -121,7 +121,7 @@ test "panel: with every row and the longest gun names it stays within its share 
     const frame = try testing.allocator.create(hud.HudFrame);
     defer testing.allocator.destroy(frame);
     var panel: panels.Panel = undefined;
-    panel.initInPlace(.{ .tilts = true, .titles = @splat("WWWWWWWWWWWW"), .flashlight = true });
+    panel.initInPlace(.{ .has_settings = true, .tilts = true, .titles = @splat("WWWWWWWWWWWW"), .flashlight = true });
     panel.open = true;
     // A small window and a large screen. `append` asserts the rest.
     for ([_]f32{ 600, 2234 }) |height_px| {

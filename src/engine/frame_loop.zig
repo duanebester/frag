@@ -321,7 +321,7 @@ fn runInputPhase(self: *Engine) u64 {
     return drain.newest_latency_input_ns;
 }
 
-/// Keep the buttons in the corners of a Mac's window.
+/// Keep the settings panel in the middle of a Mac's window.
 fn followWindow(self: *Engine) void {
     const pixels = self.renderer.drawable_pixels;
     const scale = self.window.scale_factor;
@@ -334,7 +334,7 @@ fn followWindow(self: *Engine) void {
 /// others play along or are about to: a handshake is timed in ticks.
 fn standsStill(self: *const Engine) bool {
     if (!self.panel.open) return false;
-    assert(self.touch.has(.settings));
+    assert(self.panel.offer.has_settings);
     const ns = self.net orelse return true;
     return ns.mode == .server and network.connectedPeerCount(ns) + network.pendingPeerCount(ns) == 0;
 }
@@ -1506,7 +1506,7 @@ fn drainInputRing(self: *Engine) DrainResult {
         if (isLatencyRelevant(ev.tag) and ev.timestamp_ns != 0) {
             if (ev.timestamp_ns > newest_input_ns) newest_input_ns = ev.timestamp_ns;
         }
-        if (!self.panel.take(&self.input_state, &self.touch, &ev)) commands.applyEvent(&self.input_state, ev);
+        if (!self.panel.take(&self.input_state, &self.touch.area, &ev)) commands.applyEvent(&self.input_state, ev);
     }
     // Strict-less-than: the loop only reaches the cap if `pop` kept
     // returning events for `INPUT_RING_CAPACITY` consecutive iterations
