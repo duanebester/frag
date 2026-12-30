@@ -4,7 +4,7 @@
 //!
 //! It is a small ZON file in the player's home folder, written between levels
 //! and not at the end, because on an iPhone there is no end. Deleting the file
-//! gives a naive herd again.
+//! gives a naive herd again. What a newer build added is passed over.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -151,7 +151,7 @@ pub fn load(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, home: 
 
 fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const u8) !Memory {
     var diagnostics: std.zon.parse.Diagnostics = undefined;
-    const saved = try std.zon.parse.fromSlice(Saved, .{ .gpa = gpa, .arena = arena, .source = source, .diagnostics = &diagnostics });
+    const saved = try std.zon.parse.fromSlice(Saved, .{ .gpa = gpa, .arena = arena, .source = source, .diagnostics = &diagnostics, .ignore_unknown_fields = true });
     if (saved.levels > COUNT_MAX or saved.wins > saved.levels or saved.kills > COUNT_MAX) return error.BadCount;
     for ([_]*const [FLANKS]Tally{ &saved.raids, &saved.charges }) |tallies| for (tallies) |tally| {
         if (tally.tried > FADE_AFTER or tally.gained > COUNT_MAX or tally.lost > COUNT_MAX) return error.BadCount;
@@ -205,6 +205,9 @@ test "hog memory: what was written is read back, quotes and all, and a broken fi
     try testing.expectEqualDeep(memory, back);
     try testing.expectEqual(2, back.raids[@backingInt(plans.Flank.east)].gained);
     try testing.expectEqual(0, back.raids[@backingInt(plans.Flank.west)].tried);
+
+    const newer = try parse(testing.allocator, arena, ".{ .levels = 3, .wins = 1, .ambushes = .{ 4, 5 } }");
+    try testing.expectEqual(3, newer.levels);
 
     try testing.expectError(error.BadCount, parse(testing.allocator, arena, ".{ .levels = 1, .wins = 2 }"));
     try testing.expectError(error.BadPlan, parse(testing.allocator, arena, ".{ .plan = \"a\\nb\" }"));

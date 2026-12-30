@@ -8,7 +8,7 @@
 //! Whatever is as usual is left out. It is read before the game starts, and
 //! written when the settings panel closes or the game ends, and only if
 //! something changed, so a file with a mistake in it is never overwritten by
-//! just playing.
+//! just playing. A setting from a newer build is passed over.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -77,7 +77,7 @@ pub fn load(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, home: 
 }
 
 fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const u8, diagnostics: *std.zon.parse.Diagnostics) !Settings {
-    const settings = try std.zon.parse.fromSlice(Settings, .{ .gpa = gpa, .arena = arena, .source = source, .diagnostics = diagnostics });
+    const settings = try std.zon.parse.fromSlice(Settings, .{ .gpa = gpa, .arena = arena, .source = source, .diagnostics = diagnostics, .ignore_unknown_fields = true });
     // Written this way round, it refuses a NaN as well.
     if (!(settings.sensitivity >= SENSITIVITY_MIN and settings.sensitivity <= SENSITIVITY_MAX)) return error.BadSensitivity;
     if (settings.guns[0] == settings.guns[1]) return error.SameGuns;
@@ -100,8 +100,8 @@ pub fn save(io: std.Io, home: []const u8, settings: *const Settings) !void {
 
 fn write(buffer: []u8, settings: *const Settings) ![]const u8 {
     var writer: std.Io.Writer = .fixed(buffer);
-    // An older build refuses a file with a setting it does not know, so there
-    // are only those that somebody changed.
+    // Only what somebody changed, so that everybody else gets a new build's
+    // usual settings, and a build that does not know a gun rarely meets it.
     try std.zon.stringify.serialize(settings.*, .{ .emit_default_optional_fields = false }, &writer);
     try writer.writeByte('\n');
     assert(writer.buffered().len > 1);
@@ -138,7 +138,10 @@ test "settings: what is written reads back, and nonsense is refused" {
         try testing.expectError(error.BadSensitivity, parse(testing.allocator, arena.allocator(), bad, &diagnostics));
     }
     try testing.expectError(error.SameGuns, parse(testing.allocator, arena.allocator(), ".{ .guns = .{ .sniper, .sniper } }", &diagnostics));
-    // Someone who only changed the mouse can still play an older build.
+    // A newer build has a setting that this one does not.
+    const newer = ".{ .sensitivity = 2, .rumble = .{ .strength = 0.5, .on = true } }";
+    try testing.expectEqual(2, (try parse(testing.allocator, arena.allocator(), newer, &diagnostics)).sensitivity);
+    // Someone who only changed the mouse has no guns in the file.
     const plain = try write(&buffer, &.{ .sensitivity = 1.25 });
     try testing.expect(std.mem.indexOf(u8, plain, "guns") == null);
 }
