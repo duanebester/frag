@@ -10,9 +10,11 @@
 //!   * The heartbeat scheduler that emits a `ping` when a connected
 //!     peer is about to fall outside the timeout window because sim
 //!     hasn't otherwise sent it anything recently.
-//!   * Wire encoding for the `handshake_response` payload (16 bytes:
-//!     `client_id` u32 + `server_start_tick` u32 + `map_id` u64).
-//!   * Telling a client on another map than the server's to stay out.
+//!   * Wire encoding for the `handshake_response` payload (20 bytes:
+//!     `client_id` u32 + `server_start_tick` u32 + `map_id` u64 +
+//!     `version` 2 × u16).
+//!   * Telling a client on another map than the server's, or of a build that
+//!     cannot play with the server's, to stay out.
 //!
 //! What this module does NOT decide:
 //!
@@ -124,6 +126,7 @@ const socket = @import("../platform/socket.zig");
 const map_card = @import("map_card.zig");
 const packet = @import("packet.zig");
 const connection = @import("connection.zig");
+const versions = @import("../core/version.zig");
 const transport = @import("transport.zig");
 
 // =============================================================================
@@ -194,7 +197,8 @@ comptime {
 // handshake_response payload
 // =============================================================================
 
-/// Payload of a `handshake_response` packet — 16 bytes total.
+/// Payload of a `handshake_response` packet — 20 bytes, and more may follow
+/// from a newer server.
 ///
 /// Wire format: native little-endian (same as `Header`). The first two
 /// fields are u32 because the lifetime caps for client_id (32
@@ -206,7 +210,9 @@ comptime {
 /// `comptime { assert(@offsetOf(...)) }` block. CLAUDE rule 16:
 /// say why — explicit byte writes are easier to audit at the wire
 /// boundary than implicit struct layout.
-pub const HANDSHAKE_RESPONSE_BYTES: u32 = 16;
+pub const HANDSHAKE_RESPONSE_BYTES: u32 = PLAIN_RESPONSE_BYTES + versions.BYTES;
+/// The same from before there were versions. Those builds take no other size.
+const PLAIN_RESPONSE_BYTES: u32 = 16;
 
 /// Decoded form of a `handshake_response` payload.
 pub const HandshakeResponse = struct {
@@ -220,9 +226,11 @@ pub const HandshakeResponse = struct {
     server_start_tick: u32,
     /// `map_card.MapCard.id` of the map the server plays.
     map_id: u64,
+    /// Which builds the server plays with.
+    version: versions.Version,
 };
 
-/// Write `response` into `out` (must be ≥ 16 bytes). Returns the
+/// Write `response` into `out` (must be ≥ 20 bytes). Returns the
 /// number of bytes written.
 ///
 /// CLAUDE rule 5: 8 lines.
@@ -231,6 +239,7 @@ pub fn encodeHandshakeResponse(response: HandshakeResponse, out: []u8) u32 {
     std.mem.writeInt(u32, out[0..4], response.client_id, .little);
     std.mem.writeInt(u32, out[4..8], response.server_start_tick, .little);
     std.mem.writeInt(u64, out[8..16], response.map_id, .little);
+    versions.write(response.version, out[PLAIN_RESPONSE_BYTES..HANDSHAKE_RESPONSE_BYTES]);
     return HANDSHAKE_RESPONSE_BYTES;
 }
 
@@ -241,21 +250,21 @@ pub const DecodeHandshakeError = error{
 };
 
 /// Parse a `handshake_response` payload. Caller has already
-/// validated the packet header — this just does the 16-byte
-/// little-endian decode.
+/// validated the packet header — this just does the little-endian decode.
 pub fn decodeHandshakeResponse(payload: []const u8) DecodeHandshakeError!HandshakeResponse {
-    if (payload.len != HANDSHAKE_RESPONSE_BYTES) {
+    if (payload.len < PLAIN_RESPONSE_BYTES) {
         return DecodeHandshakeError.PayloadSizeMismatch;
     }
     // Paired read-back of the size guard above (CLAUDE rule 3/11) —
     // the three fixed-offset reads below depend on it.
-    assert(payload.len == HANDSHAKE_RESPONSE_BYTES);
+    assert(payload.len >= PLAIN_RESPONSE_BYTES);
     const client_id = std.mem.readInt(u32, payload[0..4], .little);
     if (client_id >= limits.MAX_NET_PLAYERS) return DecodeHandshakeError.ClientIdOutOfRange;
     return .{
         .client_id = client_id,
         .server_start_tick = std.mem.readInt(u32, payload[4..8], .little),
         .map_id = std.mem.readInt(u64, payload[8..16], .little),
+        .version = versions.read(payload[PLAIN_RESPONSE_BYTES..]),
     };
 }
 
@@ -289,6 +298,8 @@ pub const ServerHandshake = struct {
     /// at `MAX_NET_PLAYERS`); a non-zero value means a future op
     /// needs to look at admission control.
     handshake_requests_table_full_total: u64,
+    /// Times somebody was told that our builds cannot play together.
+    handshake_requests_unfit_total: u64,
     /// `handshake_response` packets serialised and handed to
     /// `transportSendTo`. Includes retransmits prompted by a
     /// duplicate `handshake_request`.
@@ -327,6 +338,7 @@ pub fn serverInit(
     self.last_tick = 0;
     self.handshake_requests_received_total = 0;
     self.handshake_requests_table_full_total = 0;
+    self.handshake_requests_unfit_total = 0;
     self.handshake_responses_sent_total = 0;
     self.promotions_total = 0;
     self.pings_sent_total = 0;
@@ -357,6 +369,7 @@ fn sendHandshakeResponseTo(
         .client_id = conn_index,
         .server_start_tick = now_tick,
         .map_id = self.config.map.id,
+        .version = versions.ours,
     }, &payload_buf);
     assert(written == HANDSHAKE_RESPONSE_BYTES);
 
@@ -383,12 +396,29 @@ fn sendHandshakeResponseTo(
     self.handshake_responses_sent_total += 1;
 }
 
+/// Tell `source`, whose build cannot play with this one, to stay out. It gets
+/// no place in the match for asking.
+fn turnAway(self: *ServerHandshake, source: socket.Endpoint, guest: versions.Version) void {
+    assert(self.transport.role == .server);
+    assert(versions.fit(guest, versions.ours) != .plays);
+    var payload: [HANDSHAKE_RESPONSE_BYTES]u8 = undefined;
+    // A build from before there were versions only understands that the map
+    // is another one, so that is what everybody hears.
+    const written = encodeHandshakeResponse(.{ .client_id = 0, .server_start_tick = self.last_tick, .map_id = ~self.config.map.id, .version = versions.ours }, &payload);
+    const length = if (guest.speaks == versions.none.speaks) PLAIN_RESPONSE_BYTES else written;
+    self.handshake_requests_unfit_total += 1;
+    // They ask again if it gets lost.
+    transport.transportAnswer(self.transport, source, .handshake_response, payload[0..length]) catch {
+        self.response_send_errors_total += 1;
+    };
+}
+
 /// Tell `source` which map this server plays. Strangers may ask, and get no
 /// place in the match for it.
 pub fn serverAnswerMap(self: *ServerHandshake, source: socket.Endpoint, payload: []const u8) void {
     assert(self.transport.role == .server);
     // Never answer with more than was sent: see `map_card.CARD_BYTES`.
-    if (payload.len != map_card.CARD_BYTES) return;
+    if (payload.len < map_card.CARD_BYTES) return;
     // Harnesses that run both ends themselves do not name their map.
     if (self.config.map.text().len == 0) return;
     var card: [map_card.CARD_BYTES]u8 = undefined;
@@ -415,7 +445,8 @@ pub fn serverAnswerMap(self: *ServerHandshake, source: socket.Endpoint, payload:
 /// Branches:
 ///   * `handshake_request` from unknown source → create a new
 ///     pending slot and reply with `handshake_response`. On
-///     `TableFull`, drop and bump the diagnostic counter.
+///     `TableFull`, drop and bump the diagnostic counter. A build that
+///     cannot play with this one is turned away instead.
 ///   * `handshake_request` from a known peer (already pending) →
 ///     resend the response. The peer is retransmitting; their
 ///     first response was lost.
@@ -437,7 +468,6 @@ pub fn serverHandlePacket(
     payload: []const u8,
 ) void {
     const self: *ServerHandshake = @ptrCast(@alignCast(ctx.?));
-    _ = payload; // handshake_request has no payload in v1
 
     const ptype = packet.typeOf(header);
 
@@ -452,6 +482,9 @@ pub fn serverHandlePacket(
             sendHandshakeResponseTo(self, idx, now_tick);
             return;
         }
+
+        const guest = versions.read(payload);
+        if (versions.fit(guest, versions.ours) != .plays) return turnAway(self, source, guest);
 
         // Unknown peer — try to allocate a slot.
         const new_idx = transport.transportCreateConnection(
@@ -559,9 +592,10 @@ pub const ClientHandshake = struct {
     /// are zero placeholders.
     response: HandshakeResponse,
     response_received: bool,
-    /// The server answered, but plays another map than this process. It can
-    /// not change its own, so it stops asking and waits to be closed.
-    wrong_map: bool,
+    /// Why this client cannot play with the server that answered, or null.
+    /// Nothing about it changes while the process runs, so it stops asking and
+    /// waits to be closed.
+    refusal: ?Refusal,
     /// `now_tick` value handed to `clientTick` most recently.
     /// Mirror of `ServerHandshake.last_tick` for the same reason.
     last_tick: u32,
@@ -590,6 +624,14 @@ pub const ClientHandshake = struct {
     ping_send_errors_total: u64,
 };
 
+pub const Refusal = enum {
+    /// The server plays another map than this process.
+    wrong_map,
+    /// One of the two builds is too old for the other.
+    guest_is_old,
+    host_is_old,
+};
+
 /// Send a `handshake_request` to the server and bump the bookkeeping.
 /// Used both by `clientInit` (first attempt) and `clientTick`
 /// (retransmits).
@@ -598,11 +640,13 @@ pub const ClientHandshake = struct {
 fn sendHandshakeRequest(self: *ClientHandshake, now_tick: u32) void {
     assert(self.server_conn_index < self.transport.connection_high_water);
 
+    var payload: [versions.BYTES]u8 = undefined;
+    versions.write(versions.ours, &payload);
     transport.transportSendTo(
         self.transport,
         self.server_conn_index,
         .handshake_request,
-        &.{},
+        &payload,
         now_tick,
     ) catch |err| switch (err) {
         else => {
@@ -638,9 +682,9 @@ pub fn clientInit(
 
     self.transport = t;
     self.config = config;
-    self.response = .{ .client_id = 0, .server_start_tick = 0, .map_id = 0 };
+    self.response = .{ .client_id = 0, .server_start_tick = 0, .map_id = 0, .version = versions.none };
     self.response_received = false;
-    self.wrong_map = false;
+    self.refusal = null;
     self.last_tick = now_tick;
     self.last_handshake_request_tick = 0;
     self.handshake_requests_sent_total = 0;
@@ -696,11 +740,16 @@ pub fn clientHandlePacket(
         return;
     };
 
-    // Playing on would mean walking through the server's walls. Its slot for
-    // us runs out by itself, because we fall silent.
-    if (!self.response_received and decoded.map_id != self.config.map.id) {
-        self.wrong_map = true;
-        return;
+    // Playing on would mean misreading the server, or walking through its
+    // walls. If it gave us a slot, that runs out by itself, because we fall
+    // silent. The builds come first: another one may count its maps otherwise.
+    if (!self.response_received) {
+        self.refusal = switch (versions.fit(versions.ours, decoded.version)) {
+            .guest_is_old => .guest_is_old,
+            .host_is_old => .host_is_old,
+            .plays => if (decoded.map_id != self.config.map.id) .wrong_map else null,
+        };
+        if (self.refusal != null) return;
     }
 
     // First response: store it, promote to connected.
@@ -732,7 +781,7 @@ pub fn clientTick(self: *ClientHandshake, now_tick: u32) void {
         // one would take another slot on a server that hears us and that
         // we cannot hear. So the timeout sweep must not count this silence.
         c.last_recv_tick = now_tick;
-        if (self.wrong_map) return;
+        if (self.refusal != null) return;
 
         // Retransmit when the most recent send is stale. Wrap-aware
         // subtract for the same reason as transportTimeoutSweep.
@@ -859,6 +908,7 @@ test "encode/decode handshake_response round-trips" {
         .client_id = 7,
         .server_start_tick = 123_456,
         .map_id = 0xFEDC_BA98_7654_3210,
+        .version = .{ .speaks = 700, .oldest = 3 },
     };
     var buf: [HANDSHAKE_RESPONSE_BYTES]u8 = undefined;
     const written = encodeHandshakeResponse(original, &buf);
@@ -868,9 +918,16 @@ test "encode/decode handshake_response round-trips" {
     try testing.expectEqual(original.client_id, parsed.client_id);
     try testing.expectEqual(original.server_start_tick, parsed.server_start_tick);
     try testing.expectEqual(original.map_id, parsed.map_id);
+    try testing.expectEqual(original.version, parsed.version);
+
+    // A newer server may say more, and an older one said less.
+    var longer: [HANDSHAKE_RESPONSE_BYTES + 3]u8 = @splat(0xAA);
+    @memcpy(longer[0..written], &buf);
+    try testing.expectEqual(original, try decodeHandshakeResponse(&longer));
+    try testing.expectEqual(versions.none, (try decodeHandshakeResponse(buf[0..PLAIN_RESPONSE_BYTES])).version);
 }
 
-test "decode handshake_response rejects wrong-size payload" {
+test "decode handshake_response rejects a payload that is too short" {
     resetNetwork();
     const too_short: [4]u8 = .{ 1, 2, 3, 4 };
     try testing.expectError(
@@ -878,19 +935,19 @@ test "decode handshake_response rejects wrong-size payload" {
         decodeHandshakeResponse(&too_short),
     );
 
-    const too_long: [12]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const almost: [PLAIN_RESPONSE_BYTES - 1]u8 = @splat(0);
     try testing.expectError(
         DecodeHandshakeError.PayloadSizeMismatch,
-        decodeHandshakeResponse(&too_long),
+        decodeHandshakeResponse(&almost),
     );
 }
 
 test "decode handshake_response rejects a client id no server gives out" {
     resetNetwork();
     var buf: [HANDSHAKE_RESPONSE_BYTES]u8 = undefined;
-    _ = encodeHandshakeResponse(.{ .client_id = limits.MAX_NET_PLAYERS - 1, .server_start_tick = 1, .map_id = 0 }, &buf);
+    _ = encodeHandshakeResponse(.{ .client_id = limits.MAX_NET_PLAYERS - 1, .server_start_tick = 1, .map_id = 0, .version = versions.ours }, &buf);
     _ = try decodeHandshakeResponse(&buf);
-    _ = encodeHandshakeResponse(.{ .client_id = limits.MAX_NET_PLAYERS, .server_start_tick = 1, .map_id = 0 }, &buf);
+    _ = encodeHandshakeResponse(.{ .client_id = limits.MAX_NET_PLAYERS, .server_start_tick = 1, .map_id = 0, .version = versions.ours }, &buf);
     try testing.expectError(DecodeHandshakeError.ClientIdOutOfRange, decodeHandshakeResponse(&buf));
 }
 
@@ -981,10 +1038,80 @@ test "a client on another map stays out and stops asking" {
         clientTick(&ch, tick);
         _ = transport.transportPollOnce(&client, tick, &ch, clientHandlePacket);
     }
-    try testing.expect(ch.wrong_map);
+    try testing.expectEqual(.wrong_map, ch.refusal);
     try testing.expect(!ch.response_received);
     try testing.expectEqual(@as(u32, 1), ch.handshake_requests_sent_total);
     try testing.expectEqual(connection.ConnectionState.disconnected, server.connections[0].state);
+}
+
+test "a build from before there were versions is turned away in the only words it knows" {
+    // It says nothing about itself, and takes only an answer of 16 bytes. It
+    // leaves when that names another map than its own.
+    resetNetwork();
+    var server: transport.Transport = undefined;
+    const server_ep = try bindSimulatedServer(&server);
+    defer transport.transportDeinit(&server);
+
+    var client: transport.Transport = undefined;
+    bindSimulatedClient(&client);
+    defer transport.transportDeinit(&client);
+
+    var sh: ServerHandshake = undefined;
+    serverInit(&sh, &server, DEFAULT_CONFIG);
+    const slot = try transport.transportCreateConnection(&client, server_ep, 1);
+    try transport.transportSendTo(&client, slot, .handshake_request, &.{}, 1);
+    _ = transport.transportPollOnce(&server, 1, &sh, serverHandlePacket);
+    try testing.expectEqual(@as(u32, 0), server.connection_high_water);
+    try testing.expectEqual(@as(u64, 1), sh.handshake_requests_unfit_total);
+
+    const Heard = struct {
+        bytes: usize = 0,
+        map_id: u64 = 0,
+
+        fn hear(ctx: ?*anyopaque, _: socket.Endpoint, conn_index: ?u32, header: packet.Header, payload: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (conn_index == null or packet.typeOf(header) != .handshake_response) return;
+            self.bytes = payload.len;
+            self.map_id = std.mem.readInt(u64, payload[8..16], .little);
+        }
+    };
+    var heard: Heard = .{};
+    _ = transport.transportPollOnce(&client, 1, &heard, Heard.hear);
+    try testing.expectEqual(16, heard.bytes);
+    try testing.expect(heard.map_id != DEFAULT_CONFIG.map.id);
+}
+
+test "a client stays out of a server that is too old for it, or it for the server" {
+    resetNetwork();
+    var server: transport.Transport = undefined;
+    const server_ep = try bindSimulatedServer(&server);
+    defer transport.transportDeinit(&server);
+
+    const Case = struct { version: versions.Version, wanted: ?Refusal };
+    const next = versions.SPEAKS + 1;
+    for ([_]Case{
+        .{ .version = .{ .speaks = next, .oldest = next }, .wanted = .guest_is_old },
+        .{ .version = .{ .speaks = next, .oldest = versions.OLDEST }, .wanted = null },
+        .{ .version = .{ .speaks = versions.OLDEST - 1, .oldest = 0 }, .wanted = .host_is_old },
+    }) |case| {
+        var client: transport.Transport = undefined;
+        bindSimulatedClient(&client);
+        defer transport.transportDeinit(&client);
+
+        var ch: ClientHandshake = undefined;
+        try clientInit(&ch, &client, server_ep, DEFAULT_CONFIG, 0);
+        // On another map as well, which must not be what the player is told.
+        const map_id: u64 = if (case.wanted == null) 0 else 9;
+        var payload: [HANDSHAKE_RESPONSE_BYTES]u8 = undefined;
+        _ = encodeHandshakeResponse(.{ .client_id = 5, .server_start_tick = 99, .map_id = map_id, .version = versions.ours }, &payload);
+        std.mem.writeInt(u16, payload[16..18], case.version.speaks, .little);
+        std.mem.writeInt(u16, payload[18..20], case.version.oldest, .little);
+        var header = packet.looseHeader(.handshake_response, HANDSHAKE_RESPONSE_BYTES);
+        header.sequence = 1;
+        clientHandlePacket(&ch, server_ep, ch.server_conn_index, header, &payload);
+        try testing.expectEqual(case.wanted, ch.refusal);
+        try testing.expectEqual(case.wanted == null, ch.response_received);
+    }
 }
 
 const HeardCard = struct {
@@ -1348,10 +1475,12 @@ test "serverHandlePacket bumps the table-full counter when no slots are free" {
         .tick = 0,
         .packet_type = @backingInt(packet.PacketType.handshake_request),
         ._pad0 = 0,
-        .payload_size = 0,
+        .payload_size = versions.BYTES,
     };
 
-    serverHandlePacket(&sh, overflow_peer, null, fake_header, &.{});
+    var payload: [versions.BYTES]u8 = undefined;
+    versions.write(versions.ours, &payload);
+    serverHandlePacket(&sh, overflow_peer, null, fake_header, &payload);
     try testing.expectEqual(@as(u64, 1), sh.handshake_requests_received_total);
     try testing.expectEqual(@as(u64, 1), sh.handshake_requests_table_full_total);
     try testing.expectEqual(@as(u64, 0), sh.handshake_responses_sent_total);
@@ -1380,7 +1509,7 @@ test "clientHandlePacket ignores packets from sources other than the server slot
         .host_port = 60000,
         ._pad = 0,
     };
-    const payload: [HANDSHAKE_RESPONSE_BYTES]u8 = .{ 1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const payload: [HANDSHAKE_RESPONSE_BYTES]u8 = .{ 1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0 };
     const fake_header: packet.Header = .{
         .protocol_id = packet.PROTOCOL_ID,
         .sequence = 0,
@@ -1444,7 +1573,7 @@ test "duplicate handshake_response is absorbed silently after the first" {
 
     // First response.
     var payload: [HANDSHAKE_RESPONSE_BYTES]u8 = undefined;
-    _ = encodeHandshakeResponse(.{ .client_id = 5, .server_start_tick = 99, .map_id = 0 }, &payload);
+    _ = encodeHandshakeResponse(.{ .client_id = 5, .server_start_tick = 99, .map_id = 0, .version = versions.ours }, &payload);
 
     const fake_header: packet.Header = .{
         .protocol_id = packet.PROTOCOL_ID,
@@ -1462,7 +1591,7 @@ test "duplicate handshake_response is absorbed silently after the first" {
 
     // Duplicate response — first wins, counter still bumps.
     var payload2: [HANDSHAKE_RESPONSE_BYTES]u8 = undefined;
-    _ = encodeHandshakeResponse(.{ .client_id = 999, .server_start_tick = 999, .map_id = 0 }, &payload2);
+    _ = encodeHandshakeResponse(.{ .client_id = 999, .server_start_tick = 999, .map_id = 0, .version = versions.ours }, &payload2);
     clientHandlePacket(&ch, server_ep, ch.server_conn_index, fake_header, &payload2);
     try testing.expectEqual(@as(u64, 2), ch.handshake_responses_received_total);
     // Stored response unchanged.

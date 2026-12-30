@@ -112,8 +112,10 @@ pub const Link = enum {
     playing,
     /// Asking again, after the server went silent.
     rejoining,
-    /// Turned away: the server plays another map than this process.
+    /// Turned away for good, see `handshake.Refusal`.
     wrong_map,
+    guest_is_old,
+    host_is_old,
 };
 
 /// Where this client stands with its server.
@@ -121,7 +123,9 @@ pub fn clientLink(self: *const NetState) Link {
     assert(self.mode == .client);
     const c = &self.transport.connections[self.client_handshake.server_conn_index];
     if (c.state == .connected) return .playing;
-    if (self.client_handshake.wrong_map) return .wrong_map;
+    if (self.client_handshake.refusal) |refusal| return switch (refusal) {
+        inline else => |why| @field(Link, @tagName(why)),
+    };
     return if (self.counters.reconnects_total == 0) .joining else .rejoining;
 }
 

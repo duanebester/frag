@@ -252,6 +252,7 @@ comptime {
     _ = @import("geom/carve.zig");
     _ = @import("core/bvh.zig");
     _ = @import("core/updraft.zig");
+    _ = @import("core/version.zig");
     _ = @import("geom/ao.zig");
     _ = @import("maps/box_map.zig");
     _ = @import("frag/map_choice.zig");

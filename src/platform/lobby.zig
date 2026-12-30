@@ -14,6 +14,7 @@ const nearby = @import("nearby.zig");
 const objc = @import("objc.zig");
 const socket = @import("socket.zig");
 const uikit = @import("uikit.zig");
+const versions = @import("../core/version.zig");
 
 comptime {
     assert(builtin.target.os.tag == .ios);
@@ -109,7 +110,10 @@ fn gameTapped(_: objc.Id, _: objc.Sel, sender: objc.Id) callconv(.c) void {
     assert(sender != null);
     const index: usize = @intCast(objc.msg0(c_long, sender, objc.sel("tag")));
     assert(index < lobby.shown.len);
-    close((lobby.shown[index] orelse return).endpoint);
+    const game = lobby.shown[index] orelse return;
+    // Its button says who has to update.
+    if (versions.fit(versions.ours, game.version) != .plays) return;
+    close(game.endpoint);
 }
 
 fn look(_: objc.Id, _: objc.Sel, _: objc.Id) callconv(.c) void {
@@ -121,8 +125,14 @@ fn look(_: objc.Id, _: objc.Sel, _: objc.Id) callconv(.c) void {
         const found = shown.* orelse continue;
         var words: [96]u8 = undefined;
         // The name is at most 63 bytes.
-        const text = std.fmt.bufPrintSentinel(&words, "JOIN {s}", .{found.name}, 0) catch unreachable;
+        const text = switch (versions.fit(versions.ours, found.version)) {
+            .plays => std.fmt.bufPrintSentinel(&words, "JOIN {s}", .{found.name}, 0),
+            .guest_is_old => std.fmt.bufPrintSentinel(&words, "UPDATE TO JOIN {s}", .{found.name}, 0),
+            .host_is_old => std.fmt.bufPrintSentinel(&words, "{s} NEEDS UPDATE", .{found.name}, 0),
+        } catch unreachable;
         setTitle(game, text);
+        const plays = versions.fit(versions.ours, found.version) == .plays;
+        objc.msg(void, game, objc.sel("setAlpha:"), .{@as(f64, if (plays) 1 else 0.5)});
     }
     const status: [:0]const u8 = if (lobby.search.refused) "TO SEE GAMES NEARBY, ALLOW LOCAL NETWORK IN SETTINGS" else if (lobby.shown[0] == null) "LOOKING FOR GAMES ON THIS WI-FI" else "GAMES ON THIS WI-FI";
     objc.msg(void, lobby.status, objc.sel("setText:"), .{uikit.nsString(status)});

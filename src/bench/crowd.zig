@@ -20,6 +20,7 @@ const handshake = @import("../net/handshake.zig");
 const input_packet = @import("../net/input_packet.zig");
 const input_state = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
+const versions = @import("../core/version.zig");
 const packet = @import("../net/packet.zig");
 const rng = @import("../core/rng.zig");
 const script = @import("scenario.zig");
@@ -325,6 +326,8 @@ const Vandal = struct {
                 _ = input_packet.encodeInput(move, &payload) catch unreachable; // The buffer is twice the size.
             }
         }
+        // A build that does not fit never gets in, and could do less harm.
+        if (kind == .handshake_request) versions.write(versions.ours, payload[0..versions.BYTES]);
         var wire: [packet.HEADER_BYTES + payload.len]u8 = undefined;
         const header: packet.Header = .{
             .protocol_id = packet.PROTOCOL_ID,

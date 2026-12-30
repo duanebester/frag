@@ -53,7 +53,8 @@ pub fn encode(card: *const MapCard, out: *[CARD_BYTES]u8) void {
 /// Null for anything a server would not send. The name is printed and looked
 /// up, so it may only hold what map names are made of.
 pub fn decode(payload: []const u8) ?MapCard {
-    if (payload.len != CARD_BYTES) return null;
+    // A newer server may have more to say.
+    if (payload.len < CARD_BYTES) return null;
     const card: MapCard = .{ .id = std.mem.readInt(u64, payload[0..8], .little), .name = payload[8..CARD_BYTES].* };
     const name = card.text();
     if (name.len == 0) return null;

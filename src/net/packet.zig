@@ -102,14 +102,12 @@ pub const PacketType = enum(u8) {
     /// a peer sent an empty `sendto`.
     invalid = 0,
 
-    /// Client → server, "I want to join". Payload: empty in v1
-    /// (v1 has no auth). Phase 8.x may add a client_version /
-    /// nickname.
+    /// Client → server, "I want to join". Payload: which versions the client
+    /// plays with (`core/version.zig`). It was empty before there were any.
     handshake_request = 1,
 
     /// Server → client, "Welcome, your client_id is N". Payload:
-    /// 4 bytes client_id (u32) + 4 bytes server_tick (u32) so the
-    /// client's prediction starts on a known tick.
+    /// see `handshake.HandshakeResponse`.
     handshake_response = 2,
 
     /// Client → server, "I'm leaving cleanly". Payload: empty.
@@ -190,7 +188,8 @@ pub const HEADER_BYTES: u32 = @sizeOf(Header);
 /// The header of a packet that belongs to no connection, so there is nothing
 /// to count or acknowledge.
 pub fn looseHeader(kind: PacketType, payload_bytes: u16) Header {
-    assert(kind == .map_request or kind == .map_response);
+    // A `handshake_response` without a connection turns somebody away.
+    assert(kind == .map_request or kind == .map_response or kind == .handshake_response);
     return .{
         .protocol_id = PROTOCOL_ID,
         .sequence = 0,

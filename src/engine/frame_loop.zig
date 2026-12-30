@@ -1398,6 +1398,8 @@ fn updateCombatHud(self: *Engine, now_ns: u64, view_proj: *const math.Mat4) void
             .playing => if (self.game.notice) |notice| notice(self.game.context, now_ns) else null,
             .rejoining => "CONNECTION LOST. RECONNECTING",
             .wrong_map => "THE SERVER PLAYS ANOTHER MAP. START THE GAME AGAIN",
+            .guest_is_old => "UPDATE YOUR APP TO JOIN",
+            .host_is_old => "THE HOST NEEDS TO UPDATE",
         } else looks.notice(&self.look, now_ns) orelse if (self.game.notice) |notice| notice(self.game.context, now_ns) else null,
         .letters = &self.glyph_atlas.letters,
         .side_inset_px = if (engine_root.on_phone) self.touch.area.left * @as(f32, @floatCast(self.window.scale_factor)) else 0,
