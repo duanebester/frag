@@ -1,0 +1,45 @@
+// A service pistol with a small reflex sight on its slide.
+//
+//   zig build hunt -Doptimize=ReleaseFast -- --gun pistol
+.{
+    .title = "PISTOL",
+    .muzzle = .{ 0.17, 0, 0.009 },
+    .scope = .{ 0.03, 0, 0.0655 },
+    .sight = .holo,
+    .zoom = 1.25,
+    .shoots = .pistol,
+    .display = .{ .at = .{ 0.0085, 0, 0.0345 }, .half_height = 0.0062 },
+    .front_hand = .{ 0.045, 0.004, -0.085 },
+    .colors = .{ .metal = 0x2C3036, .shell = 0x59616B, .accent = 0x9A5A32, .steel = 0x6E6A64 },
+    .parts = .{
+        // Slide, with a chamfer on top and grooves at its back.
+        .{ .box = .{ .from = .{ -0.048, 0, 0.008 }, .to = .{ 0.152, 0, 0.008 }, .from_half = .{ 0.0125, 0.0135 }, .to_half = .{ 0.0125, 0.0135 }, .material = .shell, .moves = .bolt } },
+        .{ .box = .{ .from = .{ 0.052, 0, 0.0195 }, .to = .{ 0.052, 0, 0.0245 }, .from_half = .{ 0.1, 0.0125 }, .to_half = .{ 0.1, 0.0085 }, .material = .shell, .moves = .bolt } },
+        .{ .box = .{ .from = .{ -0.04, 0, 0.008 }, .to = .{ -0.036, 0, 0.008 }, .from_half = .{ 0.0105, 0.0141 }, .to_half = .{ 0.0105, 0.0141 }, .moves = .bolt } },
+        .{ .box = .{ .from = .{ -0.031, 0, 0.008 }, .to = .{ -0.027, 0, 0.008 }, .from_half = .{ 0.0105, 0.0141 }, .to_half = .{ 0.0105, 0.0141 }, .moves = .bolt } },
+        .{ .box = .{ .from = .{ -0.022, 0, 0.008 }, .to = .{ -0.018, 0, 0.008 }, .from_half = .{ 0.0105, 0.0141 }, .to_half = .{ 0.0105, 0.0141 }, .moves = .bolt } },
+        // Port, barrel and the front post.
+        .{ .box = .{ .from = .{ 0.062, 0, 0.013 }, .to = .{ 0.098, 0, 0.013 }, .from_half = .{ 0.0055, 0.0139 }, .to_half = .{ 0.0055, 0.0139 }, .material = .accent } },
+        .{ .rod = .{ .from = .{ 0.13, 0, 0.009 }, .to = .{ 0.17, 0, 0.009 }, .from_radius = 0.0078, .to_radius = 0.0078, .material = .accent } },
+        .{ .box = .{ .from = .{ 0.138, 0, 0.0265 }, .to = .{ 0.146, 0, 0.0265 }, .from_half = .{ 0.004, 0.0018 }, .to_half = .{ 0.003, 0.0018 }, .material = .accent, .moves = .bolt } },
+        // Frame, with a rail under the barrel.
+        .{ .box = .{ .from = .{ -0.04, 0, -0.0135 }, .to = .{ 0.142, 0, -0.0135 }, .from_half = .{ 0.0095, 0.0125 }, .to_half = .{ 0.0085, 0.0125 } } },
+        .{ .box = .{ .from = .{ 0.095, 0, -0.0245 }, .to = .{ 0.138, 0, -0.0245 }, .from_half = .{ 0.0035, 0.0105 }, .to_half = .{ 0.0035, 0.0105 } } },
+        .{ .box = .{ .from = .{ -0.062, 0, -0.012 }, .to = .{ -0.03, 0, -0.012 }, .from_half = .{ 0.003, 0.009 }, .to_half = .{ 0.006, 0.0125 } } },
+        // Grip, trigger and its guard.
+        .{ .box = .{ .from = .{ -0.028, 0, -0.13 }, .to = .{ 0.002, 0, -0.018 }, .from_half = .{ 0.024, 0.0145 }, .to_half = .{ 0.026, 0.0135 } } },
+        .{ .box = .{ .from = .{ 0.02, 0, -0.062 }, .to = .{ 0.078, 0, -0.058 }, .from_half = .{ 0.0035, 0.0065 }, .to_half = .{ 0.0035, 0.0065 } } },
+        .{ .box = .{ .from = .{ 0.077, 0, -0.06 }, .to = .{ 0.086, 0, -0.02 }, .from_half = .{ 0.0035, 0.0065 }, .to_half = .{ 0.0035, 0.0065 } } },
+        .{ .box = .{ .from = .{ 0.046, 0, -0.05 }, .to = .{ 0.05, 0, -0.02 }, .from_half = .{ 0.003, 0.0035 }, .to_half = .{ 0.003, 0.0035 }, .material = .accent } },
+        // The magazine fills the grip and shows its foot below it.
+        .{ .box = .{ .from = .{ -0.004, 0, -0.04 }, .to = .{ -0.028, 0, -0.132 }, .from_half = .{ 0.016, 0.01 }, .to_half = .{ 0.016, 0.01 }, .material = .steel, .moves = .magazine } },
+        .{ .box = .{ .from = .{ -0.028, 0, -0.131 }, .to = .{ -0.03, 0, -0.141 }, .from_half = .{ 0.026, 0.0155 }, .to_half = .{ 0.026, 0.0155 }, .material = .steel, .moves = .magazine } },
+        // Reflex sight: a low body with the ammo display on its back, and a
+        // hood of a sill, two walls and a roof.
+        .{ .box = .{ .from = .{ 0.01, 0, 0.0345 }, .to = .{ 0.054, 0, 0.0355 }, .from_half = .{ 0.0088, 0.0115 }, .to_half = .{ 0.0118, 0.0135 } } },
+        .{ .box = .{ .from = .{ 0.026, 0, 0.0492 }, .to = .{ 0.046, 0, 0.0492 }, .from_half = .{ 0.0018, 0.0182 }, .to_half = .{ 0.0018, 0.0182 } } },
+        .{ .box = .{ .from = .{ 0.028, 0.0173, 0.0645 }, .to = .{ 0.044, 0.0173, 0.0645 }, .from_half = .{ 0.0145, 0.0012 }, .to_half = .{ 0.0145, 0.0012 } } },
+        .{ .box = .{ .from = .{ 0.028, -0.0173, 0.0645 }, .to = .{ 0.044, -0.0173, 0.0645 }, .from_half = .{ 0.0145, 0.0012 }, .to_half = .{ 0.0145, 0.0012 } } },
+        .{ .box = .{ .from = .{ 0.028, 0, 0.0798 }, .to = .{ 0.044, 0, 0.0798 }, .from_half = .{ 0.0013, 0.0182 }, .to_half = .{ 0.0013, 0.0182 } } },
+    },
+}

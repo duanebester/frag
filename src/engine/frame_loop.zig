@@ -44,6 +44,7 @@ const gfx_fx = @import("../gfx/fx.zig");
 const gfx_hud = @import("../gfx/hud.zig");
 const gfx_combat_hud = @import("../gfx/combat_hud.zig");
 const gfx_touch_hud = @import("../gfx/touch_hud.zig");
+const gfx_panel_hud = @import("../gfx/panel_hud.zig");
 const sounds = @import("../audio/sounds.zig");
 const audio_event_ring = @import("../audio/event_ring.zig");
 const bodies = @import("../sim/systems/bodies.zig");
@@ -278,8 +279,10 @@ fn runInputPhase(self: *Engine) u64 {
     // the frame. The drain also reports the newest fresh fire/look
     // timestamp this frame for click-to-photon (perf tier 2),
     // returned at the end of the phase.
-    if (engine_root.on_phone) engine_root.feelPhone(self);
-    const drain = drainInputRingIntoState(&self.input_ring, &self.input_state);
+    if (engine_root.on_phone) engine_root.feelPhone(self) else followWindow(self);
+    const was_open = self.panel.open;
+    const drain = drainInputRing(self);
+    if (was_open and !self.panel.open) engine_root.keepSettings(self);
     if (self.input_state.quit_requested) self.running = false;
     if (self.input_state.look_tapped) self.look.worn = !self.look.worn;
     self.input_state.look_tapped = false;
@@ -318,12 +321,28 @@ fn runInputPhase(self: *Engine) u64 {
     return drain.newest_latency_input_ns;
 }
 
+/// Keep the buttons in the corners of a Mac's window.
+fn followWindow(self: *Engine) void {
+    const pixels = self.renderer.drawable_pixels;
+    const scale = self.window.scale_factor;
+    assert(scale > 0);
+    assert(pixels.width >= 0);
+    self.touch.area = .{ .width = @floatCast(pixels.width / scale), .height = @floatCast(pixels.height / scale) };
+}
+
+/// Whether the game waits for the player to close the settings. It cannot while
+/// others play along or are about to: a handshake is timed in ticks.
+fn standsStill(self: *const Engine) bool {
+    if (!self.panel.open) return false;
+    assert(self.touch.has(.settings));
+    const ns = self.net orelse return true;
+    return ns.mode == .server and network.connectedPeerCount(ns) + network.pendingPeerCount(ns) == 0;
+}
+
 /// Ask for the other gun, if there is one. The simulation makes the change.
 fn changeGun(self: *Engine) void {
-    const other: snapshot.WeaponKind = switch (self.input_state.weapon) {
-        .rifle => .sniper,
-        .sniper => .rifle,
-    };
+    const guns = &self.input_state.settings.guns;
+    const other = if (self.input_state.weapon == guns[0]) guns[1] else guns[0];
     if (self.gun_fits[@backingInt(other)] == null) return;
     self.input_state.weapon = other;
     // Or the new one would jump to its own, stronger zoom.
@@ -350,6 +369,8 @@ fn switchSync(self: *Engine, now_ns: u64) void {
 /// mid-frame to the very next tick. The frame's own net block still
 /// runs afterwards; its repeat publish is dropped by the send gate.
 fn runTicks(self: *Engine, now_ns: u64, frame_cmd: *const commands.FrameCommand) u32 {
+    // Time that passes meanwhile is not made up for afterwards.
+    if (standsStill(self) and self.sim.initialised) self.sim.last_tick_ns = now_ns;
     var per_tick_cmd: commands.FrameCommand = undefined;
     const ticks_planned = tick.tickPlan(&self.sim, now_ns, frame_cmd, &per_tick_cmd);
     var ticks_run: u32 = 0;
@@ -549,7 +570,9 @@ fn sideNote(self: *const Engine, world: ?*const snapshot.WorldSnapshot, now_ns: 
 /// The mouse sensitivity, just after it changed and beside the stats.
 fn sensitivityNote(self: *Engine, buffer: *[48]u8, now_ns: u64) ?[]const u8 {
     assert(now_ns > 0);
-    const sensitivity = self.input_state.sensitivity;
+    const sensitivity = self.input_state.settings.sensitivity;
+    // The panel shows it already.
+    if (self.panel.open) self.sensitivity_seen = sensitivity;
     if (sensitivity != self.sensitivity_seen) {
         self.sensitivity_seen = sensitivity;
         self.sensitivity_changed_ns = now_ns;
@@ -1376,7 +1399,12 @@ fn updateCombatHud(self: *Engine, now_ns: u64, view_proj: *const math.Mat4) void
         .letters = &self.glyph_atlas.letters,
         .side_inset_px = if (engine_root.on_phone) self.touch.area.left * @as(f32, @floatCast(self.window.scale_factor)) else 0,
     });
-    if (engine_root.on_phone) gfx_touch_hud.append(&self.touch, &self.hud, &self.glyph_atlas.letters, @floatCast(self.window.scale_factor));
+    const scale: f32 = @floatCast(self.window.scale_factor);
+    if (self.panel.open) {
+        gfx_panel_hud.append(&self.hud, &.{ .panel = &self.panel, .chosen = &self.input_state.settings, .area = &self.touch.area, .letters = &self.glyph_atlas.letters, .scale = scale, .paused = standsStill(self) });
+    } else {
+        gfx_touch_hud.append(&self.touch, &self.hud, &self.glyph_atlas.letters, scale, self.input_state.held_stats);
+    }
     assert(self.hud.instance_count > 0);
 }
 
@@ -1434,7 +1462,7 @@ fn reconcilePeerPlayers(self: *Engine, ns: *const network.NetState) void {
 /// engine threads it down to the present so `latency_stats` can pair it
 /// with the drawable's `presentedTime`. Newest (not oldest) because the
 /// frame reflects the freshest input the player perceives as the cause
-/// of what they see — see `drainInputRingIntoState` and perf lever 1.
+/// of what they see — see `drainInputRing` and perf lever 1.
 const DrainResult = struct {
     events_drained: u32,
     newest_latency_input_ns: u64,
@@ -1448,14 +1476,15 @@ inline fn isLatencyRelevant(tag: input.EventTag) bool {
     return tag == .mouse_move or tag == .mouse_button_down;
 }
 
-/// Drain every input event and apply it to `state`. Returns the event
-/// count (for diagnostics) and the newest fresh fire/look timestamp
-/// (for click-to-photon).
+/// Drain every input event and apply it, unless the settings keep it.
+/// Returns the event count (for diagnostics) and the newest fresh
+/// fire/look timestamp (for click-to-photon).
 ///
 /// The loop is bounded by `INPUT_RING_CAPACITY` — the strict upper bound
 /// on how many events can be sitting in the SPSC ring between AppKit's
 /// native dispatch (producer) and this once-per-vsync drain (consumer).
-fn drainInputRingIntoState(ring: *input.EventRing, state: *commands.InputState) DrainResult {
+fn drainInputRing(self: *Engine) DrainResult {
+    const ring = &self.input_ring;
     var events_drained: u32 = 0;
     // The *newest* relevant timestamp this frame. Every event drained
     // here is reflected by the same photon — they're all applied to
@@ -1477,7 +1506,7 @@ fn drainInputRingIntoState(ring: *input.EventRing, state: *commands.InputState) 
         if (isLatencyRelevant(ev.tag) and ev.timestamp_ns != 0) {
             if (ev.timestamp_ns > newest_input_ns) newest_input_ns = ev.timestamp_ns;
         }
-        commands.applyEvent(state, ev);
+        if (!self.panel.take(&self.input_state, &self.touch, &ev)) commands.applyEvent(&self.input_state, ev);
     }
     // Strict-less-than: the loop only reaches the cap if `pop` kept
     // returning events for `INPUT_RING_CAPACITY` consecutive iterations

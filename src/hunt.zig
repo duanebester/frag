@@ -43,8 +43,7 @@ pub fn main(init: std.process.Init) !void {
     return launch.run(init, &.{
         .net_config = net_config,
         .map = &hunt.round.level.desc,
-        .gun = "honey_badger",
-        .spare_gun = "fix",
+        .guns = &.{ "honey_badger", "fix", "pistol" },
         .game = &game,
         .lobby = if (asks) .{ .title = "HOG HUNT", .guest = guest } else null,
     });
@@ -94,6 +93,7 @@ fn printUsage(err: anyerror) void {
         "error: {s}\nusage: fraghunt [--server [PORT] | --client HOST:PORT] [--bots N] [--adviser HOST:PORT] [--gun NAME] [--look NAME] [--screen N] [--windowed] [--no-sync]\n" ++
             "  Hunt hogs in a wheat field by day, at dusk and at night. N switches between\n" ++
             "  your eyes, a flashlight, night vision and a thermal sight, and Q between your two guns.\n" ++
+            "  A comma opens the settings, where you choose those guns.\n" ++
             "  Hogs wreck what stands in the lanes, and win with five of the eight. The\n" ++
             "  herd learns from every hog you shoot: it hides behind the bales, raids and\n" ++
             "  charges. It remembers, and every level is a new field. To make it forget,\n" ++
@@ -102,7 +102,7 @@ fn printUsage(err: anyerror) void {
             "  --client HOST:PORT  join a hunt at that address\n" ++
             "  --bots N      N hogs, up to {d} (default {d})\n" ++
             "  --adviser HOST:PORT  let a local language model lead the herd (llama-server)\n" ++
-            "  --gun NAME    hold another gun: battle_rifle, carbine, honey_badger, fix or your own .zon file\n" ++
+            "  --gun NAME    hold another gun: battle_rifle, carbine, honey_badger, fix, pistol or your own .zon file\n" ++
             "  --look NAME   start in another look: tron, noir, sumi or your own .metal file; L switches\n" ++
             "  --screen N    open on that screen; 1 has the menu bar\n" ++
             "  --no-sync     two frames per refresh, shown at once; may tear; Y switches\n",

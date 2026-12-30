@@ -72,7 +72,7 @@ fn emptyBvh() !*accel.Bvh {
 }
 
 test "Weapon size and alignment are stable" {
-    try testing.expectEqual(@as(usize, 24), @sizeOf(Weapon));
+    try testing.expectEqual(@as(usize, 28), @sizeOf(Weapon));
     try testing.expectEqual(@as(usize, 4), @alignOf(Weapon));
 }
 

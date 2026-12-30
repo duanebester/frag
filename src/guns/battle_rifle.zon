@@ -8,6 +8,7 @@
 // barrel. +X points down the barrel, +Y is left and +Z is up. `src/guns/guns.zig`
 // explains every field.
 .{
+    .title = "BATTLE RIFLE",
     .muzzle = .{ 0.58, 0, 0 },
     .scope = .{ 0.062, 0, 0.1 },
     .display = .{ .at = .{ 0.0635, 0, 0.06 }, .half_height = 0.0155 },

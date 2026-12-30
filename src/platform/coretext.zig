@@ -11,7 +11,10 @@ const assert = std.debug.assert;
 
 const Ref = *anyopaque;
 
-const Point = extern struct { x: f64, y: f64 };
+/// `kCGLineCapRound` and `kCGLineJoinRound`.
+const ROUND: i32 = 1;
+
+pub const Point = extern struct { x: f64, y: f64 };
 const Size = extern struct { width: f64, height: f64 };
 /// The origin is the bottom left corner: CoreGraphics' y grows upwards.
 pub const Rect = extern struct { origin: Point, size: Size };
@@ -40,6 +43,14 @@ extern "c" fn CGContextRelease(context: Ref) void;
 extern "c" fn CGContextSetGrayFillColor(context: Ref, gray: f64, alpha: f64) void;
 extern "c" fn CGContextSetTextMatrix(context: Ref, matrix: Transform) void;
 extern "c" fn CGContextSetShouldSmoothFonts(context: Ref, smooth: bool) void;
+extern "c" fn CGContextSetGrayStrokeColor(context: Ref, gray: f64, alpha: f64) void;
+extern "c" fn CGContextSetLineWidth(context: Ref, width: f64) void;
+extern "c" fn CGContextSetLineCap(context: Ref, cap: i32) void;
+extern "c" fn CGContextSetLineJoin(context: Ref, join: i32) void;
+extern "c" fn CGContextBeginPath(context: Ref) void;
+extern "c" fn CGContextAddLines(context: Ref, points: [*]const Point, count: usize) void;
+extern "c" fn CGContextClosePath(context: Ref) void;
+extern "c" fn CGContextStrokePath(context: Ref) void;
 extern "c" fn CGContextFillRect(context: Ref, rect: Rect) void;
 extern "c" fn CGContextFillEllipseInRect(context: Ref, rect: Rect) void;
 
@@ -125,6 +136,20 @@ pub const Bitmap = struct {
         const glyphs = [1]u16{glyph};
         const positions = [1]Point{.{ .x = x, .y = y }};
         CTFontDrawGlyphs(font.ref, &glyphs, &positions, 1, self.context);
+    }
+
+    /// Draw along `points` with a round pen, and back to the first if `closed`.
+    pub fn stroke(self: Bitmap, points: []const Point, width: f32, closed: bool) void {
+        assert(points.len >= 2);
+        assert(width > 0);
+        CGContextSetGrayStrokeColor(self.context, 1, 1);
+        CGContextSetLineWidth(self.context, width);
+        CGContextSetLineCap(self.context, ROUND);
+        CGContextSetLineJoin(self.context, ROUND);
+        CGContextBeginPath(self.context);
+        CGContextAddLines(self.context, points.ptr, points.len);
+        if (closed) CGContextClosePath(self.context);
+        CGContextStrokePath(self.context);
     }
 
     pub fn fillRect(self: Bitmap, rect: Rect) void {

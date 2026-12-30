@@ -9,11 +9,12 @@
 //! A file looks like this. `battle_rifle.zon` is a complete one to copy:
 //!
 //!     .{
+//!         .title = "MY RIFLE",           // optional: what the settings panel calls it
 //!         .muzzle = .{ 0.58, 0, 0 },     // where the flash and tracers start
 //!         .scope = .{ 0.062, 0, 0.1 },   // zooming brings this to the eye
 //!         .zoom = 2,                     // optional: how much it magnifies, 1 to 12
 //!         .sight = .scope,               // optional: .scope, or .holo for a window with a red ring
-//!         .shoots = .rifle,              // optional: .rifle or .sniper
+//!         .shoots = .rifle,              // optional: .rifle, .sniper or .pistol
 //!         .display = .{ .at = .{ 0.0635, 0, 0.06 }, .half_height = 0.0155 }, // rounds left
 //!         .front_hand = .{ 0.27, 0, -0.058 },  // optional: the front palm
 //!         .colors = .{ .accent = 0xFF7A1A },   // optional: metal, shell, accent, steel, glass
@@ -48,6 +49,7 @@ pub const named = [_]Named{
     .{ .name = "carbine", .source = @embedFile("carbine.zon") },
     .{ .name = "honey_badger", .source = @embedFile("honey_badger.zon") },
     .{ .name = "fix", .source = @embedFile("fix.zon") },
+    .{ .name = "pistol", .source = @embedFile("pistol.zon") },
 };
 
 pub fn find(name: []const u8) ?[:0]const u8 {
@@ -77,6 +79,7 @@ const Part = union(enum) {
 };
 
 const Text = struct {
+    title: []const u8 = "YOUR GUN",
     muzzle: Point,
     scope: Point,
     zoom: f32 = 2,
@@ -124,6 +127,7 @@ pub fn parse(
     var gun: rifle.Gun = .{
         .pieces = pieces.items,
         .kind = text.shoots,
+        .title = text.title,
         .fit = .{
             .muzzle = vector(text.muzzle),
             .scope = vector(text.scope),
@@ -143,6 +147,7 @@ pub fn parse(
 /// What is wrong with the gun apart from its parts, or null.
 fn wholeFault(text: *const Text) ?[]const u8 {
     if (text.parts.len == 0) return "has no parts";
+    if (!isTitle(text.title)) return "has a title that is not 1 to 12 characters from space to ~";
     for ([_]Point{ text.muzzle, text.scope, text.display.at, text.front_hand orelse text.muzzle }) |point| {
         if (!rifle.withinReach(vector(point))) return "has its muzzle, scope, display or front hand too far from the grip: X may be -0.6 to 1.0, Y and Z -0.3 to 0.3";
     }
@@ -151,6 +156,14 @@ fn wholeFault(text: *const Text) ?[]const u8 {
     // Smaller digits cannot be read, and larger ones hide the fight.
     if (!(text.display.half_height >= 0.006 and text.display.half_height <= 0.03)) return "has a display with a half height outside 0.006 to 0.03";
     return null;
+}
+
+/// Whether the panel has room for it, and the HUD letters.
+fn isTitle(title: []const u8) bool {
+    if (title.len == 0 or title.len > 12) return false;
+    for (title) |character| if (character < ' ' or character > '~') return false;
+    assert(title.len > 0);
+    return true;
 }
 
 /// Boxes in a rod with eight sides.
@@ -336,4 +349,5 @@ test "gun file: a bad part is refused with its number, not baked" {
     try expectFault(arena.allocator(), try crowded.toOwnedSliceSentinel(arena.allocator(), 0), limits.MAX_GUN_PIECES / 4 + 1, "is one too many");
     try expectFault(arena.allocator(), head ++ "} }", 0, "has no parts");
     try expectFault(arena.allocator(), ".{ .zoom = 0," ++ head[2..] ++ good ++ "} }", 0, "has a zoom");
+    try expectFault(arena.allocator(), ".{ .title = \"THIRTEEN LONG\"," ++ head[2..] ++ good ++ "} }", 0, "has a title");
 }

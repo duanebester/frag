@@ -68,6 +68,8 @@ pub const Gun = struct {
     pieces: []const Piece,
     /// What it shoots like. The server decides what that means.
     kind: snapshot.WeaponKind = .rifle,
+    /// What the settings panel calls it (`game/panel.zig`).
+    title: []const u8,
     fit: Fit,
 };
 

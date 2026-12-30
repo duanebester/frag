@@ -296,6 +296,8 @@ pub fn update(self: *Viewmodel, inputs: UpdateInputs) void {
         const heft: f32 = switch (inputs.weapon) {
             .rifle => 1,
             .sniper => SNIPER_KICK,
+            // Lighter than a rifle, and nothing at the shoulder.
+            .pistol => 1.4,
         };
         self.kick = @min(self.kick + KICK_SNAP * heft, KICK_MAX);
         self.kick_speed += KICK_PUSH * heft;

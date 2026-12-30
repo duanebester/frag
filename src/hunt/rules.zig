@@ -229,12 +229,17 @@ test "hunt: with aim help a near miss hits the hog and the tracer shows it, and 
     }
 }
 
-test "hunt: a rifle kills a hog with one round to the head or nine to the body" {
+test "hunt: a hog dies of one round to the head, or of nine from the rifle or five from the pistol to the body" {
     // Broadside, eight metres ahead, so the head is on one side of the middle
     // and the rump on the other. Against a player the head shot would not kill
     // and the body would take fifteen.
-    const Case = struct { aside: f32, rounds: u32 };
-    for ([_]Case{ .{ .aside = 0.80, .rounds = 1 }, .{ .aside = -0.80, .rounds = 9 } }) |case| {
+    const Case = struct { gun: snapshot.WeaponKind = .rifle, aside: f32, rounds: u32 };
+    for ([_]Case{
+        .{ .aside = 0.80, .rounds = 1 },
+        .{ .aside = -0.80, .rounds = 9 },
+        .{ .gun = .pistol, .aside = 0.80, .rounds = 1 },
+        .{ .gun = .pistol, .aside = -0.80, .rounds = 5 },
+    }) |case| {
         var rig = try stand.TestRig.init(testing.allocator);
         defer rig.deinit(testing.allocator);
         const pp = try stand.allocPeerPlayers(testing.allocator);
@@ -244,6 +249,7 @@ test "hunt: a rifle kills a hog with one round to the head or nine to the body" 
         rig.sim.rules = &rules;
         peers.peerActivate(pp, 0, math.Vec3.init(8, 0, 1), std.math.pi / 2.0);
         var cmd = input_state.zero_command;
+        cmd.weapon = case.gun;
         for (0..32) |_| driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
 
         for (0..2 * limits.SIM_HZ) |index| {
@@ -333,6 +339,12 @@ test "hunt: each gun keeps its rounds while the other is out, and a change takes
     cmd.weapon = .sniper;
     driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
     try testing.expectEqual(3, rig.sim.weapon.rounds);
+    // A third gun, chosen in the settings, mixes up neither of the others.
+    for ([_]snapshot.WeaponKind{ .pistol, .rifle, .sniper }, [_]u8{ 12, 35, 3 }) |kind, rounds| {
+        cmd.weapon = kind;
+        driver.tickOnce(&rig.sim, driver.TICK_PERIOD_S, &cmd);
+        try testing.expectEqual(rounds, rig.sim.weapon.rounds);
+    }
 }
 
 test "hunt: the rifle fires for as long as the trigger is held, a tap fires once, and the sniper is no faster" {
@@ -347,6 +359,10 @@ test "hunt: the rifle fires for as long as the trigger is held, a tap fires once
         .{ .down = 36 * 10 + 150, .shots = 36 },
         .{ .down = 36 * 10 + 250, .shots = 43 },
         .{ .gun = .sniper, .down = limits.SIM_HZ, .shots = 1 },
+        // 22 ticks a round, so 6 in a second, and 12 to a magazine.
+        .{ .gun = .pistol, .down = 1, .shots = 1 },
+        .{ .gun = .pistol, .down = limits.SIM_HZ, .shots = 6 },
+        .{ .gun = .pistol, .down = 12 * 22 + 150, .shots = 12 },
     }) |pull| {
         var rig = try stand.TestRig.init(testing.allocator);
         defer rig.deinit(testing.allocator);

@@ -15,17 +15,18 @@ const map_bake = @import("geom/bake.zig");
 const net_cli = @import("net/cli.zig");
 const rifle = @import("geom/rifle.zig");
 const settings = @import("game/settings.zig");
+const snapshot = @import("core/snapshot.zig");
 const socket = @import("platform/socket.zig");
 
 /// What a game's `main` settles.
 pub const Plan = struct {
     net_config: net_cli.Config,
     map: *const map_bake.MapDesc,
-    /// Held unless the command line names another.
-    gun: []const u8,
-    /// The one Q changes to, in a game that gives the player two. It must be
-    /// of another kind than `gun`.
-    spare_gun: ?[]const u8 = null,
+    /// What the player may carry, each of another kind. With only one, the
+    /// command line may name another in its place. With more, the player
+    /// carries two of them (`Settings.guns`), and one that the command line
+    /// names comes first and takes the place of its kind.
+    guns: []const []const u8,
     game: *const gameplay.Game,
     /// Asked on an iPhone before the game starts, or null.
     lobby: ?Lobby = null,
@@ -42,19 +43,15 @@ pub const Lobby = struct {
 /// Play until the player quits. Never returns on an iPhone.
 pub fn run(init: std.process.Init, plan: *const Plan) !void {
     assert(plan.map.spawns.len > 0);
-    assert(plan.gun.len > 0);
-    const gun = try loadGun(init.io, init.gpa, init.arena.allocator(), plan.net_config.gun orelse plan.gun);
-    var spare_gun: ?rifle.Gun = null;
-    if (plan.spare_gun) |name| spare_gun = try loadGun(init.io, init.gpa, init.arena.allocator(), name);
-    // The player asked for a gun like the spare one, so the usual one is spare.
-    if (spare_gun) |spare| if (spare.kind == gun.kind) {
-        spare_gun = try loadGun(init.io, init.gpa, init.arena.allocator(), plan.gun);
-    };
+    assert(plan.guns.len > 0);
+    var rack: [snapshot.WEAPON_KINDS]rifle.Gun = undefined;
+    const rifles = try loadRack(&init, plan, &rack);
 
     if (plan.net_config.look) |name| try checkLook(init.io, name);
 
     const home = init.environ_map.get("HOME") orelse "";
-    const saved: settings.Settings = if (home.len > 0) try settings.load(init.io, init.gpa, init.arena.allocator(), home) else .{};
+    var saved: settings.Settings = if (home.len > 0) try settings.load(init.io, init.gpa, init.arena.allocator(), home) else .{};
+    if (plan.net_config.gun != null and rifles.len > 1) saved.carry(0, rifles[0].kind);
 
     // Wrap `init.gpa` in a sentinel that traps post-init allocations.
     // We don't store the sentinel inside `Engine` because the engine
@@ -68,7 +65,7 @@ pub fn run(init: std.process.Init, plan: *const Plan) !void {
     const eng = try gpa.create(engine.Engine);
     defer gpa.destroy(eng);
 
-    const ready: Ready = .{ .engine = eng, .sentinel = &sentinel, .io = init.io, .plan = plan, .gun = &gun, .spare_gun = if (spare_gun) |*spare| spare else null, .saved = &saved };
+    const ready: Ready = .{ .engine = eng, .sentinel = &sentinel, .io = init.io, .plan = plan, .guns = rifles, .saved = &saved, .shelf = if (home.len > 0) .{ .io = init.io, .home = home } else null };
     // An iPhone has no window yet. UIKit calls back once it does, and this
     // stack stays underneath, because `launch` never returns.
     if (engine.on_phone) @import("platform/uikit.zig").launch(.{ .context = @constCast(&ready), .start = startOnPhone });
@@ -80,11 +77,28 @@ pub fn run(init: std.process.Init, plan: *const Plan) !void {
     // Disarm before any teardown frees runs. Tearing the engine
     // down is the inverse of init: we *want* to free what we allocated.
     sentinel.armed = false;
-    const chosen = engine.currentSettings(eng);
+    engine.keepSettings(eng);
     engine.deinit(eng);
-    if (home.len > 0 and !std.meta.eql(chosen, saved)) {
-        settings.save(init.io, home, &chosen) catch |err| std.debug.print("warning: cannot save the settings: {s}\n", .{@errorName(err)});
+}
+
+/// Read the guns the player may carry, the one the command line names first.
+fn loadRack(init: *const std.process.Init, plan: *const Plan, rack: *[snapshot.WEAPON_KINDS]rifle.Gun) ![]const rifle.Gun {
+    assert(plan.guns.len <= rack.len);
+    const gun_arena = init.arena.allocator();
+    var count: u32 = 0;
+    if (plan.net_config.gun) |name| {
+        rack[0] = try loadGun(init.io, init.gpa, gun_arena, name);
+        if (plan.guns.len == 1) return rack[0..1];
+        count = 1;
     }
+    for (plan.guns) |name| {
+        const gun = try loadGun(init.io, init.gpa, gun_arena, name);
+        if (plan.net_config.gun != null and gun.kind == rack[0].kind) continue;
+        rack[count] = gun;
+        count += 1;
+    }
+    assert(count == plan.guns.len);
+    return rack[0..count];
 }
 
 /// Everything that is settled before there is a window.
@@ -93,16 +107,17 @@ const Ready = struct {
     sentinel: *arena.Sentinel,
     io: std.Io,
     plan: *const Plan,
-    gun: *const rifle.Gun,
-    spare_gun: ?*const rifle.Gun,
+    guns: []const rifle.Gun,
     saved: *const settings.Settings,
+    /// Where they were read, or null without a home.
+    shelf: ?settings.Shelf,
 };
 
 /// Build the engine and run it: on a Mac until the player quits.
 fn start(ready: *const Ready, net_config: *const net_cli.Config) !void {
     assert(net_config.bot_count == 0 or net_config.mode != .client);
-    try engine.initInPlace(ready.engine, ready.sentinel.allocator(), ready.io, net_config.*, ready.plan.map, ready.gun, ready.spare_gun, ready.plan.game);
-    engine.useSettings(ready.engine, ready.saved);
+    try engine.initInPlace(ready.engine, ready.sentinel.allocator(), ready.io, net_config.*, ready.plan.map, ready.guns, ready.plan.game);
+    engine.useSettings(ready.engine, ready.saved, ready.shelf);
 
     // From here on, any alloc/free through the sentinel aborts the process.
     // The engine's frame loop touches no allocator — `runOneFrame`

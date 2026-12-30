@@ -3,6 +3,7 @@
 //
 //   zig build run -Doptimize=ReleaseFast -- --gun carbine
 .{
+    .title = "CARBINE",
     .muzzle = .{ 0.44, 0, 0.003 },
     .scope = .{ 0.1, 0, 0.1 },
     .display = .{ .at = .{ 0.075, 0, 0.056 }, .half_height = 0.014 },

@@ -217,8 +217,10 @@ fn press(context: *anyopaque, state: *commands.InputState, now_ns: u64) void {
         if (shooter.bot_count > 0) lead(self, shooter, now_ns) else hear(self, shooter.net.?);
         show(self, shooter, now_ns);
     }
+    const has_lamp = state.settings.flashlight;
+    if (!has_lamp and self.seeing == .lamp) self.seeing = .eyes;
     if (!state.vision_tapped) return;
-    self.seeing = self.seeing.next();
+    self.seeing = self.seeing.next(has_lamp);
     self.changed_ns = now_ns;
 }
 
@@ -414,4 +416,15 @@ test "hunt: one press changes the light or the goggles once, says so for a momen
     press(&self, &state, 40);
     try testing.expect(overlay(&self, view) == null);
     try testing.expectEqual(0, lightOf(&self).lamp);
+    // Back to the flashlight, which goes out when it is left at home, and the
+    // next press skips it.
+    press(&self, &state, 50);
+    try testing.expectEqual(1, lightOf(&self).lamp);
+    state.vision_tapped = false;
+    state.settings.flashlight = false;
+    press(&self, &state, 60);
+    try testing.expectEqual(.eyes, self.seeing);
+    state.vision_tapped = true;
+    press(&self, &state, 70);
+    try testing.expectEqual(.night, self.seeing);
 }

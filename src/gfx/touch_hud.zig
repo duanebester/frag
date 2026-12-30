@@ -1,4 +1,5 @@
-//! Shows where the thumbs go: the buttons, and the stick while it is held.
+//! Shows where the thumbs go: the buttons, and the stick while it is held. On a
+//! Mac only the two in the corners are left, for the mouse.
 //! `game/touch.zig` decides where they are and what they do.
 
 const std = @import("std");
@@ -11,24 +12,32 @@ const touch = @import("../game/touch.zig");
 
 const PLATE = [3]f32{ 0.02, 0.03, 0.04 };
 const WHITE = [3]f32{ 0.92, 0.95, 1.0 };
+/// The same share of a button on a phone as on a Mac, whose HUD is smaller.
+const ICONS: glyphs.Style = if (@import("builtin").target.os.tag == .ios) .heading else .body;
 /// Faint enough to see an enemy through.
 const PLATE_ALPHA: f32 = 0.30;
+/// In the corners there is only sky, and a white icon has to show on a cloud.
+const CORNER_ALPHA: f32 = 0.60;
 const RING_POINTS: f32 = 1.5;
 
-/// `scale` is pixels per point.
-pub fn append(controls: *const touch.Controls, frame: *hud.HudFrame, letters: *const glyphs.Letters, scale: f32) void {
+/// `scale` is pixels per point. The stats draw their graph where the settings
+/// button is, so it steps aside while they show.
+pub fn append(controls: *const touch.Controls, frame: *hud.HudFrame, letters: *const glyphs.Letters, scale: f32, stats: bool) void {
     assert(scale >= 1);
     const before = frame.instance_count;
     for (std.enums.values(touch.Button)) |button| {
         if (!controls.has(button)) continue;
+        if (button == .settings and stats) continue;
+        const in_corner = button == .stats or button == .settings;
         const disc = controls.place(button);
         const held = controls.isHeld(button);
-        appendDisc(frame, disc, scale, if (held) paint(WHITE, 0.45) else paint(PLATE, PLATE_ALPHA));
+        appendDisc(frame, disc, scale, if (held) paint(WHITE, 0.45) else paint(PLATE, if (in_corner) CORNER_ALPHA else PLATE_ALPHA));
         appendRing(frame, disc, scale, 0.6);
         const words = labelOf(button);
-        const x = disc.center.x * scale - letters.widthOf(.small, words) * 0.5;
-        const y = disc.center.y * scale - letters.capHeight(.small) * 0.5;
-        hud.appendText(frame, letters, .small, words, x, y, paint(WHITE, 0.9));
+        const style = if (in_corner) ICONS else .small;
+        const x = disc.center.x * scale - letters.widthOf(style, words) * 0.5;
+        const y = disc.center.y * scale - letters.capHeight(style) * 0.5;
+        hud.appendText(frame, letters, style, words, x, y, paint(WHITE, 0.9));
     }
     if (controls.stickThumb() != null) {
         const origin = controls.stick_origin;
@@ -48,7 +57,8 @@ fn labelOf(button: touch.Button) []const u8 {
         .reload => "LOAD",
         .grenade => "NADE",
         .melee => "HIT",
-        .stats => "INFO",
+        .stats => &.{glyphs.INFO},
+        .settings => &.{glyphs.GEAR},
     };
 }
 

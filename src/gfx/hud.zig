@@ -67,10 +67,12 @@ const glyphs = @import("glyphs.zig");
 /// Total HUD instance cap: this file's own elements plus the room
 /// `gfx/combat_hud.zig` needs for its worst frame.
 pub const HUD_INSTANCE_CAPACITY: u32 = 1 + HUD_BAR_CAPACITY + HUD_FLASH_INSTANCES +
-    HUD_DEATH_INSTANCES + HUD_CROSSHAIR_INSTANCES + HUD_HITMARKER_INSTANCES + HUD_COMBAT_INSTANCES + HUD_TOUCH_INSTANCES;
+    HUD_DEATH_INSTANCES + HUD_CROSSHAIR_INSTANCES + HUD_HITMARKER_INSTANCES + HUD_COMBAT_INSTANCES + HUD_TOUCH_INSTANCES + HUD_PANEL_INSTANCES;
 
 /// Room for a phone's buttons and stick (`touch_hud.zig`).
-pub const HUD_TOUCH_INSTANCES: u32 = if (builtin.target.os.tag == .ios) 48 else 0;
+pub const HUD_TOUCH_INSTANCES: u32 = 48;
+/// The settings panel (`panel_hud.zig`), mostly one for each letter.
+pub const HUD_PANEL_INSTANCES: u32 = 192;
 
 /// Room for the health bar, radar, hit direction and stats, nearly all of
 /// it letters. `combat_hud.zig` proves its worst frame fits.
@@ -1205,7 +1207,7 @@ test "update never overflows its share of the instances when everything shows at
     initInPlace(&hud);
     update(&hud, .{ .stats = &stats, .display_refresh_hz = 120.0, .drawable_width_px = 1280.0, .drawable_height_px = 720.0, .firing = false, .flash_intensity = 1.0, .hitmarker_intensity = 1.0, .hitmarker_headshot = true, .dead = true, .respawn_remaining = 1.0 });
 
-    try testing.expectEqual(HUD_INSTANCE_CAPACITY - HUD_COMBAT_INSTANCES, hud.instance_count);
+    try testing.expectEqual(HUD_INSTANCE_CAPACITY - HUD_COMBAT_INSTANCES - HUD_TOUCH_INSTANCES - HUD_PANEL_INSTANCES, hud.instance_count);
 }
 
 test "computeFlashIntensity: returns 0 when never fired" {

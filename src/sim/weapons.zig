@@ -1,7 +1,7 @@
 //! Hitscan weapon — Phase 7 Pass 7.3.
 //!
-//! Two hitscan weapons without spread: a rifle that fires three-round
-//! bursts, and a sniper with one strong shot (`Spec`). Sim ticks at
+//! Three hitscan weapons without spread: a rifle that fires three-round
+//! bursts, a sniper with one strong shot and a pistol (`Spec`). Sim ticks at
 //! 128 Hz; the cooldown is expressed in ticks so determinism
 //! is preserved bit-for-bit across replays — wall-clock
 //! comparisons would drift. Spread, recoil pattern, and ammo land in
@@ -107,6 +107,20 @@ const SNIPER: Spec = .{
     .tracer_radius_m = 2 * TRACER_RADIUS_M,
 };
 
+/// A round hits harder than the rifle's, but they come half as fast and a
+/// magazine is soon empty: something to fall back on.
+const PISTOL: Spec = .{
+    .burst_rounds = 1,
+    .round_interval_ticks = 0,
+    .recovery_ticks = 22,
+    .magazine_rounds = 12,
+    .low_rounds = 3,
+    .body_damage = 24,
+    .pierces_shield = false,
+    .sound_id = SOUND_ID_PISTOL,
+    .tracer_radius_m = TRACER_RADIUS_M,
+};
+
 /// The rifle for a game where it fires for as long as the trigger is held:
 /// 768 rounds a minute, slower than within a burst and without the pause after.
 const AUTOMATIC: Spec = automatic: {
@@ -122,7 +136,7 @@ comptime {
     assert(SNIPER.body_damage > vitals.SHIELD_HP);
     assert(SNIPER.body_damage < vitals.MAX_HP);
     assert(2 * SNIPER.body_damage >= vitals.MAX_HP);
-    for ([_]Spec{ RIFLE, SNIPER }) |spec| {
+    for ([_]Spec{ RIFLE, SNIPER, PISTOL }) |spec| {
         // Or the last burst of every magazine would be cut short.
         assert(spec.magazine_rounds % spec.burst_rounds == 0);
         assert(spec.magazine_rounds <= snapshot.PLAYER_ROUNDS_MAX);
@@ -134,6 +148,7 @@ pub fn specOf(kind: snapshot.WeaponKind) *const Spec {
     return switch (kind) {
         .rifle => &RIFLE,
         .sniper => &SNIPER,
+        .pistol => &PISTOL,
     };
 }
 
@@ -248,6 +263,7 @@ pub const SOUND_ID_KILL: u8 = 5;
 /// Played where the reloading player stands, so others can hear their chance.
 pub const SOUND_ID_RELOAD: u8 = 13;
 pub const SOUND_ID_SNIPER: u8 = 18;
+pub const SOUND_ID_PISTOL: u8 = 22;
 
 /// Voice priority for the gunshot, on the 0..255 scale used by
 /// `AudioEvent.voice_priority`. The mixer (Phase 7.5) will evict
@@ -315,12 +331,13 @@ pub const Weapon = extern struct {
 
     /// Set by `equip` and `trade`.
     kind: snapshot.WeaponKind = .rifle,
-    /// Rounds missing from the gun that is put away (`trade`). Counted this way
-    /// round, a fresh weapon needs no word about its other gun.
-    spare_spent: u8 = 0,
     /// Whether the rifle fires on and on instead of in bursts. The game's rules
     /// decide (`tick.readyWeapon`).
     automatic: bool = false,
+    /// Rounds missing from each gun that is put away (`trade`). Counted this way
+    /// round, a fresh weapon needs no word about the others.
+    spent: [snapshot.WEAPON_KINDS]u8 = @splat(0),
+    _pad: [2]u8 = @splat(0),
 };
 
 /// Twelve whole bursts, enough for two kills with some misses.
@@ -343,7 +360,7 @@ pub const THROW_QUEUE_TICKS: u8 = limits.SIM_HZ * 3 / 8;
 pub const THROW_NO_FIRE_TICKS: u8 = limits.SIM_HZ * 3 / 10;
 
 comptime {
-    assert(@sizeOf(Weapon) == 24);
+    assert(@sizeOf(Weapon) == 28);
     assert(THROW_NO_FIRE_TICKS < THROW_TICKS);
     assert(@alignOf(Weapon) == 4);
 }
@@ -372,8 +389,9 @@ pub fn initInPlace(self: *Weapon) void {
     self.rounds = MAGAZINE_ROUNDS;
     self.reload_ticks = 0;
     self.kind = .rifle;
-    self.spare_spent = 0;
     self.automatic = false;
+    self.spent = @splat(0);
+    self._pad = @splat(0);
     assert(self.fire_cooldown_ticks == 0);
     assert(self.shots_fired == 0);
 }
@@ -392,16 +410,16 @@ pub fn equip(self: *Weapon, wanted: snapshot.WeaponKind) void {
     assert(reloadAge(self) == null);
 }
 
-/// Change to the other gun, which keeps the rounds it was put away with. A
+/// Change to another gun, which keeps the rounds it was put away with. A
 /// reload that was going on is lost, and an empty gun starts one by itself.
 pub fn trade(self: *Weapon, wanted: snapshot.WeaponKind) void {
     if (self.kind == wanted) return;
     assert(self.rounds <= specOf(self.kind).magazine_rounds);
-    assert(self.spare_spent <= specOf(wanted).magazine_rounds);
-    const spent = specOf(self.kind).magazine_rounds - self.rounds;
+    const spent = self.spent[@backingInt(wanted)];
+    assert(spent <= specOf(wanted).magazine_rounds);
+    self.spent[@backingInt(self.kind)] = specOf(self.kind).magazine_rounds - self.rounds;
     self.kind = wanted;
-    self.rounds = specOf(wanted).magazine_rounds - self.spare_spent;
-    self.spare_spent = spent;
+    self.rounds = specOf(wanted).magazine_rounds - spent;
     self.reload_ticks = 0;
     self.burst_remaining = 0;
     self.fire_cooldown_ticks = TRADE_TICKS;

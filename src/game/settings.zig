@@ -2,19 +2,43 @@
 //!
 //!     .{
 //!         .sensitivity = 1.25,
+//!         .guns = .{ .pistol, .sniper },
 //!     }
 //!
-//! It is read before the game starts and written after it ends, and only if
+//! Whatever is as usual is left out. It is read before the game starts, and
+//! written when the settings panel closes or the game ends, and only if
 //! something changed, so a file with a mistake in it is never overwritten by
 //! just playing.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
+const snapshot = @import("../core/snapshot.zig");
+
 pub const Settings = struct {
     /// How far the mouse turns the view, as a multiple of the usual.
     sensitivity: f32 = 1,
+    /// Whether turning an iPhone aims, in a game where it can. Otherwise only
+    /// the thumb does.
+    tilt_aims: bool = true,
+    /// What the player carries in a game that gives them two guns: the one in
+    /// hand at first, and the other. Never the same twice.
+    guns: [2]snapshot.WeaponKind = .{ .rifle, .sniper },
+    /// Whether they carry a flashlight, in a game that has one.
+    flashlight: bool = true,
+
+    /// Carry `kind` as the first gun (0) or the second (1). If it was the
+    /// other one, the two trade places.
+    pub fn carry(self: *Settings, slot: u1, kind: snapshot.WeaponKind) void {
+        const other = 1 - slot;
+        if (self.guns[other] == kind) self.guns[other] = self.guns[slot];
+        self.guns[slot] = kind;
+        assert(self.guns[0] != self.guns[1]);
+    }
 };
+
+/// Where they are kept. `home` has to outlive the game.
+pub const Shelf = struct { io: std.Io, home: []const u8 };
 
 pub const SENSITIVITY_MIN: f32 = 0.1;
 pub const SENSITIVITY_MAX: f32 = 10;
@@ -45,6 +69,7 @@ pub fn load(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, home: 
     return parse(gpa, arena, try arena.dupeSentinel(u8, bytes, 0), &diagnostics) catch |err| {
         if (err == error.ParseZon) diagnostics.log(path);
         if (err == error.BadSensitivity) std.debug.print("warning: {s}: sensitivity goes from {d} to {d}\n", .{ path, SENSITIVITY_MIN, SENSITIVITY_MAX });
+        if (err == error.SameGuns) std.debug.print("warning: {s}: the two guns are the same\n", .{path});
         return .{};
     };
 }
@@ -53,6 +78,7 @@ fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const u8,
     const settings = try std.zon.parse.fromSlice(Settings, .{ .gpa = gpa, .arena = arena, .source = source, .diagnostics = diagnostics });
     // Written this way round, it refuses a NaN as well.
     if (!(settings.sensitivity >= SENSITIVITY_MIN and settings.sensitivity <= SENSITIVITY_MAX)) return error.BadSensitivity;
+    if (settings.guns[0] == settings.guns[1]) return error.SameGuns;
     assert(std.math.isFinite(settings.sensitivity));
     return settings;
 }
@@ -71,10 +97,13 @@ pub fn save(io: std.Io, home: []const u8, settings: *const Settings) !void {
 }
 
 fn write(buffer: []u8, settings: *const Settings) ![]const u8 {
-    const text = try std.fmt.bufPrint(buffer, ".{{\n    .sensitivity = {d},\n}}\n", .{settings.sensitivity});
-    assert(text.len > 0);
-    assert(text.len < buffer.len);
-    return text;
+    var writer: std.Io.Writer = .fixed(buffer);
+    // An older build refuses a file with a setting it does not know, so there
+    // are only those that somebody changed.
+    try std.zon.stringify.serialize(settings.*, .{ .emit_default_optional_fields = false }, &writer);
+    try writer.writeByte('\n');
+    assert(writer.buffered().len > 1);
+    return writer.buffered();
 }
 
 const testing = std.testing;
@@ -97,12 +126,17 @@ test "settings: what is written reads back, and nonsense is refused" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var diagnostics: std.zon.parse.Diagnostics = undefined;
-    var buffer: [128]u8 = undefined;
-    const text = try write(&buffer, &.{ .sensitivity = 2.35 });
+    var buffer: [256]u8 = undefined;
+    const chosen: Settings = .{ .sensitivity = 2.35, .tilt_aims = false, .guns = .{ .pistol, .rifle }, .flashlight = false };
+    const text = try write(&buffer, &chosen);
     const back = try parse(testing.allocator, arena.allocator(), try arena.allocator().dupeSentinel(u8, text, 0), &diagnostics);
-    try testing.expectEqual(2.35, back.sensitivity);
+    try testing.expectEqual(chosen, back);
     try testing.expectEqual(1, (try parse(testing.allocator, arena.allocator(), ".{}", &diagnostics)).sensitivity);
     for ([_][:0]const u8{ ".{ .sensitivity = 0 }", ".{ .sensitivity = 11 }", ".{ .sensitivity = -1 }", ".{ .sensitivity = nan }" }) |bad| {
         try testing.expectError(error.BadSensitivity, parse(testing.allocator, arena.allocator(), bad, &diagnostics));
     }
+    try testing.expectError(error.SameGuns, parse(testing.allocator, arena.allocator(), ".{ .guns = .{ .sniper, .sniper } }", &diagnostics));
+    // Someone who only changed the mouse can still play an older build.
+    const plain = try write(&buffer, &.{ .sensitivity = 1.25 });
+    try testing.expect(std.mem.indexOf(u8, plain, "guns") == null);
 }

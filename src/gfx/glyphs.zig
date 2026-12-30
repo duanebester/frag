@@ -33,6 +33,13 @@ const PADDING: u32 = 2;
 pub const HEADSHOT = 1;
 pub const FIST = 2;
 pub const GRENADE = 3;
+/// And those on buttons, after Lucide's `settings`, `info` and `x`
+/// (`LICENSE-LUCIDE`).
+pub const GEAR = 4;
+pub const INFO = 5;
+pub const CROSS = 6;
+const feed_icons = [_]u8{ HEADSHOT, FIST, GRENADE };
+const button_icons = [_]u8{ GEAR, INFO, CROSS };
 
 pub const Style = enum { small, feed, body, heading, score, title };
 const STYLES = @typeInfo(Style).@"enum".field_names.len;
@@ -42,16 +49,16 @@ const Spec = struct {
     cap: f32,
     first: u8 = ' ',
     last: u8 = '~',
-    icons: bool = false,
+    icons: []const u8 = &.{},
 };
 
 /// The two largest sizes hold only what they show, or they would need an
 /// atlas twice as big.
 const specs = [STYLES]Spec{
     .{ .cap = 14 },
-    .{ .cap = 18, .icons = true },
-    .{ .cap = 21, .icons = true },
-    .{ .cap = 28 },
+    .{ .cap = 18, .icons = &feed_icons },
+    .{ .cap = 21, .icons = &(feed_icons ++ button_icons) },
+    .{ .cap = 28, .icons = &button_icons },
     .{ .cap = 35, .first = '0', .last = '9' },
     .{ .cap = 91, .first = 'A', .last = 'Z' },
 };
@@ -102,9 +109,7 @@ pub const Letters = struct {
             cap.* = @max(4, @round(spec.cap * unit));
             shelf.nextRow();
             for (spec.first..spec.last + 1) |character| row[character] = bakeLetter(bitmap, &shelf, font, @intCast(character));
-            if (spec.icons) for ([_]u8{ HEADSHOT, FIST, GRENADE }) |icon| {
-                row[icon] = bakeIcon(bitmap, &shelf, icon, cap.*);
-            };
+            for (spec.icons) |icon| row[icon] = bakeIcon(bitmap, &shelf, icon, cap.*);
         }
         assert(self.stretch >= 1);
     }
@@ -203,8 +208,8 @@ fn penOf(glyph: *const Glyph) struct { x: f32, y: f32 } {
     return .{ .x = @as(f32, @floatFromInt(glyph.x)) - glyph.left, .y = ATLAS_HEIGHT - from_top };
 }
 
-/// A symbol a little taller than a capital and centred on it, built from
-/// boxes and circles on a grid that is 1 wide and 1 high.
+/// A symbol a little taller than a capital and centred on it. Those of the feed
+/// are built from boxes and circles on a grid that is 1 wide and 1 high.
 fn bakeIcon(bitmap: coretext.Bitmap, shelf: *Shelf, icon: u8, cap: f32) Glyph {
     assert(cap >= 4);
     const size = @round(cap * 1.25);
@@ -241,10 +246,28 @@ fn bakeIcon(bitmap: coretext.Bitmap, shelf: *Shelf, icon: u8, cap: f32) Glyph {
             pencil.box(0.34, 0.86, 0.46, 0.11);
             pencil.box(0.74, 0.58, 0.1, 0.39);
         },
+        GEAR => pencil.gear(),
+        INFO => {
+            pencil.wheel(10);
+            pencil.line(.{ 12, 16 }, .{ 12, 12 });
+            // A dot is a line of almost no length.
+            pencil.line(.{ 12, 8 }, .{ 12.01, 8 });
+        },
+        CROSS => {
+            pencil.line(.{ 18, 6 }, .{ 6, 18 });
+            pencil.line(.{ 6, 6 }, .{ 18, 18 });
+        },
         else => unreachable,
     }
     return glyph;
 }
+
+const ICON_GRID: f32 = 24;
+const ICON_PEN: f32 = 2.0 / ICON_GRID;
+const GEAR_RADIUS: f32 = 2.34;
+/// Lines in each arc of the gear. Its longest is half a circle, and even on the
+/// largest screen they stray from it by a tenth of a pixel.
+const ARC_LINES = 12;
 
 const Pencil = struct {
     bitmap: coretext.Bitmap,
@@ -262,6 +285,69 @@ const Pencil = struct {
         assert(x - radius >= -0.001);
         assert(y - radius >= -0.001);
         self.bitmap.fillEllipse(self.scaled(x - radius, y - radius, radius * 2, radius * 2));
+    }
+
+    /// The rim of Lucide's gear: twelve arcs of one radius, which bulge
+    /// outwards and inwards in turns.
+    fn gear(self: *const Pencil) void {
+        const steps = [_][2]f32{
+            .{ 4.659, 0 },      .{ 3.319, 1.915 },  .{ 2.33, 4.033 },   .{ 0, 3.831 },
+            .{ -2.33, 4.033 },  .{ -3.319, 1.915 }, .{ -4.659, 0 },     .{ -3.32, -1.915 },
+            .{ -2.33, -4.033 }, .{ 0, -3.831 },     .{ 2.329, -4.033 }, .{ 3.319, -1.915 },
+        };
+        var rim: [steps.len * ARC_LINES]coretext.Point = undefined;
+        var at: [2]f32 = .{ 9.671, 4.136 };
+        for (steps, 0..) |step, index| {
+            const next: [2]f32 = .{ at[0] + step[0], at[1] + step[1] };
+            self.arc(rim[index * ARC_LINES ..][0..ARC_LINES], at, next, index % 2 == 0);
+            at = next;
+        }
+        assert(std.math.hypot(at[0] - 9.671, at[1] - 4.136) < 0.01);
+        self.bitmap.stroke(&rim, self.size * ICON_PEN, true);
+        self.wheel(3);
+    }
+
+    /// Points on the short arc between two others, without the last. `clockwise`
+    /// is as seen on the screen.
+    fn arc(self: *const Pencil, points: *[ARC_LINES]coretext.Point, from: [2]f32, to: [2]f32, clockwise: bool) void {
+        const half: [2]f32 = .{ (to[0] - from[0]) * 0.5, (to[1] - from[1]) * 0.5 };
+        const reach = std.math.hypot(half[0], half[1]);
+        assert(reach > 0);
+        assert(reach <= GEAR_RADIUS);
+        const side: f32 = if (clockwise) 1 else -1;
+        const away = side * @sqrt(GEAR_RADIUS * GEAR_RADIUS - reach * reach) / reach;
+        const middle: [2]f32 = .{ from[0] + half[0] - half[1] * away, from[1] + half[1] + half[0] * away };
+        const start = std.math.atan2(from[1] - middle[1], from[0] - middle[0]);
+        const turn = side * 2 * std.math.asin(reach / GEAR_RADIUS);
+        for (points, 0..) |*point, index| {
+            const angle = start + turn * @as(f32, @floatFromInt(index)) / ARC_LINES;
+            point.* = self.spot(.{ middle[0] + GEAR_RADIUS * @cos(angle), middle[1] + GEAR_RADIUS * @sin(angle) });
+        }
+    }
+
+    /// A circle around the middle.
+    fn wheel(self: *const Pencil, radius: f32) void {
+        assert(radius > 0);
+        assert(radius + 1 <= ICON_GRID * 0.5);
+        var rim: [64]coretext.Point = undefined;
+        for (&rim, 0..) |*point, index| {
+            const angle = 2.0 * std.math.pi * @as(f32, @floatFromInt(index)) / rim.len;
+            point.* = self.spot(.{ 12 + radius * @cos(angle), 12 + radius * @sin(angle) });
+        }
+        self.bitmap.stroke(&rim, self.size * ICON_PEN, true);
+    }
+
+    fn line(self: *const Pencil, from: [2]f32, to: [2]f32) void {
+        assert(from[0] != to[0] or from[1] != to[1]);
+        assert(self.size > 0);
+        self.bitmap.stroke(&.{ self.spot(from), self.spot(to) }, self.size * ICON_PEN, false);
+    }
+
+    /// Lucide draws on a square of 24, from the top left.
+    fn spot(self: *const Pencil, at: [2]f32) coretext.Point {
+        assert(at[0] >= 0 and at[0] <= ICON_GRID);
+        assert(at[1] >= 0 and at[1] <= ICON_GRID);
+        return .{ .x = self.x + at[0] / ICON_GRID * self.size, .y = self.y + (1 - at[1] / ICON_GRID) * self.size };
     }
 
     fn scaled(self: *const Pencil, x: f32, y: f32, width: f32, height: f32) coretext.Rect {

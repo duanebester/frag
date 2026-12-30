@@ -17,10 +17,11 @@ pub const Vision = enum(u32) {
     thermal = 2,
     lamp = 3,
 
-    /// What one press of the key changes it to.
-    pub fn next(self: Vision) Vision {
+    /// What one press of the key changes it to, for a hunter with a flashlight
+    /// or one who left it at home.
+    pub fn next(self: Vision, has_lamp: bool) Vision {
         return switch (self) {
-            .eyes => .lamp,
+            .eyes => if (has_lamp) .lamp else .night,
             .lamp => .night,
             .night => .thermal,
             .thermal => .eyes,

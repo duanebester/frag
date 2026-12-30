@@ -18,7 +18,7 @@ const limits = @import("../limits.zig");
 
 pub const Point = struct { x: f32, y: f32 };
 
-pub const Button = enum { fire, zoom, jump, reload, grenade, melee, stats };
+pub const Button = enum { fire, zoom, jump, reload, grenade, melee, stats, settings };
 pub const BUTTONS: u32 = @typeInfo(Button).@"enum".field_names.len;
 
 pub const Disc = struct { center: Point, radius: f32 };
@@ -55,8 +55,16 @@ pub const HUNT: Kit = .{
     // 20 cm at 20 m. A scripted hunter with unsteady hands then lands 36 shots
     // in a hundred instead of 26. Twice as much help makes it 50.
     .aim_help_rad = 0.01,
-    .buttons = .initMany(&.{ .fire, .zoom, .jump, .reload, .stats }),
+    .buttons = .initMany(&.{ .fire, .zoom, .jump, .reload, .stats, .settings }),
 };
+
+/// What a Mac shows of a game's buttons: only those in the corners, for the
+/// mouse, and only in a game that has settings (`panel.zig`).
+pub fn cornersOf(kit: *const Kit) Kit {
+    const corners: std.EnumSet(Button) = .initMany(&.{ .stats, .settings });
+    assert(corners.count() == 2);
+    return .{ .buttons = if (kit.buttons.contains(.settings)) corners else .empty };
+}
 
 /// The usable part of the screen.
 pub const Area = struct {
@@ -207,18 +215,27 @@ pub const Controls = struct {
             .melee => .{ .center = .{ .x = right - 176, .y = bottom - 112 }, .radius = 24 },
             .grenade => .{ .center = .{ .x = right - 164, .y = bottom - 40 }, .radius = 24 },
             .stats => .{ .center = .{ .x = right - 24, .y = @max(area.top, 16) + 24 }, .radius = 22 },
+            // Out of the walking thumb's way, which starts lower.
+            .settings => .{ .center = .{ .x = @max(area.left, 20) + 24, .y = @max(area.top, 16) + 24 }, .radius = 22 },
         };
     }
 
-    fn roleAt(self: *const Controls, at: Point) Role {
+    pub fn buttonAt(self: *const Controls, at: Point) ?Button {
+        assert(std.math.isFinite(at.x));
+        assert(std.math.isFinite(at.y));
         for (std.enums.values(Button)) |button| {
             if (!self.has(button)) continue;
             const disc = self.place(button);
             const x = at.x - disc.center.x;
             const y = at.y - disc.center.y;
             const reach = disc.radius + BUTTON_SLACK;
-            if (x * x + y * y <= reach * reach) return .{ .button = button };
+            if (x * x + y * y <= reach * reach) return button;
         }
+        return null;
+    }
+
+    fn roleAt(self: *const Controls, at: Point) Role {
+        if (self.buttonAt(at)) |button| return .{ .button = button };
         const walks = at.x < self.area.width * STICK_SHARE and self.stickThumb() == null;
         return if (walks) .stick else .look;
     }
@@ -245,6 +262,7 @@ fn sendButton(ring: *input.EventRing, button: Button, down: bool, now_ns: u64) v
         .grenade => sendKey(ring, keys.KEY_G, down, now_ns),
         .melee => sendKey(ring, keys.KEY_F, down, now_ns),
         .stats => sendKey(ring, keys.KEY_TAB, down, now_ns),
+        .settings => sendKey(ring, keys.KEY_COMMA, down, now_ns),
     }
 }
 
@@ -379,7 +397,9 @@ test "touch: no two buttons overlap, and all are on the smallest phone" {
         for (std.enums.values(Button), 0..) |button, index| {
             if (!controls.has(button)) continue;
             const disc = controls.place(button);
-            try testing.expect(disc.center.x - disc.radius > controls.area.width * STICK_SHARE);
+            // Settings have a corner of their own, above where a thumb walks.
+            const free = if (button == .settings) disc.center.y + disc.radius < controls.area.height * 0.25 else disc.center.x - disc.radius > controls.area.width * STICK_SHARE;
+            try testing.expect(free);
             try testing.expect(disc.center.x + disc.radius <= controls.area.width);
             try testing.expect(disc.center.y - disc.radius >= 0);
             try testing.expect(disc.center.y + disc.radius <= controls.area.height);

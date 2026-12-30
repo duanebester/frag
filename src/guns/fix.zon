@@ -3,6 +3,7 @@
 //
 //   zig build run -Doptimize=ReleaseFast -- --gun fix
 .{
+    .title = "SNIPER",
     .muzzle = .{ 0.72, 0, 0.004 },
     .scope = .{ 0.035, 0, 0.105 },
     .zoom = 10,

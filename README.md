@@ -165,14 +165,33 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
 - A hard tap on the left or right side of the phone switches between bare eyes,
   a flashlight, night vision and thermal. Thermal finds hogs in the dark, but it
   is blurred, so it is poor for aiming.
-- A hard tap on its upper or lower edge changes between the honey badger and
-  the sniper. On a Mac, Q does.
+- A hard tap on its upper or lower edge changes between your two guns, at first
+  the honey badger and the sniper. On a Mac, Q does.
+- The gear in the upper left corner opens the settings, and the `i` in the upper
+  right shows the score while you hold it.
 - Flicking the phone's right side away from you swings the gun, like F on a Mac.
 - A shot that narrowly misses a hog bends slightly onto it. To turn that off,
   open Settings → Apps → Hog Hunt → Aim help. A Mac never does it, and neither
   does a phone that joined somebody else's game.
 - The phone taps when you hit a hog, thuds when you kill one and jolts hard when
   one gores you.
+
+### Settings in the hunt
+
+Tap the gear on an iPhone. On a Mac press `,`, or press `Esc` to free the cursor
+and click the gear. Offline, and while nobody has joined your game, the hunt waits
+until you close the panel. With others in it, it goes on.
+
+- Sensitivity, for the mouse and for the thumb and the phone.
+- Tilt to aim, only on an iPhone. Off, only your thumb aims. Taps on the phone and
+  the flick still work.
+- The two guns you carry, out of honey badger, sniper and pistol. The pistol needs
+  five rounds into the body of a hog of any size, or one to the head, and holds
+  twelve.
+- Flashlight. Off, N and the side tap skip it.
+
+Everybody in a game needs the same version of the app, or others may see and hear
+the wrong gun.
 
 ### Hunting together
 
@@ -374,8 +393,8 @@ A bad flag prints a usage hint and exits before touching Metal or AppKit.
 | `Tab` (hold)     | Score, time left, players, kill feed and frame times |
 | `Esc` / `Cmd+Q`  | Quit                            |
 
-Sensitivity is kept in `~/Library/Application Support/frag/settings.zon`,
-from 0.1 to 10 where 1 is the usual. You can edit the file while the game is
+Sensitivity and the hunt's other settings are kept in `~/Library/Application Support/frag/settings.zon`,
+with a sensitivity from 0.1 to 10 where 1 is the usual. You can edit the file while the game is
 closed.
 
 ### Display sync

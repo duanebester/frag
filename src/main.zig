@@ -57,7 +57,7 @@ pub fn main(init: std.process.Init) !void {
     const frag = try init.arena.allocator().create(frags.Frag);
     frag.initInPlace(map);
     const game = frag.game();
-    return launch.run(init, &.{ .net_config = net_config, .map = map, .gun = guns.named[0].name, .game = &game });
+    return launch.run(init, &.{ .net_config = net_config, .map = map, .guns = &.{guns.named[0].name}, .game = &game });
 }
 
 /// Fill in the bots the command line left open, and refuse teams that do
@@ -139,7 +139,7 @@ fn printNetCliUsage(args: []const []const u8, err: net_cli.ParseError) void {
             "  --adviser HOST:PORT       --director, with a local language model's advice (llama-server)\n" ++
             "  --director                offline or server: bots are led; offline, Skyline splits its bridge\n" ++
             "  --drill PLACES            bots only walk this path, such as bridge,tunnel,plaza; nobody shoots\n" ++
-            "  --gun NAME                hold another gun: battle_rifle, carbine, honey_badger, fix (10x scope) or your own .zon file\n" ++
+            "  --gun NAME                hold another gun: battle_rifle, carbine, honey_badger, fix (10x scope), pistol or your own .zon file\n" ++
             "  --look NAME               tron, noir, zenith, sumi, sumi-harvest, day+ or your own .metal file; L switches\n" ++
             "  --map NAME                play or serve another map; a wrong name lists them all\n" ++
             "  --map SEED                play or serve the generated map with that number; random picks one\n" ++
@@ -294,6 +294,8 @@ comptime {
     _ = @import("game/input_state.zig");
     _ = @import("game/player.zig");
     _ = @import("game/settings.zig");
+    _ = @import("game/panel.zig");
+    _ = @import("gfx/panel_hud.zig");
     _ = @import("game/motion.zig");
     _ = @import("game/touch.zig");
 

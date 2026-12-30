@@ -95,6 +95,7 @@ const gfx_pipelines = @import("gfx/pipelines.zig");
 const gfx_rg = @import("gfx/rg.zig");
 const input = @import("platform/input.zig");
 const commands = @import("game/input_state.zig");
+const panels = @import("game/panel.zig");
 const settings = @import("game/settings.zig");
 const touches = @import("game/touch.zig");
 const motions = @import("game/motion.zig");
@@ -137,7 +138,7 @@ const uikit = if (on_phone) @import("platform/uikit.zig") else struct {};
 const sensors = if (on_phone) @import("platform/motion.zig") else struct {};
 const haptics = if (on_phone) @import("platform/haptics.zig") else struct {};
 
-const GUN_KINDS: u32 = @typeInfo(snapshot.WeaponKind).@"enum".field_names.len;
+const GUN_KINDS: u32 = snapshot.WEAPON_KINDS;
 
 pub const Engine = struct {
     // Platform handles. `objc.Id` is `?*anyopaque`; non-null after init.
@@ -148,8 +149,13 @@ pub const Engine = struct {
     // Input
     input_ring: input.EventRing,
     input_owner: input.Owner,
-    /// Fingers on the glass, which feed the same ring. Unused on a Mac.
-    touch: if (on_phone) touches.Controls else void,
+    /// Fingers on the glass, which feed the same ring. On a Mac only its
+    /// buttons in the corners, for the mouse.
+    touch: touches.Controls,
+    /// The settings, and what the player last saved of them.
+    panel: panels.Panel,
+    settings_kept: settings.Settings,
+    settings_shelf: ?settings.Shelf,
     /// The phone itself, as it turns. Hears nothing unless the game
     /// asks for it (`touches.Kit`).
     motion: if (on_phone) motions.Motion else void,
@@ -655,8 +661,7 @@ pub noinline fn initInPlace(
     io: std.Io,
     net_config: net_cli.Config,
     description: *const map_bake.MapDesc,
-    gun: *const rifle.Gun,
-    spare_gun: ?*const rifle.Gun,
+    guns: []const rifle.Gun,
     game: *const gameplay.Game,
 ) !void {
     if (description.look == .own) assert(game.finishMap != null);
@@ -713,7 +718,8 @@ pub noinline fn initInPlace(
     try initHud(self);
     try initFx(self);
     try initPeerGraphics(self);
-    try initRifle(self, gpa, gun, spare_gun);
+    try initRifle(self, gpa, guns);
+    initPanel(self, guns);
     try initLook(self, description, io, net_config.look);
 
     try initAudio(self, gpa);
@@ -816,6 +822,7 @@ fn initView(self: *Engine, net_config: *const net_cli.Config) void {
     self.display_sync = net_config.display_sync;
     self.sync_changed_ns = 0;
     metal.setDisplaySync(&self.renderer, self.display_sync);
+    self.touch.initInPlace(.{ .width = @floatCast(content_size.width), .height = @floatCast(content_size.height) }, touches.cornersOf(&net_config.phone));
 
     // perf lever 3: arm the one-shot fullscreen latch. Consumed on
     // the first display-link tick (`stepThunk`) so the toggle fires
@@ -873,7 +880,13 @@ fn onTouch(context: *anyopaque, touch: uikit.Touch) void {
     const self: *Engine = @ptrCast(@alignCast(context));
     const at: touches.Point = .{ .x = touch.x, .y = touch.y };
     switch (touch.phase) {
-        .began => self.touch.press(&self.input_ring, touch.id, at, touch.timestamp_ns),
+        // On the panel a finger is the click of a mouse. One that was already
+        // down when it opened is still the controls' to lift.
+        .began => if (self.panel.open) self.input_ring.push(.{
+            .tag = .mouse_button_down,
+            .timestamp_ns = touch.timestamp_ns,
+            .data = .{ .mouse_button = .{ .button = .left, .x = at.x, .y = at.y, .click_count = 1 } },
+        }) else self.touch.press(&self.input_ring, touch.id, at, touch.timestamp_ns),
         .moved => self.touch.move(&self.input_ring, touch.id, at, touch.timestamp_ns),
         .ended => self.touch.lift(&self.input_ring, touch.id, touch.timestamp_ns),
     }
@@ -902,7 +915,7 @@ pub fn feelPhone(self: *Engine) void {
             .landed_ns = self.touch.landed_ns,
             .zoomed = self.input_state.zoomed,
             .right = math.Vec3.init(0, right, 0),
-        }, self.touch.motionAims());
+        }, self.touch.motionAims() and self.input_state.settings.tilt_aims);
     }
 }
 
@@ -947,6 +960,8 @@ fn onPhonePause(context: *anyopaque, paused: bool) void {
     sensors.setRunning(!paused);
     if (paused) {
         self.touch.liftAll(&self.input_ring, clock.nowNanoseconds());
+        // iOS may end the app without another word.
+        keepSettings(self);
         self.motion.initInPlace();
     } else {
         // They may come from there.
@@ -1418,7 +1433,7 @@ fn initHud(self: *Engine) !void {
     gfx_hud.initInPlace(&self.hud);
     self.combat_hud.initInPlace();
     self.side_asked_ns = 0;
-    self.sensitivity_seen = self.input_state.sensitivity;
+    self.sensitivity_seen = self.input_state.settings.sensitivity;
     self.sensitivity_changed_ns = 0;
     self.steps.initInPlace();
     try self.glyph_atlas.initInPlace(self.renderer.device, limits.HUD_SCALE * @as(f32, @floatCast(self.renderer.drawable_pixels.height)));
@@ -1479,7 +1494,18 @@ fn initPeerGraphics(self: *Engine) !void {
     if (self.sun) |*sun| try gfx_sun_map.attachFigures(sun, self.renderer.device, self.peer_pso.library);
 }
 
-fn initRifle(self: *Engine, gpa: std.mem.Allocator, gun: *const rifle.Gun, spare_gun: ?*const rifle.Gun) !void {
+fn initPanel(self: *Engine, guns: []const rifle.Gun) void {
+    assert(guns.len > 0);
+    assert(guns.len <= GUN_KINDS);
+    var titles: [GUN_KINDS]?[]const u8 = @splat(null);
+    for (guns) |*gun| titles[@backingInt(gun.kind)] = gun.title;
+    self.panel.initInPlace(.{ .tilts = on_phone and self.touch.kit.motion, .titles = titles, .flashlight = self.game.light != null });
+}
+
+/// The first of `guns` is held at the start.
+fn initRifle(self: *Engine, gpa: std.mem.Allocator, guns: []const rifle.Gun) !void {
+    assert(guns.len > 0);
+    const gun = &guns[0];
     // 8d.2 The first-person rifle, drawn with the same kind of pipeline.
     try gfx_pipelines.solidInitInPlace(
         &self.viewmodel_pso,
@@ -1496,8 +1522,7 @@ fn initRifle(self: *Engine, gpa: std.mem.Allocator, gun: *const rifle.Gun, spare
     );
     self.gun_fits = @splat(null);
     self.gun_held = gun.kind;
-    for ([_]?*const rifle.Gun{ gun, spare_gun }) |maybe| {
-        const one = maybe orelse continue;
+    for (guns) |*one| {
         const index = @backingInt(one.kind);
         // Two of a kind could not be told apart.
         assert(self.gun_fits[index] == null);
@@ -1940,19 +1965,29 @@ fn rebuildDisplayLink(self: *Engine) void {
     assert(self.display_link != null);
 }
 
-/// Apply what the player saved. Call between `initInPlace` and `run`.
-pub fn useSettings(self: *Engine, chosen: *const settings.Settings) void {
+/// Apply what the player saved, and keep what changes on `shelf`. Call between
+/// `initInPlace` and `run`.
+pub fn useSettings(self: *Engine, chosen: *const settings.Settings, shelf: ?settings.Shelf) void {
     assert(self.running);
     assert(chosen.sensitivity >= settings.SENSITIVITY_MIN);
-    self.input_state.sensitivity = chosen.sensitivity;
+    self.input_state.settings = chosen.*;
     self.sensitivity_seen = chosen.sensitivity;
+    self.settings_kept = chosen.*;
+    self.settings_shelf = shelf;
+    // A game with one gun holds that, whatever the player carries in others.
+    if (self.panel.offers(.first_gun)) self.input_state.weapon = chosen.guns[0];
+    assert(self.gun_fits[@backingInt(self.input_state.weapon)] != null);
 }
 
-/// The settings as the player left them.
-pub fn currentSettings(self: *const Engine) settings.Settings {
-    assert(self.input_state.sensitivity >= settings.SENSITIVITY_MIN);
-    assert(self.input_state.sensitivity <= settings.SENSITIVITY_MAX);
-    return .{ .sensitivity = self.input_state.sensitivity };
+/// Write the settings down if the player changed any.
+pub fn keepSettings(self: *Engine) void {
+    const chosen = &self.input_state.settings;
+    assert(chosen.sensitivity >= settings.SENSITIVITY_MIN);
+    assert(chosen.sensitivity <= settings.SENSITIVITY_MAX);
+    if (std.meta.eql(chosen.*, self.settings_kept)) return;
+    self.settings_kept = chosen.*;
+    const shelf = self.settings_shelf orelse return;
+    settings.save(shelf.io, shelf.home, chosen) catch |err| std.debug.print("warning: cannot save the settings: {s}\n", .{@errorName(err)});
 }
 
 /// Run the engine until the user quits. The quit path goes through our

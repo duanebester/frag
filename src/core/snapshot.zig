@@ -239,7 +239,8 @@ comptime {
 
 /// What a player's gun does when it fires; `sim/weapons.zig` holds the
 /// numbers. Sent as a byte with every input, so the values must not change.
-pub const WeaponKind = enum(u8) { rifle = 0, sniper = 1 };
+pub const WeaponKind = enum(u8) { rifle = 0, sniper = 1, pistol = 2 };
+pub const WEAPON_KINDS: u32 = @typeInfo(WeaponKind).@"enum".field_names.len;
 
 /// Bit values for `PlayerSnapshot.flags`. Pinned in one place so
 /// Phase 8's wire format and the renderer agree on the layout.
@@ -268,18 +269,20 @@ pub fn unpackRounds(flags: u16) u8 {
     return count;
 }
 
-/// Bit 11 tells a sniper from a rifle, for what others see and hear of it.
+/// Bits 11 and 12 say which gun it is, for what others see and hear of it.
 const PLAYER_WEAPON_SHIFT: u4 = 11;
+const PLAYER_WEAPON_MAX: u16 = 3;
 
 pub fn packWeapon(kind: WeaponKind) u16 {
-    comptime assert(std.enums.values(WeaponKind).len == 2);
+    comptime assert(WEAPON_KINDS <= PLAYER_WEAPON_MAX + 1);
     const bits = @as(u16, @backingInt(kind)) << PLAYER_WEAPON_SHIFT;
     assert(bits & (PLAYER_ROUNDS_MAX << PLAYER_ROUNDS_SHIFT) == 0);
     return bits;
 }
 
 pub fn unpackWeapon(flags: u16) WeaponKind {
-    const kind: WeaponKind = @fromBackingInt(@intCast((flags >> PLAYER_WEAPON_SHIFT) & 1));
+    // Two bits can hold a gun that does not exist, and a packet may say so.
+    const kind = std.enums.fromInt(WeaponKind, (flags >> PLAYER_WEAPON_SHIFT) & PLAYER_WEAPON_MAX) orelse .rifle;
     assert(packWeapon(kind) & ~flags == 0);
     return kind;
 }
