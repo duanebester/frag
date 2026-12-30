@@ -197,8 +197,10 @@ goes on.
   bottom shows how many are left, so save some for the night.
 - Flashlight. Off, N and the side tap skip it.
 
-Everybody in a game needs the same version of the app, or others may see and hear
-the wrong gun.
+People with different versions of the app can hunt together as long as both
+versions play by the same rules. If they do not, the app says who has to update
+before anybody joins. The very first versions have no such check, and need the
+update.
 
 ### Hunting together
 

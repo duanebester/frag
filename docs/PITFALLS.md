@@ -93,8 +93,17 @@ somebody a bug. Read the part you are about to touch.
 - Only the server's word marks a hit online. `net/hit_feed.zig` repeats each
   hit at the end of every snapshot until the client confirms one. The client
   must read those hits even from a snapshot it cannot decode, because the
-  server takes the packet itself as proof. The largest snapshot, the board and
-  the feed leave 28 bytes of the packet.
+  server takes the packet itself as proof.
+- A snapshot is a row of sections (`net/sections.zig`), and a client passes over
+  a kind it does not know. Add at the end of a section, or add a section. Never
+  move or reuse a byte, and never change the players' section, which cannot
+  grow. `core/version.zig` says when to raise `SPEAKS` and `OLDEST`.
+- `hunt/recording_test.zig` replays a game that each older version recorded. If
+  it fails, builds that people have on their phones can no longer play with this
+  one. A changed run speed or fire rate does that as surely as a moved byte.
+- All 32 players, the board and the feed fill a packet. Only a game with fewer
+  players has room for news and terrain, which `net/net.zig` proves when it
+  compiles.
 - Grenades are not sent, throws are, in the same feed. A throw starts on a
   grid that fits in the packet, so client and server fly it alike to the last
   bit. Anything that changes `grenade.fly` or the map on one side only breaks

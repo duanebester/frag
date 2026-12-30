@@ -158,6 +158,7 @@ comptime {
     _ = @import("hunt/news.zig");
     _ = @import("hunt/orders.zig");
     _ = @import("hunt/plan.zig");
+    _ = @import("hunt/recording_test.zig");
     _ = @import("hunt/round.zig");
     _ = @import("hunt/rules.zig");
     _ = @import("hunt/terrain.zig");
