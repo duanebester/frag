@@ -90,6 +90,7 @@ pub const Frag = struct {
             .note = null,
             .notice = notice,
             .marks = null,
+            .progress = null,
             .verdict = null,
         };
     }

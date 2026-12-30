@@ -142,6 +142,7 @@ pub const Hunt = struct {
             .note = note,
             .notice = notice,
             .marks = marksOf,
+            .progress = progress,
             .verdict = verdict,
         };
     }
@@ -334,6 +335,21 @@ fn setMarks(self: *Hunt) void {
     }
     for (self.marks[1..], self.marks[0 .. plans.GOODS - 1]) |*mark, *before| assert(mark.position.x() >= before.position.x());
 }
+
+fn progress(context: *const anyopaque) ?[]const u8 {
+    const self: *const Hunt = @ptrCast(@alignCast(context));
+    assert(self.round.level_number > 0);
+    // It is the next level's number already, a moment before the result goes.
+    if (self.round.ready) return null;
+    return level_words[self.round.level_number - 1];
+}
+
+/// Written out ahead, because the words have to outlast the call.
+const level_words = words: {
+    var words: [limits.HUNT_LEVELS][]const u8 = undefined;
+    for (&words, 1..) |*line, number| line.* = std.fmt.comptimePrint("LEVEL {d} OF {d}", .{ number, limits.HUNT_LEVELS });
+    break :words words;
+};
 
 fn verdict(context: *const anyopaque) ?[]const u8 {
     const self: *const Hunt = @ptrCast(@alignCast(context));

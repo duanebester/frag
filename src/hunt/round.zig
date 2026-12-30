@@ -36,6 +36,10 @@ const wears = @import("wear.zig");
 /// A day is this many levels long. The first starts by day and the last is
 /// played at night, and then a new day begins.
 const DAY_LEVELS: u32 = 4;
+comptime {
+    // The last level is a night, and the first comes after it in the morning.
+    assert(limits.HUNT_LEVELS % DAY_LEVELS == 0);
+}
 /// How far the night comes on during a level that takes all its time. The next
 /// one starts there, however soon this one is over.
 const LEVEL_NIGHT: f32 = 2.0 / @as(f32, DAY_LEVELS - 1);
@@ -188,7 +192,9 @@ pub const Round = struct {
         const shown_ticks = @as(u32, @truncate(sim.tick_index)) -% sim.match.phase_started_tick;
         if (self.ready or shown_ticks + BUILD_AHEAD_TICKS < limits.MATCH_OVER_TICKS) return;
         self.ready = true;
-        self.level_number += 1;
+        // After the last level the hunt starts over, on a new field and with a
+        // herd that remembers.
+        self.level_number = self.level_number % limits.HUNT_LEVELS + 1;
         if (isMorning(self.level_number)) self.wear.renew();
         plant(self, seed);
         log.note("hunt: level {d}, seed {d}\n", .{ self.level_number, seed });
@@ -197,7 +203,7 @@ pub const Round = struct {
     /// What a server has to say about this round.
     pub fn tell(self: *const Round) newspaper.News {
         assert(self.level_number > 0);
-        return .{ .seed = self.seed, .level = @truncate(@max(self.level_number, 1)), .farm = self.farm, .squeals = self.squeals, .field = self.field, .worn = wornGuests(&self.wear) };
+        return .{ .seed = self.seed, .level = @intCast(self.level_number), .farm = self.farm, .squeals = self.squeals, .field = self.field, .worn = wornGuests(&self.wear) };
     }
 
     /// Follow what the server says, in its news and in the snapshot they came

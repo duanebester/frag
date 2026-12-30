@@ -204,4 +204,13 @@ test "hunt: guests share the host's field, farm, herd and victory, and one may c
     party.run(limits.SIM_HZ);
     try testing.expectEqual(.over, first.peer.sim.match.phase);
     try testing.expectEqual(0, first.peer.sim.match.leader_slot);
+
+    // After the last level it is the first morning again, for everybody.
+    party.host.round.level_number = limits.HUNT_LEVELS;
+    party.host.round.wear.left[0] = 0;
+    party.run(limits.MATCH_OVER_TICKS);
+    try testing.expectEqual(1, party.host.round.level_number);
+    try testing.expect(party.host.round.wear.left[0] > 0);
+    try testing.expect(!first.peer.sim.weapon.suppressor_worn);
+    try party.expectOneHunt();
 }

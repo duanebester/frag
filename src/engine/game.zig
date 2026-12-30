@@ -64,6 +64,8 @@ pub const Game = struct {
     notice: ?*const fn (context: *const anyopaque, now_ns: u64) ?[]const u8,
     /// What the player protects, for the HUD, or null.
     marks: ?*const fn (context: *const anyopaque) []const combat_hud.Mark,
+    /// How far the game has got, for the head of the table, or null.
+    progress: ?*const fn (context: *const anyopaque) ?[]const u8,
     /// Why the round that just ended was won or lost, under the result. Null
     /// names its best player.
     verdict: ?*const fn (context: *const anyopaque) ?[]const u8,

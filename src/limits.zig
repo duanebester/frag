@@ -400,6 +400,8 @@ pub const MATCH_TIME_LIMIT_TICKS: u32 = 10 * 60 * SIM_HZ;
 
 /// A level of the hunt. Four of them last from day into the night.
 pub const HUNT_TIME_LIMIT_TICKS: u32 = 12 * 60 * SIM_HZ;
+/// Levels in a hunt: three such days. Then it starts over.
+pub const HUNT_LEVELS: u32 = 12;
 
 comptime {
     // A zero frag limit would make `victorySlot` fire on tick 0 before

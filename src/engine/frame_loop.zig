@@ -1389,6 +1389,7 @@ fn updateCombatHud(self: *Engine, now_ns: u64, view_proj: *const math.Mat4) void
         .radar = self.game.radar,
         .show_stats = self.input_state.held_stats,
         .side_note = (if (self.game.note) |line| line(self.game.context, now_ns) else null) orelse syncNote(self, now_ns) orelse sensitivityNote(self, &note, now_ns) orelse sideNote(self, world, now_ns),
+        .progress = if (self.game.progress) |progress| progress(self.game.context) else null,
         .verdict = if (self.game.verdict) |verdict| verdict(self.game.context) else null,
         .marks = if (self.game.marks) |marks| marks(self.game.context) else &.{},
         .view_proj = view_proj.*,

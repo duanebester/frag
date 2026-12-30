@@ -80,6 +80,8 @@ const RADAR_SPEED_M_S: f32 = 1.5;
 /// Players listed per side.
 const TABLE_ROWS: u32 = 8;
 const TABLE_WIDTH: f32 = 430;
+/// From the top of the table to the words above its columns.
+const HEADER_AT: f32 = 14;
 
 /// One per health table slot below the player's own.
 const callsigns = [_][]const u8{
@@ -230,6 +232,8 @@ pub const View = struct {
     notice: ?[]const u8,
     /// About changing sides.
     side_note: ?[]const u8,
+    /// How far the game has got, or null. Only without teams.
+    progress: ?[]const u8 = null,
     /// Why the round ended as it did, or null to name its best player.
     verdict: ?[]const u8 = null,
     /// In the order of their bars, from the left.
@@ -311,7 +315,7 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
     const state = view.match orelse return;
     if (view.show_stats or state.phase == .over) {
         appendScore(state, &canvas, view.teams);
-        if (view.world) |world| appendTable(state, &canvas, view.teams, world);
+        if (view.world) |world| appendTable(state, &canvas, view, world);
     }
     switch (state.phase) {
         .live => if (!view.show_stats and state.time_left_ticks < LAST_CALL_TICKS) appendLastCall(state, &canvas),
@@ -673,7 +677,8 @@ fn appendLastCall(state: *const match.MatchState, canvas: *const Canvas) void {
 }
 
 /// Everyone's kills and deaths: a column per team, or one for all.
-fn appendTable(state: *const match.MatchState, canvas: *const Canvas, table: ?*const teams.Teams, world: *const snapshot.WorldSnapshot) void {
+fn appendTable(state: *const match.MatchState, canvas: *const Canvas, view: *const View, world: *const snapshot.WorldSnapshot) void {
+    const table = view.teams;
     assert(world.player_count <= limits.MAX_PLAYERS);
     const middle = canvas.width * 0.5;
     // Below the result, or below the score.
@@ -691,6 +696,8 @@ fn appendTable(state: *const match.MatchState, canvas: *const Canvas, table: ?*c
     } else {
         roster.gather(state, null, .west, world);
         appendColumn(state, canvas, table, &roster, middle - width * 0.5, top);
+        // Left of the names of the columns.
+        if (view.progress) |words| canvas.text(.small, words, middle - width * 0.5 + 20 * canvas.unit, top + HEADER_AT * canvas.unit, paint(WHITE, 1));
     }
 }
 
@@ -745,7 +752,7 @@ fn appendColumn(state: *const match.MatchState, canvas: *const Canvas, table: ?*
     const deaths_right = left + (TABLE_WIDTH - 20) * unit;
     hud.appendRect(canvas.frame, .{ .x = left, .y = top, .width = TABLE_WIDTH * unit, .height = 48 * unit + row * @as(f32, @floatFromInt(roster.count)) }, paint(PLATE, 0.78));
     for ([_][]const u8{ "KILLS", "DEATHS" }, [_]f32{ kills_right, deaths_right }) |label, right| {
-        canvas.text(.small, label, right - canvas.letters.widthOf(.small, label), top + 14 * unit, paint(DIM, 1));
+        canvas.text(.small, label, right - canvas.letters.widthOf(.small, label), top + HEADER_AT * unit, paint(DIM, 1));
     }
     var buffer: [48]u8 = undefined;
     var y = top + 44 * unit;

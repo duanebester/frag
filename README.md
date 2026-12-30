@@ -221,10 +221,11 @@ A Mac hosts with `--server`, and iPhones see it like any other game. It joins wi
 
 `zig build hunt` forwards what follows `--`. Without `--server` or `--client` the
 hunt is offline. It is always on its own field. It starts with eight hogs, or fewer with `--bots N`. A level
-lasts up to 12 minutes. The first starts by day, the second in the
-afternoon, the third at sunset and the fourth at night. The fifth is the next
-morning. The flashlight shows things in their own colors, but only ahead of you
-and up to about 40 m, and nobody else sees it.
+lasts up to 12 minutes. The first starts by day, the second in the afternoon,
+the third at sunset and the fourth at night. The fifth is the next morning, and
+after the twelfth the hunt starts over at the first. Hold the `i` on an iPhone
+or Tab on a Mac to see which level it is. The flashlight shows things in their
+own colors, but only ahead of you and up to about 40 m, and nobody else sees it.
 
 From the second level on the weather changes too: a level may stay clear, cloud
 over, turn foggy or rain, and that may start or pass while you play. It is the
