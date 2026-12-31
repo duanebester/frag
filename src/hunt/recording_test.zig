@@ -27,7 +27,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
 
-const Phone = @import("together_test.zig").Phone;
+const Phone = @import("../bench/phone.zig").Phone;
 const commands = @import("../game/input_state.zig");
 const limits = @import("../limits.zig");
 const maps = @import("../maps/maps.zig");
@@ -86,7 +86,7 @@ const End = struct {
     fn host() !End {
         const wire = try quietWire();
         errdefer testing.allocator.destroy(wire);
-        const phone = try Phone.init(wire, null);
+        const phone = try Phone.init(testing.allocator, wire, null, 0);
         return .{ .wire = wire, .phone = phone, .own = phone.peer.net.transport.sim_endpoint, .other = sim_network.bind(wire, 0) };
     }
 
@@ -94,7 +94,7 @@ const End = struct {
         const wire = try quietWire();
         errdefer testing.allocator.destroy(wire);
         const other = sim_network.bind(wire, 24816);
-        const phone = try Phone.init(wire, other);
+        const phone = try Phone.init(testing.allocator, wire, other, 0);
         return .{ .wire = wire, .phone = phone, .own = phone.peer.net.transport.sim_endpoint, .other = other };
     }
 
@@ -160,7 +160,7 @@ fn play(host: *const End, guest: *const End, rows: ?*std.ArrayList(u8), rewrite:
         const step: u32 = @intCast(index);
         host.advance(step);
         guest.advance(step);
-        host.phone.lead(1 + step);
+        host.phone.lead(1 + step, &commands.zero_command);
         try carry(host, guest, step, rows, rewrite);
         guest.phone.follow(&script(step));
         try carry(guest, host, step, rows, rewrite);
@@ -258,7 +258,7 @@ fn expectHostHears(rows: []const u8, shots: u32) !void {
     for (0..STEPS) |index| {
         const step: u32 = @intCast(index);
         host.advance(step);
-        host.phone.lead(1 + step);
+        host.phone.lead(1 + step, &commands.zero_command);
         try old.deliver(&host, step);
     }
     try expectHeard(&host, shots);

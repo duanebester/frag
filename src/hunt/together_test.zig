@@ -7,97 +7,16 @@ const testing = std.testing;
 
 const farms = @import("farm.zig");
 const hog_field = @import("hog_field.zig");
-const newspaper = @import("news.zig");
-const rounds = @import("round.zig");
 const rules = @import("rules.zig");
-const terrains = @import("terrain.zig");
 
-const accel = @import("../core/bvh.zig");
-const bodies = @import("../sim/systems/bodies.zig");
 const commands = @import("../game/input_state.zig");
-const geom = @import("../geom/comptime.zig");
 const limits = @import("../limits.zig");
-const map_bake = @import("../geom/bake.zig");
 const maps = @import("../maps/maps.zig");
 const math = @import("../core/math.zig");
-const net_cli = @import("../net/cli.zig");
-const network = @import("../net/net.zig");
-const referee = @import("../sim/systems/match.zig");
-const respawn = @import("../sim/systems/respawn.zig");
+const Phone = @import("../bench/phone.zig").Phone;
 const sim_network = @import("../net/sim_network.zig");
-const soak_peer = @import("../bench/soak_peer.zig");
-const socket = @import("../platform/socket.zig");
 const tick = @import("../sim/tick.zig");
 const vitals = @import("../sim/health.zig");
-
-/// One phone. Every phone has one active map, and a test has one for them all,
-/// so each takes its turn with `hold`.
-pub const Phone = struct {
-    pool: map_bake.MapPool,
-    bvh: accel.Bvh,
-    round: rounds.Round,
-    peer: soak_peer.SoakPeer,
-
-    pub fn init(wire: *sim_network.SimNetwork, host: ?socket.Endpoint) !*Phone {
-        const self = try testing.allocator.create(Phone);
-        errdefer testing.allocator.destroy(self);
-        self.round.initInPlace(null, &.{}, null);
-        geom.buildTree(&self.bvh, try map_bake.bake(&self.pool, &self.round.level.desc));
-        self.hold();
-        var config = net_cli.DEFAULT_CONFIG;
-        config.mode = if (host == null) .server else .client;
-        config.listen_endpoint.host_port = 24816;
-        if (host) |endpoint| config.connect_endpoint = endpoint else config.beast_slots = limits.MAX_HOGS;
-        try soak_peer.soakPeerInitInPlaceSimulated(&self.peer, testing.allocator, &self.bvh, config, 0, 1, wire, 0);
-        self.peer.sim.rules = &rules.rules;
-        const ground: rounds.Ground = .{ .sim = &self.peer.sim, .peer_players = self.peer.peer_players, .pool = &self.pool, .bvh = &self.bvh };
-        if (host == null) {
-            self.round.start(&ground, .{ .context = self.peer.net, .lookup = network.netLookupInputForSim }, limits.MAX_HOGS);
-        } else self.round.follow(&ground);
-        return self;
-    }
-
-    pub fn deinit(self: *Phone) void {
-        self.round.deinit();
-        soak_peer.soakPeerDeinit(&self.peer);
-        testing.allocator.destroy(self);
-    }
-
-    fn hold(self: *Phone) void {
-        maps.active = &self.pool.map;
-    }
-
-    /// As the engine drives a host. Nobody touches the screen.
-    pub fn lead(self: *Phone, seed: u64) void {
-        self.hold();
-        self.round.step(seed);
-        network.serverNoteNews(self.peer.net, &newspaper.write(&self.round.tell()));
-        network.serverNoteTerrain(self.peer.net, &terrains.write(&self.round.describe()));
-        tick.tickOnce(&self.peer.sim, tick.TICK_PERIOD_S, &commands.zero_command);
-        network.serverNoteFight(self.peer.net, &self.peer.sim.combat, &self.peer.sim.grenades.throws);
-        network.serverNoteMatch(self.peer.net, &self.peer.sim.match, null);
-        network.netTick(self.peer.net, @intCast(self.peer.sim.tick_index), soak_peer.soakPeerLatestPublished(&self.peer));
-        soak_peer.reconcilePeerPlayersHarness(&self.peer);
-        _ = soak_peer.soakPeerDrainAudio(&self.peer);
-    }
-
-    /// As the engine drives a guest, whose player does as `command` says.
-    pub fn follow(self: *Phone, command: *const commands.FrameCommand) void {
-        self.hold();
-        const net = self.peer.net;
-        const terrain = terrains.read(net.terrain[0..net.terrain_len]);
-        if (newspaper.read(net.news[0..net.news_len])) |news| self.round.hear(&news, if (terrain) |*sent| sent else null, net.latest_decoded.?, net.client_handshake.response.client_id);
-        soak_peer.soakPeerClientStep(&self.peer, command);
-        const sim = &self.peer.sim;
-        var room: bodies.Room = undefined;
-        _ = network.netReconcileLocal(net, self.peer.input_history.?, &sim.player, sim.tick_index, &self.bvh, bodies.enemiesOf(sim, vitals.HOST_INDEX, &room));
-        if (network.clientPlayer(net)) |player| respawn.adoptOwnPlayer(&self.peer.sim, player, net.counters.latest_decoded_tick);
-        if (network.clientBoard(net)) |board| referee.adopt(&self.peer.sim, &self.peer.teams, &board);
-        // Others are solid where they are shown.
-        soak_peer.soakPeerShowOthers(&self.peer, self.peer.net.transport.simulated.?.now_ns);
-        _ = soak_peer.soakPeerDrainAudio(&self.peer);
-    }
-};
 
 const Party = struct {
     wire: *sim_network.SimNetwork,
@@ -109,7 +28,7 @@ const Party = struct {
         for (0..count) |_| {
             self.ticks += 1;
             sim_network.advance(self.wire, self.ticks * tick.TICK_PERIOD_NS);
-            self.host.lead(1000 + self.ticks);
+            self.host.lead(1000 + self.ticks, &commands.zero_command);
             for (self.guests) |guest| if (guest) |phone| phone.follow(&commands.zero_command);
         }
     }
@@ -154,11 +73,11 @@ test "hunt: guests share the host's field, farm, herd and victory, and one may c
     sim_network.initInPlace(wire, 7, .{ .latency_ns_min = 2 * std.time.ns_per_ms, .latency_ns_max = 25 * std.time.ns_per_ms, .drop_u16 = 1300, .duplicate_u16 = 600, .corrupt_u16 = 0 });
     const usual_map = maps.active;
     defer maps.active = usual_map;
-    var party: Party = .{ .wire = wire, .host = try Phone.init(wire, null), .guests = .{ null, null }, .ticks = 0 };
+    var party: Party = .{ .wire = wire, .host = try Phone.init(testing.allocator, wire, null, 0), .guests = .{ null, null }, .ticks = 0 };
     defer party.host.deinit();
     defer for (party.guests) |guest| if (guest) |phone| phone.deinit();
     const address = party.host.peer.net.transport.sim_endpoint;
-    party.guests[0] = try Phone.init(wire, address);
+    party.guests[0] = try Phone.init(testing.allocator, wire, address, 0);
     const first = party.guests[0].?;
     const sim = &party.host.peer.sim;
 
@@ -174,7 +93,7 @@ test "hunt: guests share the host's field, farm, herd and victory, and one may c
     // One good falls, and the second guest comes when it is gone.
     while (party.host.round.farm.stands(3)) _ = party.host.round.farm.ram(3);
     party.run(limits.SIM_HZ / 2);
-    party.guests[1] = try Phone.init(wire, address);
+    party.guests[1] = try Phone.init(testing.allocator, wire, address, 0);
     party.run(3 * limits.SIM_HZ);
     try testing.expect(!party.guests[1].?.round.farm.stands(3));
     try party.expectOneHunt();
@@ -249,10 +168,10 @@ test "hunt: the host goes to another level at once, with its guests, and the her
     sim_network.initInPlace(wire, 7, .{ .latency_ns_min = 2 * std.time.ns_per_ms, .latency_ns_max = 25 * std.time.ns_per_ms, .drop_u16 = 1300, .duplicate_u16 = 600, .corrupt_u16 = 0 });
     const usual_map = maps.active;
     defer maps.active = usual_map;
-    var party: Party = .{ .wire = wire, .host = try Phone.init(wire, null), .guests = .{ null, null }, .ticks = 0 };
+    var party: Party = .{ .wire = wire, .host = try Phone.init(testing.allocator, wire, null, 0), .guests = .{ null, null }, .ticks = 0 };
     defer party.host.deinit();
     defer for (party.guests) |guest| if (guest) |phone| phone.deinit();
-    party.guests[0] = try Phone.init(wire, party.host.peer.net.transport.sim_endpoint);
+    party.guests[0] = try Phone.init(testing.allocator, wire, party.host.peer.net.transport.sim_endpoint, 0);
     const round = &party.host.round;
     const sim = &party.host.peer.sim;
     party.run(3 * limits.SIM_HZ);
@@ -302,10 +221,10 @@ test "hunt: who has won every level meets the zombies, which die three times and
     sim_network.initInPlace(wire, 7, .{ .latency_ns_min = 2 * std.time.ns_per_ms, .latency_ns_max = 25 * std.time.ns_per_ms, .drop_u16 = 1300, .duplicate_u16 = 600, .corrupt_u16 = 0 });
     const usual_map = maps.active;
     defer maps.active = usual_map;
-    var party: Party = .{ .wire = wire, .host = try Phone.init(wire, null), .guests = .{ null, null }, .ticks = 0 };
+    var party: Party = .{ .wire = wire, .host = try Phone.init(testing.allocator, wire, null, 0), .guests = .{ null, null }, .ticks = 0 };
     defer party.host.deinit();
     defer for (party.guests) |guest| if (guest) |phone| phone.deinit();
-    party.guests[0] = try Phone.init(wire, party.host.peer.net.transport.sim_endpoint);
+    party.guests[0] = try Phone.init(testing.allocator, wire, party.host.peer.net.transport.sim_endpoint, 0);
     const round = &party.host.round;
     const guest = &party.guests[0].?.round;
     const sim = &party.host.peer.sim;
@@ -366,10 +285,10 @@ test "hunt: people walk a trail together, gate by gate, with three deaths for al
     sim_network.initInPlace(wire, 7, .{ .latency_ns_min = 2 * std.time.ns_per_ms, .latency_ns_max = 25 * std.time.ns_per_ms, .drop_u16 = 1300, .duplicate_u16 = 600, .corrupt_u16 = 0 });
     const usual_map = maps.active;
     defer maps.active = usual_map;
-    var party: Party = .{ .wire = wire, .host = try Phone.init(wire, null), .guests = .{ null, null }, .ticks = 0 };
+    var party: Party = .{ .wire = wire, .host = try Phone.init(testing.allocator, wire, null, 0), .guests = .{ null, null }, .ticks = 0 };
     defer party.host.deinit();
     defer for (party.guests) |guest| if (guest) |phone| phone.deinit();
-    party.guests[0] = try Phone.init(wire, party.host.peer.net.transport.sim_endpoint);
+    party.guests[0] = try Phone.init(testing.allocator, wire, party.host.peer.net.transport.sim_endpoint, 0);
     const round = &party.host.round;
     const guest = party.guests[0].?;
     const sim = &party.host.peer.sim;

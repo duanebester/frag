@@ -172,4 +172,5 @@ comptime {
     _ = @import("hunt/rules.zig");
     _ = @import("hunt/terrain.zig");
     _ = @import("hunt/together_test.zig");
+    _ = @import("hunt/words.zig");
 }

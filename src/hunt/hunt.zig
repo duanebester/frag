@@ -16,9 +16,8 @@ const memories = @import("memory.zig");
 const plans = @import("plan.zig");
 const shaders = @import("shaders.zig");
 const terrains = @import("terrain.zig");
-const trails = @import("trail.zig");
 const vitals = @import("../sim/health.zig");
-const wears = @import("wear.zig");
+const words = @import("words.zig");
 
 const combat_hud = @import("../gfx/combat_hud.zig");
 const commands = @import("../game/input_state.zig");
@@ -48,9 +47,6 @@ const weapons = @import("../sim/weapons.zig");
 const MARK_Z: f32 = 1.8;
 /// A squeal is never fainter than from here. Nobody hears past 32 m.
 const SQUEAL_FAR_M: f32 = 10;
-/// How long the screen says at the start of a level that the boss or the
-/// zombies are on it.
-const NOTICE_TICKS: u32 = 6 * limits.SIM_HZ;
 /// The sound of rain starts again this often. It lasts longer, and its slow
 /// edges overlap into one.
 const PATTER_NS: u64 = 1100 * std.time.ns_per_ms;
@@ -93,7 +89,7 @@ pub const Hunt = struct {
     goggles: vision.Goggles,
     /// How the farm, the herd and the suppressor are doing, in words. Here
     /// because a note has to outlast the call.
-    score: [SCORE_BYTES]u8,
+    score: [words.SCORE_BYTES]u8,
     score_len: u32,
     /// Why a level was won, and how many are by now. Empty for a guest, who
     /// does not know what the host has won.
@@ -247,11 +243,11 @@ fn press(context: *anyopaque, state: *commands.InputState, now_ns: u64) void {
         if (shooter.bot_count > 0) {
             state.level = self.round.level_number;
             assert(state.level <= shooter.panel.offer.levels);
-            const words = std.fmt.bufPrint(&self.victory, "{s}. {d} OF {d} LEVELS WON", .{ successOf(&self.round), @popCount(self.round.memory.beaten), limits.HUNT_LEVELS }) catch unreachable;
-            self.victory_len = @intCast(words.len);
+            const won = std.fmt.bufPrint(&self.victory, "{s}. {d} OF {d} LEVELS WON", .{ words.successOf(&self.round), @popCount(self.round.memory.beaten), limits.HUNT_LEVELS }) catch unreachable;
+            self.victory_len = @intCast(won.len);
         }
         show(self, shooter, now_ns);
-        self.score_len = @intCast(writeScore(&self.score, &.{ .wrecks = self.round.farm.wrecked(), .chances = if (self.round.undead or self.round.walk.walks()) self.round.chances else null, .stretch = self.round.walk.stretch, .hogs = self.round.living, .quiet = if (state.settings.suppressor) self.round.wear.left[0] else null }).len);
+        self.score_len = @intCast(words.score(&self.score, &self.round, state.settings.suppressor).len);
     }
     self.goggles.press(.{ .tapped = state.vision_tapped, .has_lamp = state.settings.flashlight, .now_ns = now_ns });
 }
@@ -312,29 +308,11 @@ fn whereIs(shooter: *const engine.Engine, index: u32) ?math.Vec3 {
 fn notice(context: *const anyopaque, now_ns: u64) ?[]const u8 {
     const self: *const Hunt = @ptrCast(@alignCast(context));
     assert(now_ns > 0);
-    if (self.round.astray) return "THE HOST HAS ANOTHER VERSION OF THE GAME";
     // The engine goes on offline without a socket, where a guest has no herd.
     if (self.shared and self.shooter == null) return "NO NETWORK. START THE APP AGAIN";
     const shooter = self.shooter orelse return null;
-    const state = &shooter.sim.match;
-    if (state.phase == .over) return null;
-    const walk = &self.round.walk;
-    if (walk.waiting > 0) return waiting_words[walk.waiting - 1];
-    const began = if (walk.walks()) walk.entered else state.time_limit_ticks;
-    // On a client the news may be a moment ahead of the clock.
-    if (began -| state.time_left_ticks >= NOTICE_TICKS) return null;
-    if (walk.walks()) return walk.here().words;
-    if (self.round.undead) return "THE DEAD ARE BACK, AND THEY WANT YOU";
-    if (self.round.boss_hp == 0) return null;
-    return if (self.round.level.plan.land == .farm) "THE BOSS HOG IS COMING FOR THE FARM" else "THE BOSS HOG IS COMING FOR THE CAMP";
+    return words.notice(&self.round, &shooter.sim.match);
 }
-
-/// Written out ahead, because the words have to outlast the call.
-const waiting_words = words: {
-    var words: [limits.MAX_HUNTERS - 1][]const u8 = undefined;
-    for (&words, 1..) |*line, count| line.* = std.fmt.comptimePrint("WAITING FOR {d} HUNTER{s} AT THE GATE", .{ count, if (count == 1) "" else "S" });
-    break :words words;
-};
 
 /// The boss while it lives.
 fn foeOf(context: *const anyopaque) ?combat_hud.Foe {
@@ -395,43 +373,13 @@ fn setMarks(self: *Hunt) void {
 fn progress(context: *const anyopaque) ?[]const u8 {
     const self: *const Hunt = @ptrCast(@alignCast(context));
     assert(self.round.level_number > 0);
-    // It is the next level's number already, a moment before the result goes.
-    if (self.round.ready) return null;
-    // A newer host may have more levels.
-    if (self.round.level_number > limits.ZOMBIE_LEVEL) return null;
-    if (self.round.level_number == limits.ZOMBIE_LEVEL) return std.fmt.comptimePrint("LEVEL {d}", .{limits.ZOMBIE_LEVEL});
-    return level_words[self.round.level_number - 1];
+    return words.progress(&self.round);
 }
-
-/// Written out ahead, because the words have to outlast the call.
-const level_words = words: {
-    var words: [limits.HUNT_LEVELS][]const u8 = undefined;
-    for (&words, 1..) |*line, number| line.* = std.fmt.comptimePrint("LEVEL {d} OF {d}", .{ number, limits.HUNT_LEVELS });
-    break :words words;
-};
 
 fn verdict(context: *const anyopaque) ?[]const u8 {
     const self: *const Hunt = @ptrCast(@alignCast(context));
     assert(self.round.level_number > 0);
-    // The next farm is whole again, a moment before the result goes.
-    if (self.round.ready) return null;
-    if (self.round.undead) {
-        if (self.round.undone()) return "THE DEAD GOT YOU";
-        return successOf(&self.round);
-    }
-    const camp = self.round.level.plan.land != .farm;
-    if (self.round.walk.hasGate() or (self.round.walk.walks() and self.round.chances == 0)) return "THE HERD STOPPED YOU ON THE TRAIL";
-    if (self.round.farm.lost()) return if (camp) "THE HERD WRECKED THE CAMP" else "THE HERD WRECKED THE FARM";
-    return if (self.victory_len > 0) self.victory[0..self.victory_len] else successOf(&self.round);
-}
-
-/// Why the hunters have won, if they have.
-fn successOf(round: *const rounds.Round) []const u8 {
-    assert(round.living <= limits.MAX_HOGS);
-    if (round.undead) return if (round.living == 0) "NOW THEY ARE DEAD FOR GOOD" else "YOU LIVED THROUGH THE NIGHT";
-    if (round.walk.walks()) return "YOU MADE IT DOWN THE TRAIL";
-    if (round.living == 0) return "YOU SHOT THE WHOLE HERD";
-    return if (round.level.plan.land != .farm) "THE CAMP STILL STANDS" else "THE FARM STILL STANDS";
+    return words.verdict(&self.round, if (self.victory_len > 0) self.victory[0..self.victory_len] else null);
 }
 
 fn lightOf(context: *const anyopaque) gameplay.Light {
@@ -451,35 +399,11 @@ fn overlay(context: *anyopaque, view: frame.View) ?frame.Overlay {
 /// farm and the herd are doing.
 fn note(context: *const anyopaque, now_ns: u64) ?[]const u8 {
     const self: *const Hunt = @ptrCast(@alignCast(context));
-    assert(self.score_len <= SCORE_BYTES);
+    assert(self.score_len <= words.SCORE_BYTES);
     return self.goggles.note(now_ns) orelse if (self.score_len == 0) null else self.score[0..self.score_len];
 }
 
-const SCORE_BYTES: u32 = 80;
 const VICTORY_BYTES: u32 = 64;
-/// `quiet` is what the suppressor still muffles, or null for a hunter without.
-/// `chances` is how often the hunters may still die, or null if it does not
-/// matter, and `stretch` how far along a trail they are, or 0.
-const Score = struct { wrecks: u32, chances: ?u2, stretch: u8 = 0, hogs: u32, quiet: ?u8 };
-
-fn writeScore(buffer: *[SCORE_BYTES]u8, score: *const Score) []const u8 {
-    assert(score.hogs <= limits.MAX_HOGS);
-    var writer: std.Io.Writer = .fixed(buffer);
-    // The longest line has 67 letters.
-    const more = if (score.hogs == 1) "" else "S";
-    if (score.chances) |chances| {
-        if (score.stretch > 0) writer.print("TRAIL {d} OF {d}     ", .{ score.stretch, trails.LAST }) catch unreachable;
-        if (score.stretch > 0 and score.stretch < trails.LAST and score.hogs == 0) {
-            writer.writeAll("GO TO THE GATE") catch unreachable;
-        } else writer.print("{d} {s}{s} LEFT", .{ score.hogs, if (score.stretch > 0) "HOG" else "ZOMBIE", more }) catch unreachable;
-        writer.print("     {d} {s}", .{ chances, if (chances == 1) "LIFE" else "LIVES" }) catch unreachable;
-    } else writer.print("WRECKED {d} OF {d}     {d} HOG{s} LEFT", .{ @min(score.wrecks, farms.WRECKS_TO_WIN), farms.WRECKS_TO_WIN, score.hogs, more }) catch unreachable;
-    if (score.quiet) |left| {
-        assert(left <= wears.SHOTS);
-        if (left == 0) writer.writeAll("     SUPPRESSOR WORN OUT") catch unreachable else writer.print("     {d} QUIET SHOT{s}", .{ left, if (left == 1) "" else "S" }) catch unreachable;
-    }
-    return writer.buffered();
-}
 
 const testing = std.testing;
 
@@ -491,15 +415,4 @@ test "hunt: a squeal comes from where the hog is, and from nearer if that is far
     const heard = heardAt(ear, math.Vec3.init(-27, 20, 1)).sub(ear);
     try testing.expectApproxEqAbs(-6, heard.x(), 1e-3);
     try testing.expectApproxEqAbs(-8, heard.y(), 1e-3);
-}
-
-test "hunt: the line on the farm and the herd names the suppressor only for who wears one" {
-    var buffer: [SCORE_BYTES]u8 = undefined;
-    try testing.expectEqualStrings("8 ZOMBIES LEFT     1 LIFE     43 QUIET SHOTS", writeScore(&buffer, &.{ .wrecks = 0, .chances = 1, .hogs = 8, .quiet = 43 }));
-    try testing.expectEqualStrings("TRAIL 3 OF 4     8 HOGS LEFT     3 LIVES     SUPPRESSOR WORN OUT", writeScore(&buffer, &.{ .wrecks = 0, .chances = 3, .stretch = 3, .hogs = 8, .quiet = 0 }));
-    try testing.expectEqualStrings("TRAIL 3 OF 4     GO TO THE GATE     1 LIFE", writeScore(&buffer, &.{ .wrecks = 0, .chances = 1, .stretch = 3, .hogs = 0, .quiet = null }));
-    try testing.expectEqualStrings("TRAIL 4 OF 4     0 HOGS LEFT     1 LIFE", writeScore(&buffer, &.{ .wrecks = 0, .chances = 1, .stretch = 4, .hogs = 0, .quiet = null }));
-    try testing.expectEqualStrings("WRECKED 0 OF 5     1 HOG LEFT", writeScore(&buffer, &.{ .wrecks = 0, .chances = null, .hogs = 1, .quiet = null }));
-    try testing.expectEqualStrings("WRECKED 2 OF 5     8 HOGS LEFT     43 QUIET SHOTS", writeScore(&buffer, &.{ .wrecks = 2, .chances = null, .hogs = 8, .quiet = 43 }));
-    try testing.expectEqualStrings("WRECKED 5 OF 5     8 HOGS LEFT     SUPPRESSOR WORN OUT", writeScore(&buffer, &.{ .wrecks = 7, .chances = null, .hogs = 8, .quiet = 0 }));
 }
