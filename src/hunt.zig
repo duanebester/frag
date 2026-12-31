@@ -57,6 +57,18 @@ const SERVICE = "_hoghunt._udp";
 /// news says which one is played, and a guest checks it (`hunt/round.zig`).
 const FIELD_ID: u64 = 0x4846_4945_4C44_0001;
 
+/// Little stays on the glass. A jump gets the hunter out of a hog's way, and a
+/// reload before the next charge saves him from an empty gun during it. A tap
+/// on the phone switches the goggles or the gun (`game/motion.zig`).
+const PHONE: touches.Kit = .{
+    .motion = true,
+    .vibrates = true,
+    // 20 cm at 20 m. A scripted hunter with unsteady hands then lands 36 shots
+    // in a hundred instead of 26. Twice as much help makes it 50.
+    .aim_help_rad = 0.01,
+    .buttons = .initMany(&.{ .fire, .zoom, .jump, .reload, .stats, .settings }),
+};
+
 /// A hog that was shot stays dead, and the herd needs three losses to learn
 /// to charge. With all it can have, five are left to do it.
 const HOGS_DEFAULT: u32 = limits.MAX_HOGS;
@@ -84,7 +96,7 @@ fn fill(net_config: *net_cli.Config) !?socket.Endpoint {
         net_config.beast_slots = limits.MAX_HOGS;
         net_config.service = SERVICE;
     }
-    net_config.phone = touches.HUNT;
+    net_config.phone = PHONE;
     assert(net_config.bot_count <= limits.MAX_HOGS);
     assert(net_config.phone.motion);
     return adviser;

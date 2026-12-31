@@ -13,10 +13,11 @@
 //!
 //! A hard tap on the left or right side of the phone switches the goggles, and
 //! one on its upper or lower edge switches the gun. A tap is a jolt that comes
-//! out of nowhere, while swinging the phone builds up over many samples. It also knocks the aim off, so the aim goes
-//! back to where it was just before and holds still for a moment. A thumb that
-//! lands hard on the glass jolts the phone too, and iOS reports it only
-//! afterwards, so a tap waits a moment to see whether one did.
+//! out of nowhere, while swinging the phone builds up over many samples. It also
+//! knocks the aim off, so the aim goes back to where it was just before and holds
+//! still for a moment. A thumb that lands hard on the glass jolts the phone too,
+//! and iOS reports it only afterwards, so a tap waits a moment to see whether one
+//! did.
 //!
 //! Flicking the right side of the phone away swings the gun, like the melee
 //! key. That is also a turn to the left, only faster than anyone aims. The view

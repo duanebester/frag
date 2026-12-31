@@ -3,8 +3,9 @@
 //! it for the level where it helps most.
 //!
 //! Whoever hosts counts for everybody and has the last word. A guest counts too,
-//! to show how many shots are left, and hears in the news when none are. A new life brings a new gun but not a new suppressor, which is why the
-//! count is here and not in the gun.
+//! to show how many shots are left, and hears in the news when none are. A new
+//! life brings a new gun but not a new suppressor, which is why the count is
+//! here and not in the gun.
 
 const std = @import("std");
 const assert = std.debug.assert;

@@ -38,7 +38,7 @@ pub const Vision = enum(u32) {
     }
 
     /// Whether the finished scene is painted over.
-    pub fn repaints(self: Vision) bool {
+    fn repaints(self: Vision) bool {
         return self == .night or self == .thermal;
     }
 

@@ -95,8 +95,8 @@ zig build run -Doptimize=ReleaseFast
 # N switches between night vision, thermal and your own eyes
 zig build run -Doptimize=ReleaseFast -- --skyline --windowed
 
-# Hunt a herd of hogs on a farm, in a marsh and in the snow, from day into the night: N switches between
-# a flashlight, night vision, thermal and your own eyes
+# Hunt a herd of hogs on a farm, in a marsh and in the snow, from day into the
+# night: N switches between a flashlight, night vision, thermal and your own eyes
 zig build hunt -Doptimize=ReleaseFast
 
 # The same, and up to eight people on your network can join
@@ -226,13 +226,13 @@ A Mac hosts with `--server`, and iPhones see it like any other game. It joins wi
 
 ### Hog Hunt's flags
 
-`zig build hunt` forwards what follows `--`. Without `--server` or `--client` the
-hunt is offline. It is always on its own maps. It starts with eight hogs, or fewer with `--bots N`,
-and on the first level, or on another with `--level N`. A level
-lasts up to 12 minutes. The first starts by day, the second in the afternoon,
-the third at sunset and the fourth at night. The fifth is the next morning, and
-after the twelfth the hunt starts over at the first. Hold the `i` on an iPhone
-or Tab on a Mac to see which level it is. Levels 1 to 4 are on the
+`zig build hunt` forwards what follows `--`. Without `--server` or `--client`
+the hunt is offline. It is always on its own maps. It starts with eight hogs, or
+fewer with `--bots N`, and on the first level, or on another with `--level N`. A
+level lasts up to 12 minutes. The first starts by day, the second in the
+afternoon, the third at sunset and the fourth at night. The fifth is the next
+morning, and after the twelfth the hunt starts over at the first. Hold the `i`
+on an iPhone or Tab on a Mac to see which level it is. Levels 1 to 4 are on the
 farm. Levels 5 to 8 are in a marsh, with reeds for wheat, creeks for the mown
 lanes and a fishing camp to guard. Levels 9 to 12 are at a logging camp in the
 mountains, with frosted grass, straighter lanes of snow, and boulders for bales.
@@ -259,28 +259,30 @@ over, turn foggy or rain, and that may start or pass while you play. It is the
 same for everybody in a game. Fog hides the far lanes from your eyes, but not
 from thermal. Bushes hide hogs from you and stop no shots.
 
-You hold the `honey_badger`
-unless `--gun` names another. It fires for as long as you hold the trigger, and
-36 rounds last about three seconds. There are no grenades and no radar. `--look`,
-`--screen`, `--windowed` and `--no-sync` work as below.
+You hold the `honey_badger` unless `--gun` names another. It fires for as long
+as you hold the trigger, and 36 rounds last about three seconds. There are no
+grenades and no radar. `--look`, `--screen`, `--windowed` and `--no-sync` work
+as below.
 
 Hogs are pests. Eight things stand in the lanes: crates, troughs, beehives and
-pumpkins, in the marsh crates, boats, racks of fish and barrels, and in the snow crates, sleds, woodpiles and tents. The herd wins the level when it has wrecked five of them. You win
-when you have shot every hog, or if the farm still stands when time runs out.
-Hogs come in several sizes. One round to the head kills any of them but
-the boss, and so do two to the body, from any gun. After the first a hog limps at half your speed.
-A hog you shoot stays dead until the next level, and the last one comes for
-you instead of hiding. Every level is a new field, made up
-while the scoreboard is showing.
+pumpkins, in the marsh crates, boats, racks of fish and barrels, and in the snow
+crates, sleds, woodpiles and tents. The herd wins the level when it has wrecked
+five of them. You win when you have shot every hog, or if the farm still stands
+when time runs out. Hogs come in several sizes. One round to the head kills any
+of them but the boss, and so do two to the body, from any gun. After the first a
+hog limps at half your speed. A hog you shoot stays dead until the next level,
+and the last one comes for you instead of hiding. Every level is a new field,
+made up while the scoreboard is showing.
 
-The last level of each day, the 4th, 8th and 12th, has a boss hog. It is
-larger than any other, black with a white ridge and long tusks, and its health
-shows at the top of the screen. It does not hide or limp, and it never rests. It
-rams a good twice, each time as hard as two others, and then charges you, up the
+The last level of each day, the 4th, 8th and 12th, has a boss hog. It is larger
+than any other, black with a white ridge and long tusks, and its health shows at
+the top of the screen. It does not hide or limp, and it never rests. It rams a
+good twice, each time as hard as two others, and then charges you, up the
 stand's ramp too. After that it is another good's turn. On foot it comes for you
-from 30 m away. Four hits from its tusks kill you. Its hide stops most of a bullet, so aim
-for the head. Five rounds there from the sniper kill it, 20 from the pistol or 39
-from the honey badger. To the body it takes about three times as many.
+from 30 m away. Four hits from its tusks kill you. Its hide stops most of a
+bullet, so aim for the head. Five rounds there from the sniper kill it, 20 from
+the pistol or 39 from the honey badger. To the body it takes about three times
+as many.
 
 Win all 12 levels, in any order, and the dead come back. Level 13 is a foggy night
 on the farm with eight zombies that leave the farm alone and only want you. They

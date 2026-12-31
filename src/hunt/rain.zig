@@ -1,7 +1,8 @@
-//! Rain, or snow on the snowy map: one instanced draw after the wheat, in the same encoder. A drop is
-//! one thin triangle that the vertex shader (`rain.metal`) places in a box of
-//! air around the eye, so there is no buffer and nothing to update. Drops stay
-//! put in the world as the hunter moves through them.
+//! Rain, or snow on the snowy map: one instanced draw after the wheat, in the
+//! same encoder. A drop is one thin triangle that the vertex shader
+//! (`rain.metal`) places in a box of air around the eye, so there is no buffer
+//! and nothing to update. Drops stay put in the world as the hunter moves
+//! through them.
 
 const std = @import("std");
 const assert = std.debug.assert;

@@ -1,5 +1,6 @@
 
-// Rain, or snow where the land is under it, in the box of air around the eye. `harvest.metal` comes first.
+// Rain, or snow where the land is under it, in the box of air around the eye.
+// `harvest.metal` comes first.
 
 constant float3 AIR = float3(20, 20, 14);
 // Metres a second, with the wind that also bends the wheat.

@@ -160,9 +160,10 @@ comptime {
     assert(@abs(sum / limits.MAX_HOGS - 1) < 0.01);
 }
 
-/// How close the middles of two hogs may come, whatever their size. Behind one another, the
-/// snout of one then brushes the tail of the next. More would be too much: the
-/// bales of a row stand 1.72 m apart, and a hog has to fit behind each.
+/// How close the middles of two hogs may come, whatever their size. Behind one
+/// another, the snout of one then brushes the tail of the next. More would be
+/// too much: the bales of a row stand 1.72 m apart, and a hog has to fit behind
+/// each.
 pub const TOUCH_M: f32 = 1.7;
 
 /// An upright cylinder in model space.

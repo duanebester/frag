@@ -19,7 +19,6 @@ const limits = @import("../limits.zig");
 pub const Point = struct { x: f32, y: f32 };
 
 pub const Button = enum { fire, zoom, jump, reload, grenade, melee, stats, settings };
-pub const BUTTONS: u32 = @typeInfo(Button).@"enum".field_names.len;
 
 pub const Disc = struct { center: Point, radius: f32 };
 
@@ -44,18 +43,6 @@ pub const Kit = struct {
     /// turns that off in the iPhone's settings (`build/ios.zig`).
     aim_help_rad: f32 = 0,
     buttons: std.EnumSet(Button) = .initMany(&.{ .fire, .zoom, .jump, .reload, .grenade, .melee, .stats }),
-};
-
-/// Little stays on the glass. A jump gets the hunter out of a hog's way, and a
-/// reload before the next charge saves him from an empty gun during it. A tap
-/// on the phone switches the goggles or the gun (`motion.zig`).
-pub const HUNT: Kit = .{
-    .motion = true,
-    .vibrates = true,
-    // 20 cm at 20 m. A scripted hunter with unsteady hands then lands 36 shots
-    // in a hundred instead of 26. Twice as much help makes it 50.
-    .aim_help_rad = 0.01,
-    .buttons = .initMany(&.{ .fire, .zoom, .jump, .reload, .stats, .settings }),
 };
 
 /// The usable part of the screen.
@@ -181,7 +168,7 @@ pub const Controls = struct {
 
     /// Whether turning the phone aims right now. A thumb on the open screen
     /// takes over, so that the player can swing the phone back meanwhile. One
-    /// on a button does not: whoever fires still follows the hog.
+    /// on a button does not: whoever fires still follows a target.
     /// For motion only in the scope, also ask for `zoomed` here.
     pub fn motionAims(self: *const Controls) bool {
         for (self.fingers[0..self.finger_count]) |*finger| if (finger.role == .look) return false;
@@ -366,7 +353,7 @@ test "touch: only a thumb that turns the view stops the phone from aiming" {
     var phone: Phone = undefined;
     phone.initInPlace();
     try testing.expect(!phone.controls.motionAims());
-    phone.controls.kit = HUNT;
+    phone.controls.kit.motion = true;
     try testing.expect(phone.controls.motionAims());
     // Walking and firing go on while the phone aims.
     phone.controls.press(&phone.ring, 1, .{ .x = 150, .y = 250 }, 1);
@@ -383,7 +370,7 @@ test "touch: only a thumb that turns the view stops the phone from aiming" {
 }
 
 test "touch: no two buttons overlap, and all are on the smallest phone" {
-    for ([_]Kit{ .{}, HUNT }) |kit| {
+    for ([_]Kit{ .{}, .{ .buttons = .initMany(std.enums.values(Button)) } }) |kit| {
         var controls: Controls = undefined;
         controls.initInPlace(.{ .width = 667, .height = 375 }, kit);
         for (std.enums.values(Button), 0..) |button, index| {
