@@ -98,6 +98,8 @@ pub const Hunt = struct {
     /// because a note has to outlast the call.
     score: [SCORE_BYTES]u8,
     score_len: u32,
+    /// What the thermal sight has seen lately.
+    feed: vision.Feed,
     /// What the goggles paint this frame with.
     painted: vision.Context,
 
@@ -113,6 +115,7 @@ pub const Hunt = struct {
         self.seeing = .eyes;
         self.changed_ns = 0;
         self.pattered_ns = 0;
+        self.feed.clear();
         self.score_len = 0;
     }
 
@@ -415,13 +418,15 @@ fn overlay(context: *anyopaque, view: gameplay.View) ?frame.Overlay {
     const self: *Hunt = @ptrCast(@alignCast(context));
     assert(view.night >= -1);
     assert(view.aspect > 0);
+    if (self.seeing != .thermal) self.feed.clear();
     if (!self.seeing.repaints()) return null;
+    const turn: vision.Feed.Turn = if (self.seeing == .thermal) self.feed.advance(view.past, view.now_ns) else .{ .show = null, .keep = null };
     self.painted = .{
         .pso = if (self.seeing == .thermal) &self.thermal else &self.night_vision,
-        .scene = if (self.seeing == .thermal) view.scene else null,
-        .uniforms = vision.uniformsFor(.{ .night = view.night, .aspect = view.aspect, .now_ns = view.now_ns }),
+        .past = if (self.seeing == .thermal) view.past else null,
+        .uniforms = vision.uniformsFor(.{ .night = view.night, .aspect = view.aspect, .now_ns = view.now_ns, .picture = turn.show }),
     };
-    return .{ .ctx = &self.painted, .encode = vision.encode, .scene = self.painted.scene };
+    return .{ .ctx = &self.painted, .encode = vision.encode, .scene = if (self.seeing == .thermal) view.scene else null, .keep = turn.keep };
 }
 
 /// What the hunter sees through, just after a switch, and otherwise how the
@@ -468,7 +473,7 @@ test "hunt: one press changes the light or the goggles once, says so for a momen
     self.initInPlace(null, &.{}, null, false);
     var state: commands.InputState = undefined;
     commands.initInPlace(&state);
-    const view: gameplay.View = .{ .night = 0, .aspect = 1.6, .now_ns = 1, .scene = null };
+    const view: gameplay.View = .{ .night = 0, .aspect = 1.6, .now_ns = 1, .scene = null, .past = null };
     press(&self, &state, 5);
     try testing.expect(overlay(&self, view) == null);
     try testing.expect(note(&self, 5) == null);

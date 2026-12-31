@@ -405,6 +405,14 @@ pub const HUNT_TIME_LIMIT_TICKS: u32 = 12 * 60 * SIM_HZ;
 /// Levels in a hunt: three such days. Then it starts over.
 pub const HUNT_LEVELS: u32 = 12;
 
+/// Past pictures of the scene that a game's overlay can show, for a sight that
+/// lags (`hunt/vision.zig`): the one on show, the next one or two, and the one
+/// being taken.
+pub const PAST_PICTURES: u32 = 4;
+/// Most rows in one, about what a real thermal sensor has. At four bytes a pixel
+/// and 16:9 that is 1.5 MB each.
+pub const PAST_ROWS_MAX: u32 = 450;
+
 comptime {
     // A zero frag limit would make `victorySlot` fire on tick 0 before
     // anyone has scored — the round would never be playable. Split from

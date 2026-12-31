@@ -82,6 +82,17 @@ comptime {
     assert(@sizeOf(MTLSize) == 24);
 }
 
+/// `<https://developer.apple.com/documentation/metal/mtlorigin>`.
+pub const MTLOrigin = extern struct {
+    x: c_ulong,
+    y: c_ulong,
+    z: c_ulong,
+};
+
+comptime {
+    assert(@sizeOf(MTLOrigin) == 24);
+}
+
 /// `<https://developer.apple.com/documentation/metal/mtlviewport>`.
 pub const MTLViewport = extern struct {
     x: f64,
@@ -279,6 +290,7 @@ pub const MTLTextureUsage = enum(c_ulong) {
 pub const MTLTextureType = enum(c_ulong) {
     type_1d = 0,
     type_2d = 2,
+    type_2d_array = 3,
     type_2d_multisample = 4,
     type_3d = 7,
 };

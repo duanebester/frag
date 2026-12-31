@@ -163,8 +163,9 @@ profile of its own. In the hunt, turning or tilting the phone aims as well:
 - LOAD reloads early. An empty gun does it by itself.
 - A thumb on FIRE does not stop the phone from aiming.
 - A hard tap on the left or right side of the phone switches between bare eyes,
-  a flashlight, night vision and thermal. Thermal finds hogs in the dark, but it
-  is blurred, so it is poor for aiming.
+  a flashlight, night vision and thermal. Thermal finds hogs in the dark, but its
+  picture is about a fifth of a second late and the crosshair is not, so hold
+  still, or aim ahead of a hog that runs.
 - A hard tap on its upper or lower edge changes between your two guns, at first
   the honey badger and the sniper. On a Mac, Q does.
 - The gear in the upper left corner opens the settings, and the `i` in the upper

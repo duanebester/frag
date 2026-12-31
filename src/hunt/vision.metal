@@ -2,8 +2,8 @@
 // under the HUD, so the score and the crosshair keep their colors.
 //
 // Night vision reads the scene from tile memory, sample by sample, so the
-// picture never leaves the tile and edges stay smooth. The thermal sight reads
-// it from a texture, to blur it. In the scene's alpha, 1 is cold and
+// picture never leaves the tile and edges stay smooth. The thermal sight shows
+// a small picture taken a moment ago. In the scene's alpha, 1 is cold and
 // less is warm. Everything that knows nothing of heat writes 1.
 
 #include <metal_stdlib>
@@ -14,6 +14,7 @@ struct VisionUniforms {
     float gain;   // how much brighter than the eye sees it
     float seed;   // moves the grain
     float aspect; // width over height
+    int picture;  // the layer to show, or -1 while there is none
 };
 
 struct VisionOut {
@@ -36,7 +37,6 @@ constant float3 STOPS[6] = {
     float3(0.95, 0.38, 0.22), float3(1.00, 0.76, 0.24), float3(1.00, 0.98, 0.86),
 };
 
-// Without steps, whose edges would be as sharp as the blur is soft.
 static float3 heat_color(float heat) {
     float at = saturate(heat) * 5.0;
     uint low = min(uint(at), 4u);
@@ -58,32 +58,20 @@ fragment float4 night_fragment(VisionOut in [[stage_in]], float4 scene [[color(0
     return float4(pow(color, 2.2), 1.0);
 }
 
-// How far the blur reaches, as a share of the picture's height, so that every
-// screen hides as much. A hog in plain sight is an outline without a head to aim
-// at from some 20 m on, and one far off melts into the field. In focus this
-// sight showed every hog at any range, and nobody would use anything else.
-constant float BLUR = 0.022;
-constant int TAPS = 32;
-
-fragment float4 thermal_fragment(VisionOut in [[stage_in]], texture2d<float> scene [[texture(0)]], constant VisionUniforms& U [[buffer(0)]]) {
-    constexpr sampler soft(filter::linear, mip_filter::linear, address::clamp_to_edge);
-    float2 size = float2(scene.get_width(), scene.get_height());
-    float reach = BLUR * size.y;
-    // Each tap reads a copy whose pixels are about as large as the gap to the
-    // next tap. From the full image, the gaps would show as a honeycomb.
-    float copy = log2(max(1.77 * reach / sqrt(float(TAPS)), 1.0));
-    float sum = 0.0, weights = 0.0;
-    // A sunflower's seeds: evenly spread and in no rows, so none show.
-    for (int i = 0; i < TAPS; i++) {
-        float share = (float(i) + 0.5) / float(TAPS);
-        float angle = 2.39996 * float(i);
-        float4 seen = scene.sample(soft, (in.position.xy + reach * sqrt(share) * float2(cos(angle), sin(angle))) / size, level(copy));
+// The picture has as many rows as a sensor would, and is stretched smoothly over
+// the screen. It is sharp enough to aim by. The lag is what makes that hard.
+fragment float4 thermal_fragment(VisionOut in [[stage_in]], texture2d_array<float> past [[texture(0)]], constant VisionUniforms& U [[buffer(0)]]) {
+    constexpr sampler smooth(filter::linear, address::clamp_to_edge);
+    float2 size = float2(past.get_width(), past.get_height());
+    float2 at = float2(in.place.x / U.aspect, -in.place.y) * 0.5 + 0.5;
+    float warmth = 0.0;
+    if (U.picture >= 0) {
+        float4 seen = past.sample(smooth, at, uint(U.picture));
         float heat = saturate(1.0 - seen.a);
         // What is cold keeps to the blue end, so nothing there looks alive.
-        float warmth = mix(0.36 * saturate(brightness(seen.rgb) * U.gain), 0.5 + 0.5 * heat, saturate(heat * 4.0));
-        float weight = exp(-2.0 * share);
-        sum += weight * warmth;
-        weights += weight;
+        warmth = mix(0.36 * saturate(brightness(seen.rgb) * U.gain), 0.5 + 0.5 * heat, saturate(heat * 4.0));
     }
-    return float4(pow(heat_color(sum / weights), 2.2), 1.0);
+    // As coarse as the sensor.
+    warmth += 0.04 * grain(floor(at * size), U.seed);
+    return float4(pow(heat_color(warmth), 2.2), 1.0);
 }

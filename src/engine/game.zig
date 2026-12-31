@@ -93,6 +93,9 @@ pub const View = struct {
     night: f32,
     aspect: f32,
     now_ns: u64,
-    /// Where an overlay can have the finished scene put (`frame.Overlay`).
+    /// Where an overlay can have the finished scene put (`frame.Overlay`), and
+    /// the past ones it had kept, smaller and one a layer. A new texture means
+    /// that they are gone.
     scene: objc.Id,
+    past: objc.Id,
 };

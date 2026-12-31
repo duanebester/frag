@@ -107,6 +107,9 @@ pub const Overlay = struct {
     /// `View.scene` if it reads the scene from there, or null if each pixel only
     /// needs itself. Null is cheaper, because the image then stays in tile memory.
     scene: objc.Id,
+    /// Which layer of `View.past` to keep this scene in, once the overlay is
+    /// drawn. Needs `scene`.
+    keep: ?u32,
 };
 
 /// Inputs to the HUD pass's encode callback. `frame` carries the
@@ -317,6 +320,9 @@ pub noinline fn encodeAndPresent(
     const targets = frameTargets(renderer, drawable_texture);
     const scene = if (overlay) |over| over.scene else null;
     const world = frameTargets(renderer, scene orelse drawable_texture);
+    if (overlay) |over| {
+        if (over.keep != null) assert(scene != null);
+    }
     addOpaquePass(graph, opaque_ctx, &world);
     if (peer_ctx.instance_count > 0) addPeerPass(graph, peer_ctx, &world);
     if (viewmodel_ctx.visible) addViewmodelPass(graph, viewmodel_ctx, &world);
@@ -353,6 +359,7 @@ pub noinline fn encodeAndPresent(
         opaque_ctx,
         peer_ctx,
         fx_ctx,
+        if (overlay) |over| over.keep else null,
         drawable,
         latency_input_ns,
         present_at_time_s,
@@ -600,6 +607,7 @@ fn submitFrame(
     opaque_ctx: *const OpaqueContext,
     peer_ctx: *const PeerContext,
     fx_ctx: *const FxContext,
+    keep: ?u32,
     drawable: objc.Id,
     latency_input_ns: u64,
     present_at_time_s: f64,
@@ -627,6 +635,7 @@ fn submitFrame(
         .look = fx_ctx.look,
     });
     rg.execute(graph, command_buffer);
+    if (keep) |picture| metal.takePicture(renderer, command_buffer, picture);
 
     // Whole-frame GPU timer, per-pass GPU counter resolver, and the
     // click-to-photon present handler. Each no-ops when unbound

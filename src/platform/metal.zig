@@ -96,6 +96,10 @@ pub const Renderer = struct {
     /// pixel (`gfx/frame.zig`). It is real memory, so it is null unless the game
     /// asked for it with `keepScene`.
     scene_texture: objc.Id,
+    /// `limits.PAST_PICTURES` layers for past scenes, each as large as the
+    /// scene's smaller copy `past_level`. Null when the scene is.
+    past_texture: objc.Id,
+    past_level: u32,
 
     /// Nominal refresh rate of the main display in Hz, queried once
     /// at init via CVDisplayLink. ProMotion = 120, vanilla = 60.
@@ -216,6 +220,8 @@ pub noinline fn initInPlace(
     self.surface_format = metal_api.MTLPixelFormat.r32float;
     createTileTextures(self);
     self.scene_texture = null;
+    self.past_texture = null;
+    self.past_level = 0;
 
     // Probed once so the startup banner can distinguish ProMotion
     // (120 Hz) from vanilla (60 Hz). Phase 6 graduates this to a live
@@ -357,9 +363,12 @@ pub fn ensureDepthTexture(self: *Renderer) bool {
     self.drawable_pixels = drawable_size;
     createTileTextures(self);
     if (self.scene_texture) |old_scene| {
+        const old_past = self.past_texture;
         self.scene_texture = null;
+        self.past_texture = null;
         keepScene(self);
         objc.msg0(void, old_scene, objc.sel("release"));
+        objc.msg0(void, old_past, objc.sel("release"));
     }
     return true;
 }
@@ -435,6 +444,52 @@ pub fn keepScene(self: *Renderer) void {
     objc.msg(void, desc, objc.sel("setStorageMode:"), .{@as(c_ulong, @backingInt(metal_api.MTLStorageMode.private))});
     self.scene_texture = objc.msg(objc.Id, self.device, objc.sel("newTextureWithDescriptor:"), .{desc});
     assert(self.scene_texture != null);
+    keepPast(self);
+}
+
+/// Make `past_texture`. Its layers are as large as one of the scene's smaller
+/// copies, so that filling one is a plain copy.
+fn keepPast(self: *Renderer) void {
+    assert(self.scene_texture != null);
+    assert(self.past_texture == null);
+    const width: u32 = @intFromFloat(self.drawable_pixels.width);
+    const height: u32 = @intFromFloat(self.drawable_pixels.height);
+    self.past_level = 0;
+    while (height >> @intCast(self.past_level) > limits.PAST_ROWS_MAX) self.past_level += 1;
+    const desc = objc.msg(objc.Id, objc.cls("MTLTextureDescriptor"), objc.sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), .{
+        @as(c_ulong, @backingInt(self.color_format)),
+        @as(c_ulong, @max(width >> @intCast(self.past_level), 1)),
+        @as(c_ulong, @max(height >> @intCast(self.past_level), 1)),
+        @as(bool, false),
+    });
+    assert(desc != null);
+    objc.msg(void, desc, objc.sel("setTextureType:"), .{@as(c_ulong, @backingInt(metal_api.MTLTextureType.type_2d_array))});
+    objc.msg(void, desc, objc.sel("setArrayLength:"), .{@as(c_ulong, limits.PAST_PICTURES)});
+    objc.msg(void, desc, objc.sel("setUsage:"), .{@as(c_ulong, @backingInt(metal_api.MTLTextureUsage.shader_read))});
+    objc.msg(void, desc, objc.sel("setStorageMode:"), .{@as(c_ulong, @backingInt(metal_api.MTLStorageMode.private))});
+    self.past_texture = objc.msg(objc.Id, self.device, objc.sel("newTextureWithDescriptor:"), .{desc});
+    assert(self.past_texture != null);
+}
+
+/// Copy the finished scene into layer `picture` of `past_texture`.
+pub fn takePicture(self: *const Renderer, command_buffer: objc.Id, picture: u32) void {
+    assert(self.past_texture != null);
+    assert(picture < limits.PAST_PICTURES);
+    const corner: metal_api.MTLOrigin = .{ .x = 0, .y = 0, .z = 0 };
+    const size: metal_api.MTLSize = .{
+        .width = objc.msg0(c_ulong, self.past_texture, objc.sel("width")),
+        .height = objc.msg0(c_ulong, self.past_texture, objc.sel("height")),
+        .depth = 1,
+    };
+
+    const encoder = objc.msg0(objc.Id, command_buffer, objc.sel("blitCommandEncoder"));
+    assert(encoder != null);
+    defer objc.msg0(void, encoder, objc.sel("endEncoding"));
+
+    objc.msg(void, encoder, objc.sel("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"), .{
+        self.scene_texture, @as(c_ulong, 0),       @as(c_ulong, self.past_level), corner, size,
+        self.past_texture,  @as(c_ulong, picture), @as(c_ulong, 0),               corner,
+    });
 }
 
 /// Build a `RenderTarget`-only `Memoryless` 2D texture
