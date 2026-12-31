@@ -26,44 +26,79 @@ const Stretch = struct {
     words: []const u8,
 };
 
-/// The first levels, one row each. Every trail mixes the same three fights in
-/// another order, with more hogs than the one before, and ends at the stand like
-/// a level that is no trail.
-const trails = [_][LAST]Stretch{
-    .{
+const Trail = struct { level: u32, stretches: [LAST]Stretch };
+
+/// The levels that are trails, in their order. Each mixes the same three fights
+/// in another order, with more hogs than the one before, and ends at the stand
+/// like a level that is no trail. An ambush has four places beside the track, so
+/// more hogs than a few there would never meet anybody.
+const trails = [_]Trail{
+    .{ .level = 1, .stretches = .{
         .{ .site = .ambush, .land = .farm, .hogs = 3, .words = "FOLLOW THE TRACK. SOMETHING IS IN THE WHEAT" },
         .{ .site = .yard, .land = .farm, .hogs = 6, .words = "THE HERD IS AT THE FARM. SAVE HALF OF IT FOR A LIFE" },
         .{ .site = .crossing, .land = .marsh, .hogs = 4, .words = "HOGS AT THE CREEK. GO QUIETLY" },
         .{ .site = .stand, .land = .farm, .hogs = 8, .words = "LAST STAND. SHOOT THEM ALL" },
-    },
+    } },
     // Through the marsh, where the reeds hide the next ambush.
-    .{
+    .{ .level = 2, .stretches = .{
         .{ .site = .crossing, .land = .marsh, .hogs = 5, .words = "THROUGH THE MARSH. HOGS AT THE CREEKS" },
         .{ .site = .yard, .land = .farm, .hogs = 7, .words = "THE HERD IS AT THE FARM. SAVE HALF OF IT FOR A LIFE" },
         .{ .site = .ambush, .land = .marsh, .hogs = 4, .words = "SOMETHING IS IN THE REEDS" },
         .{ .site = .stand, .land = .farm, .hogs = 8, .words = "LAST STAND. SHOOT THEM ALL" },
-    },
+    } },
     // From sunset into the night. The farm comes late, when a life is worth most.
-    .{
+    .{ .level = 3, .stretches = .{
         .{ .site = .ambush, .land = .farm, .hogs = 4, .words = "THE SUN IS GOING DOWN. THEY ARE IN THE WHEAT" },
         .{ .site = .crossing, .land = .marsh, .hogs = 6, .words = "HOGS ALL OVER THE MARSH" },
         .{ .site = .yard, .land = .farm, .hogs = 8, .words = "THEY RAID THE FARM BY NIGHT. SAVE HALF FOR A LIFE" },
         .{ .site = .stand, .land = .farm, .hogs = 8, .words = "LAST STAND IN THE DARK. SHOOT THEM ALL" },
-    },
+    } },
+    // The second day is all marsh. By morning the creeks lead to the camp.
+    .{ .level = 5, .stretches = .{
+        .{ .site = .crossing, .land = .marsh, .hogs = 6, .words = "A NEW DAY IN THE MARSH. HOGS AT THE CREEKS" },
+        .{ .site = .ambush, .land = .marsh, .hogs = 5, .words = "KEEP TO THE TRACK. THEY ARE IN THE REEDS" },
+        .{ .site = .yard, .land = .marsh, .hogs = 8, .words = "THE HERD IS AT THE CAMP. SAVE HALF OF IT FOR A LIFE" },
+        .{ .site = .stand, .land = .marsh, .hogs = 8, .words = "LAST STAND. SHOOT THEM ALL" },
+    } },
+    // The camp comes early here, so its life has to last.
+    .{ .level = 6, .stretches = .{
+        .{ .site = .ambush, .land = .marsh, .hogs = 5, .words = "THEY LIE IN THE REEDS ON BOTH SIDES" },
+        .{ .site = .yard, .land = .marsh, .hogs = 8, .words = "THE HERD IS AT THE CAMP. SAVE HALF OF IT FOR A LIFE" },
+        .{ .site = .crossing, .land = .marsh, .hogs = 8, .words = "HOGS AT EVERY CREEK" },
+        .{ .site = .stand, .land = .marsh, .hogs = 8, .words = "LAST STAND. SHOOT THEM ALL" },
+    } },
+    .{ .level = 7, .stretches = .{
+        .{ .site = .crossing, .land = .marsh, .hogs = 8, .words = "THE SUN IS GOING DOWN. THE HERD IS AT THE CREEKS" },
+        .{ .site = .ambush, .land = .marsh, .hogs = 6, .words = "SOMETHING IS IN THE REEDS AGAIN" },
+        .{ .site = .yard, .land = .marsh, .hogs = 8, .words = "THEY RAID THE CAMP BY NIGHT. SAVE HALF FOR A LIFE" },
+        .{ .site = .stand, .land = .marsh, .hogs = 8, .words = "LAST STAND IN THE DARK. SHOOT THEM ALL" },
+    } },
 };
-/// Levels from the first that are trails, and stretches in each.
-pub const LEVELS: u32 = trails.len;
+/// The levels that are trails.
+pub const levels: [trails.len]u32 = numbers: {
+    var numbers: [trails.len]u32 = undefined;
+    for (&numbers, trails) |*number, trail| number.* = trail.level;
+    break :numbers numbers;
+};
+/// Stretches in each.
 pub const LAST: u8 = 4;
 
 comptime {
     // The news has three bits for it.
     assert(LAST < 8);
-    // The last level of a day has the boss, who needs a farm to wreck.
-    assert(LEVELS < 4);
-    for (trails) |trail| {
-        assert(trail[LAST - 1].site == .stand);
-        for (trail) |stretch| assert(stretch.hogs <= limits.MAX_HOGS);
+    for (trails, 0..) |trail, index| {
+        assert(trail.level <= limits.HUNT_LEVELS);
+        if (index > 0) assert(trail.level > trails[index - 1].level);
+        assert(trail.stretches[LAST - 1].site == .stand);
+        for (trail.stretches) |stretch| assert(stretch.hogs <= limits.MAX_HOGS);
     }
+}
+
+fn trailOn(level: u32) ?*const Trail {
+    assert(level > 0);
+    return for (&trails) |*trail| {
+        if (trail.level == level) break trail;
+    } else null;
 }
 
 /// As many goods as this still standing at the farm are worth a life.
@@ -105,7 +140,7 @@ pub const Walk = struct {
     /// a trail.
     pub fn onLevel(level: u32) Walk {
         assert(level > 0);
-        if (level > LEVELS) return none;
+        if (trailOn(level) == null) return none;
         return .{ .level = level, .stretch = 1, .waiting = 0, .queued = 0, .entered = limits.HUNT_TIME_LIMIT_TICKS, .deaths = 0, .drive = 0, .posted = false };
     }
 
@@ -124,7 +159,8 @@ pub const Walk = struct {
         assert(self.walks());
         assert(self.level > 0);
         // A newer host may have more trails, and then any words will do.
-        return &trails[@min(self.level, LEVELS) - 1][self.stretch - 1];
+        const trail = trailOn(self.level) orelse &trails[trails.len - 1];
+        return &trail.stretches[self.stretch - 1];
     }
 
     pub fn hogs(self: *const Walk) u32 {
@@ -217,11 +253,11 @@ test "hunt trail: the gate opens when all who live are at it, or after a while w
     try testing.expectEqual(0, walk.waiting);
 }
 
-test "hunt trail: only the first levels are trails, and each has more hogs than the one before" {
+test "hunt trail: no boss or zombies are on a trail, and each has more hogs than the one before" {
     var before: u32 = 0;
     for (1..limits.ZOMBIE_LEVEL + 1) |level| {
         var walk = Walk.onLevel(@intCast(level));
-        try testing.expectEqual(level <= 3, walk.walks());
+        try testing.expectEqual(level < 8 and level != 4, walk.walks());
         if (!walk.walks()) continue;
         var hogs = walk.hogs();
         while (walk.hasGate()) {

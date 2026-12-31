@@ -103,7 +103,7 @@ pub fn conditionsFrom(seed: u64) Conditions {
 /// wrong at their gates.
 fn pickLevel(random: *rng.Rng) u32 {
     const on_trail = rng.next_u32_below(random, 2) == 0;
-    const level = 1 + rng.next_u32_below(random, if (on_trail) trails.LEVELS else limits.ZOMBIE_LEVEL);
+    const level = if (on_trail) trails.levels[rng.next_u32_below(random, trails.levels.len)] else 1 + rng.next_u32_below(random, limits.ZOMBIE_LEVEL);
     assert(level <= limits.ZOMBIE_LEVEL);
     return level;
 }
