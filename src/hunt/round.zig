@@ -18,6 +18,7 @@ const anatomy = @import("hog.zig");
 const plans = @import("plan.zig");
 const rules = @import("rules.zig");
 const terrains = @import("terrain.zig");
+const trails = @import("trail.zig");
 
 const accel = @import("../core/bvh.zig");
 const geom = @import("../geom/comptime.zig");
@@ -27,6 +28,8 @@ const log = @import("../core/log.zig");
 const map_bake = @import("../geom/bake.zig");
 const maps = @import("../maps/maps.zig");
 const match = @import("../game/match.zig");
+const math = @import("../core/math.zig");
+const pawn = @import("../game/player.zig");
 const peers = @import("../sim/peer_players.zig");
 const referee = @import("../sim/systems/match.zig");
 const snapshot = @import("../core/snapshot.zig");
@@ -83,14 +86,19 @@ pub const Round = struct {
     /// Whether the boss is on it (`setLevel`), and how much health it has left.
     has_boss: bool,
     boss_hp: u16,
-    /// Whether the hogs on it are undead, how often each will still get up, and
-    /// how many deaths are left to the hunters. A client does not know `rises`.
+    /// Whether the hogs on it are undead, and how often each will still get up.
+    /// A client does not know `rises`.
     undead: bool,
     rises: [limits.MAX_HOGS]u8,
+    /// How many deaths are left to the hunters, where they are counted: among
+    /// zombies and on a trail.
     chances: u2,
     /// How many deaths they had to begin with. It never falls, or somebody who
     /// leaves could end the level for the others.
-    granted: u2,
+    granted: u8,
+    /// How far along the trail they are, on the level that is one. A client
+    /// knows the stretch, when it began and whom the others wait for.
+    walk: trails.Walk,
     /// What the sky will do on this level.
     forecast: skies.Forecast,
     /// Fields built so far. Whoever draws them sees by this that one is new.
@@ -150,6 +158,7 @@ pub const Round = struct {
         self.rises = @splat(0);
         self.chances = 0;
         self.granted = 0;
+        self.walk = .none;
         self.summoned = false;
         self.planted = 1;
         self.field = 0;
@@ -170,17 +179,18 @@ pub const Round = struct {
         self.hogs = 0;
     }
 
-    /// Begin with another level than the first. Call before `start`, and before
-    /// anybody bakes the field. The same level always has the same field.
+    /// Begin with this level, instead of one that defends the first field.
+    /// Call before `start`, and before anybody bakes the field. The same level
+    /// always begins with the same field.
     pub fn startOn(self: *Round, number: u32) void {
         assert(self.ground == null);
         assert(self.planted == 1);
-        // The first has a field of its own, which it keeps.
-        if (number == 1) return;
         const seed = HERD_SEED +% number;
-        self.level.initInPlace(&plans.fromSeed(landOn(number), seed));
+        self.walk = .onLevel(number);
+        self.level.initInPlace(&planFor(self, number, seed));
         setLevel(self, number, kindOf(number));
-        self.forecast = forecastOn(number, seed);
+        // The first hunt of all is on a clear day, whose seed is 0.
+        self.forecast = forecastOn(number, if (number == 1) 0 else seed);
         self.night = nightOn(number, 0);
         self.weather = self.forecast.at(0);
     }
@@ -194,7 +204,8 @@ pub const Round = struct {
         referee.restart(self.ground.?.sim);
         herds.restart(&self.herd);
         self.ready = false;
-        self.living = self.hogs;
+        post(self);
+        self.living = hogsHere(self);
         darken(self);
     }
 
@@ -227,6 +238,7 @@ pub const Round = struct {
             };
         }
         gatherHerd(self);
+        post(self);
         tick.simAttachPeerPlayers(ground.sim, ground.peer_players, @ptrCast(self), lookup);
     }
 
@@ -248,6 +260,8 @@ pub const Round = struct {
         clearWrecks(self);
         countShots(self);
         if (self.undead and sim.match.phase == .live) wake(self);
+        if (self.walk.walks() and sim.match.phase == .live) walkOn(self, seed);
+        if (self.undead or self.walk.walks()) countDeaths(self);
         self.living = 0;
         for (sim.health.hp[0..self.hogs], self.rises[0..self.hogs]) |hp, rises| self.living += @intFromBool(hp > 0 or rises > 0);
         self.boss_hp = if (self.has_boss) sim.health.hp[anatomy.BOSS] else 0;
@@ -255,7 +269,9 @@ pub const Round = struct {
         if (self.memory.changed and sim.match.phase == .over) keep(self);
         if (sim.match.phase == .live) {
             self.ready = false;
-            sim.called_winner = winnerOf(self.undone(), self.living, &sim.match);
+            // Before the last stretch there is always more to come.
+            const ahead = @intFromBool(self.walk.hasGate());
+            sim.called_winner = winnerOf(self.undone(), @max(self.living, ahead), &sim.match);
             return;
         }
         const shown_ticks = @as(u32, @truncate(sim.tick_index)) -% sim.match.phase_started_tick;
@@ -266,13 +282,17 @@ pub const Round = struct {
 
     /// Whether the hunters have lost.
     pub fn undone(self: *const Round) bool {
-        return if (self.undead) self.chances == 0 else self.farm.lost();
+        if (self.undead) return self.chances == 0;
+        if (self.walk.walks() and self.chances == 0) return true;
+        // Whoever dawdles on a trail never gets to its end.
+        if (self.walk.hasGate()) return self.ground.?.sim.match.time_left_ticks <= limits.MAX_SUBSTEPS_PER_FRAME;
+        return self.farm.lost();
     }
 
     /// What a server has to say about this round.
     pub fn tell(self: *const Round) newspaper.News {
         assert(self.level_number > 0);
-        return .{ .level = @intCast(self.level_number), .farm = self.farm, .squeals = self.squeals, .field = self.field, .worn = wornGuests(&self.wear), .boss = self.has_boss, .zombies = if (self.undead) .{ .chances = self.chances, .left = @intCast(self.living) } else null };
+        return .{ .level = @intCast(self.level_number), .farm = self.farm, .squeals = self.squeals, .field = self.field, .worn = wornGuests(&self.wear), .boss = self.has_boss, .zombies = if (self.undead) .{ .chances = self.chances, .left = @intCast(self.living) } else null, .trail = if (self.walk.walks()) .{ .stretch = @intCast(self.walk.stretch), .chances = self.chances, .waiting = self.walk.waiting } else null };
     }
 
     /// The same about what it is played on, which is worth saying once.
@@ -306,6 +326,7 @@ pub const Round = struct {
         if (!over) self.ready = false;
         self.astray = news.field != self.field;
         if (news.level != self.level_number and renews(self.level_number, news.level)) self.wear.renew();
+        followWalk(self, news.trail);
         setLevel(self, news.level, if (news.zombies != null) .undead else if (news.boss) .boss else .usual);
         self.farm = news.farm;
         self.squeals = news.squeals;
@@ -324,6 +345,7 @@ pub const Round = struct {
             self.living = zombies.left;
             self.chances = zombies.chances;
         }
+        if (news.trail) |trail| self.chances = trail.chances;
         clearWrecks(self);
     }
 };
@@ -377,10 +399,12 @@ fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.FrameCom
 fn turnTo(self: *Round, number: u32, seed: u64) void {
     assert(self.hogs > 0);
     if (renews(self.level_number, number)) self.wear.renew();
+    self.walk = .onLevel(number);
     setLevel(self, number, kindOf(number));
     self.summoned = false;
     self.forecast = forecastOn(number, seed);
-    plant(self, &plans.fromSeed(landOn(number), seed));
+    plant(self, &planFor(self, number, seed));
+    if (!self.walk.walks()) post(self);
     log.note("hunt: level {d}, seed {d}\n", .{ number, seed });
 }
 
@@ -394,7 +418,7 @@ fn setLevel(self: *Round, number: u32, kind: Kind) void {
     self.has_boss = kind == .boss;
     self.undead = kind == .undead;
     self.rises = @splat(if (self.undead) ZOMBIE_LIVES - 1 else 0);
-    self.chances = if (self.undead) CHANCES_ALONE else 0;
+    self.chances = if (self.undead) CHANCES_ALONE else if (self.walk.walks()) trails.LIVES else 0;
     self.granted = self.chances;
     if (self.ground) |*ground| ground.sim.rules = switch (kind) {
         .usual => &rules.rules,
@@ -403,8 +427,140 @@ fn setLevel(self: *Round, number: u32, kind: Kind) void {
     };
 }
 
-/// Let those get up whose time has come, where they fell, and count what the
-/// night has cost the hunters.
+/// The field that `number` begins with.
+fn planFor(self: *const Round, number: u32, seed: u64) plans.Plan {
+    assert(number > 0);
+    if (!self.walk.walks()) return plans.fromSeed(landOn(number), seed);
+    const stretch = self.walk.here();
+    return plans.forSite(stretch.land, stretch.site, seed);
+}
+
+/// How many hogs belong on this field.
+fn hogsHere(self: *const Round) u32 {
+    assert(self.hogs <= limits.MAX_HOGS);
+    return if (self.walk.walks()) @min(self.walk.hogs(), self.hogs) else self.hogs;
+}
+
+/// Put the hogs of this field in their places, alive. A trail does not need all
+/// of them everywhere, and those left over are not there at all: as dead ones
+/// they would lie about.
+fn post(self: *Round) void {
+    const ground = &self.ground.?;
+    const count = hogsHere(self);
+    for (0..self.hogs) |index| {
+        const slot: u32 = @intCast(index);
+        if (slot < count) {
+            const spot = rules.spotFor(slot, 0);
+            peers.peerActivate(ground.peer_players, slot, spot.position, spot.yaw);
+            vitals.healthResetSlot(&ground.sim.health, slot);
+        } else {
+            peers.peerDeactivate(ground.peer_players, slot);
+            ground.sim.health.hp[slot] = 0;
+            // 0 would mean alive.
+            ground.sim.health.death_tick[slot] = 1;
+        }
+    }
+    self.walk.posted = true;
+    assert(count > 0 or self.hogs == 0);
+}
+
+/// Take the hunters through a trail: to the next stretch once they are at the
+/// gate. Between two ticks, so nobody sees half of it.
+fn walkOn(self: *Round, seed: u64) void {
+    const sim = self.ground.?.sim;
+    assert(self.walk.walks());
+    assert(sim.match.phase == .live);
+    // A new round has just put all hogs on this field.
+    if (!self.walk.posted) post(self);
+    if (!self.walk.hasGate()) return;
+    var places: [1 + limits.MAX_HUNTERS]math.Vec3 = undefined;
+    var living: u32 = 0;
+    var unhurt = true;
+    for (0..places.len) |index| {
+        const hunter = hunterAt(self, index) orelse continue;
+        places[living] = hunter.position;
+        living += 1;
+        unhurt = unhurt and sim.health.hp[slotOf(index)] == vitals.MAX_HP;
+    }
+    if (!self.walk.passes(places[0..living])) return;
+    // They may have lost one before, or it is one more than they came with.
+    if (self.walk.here().site == .yard and plans.GOODS - self.farm.wrecked() >= trails.GOODS_FOR_LIFE and self.chances < trails.LIVES) self.granted += 1;
+    self.walk.advance(&.{ .deaths = deathsOf(self) - self.walk.deaths, .ticks = self.walk.entered - sim.match.time_left_ticks, .unhurt = unhurt });
+    plant(self, &planFor(self, self.level_number, seed));
+    bringHunters(self);
+    herds.scatter(&self.herd);
+    post(self);
+    log.note("hunt: stretch {d} of {d}, {d} hogs, seed {d}\n", .{ self.walk.stretch, trails.LAST, self.walk.hogs(), seed });
+}
+
+/// The hunter with this number who is alive: the player at this machine, then
+/// the slots that a server gives to people.
+fn hunterAt(self: *const Round, index: usize) ?*pawn.Player {
+    const ground = &self.ground.?;
+    const slot = slotOf(index);
+    if (index == 0 and !ground.sim.host_plays) return null;
+    if (index > 0 and ground.peer_players.state[slot] != .active) return null;
+    if (ground.sim.health.hp[slot] == 0) return null;
+    return if (index == 0) &ground.sim.player else &ground.peer_players.players[slot];
+}
+
+fn slotOf(index: usize) u32 {
+    assert(index <= limits.MAX_HUNTERS);
+    return if (index == 0) vitals.HOST_INDEX else @intCast(limits.MAX_HOGS + index - 1);
+}
+
+/// Put everybody who lives in front of the south gate of the next stretch. They
+/// keep their guns and look and run where they did, so one who hunts alone
+/// walks through without a break. The dead return there by themselves.
+fn bringHunters(self: *Round) void {
+    assert(self.walk.stretch > 1);
+    const alone = for (1..1 + limits.MAX_HUNTERS) |index| {
+        if (hunterAt(self, index) != null) break false;
+    } else true;
+    for (0..1 + limits.MAX_HUNTERS) |index| {
+        const hunter = hunterAt(self, index) orelse continue;
+        const spot = rules.spotFor(slotOf(index), 0).position;
+        const on_foot = self.level.plan.site != .stand;
+        const aside = if (alone and on_foot) std.math.clamp(hunter.position.x() - hog_field.GATE.x, -hog_field.GATE.half, hog_field.GATE.half) else 0;
+        hunter.position = spot.add(math.Vec3.init(aside, 0, 0));
+        assert(hunter.position.isFinite());
+    }
+}
+
+/// A client's part of a trail: what the server says about it.
+fn followWalk(self: *Round, news: ?newspaper.Trail) void {
+    assert(self.hogs == 0);
+    const trail = news orelse {
+        self.walk = .none;
+        return;
+    };
+    assert(trail.stretch <= trails.LAST);
+    if (trail.stretch != self.walk.stretch) {
+        self.walk = .none;
+        self.walk.stretch = trail.stretch;
+        self.walk.entered = self.ground.?.sim.match.time_left_ticks;
+    }
+    self.walk.waiting = trail.waiting;
+}
+
+fn deathsOf(self: *const Round) u32 {
+    var deaths: u32 = 0;
+    for (self.ground.?.sim.match.deaths[limits.MAX_HOGS..]) |count| deaths += count;
+    return deaths;
+}
+
+/// See how many deaths the hunters have left.
+fn countDeaths(self: *Round) void {
+    if (self.undead) {
+        for (self.ground.?.peer_players.state[limits.MAX_HOGS..]) |state| if (state == .active) {
+            self.granted = CHANCES;
+        };
+    }
+    assert(self.granted > 0);
+    self.chances = @intCast(self.granted -| deathsOf(self));
+}
+
+/// Let those get up whose time has come, where they fell.
 fn wake(self: *Round) void {
     const sim = self.ground.?.sim;
     assert(self.undead);
@@ -416,14 +572,6 @@ fn wake(self: *Round) void {
         rises.* -= 1;
         vitals.completeRespawn(&sim.health, slot);
     }
-    var deaths: u32 = 0;
-    for (sim.match.deaths[limits.MAX_HOGS..]) |count| deaths += count;
-    const everybody = self.ground.?.peer_players;
-    for (everybody.state[limits.MAX_HOGS..]) |state| if (state == .active) {
-        self.granted = CHANCES;
-    };
-    assert(self.granted > 0);
-    self.chances = @intCast(self.granted -| deaths);
 }
 
 /// Note a level that the hunters have won. Only while the scoreboard is up.
@@ -573,7 +721,10 @@ fn darken(self: *Round) void {
     const past: f32 = @floatFromInt(state.time_limit_ticks - state.time_left_ticks);
     // The next field stands already while the last round's clock is still up.
     const spent = if (self.ready) 0 else past / @as(f32, @floatFromInt(state.time_limit_ticks));
-    self.night = nightOn(self.level_number, spent);
+    // A trail takes less time than a farm holds out, so its light goes by how
+    // far the hunters have come.
+    const come = if (self.walk.walks()) @as(f32, @floatFromInt(self.walk.stretch - 1)) / @as(f32, @floatFromInt(trails.LAST)) else 0;
+    self.night = nightOn(self.level_number, @max(spent, come));
     self.weather = self.forecast.at(spent);
 }
 

@@ -52,6 +52,25 @@ pub const Land = enum(u8) {
     }
 };
 
+/// What a field is for. The numbers go over the wire. Only the first has the
+/// hunter's stand. The others are stretches of a trail (`trail.zig`), which the
+/// hunters cross on foot from the gate in the south to the one in the north.
+pub const Site = enum(u8) {
+    stand = 0,
+    /// Hogs wait in the wheat on both sides of the track.
+    ambush = 1,
+    /// Hogs are wrecking the farm.
+    yard = 2,
+    /// Hogs feed in the lanes across the track.
+    crossing = 3,
+};
+
+/// The middle of the cart track at `y`. `field.metal` paints the same line.
+pub fn trackX(y: f32) f32 {
+    assert(std.math.isFinite(y));
+    return 3.5 * @sin(y * 0.05 + 0.6) - 2;
+}
+
 /// Where a lane's middle runs, and half its width. It winds, so that nobody
 /// sees all of one from its end.
 pub const Lane = struct { y: f32, half: f32, turn: f32, sway: f32 = Land.farm.sway(), bend: f32 = Land.farm.bend() };
@@ -95,6 +114,10 @@ pub const entries = [_]Entry{
     .{ .lane = 2, .x = -44 },
     .{ .lane = 2, .x = 11 },
 };
+/// How many hogs a trail puts next to its track. The rest come as on a farm.
+const BESIDE_TRACK: u32 = 4;
+/// Out of sight in the wheat, and near enough that whoever passes has to fight.
+const AMBUSH_M: f32 = 5.5;
 
 pub const LANES: u32 = 3;
 pub const ROW: u32 = 3;
@@ -127,6 +150,7 @@ const FIELD_TRIES: u32 = 64;
 
 pub const Plan = struct {
     land: Land,
+    site: Site,
     lanes: [LANES]Lane,
     /// The loose ones, then the row in the west, then the one in the east.
     bales: [BALES]Bale,
@@ -151,8 +175,29 @@ pub const Plan = struct {
 
     pub fn entry(self: *const Plan, index: usize) Spot {
         assert(index < entries.len);
+        if (index < BESIDE_TRACK) switch (self.site) {
+            .stand, .yard => {},
+            .ambush => return self.lair(index),
+            .crossing => {
+                const lane = &self.lanes[1 + index / 2];
+                const aside = [BESIDE_TRACK]f32{ -6, 5, -3, 6.5 };
+                const x = trackX(lane.y) + aside[index];
+                return .{ .x = x, .y = laneY(lane, x) };
+            },
+        };
         const at = entries[index];
         return .{ .x = at.x, .y = laneY(&self.lanes[at.lane], at.x) };
+    }
+
+    /// Where a hog lies in wait: halfway between two lanes, where the wheat is
+    /// widest, on one side of the track and then on the other.
+    fn lair(self: *const Plan, index: usize) Spot {
+        assert(index < BESIDE_TRACK);
+        const near = &self.lanes[index / 2];
+        const far = &self.lanes[index / 2 + 1];
+        const side: f32 = if (index % 2 == 0) -1 else 1;
+        const x = trackX((near.y + far.y) / 2) + side * AMBUSH_M;
+        return .{ .x = x, .y = (laneY(near, x) + laneY(far, x)) / 2 };
     }
 };
 
@@ -171,6 +216,7 @@ pub fn rowOf(index: u32) ?Flank {
 pub fn harvest() Plan {
     var plan: Plan = undefined;
     plan.land = .farm;
+    plan.site = .stand;
     plan.lanes = .{
         .{ .y = 16, .half = stepped(2.7), .turn = 0 },
         .{ .y = 34, .half = stepped(3.4), .turn = 2 },
@@ -207,21 +253,26 @@ pub fn harvest() Plan {
 /// Where the first field's brush stands comes from this.
 const HARVEST_BRUSH: u64 = 0xB2054;
 
-/// The field on `land` that belongs to `seed`.
+/// The field on `land` that belongs to `seed`, with a stand.
 pub fn fromSeed(land: Land, seed: u64) Plan {
+    return forSite(land, .stand, seed);
+}
+
+pub fn forSite(land: Land, site: Site, seed: u64) Plan {
     var state = seed;
     for (0..FIELD_TRIES) |_| {
         var random = rng.init(rng.splitMix64(&state));
-        if (attempt(land, &random)) |plan| return plan;
+        if (attempt(land, site, &random)) |plan| return plan;
     }
     // More than half of all attempts work, which a test holds them to.
     @panic("no field for this seed");
 }
 
 /// One field, or null if something found no place.
-fn attempt(land: Land, random: *rng.Rng) ?Plan {
+fn attempt(land: Land, site: Site, random: *rng.Rng) ?Plan {
     var plan: Plan = undefined;
     plan.land = land;
+    plan.site = site;
     // Even at their widest, these leave wheat between the lanes.
     const dry = [LANES][4]f32{ .{ 14.5, 17.5, 2.6, 3.2 }, .{ 31, 38, 2.8, 4 }, .{ 54, 62, 3.8, 5 } };
     const marsh = [LANES][4]f32{ .{ 16, 18, 2.6, 3 }, .{ 35, 39, 2.8, 3.6 }, .{ 57, 61, 3.8, 4.4 } };
@@ -405,7 +456,7 @@ fn expectPlayable(plan: *const Plan) !void {
 test "hog plan: the first field and those of many seeds can all be played" {
     try expectPlayable(&harvest());
     var state: u64 = 5;
-    for (0..5000) |_| for (std.enums.values(Land)) |land| try expectPlayable(&fromSeed(land, rng.splitMix64(&state)));
+    for (0..1300) |_| for (std.enums.values(Land)) |land| for (std.enums.values(Site)) |site| try expectPlayable(&forSite(land, site, rng.splitMix64(&state)));
 }
 
 test "hog plan: a seed gives the same field again, another seed another, and most attempts work" {
@@ -414,13 +465,13 @@ test "hog plan: a seed gives the same field again, another seed another, and mos
     const two = fromSeed(.farm, 8);
     try testing.expect(one.lanes[1].y != two.lanes[1].y);
     try testing.expect(one.goods[0].x != two.goods[0].x);
-    for (std.enums.values(Land)) |land| {
+    for (std.enums.values(Land)) |land| for (std.enums.values(Site)) |site| {
         var worked: u32 = 0;
         for (0..2000) |seed| {
             var random = rng.init(seed);
-            worked += @intFromBool(attempt(land, &random) != null);
+            worked += @intFromBool(attempt(land, site, &random) != null);
         }
         // At this rate 64 failures in a row never happen.
         try testing.expect(worked > 1000);
-    }
+    };
 }

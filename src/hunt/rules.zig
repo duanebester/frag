@@ -99,7 +99,8 @@ fn rulesWith(comptime kind: enum { usual, boss, undead }) rulebook.Rules {
     };
 }
 
-/// Hunters always return to the stand, the map's first spawn, side by side.
+/// Hunters always return to the map's first spawn, side by side. That is the
+/// stand, or the south gate of a trail's stretch.
 /// Hogs take turns at the others, however near a hunter is: a hunt is no duel.
 pub fn spotFor(who: u32, turn: u32) teams.Spot {
     assert(who < vitals.HEALTH_TABLE_SIZE);
@@ -114,8 +115,8 @@ pub fn spotFor(who: u32, turn: u32) teams.Spot {
     return spot;
 }
 
-/// Where on the stand the guests stand, from its middle, in metres. The host
-/// has the middle. Any two are farther apart than two people who touch.
+/// Where the guests stand, from the middle of the stand or the gate, in metres.
+/// The host has the middle. Any two are farther apart than two people who touch.
 const places = [limits.MAX_HUNTERS][2]f32{ .{ -0.9, 0 }, .{ 0.9, 0 }, .{ -1.8, 0 }, .{ 1.8, 0 }, .{ -0.9, -0.9 }, .{ 0.9, -0.9 }, .{ -1.8, -0.9 }, .{ 1.8, -0.9 } };
 
 comptime {

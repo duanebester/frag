@@ -1,7 +1,7 @@
 //! What a hunt's server tells everybody besides the players and the match:
 //! which field is being played, what is left of the farm, who squealed, whose
-//! suppressor is worn out, and whether the first hog is the boss or all of
-//! them are undead.
+//! suppressor is worn out, whether the first hog is the boss or all of them are
+//! undead, and how far along a trail the hunters are.
 //!
 //! It goes out with every snapshot and says how things are, never what
 //! changed, so a lost packet costs nothing.
@@ -13,10 +13,13 @@
 //!   squeals : 8 x u8   (how often each hog has squealed, modulo 256)
 //!   field   : u32      (a hash of the finished field)
 //!   worn    : u8       (a bit for each guest whose suppressor is worn out)
-//!   kind    : u8       (since version 4. 1 if the first hog is the boss. Since
-//!                       version 5 the lowest two bits are 2 if the hogs are
-//!                       undead, the next two how often the hunters may still
-//!                       die, and the rest how many zombies are left)
+//!   kind    : u8       (1 if the first hog is the boss. The lowest two bits
+//!                       are 2 if the hogs are undead, the next two how often
+//!                       the hunters may still die, and the rest how many
+//!                       zombies are left)
+//!   trail   : u8       (0 without one. The lowest three bits are the stretch,
+//!                       the next two how often the hunters may still die, and
+//!                       the rest how many of them the others wait for)
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -24,10 +27,9 @@ const assert = std.debug.assert;
 const farms = @import("farm.zig");
 const limits = @import("../limits.zig");
 const plans = @import("plan.zig");
+const trails = @import("trail.zig");
 
-pub const BYTES: u32 = 20;
-/// All that version 3 had to say. It knew no boss.
-const BYTES_MIN: u32 = 19;
+pub const BYTES: u32 = 21;
 
 comptime {
     assert(BYTES <= limits.MAX_NEWS_BYTES);
@@ -44,11 +46,15 @@ pub const News = struct {
     field: u32,
     /// Without the host, who knows. A guest counts its own shots.
     worn: u8,
-    /// A guest cannot tell from the level, because an older host has none.
     boss: bool,
     /// Null for hogs that live.
     zombies: ?Zombies,
+    /// Null on a level that is no trail.
+    trail: ?Trail,
 };
+
+/// `chances` are as for the zombies.
+pub const Trail = packed struct(u8) { stretch: u3, chances: u2, waiting: u3 };
 
 pub const Zombies = struct {
     /// How many more deaths the hunters can afford, the one that ends the level
@@ -60,7 +66,6 @@ pub const Zombies = struct {
 const BOSS: u8 = 1;
 const UNDEAD: u2 = 2;
 
-/// An older guest looks for 1 and nothing else, so to it zombies are hogs.
 fn kindOf(news: *const News) u8 {
     const zombies = news.zombies orelse return if (news.boss) BOSS else 0;
     assert(!news.boss);
@@ -84,14 +89,17 @@ pub fn write(news: *const News) [BYTES]u8 {
     std.mem.writeInt(u32, wire[14..18], news.field, .little);
     wire[18] = news.worn;
     wire[19] = kindOf(news);
+    wire[20] = if (news.trail) |trail| @bitCast(trail) else 0;
+    if (news.trail) |trail| assert(trail.stretch > 0);
     return wire;
 }
 
 /// Null for anything a server would not send. The packet decides every byte,
 /// so nothing in it is asserted.
 pub fn read(wire: []const u8) ?News {
-    if (wire.len < BYTES_MIN) return null;
-    const kind = if (wire.len > BYTES_MIN) wire[19] else 0;
+    if (wire.len < BYTES) return null;
+    const kind = wire[19];
+    const trail: Trail = @bitCast(wire[20]);
     var news: News = .{
         .level = std.mem.readInt(u16, wire[0..2], .little),
         .farm = undefined,
@@ -100,8 +108,9 @@ pub fn read(wire: []const u8) ?News {
         .worn = wire[18],
         .boss = kind == BOSS,
         .zombies = if (kind & 3 == UNDEAD) .{ .chances = @truncate(kind >> 2), .left = @truncate(kind >> 4) } else null,
+        .trail = if (trail.stretch > 0) trail else null,
     };
-    if (news.level == 0) return null;
+    if (news.level == 0 or trail.stretch > trails.LAST) return null;
     if (news.zombies) |zombies| if (zombies.left > limits.MAX_HOGS) return null;
     for (wire[2..6], 0..) |pair, index| {
         news.farm.left[2 * index] = pair & 15;
@@ -114,18 +123,21 @@ pub fn read(wire: []const u8) ?News {
 const testing = std.testing;
 
 test "hunt news: what was written is read back, and a packet nobody would send is refused" {
-    var news: News = .{ .level = limits.HUNT_LEVELS, .farm = .{ .left = .{ 8, 0, 1, 2, 3, 4, 5, 7 } }, .squeals = .{ 1, 2, 3, 4, 5, 6, 7, 255 }, .field = 0x89AB_CDEF, .worn = 0b0100_0001, .boss = true, .zombies = null };
+    var news: News = .{ .level = limits.HUNT_LEVELS, .farm = .{ .left = .{ 8, 0, 1, 2, 3, 4, 5, 7 } }, .squeals = .{ 1, 2, 3, 4, 5, 6, 7, 255 }, .field = 0x89AB_CDEF, .worn = 0b0100_0001, .boss = true, .zombies = null, .trail = null };
     var wire = write(&news);
     try testing.expectEqualDeep(news, read(&wire).?);
-    try testing.expectEqual(null, read(wire[0 .. BYTES_MIN - 1]));
-    // From a host that knows no boss.
+    try testing.expectEqual(null, read(wire[0 .. BYTES - 1]));
     news.boss = false;
-    try testing.expectEqualDeep(news, read(wire[0..BYTES_MIN]).?);
+    news.trail = .{ .stretch = trails.LAST, .chances = 3, .waiting = 7 };
+    wire = write(&news);
+    try testing.expectEqualDeep(news, read(&wire).?);
+    // Past the end of the trail.
+    wire[20] = trails.LAST + 1;
+    try testing.expectEqual(null, read(&wire));
+    news.trail = null;
     news.zombies = .{ .chances = 3, .left = limits.MAX_HOGS };
     wire = write(&news);
     try testing.expectEqualDeep(news, read(&wire).?);
-    // What a build that only knows the boss makes of it.
-    try testing.expect(wire[19] != BOSS);
     wire[19] = 0x92;
     try testing.expectEqual(null, read(&wire));
     wire[19] = 0;

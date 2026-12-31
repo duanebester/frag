@@ -31,6 +31,7 @@ const pawn = @import("../game/player.zig");
 const plans = @import("plan.zig");
 const peers = @import("../sim/peer_players.zig");
 const rng = @import("../core/rng.zig");
+const trails = @import("trail.zig");
 const vitals = @import("../sim/health.zig");
 const weapons = @import("../sim/weapons.zig");
 
@@ -345,6 +346,22 @@ pub fn restart(self: *Herd) void {
     assert(self.time_left == self.options.match.time_limit_ticks);
 }
 
+/// The next stretch of a trail has taken the place of this one, and the hogs on
+/// it are others. What the herd did so far still counts.
+pub fn scatter(self: *Herd) void {
+    self.leader.initInPlace(self.tick);
+    self.kills_then = self.kills;
+    self.gored_then = self.gored;
+    // The farm is whole again.
+    self.wrecked_then = 0;
+    for (&self.hogs) |*hog| {
+        hog.hp = 0;
+        hog.good = null;
+        hog.bale = null;
+    }
+    assert(self.options.farm.wrecked() == 0);
+}
+
 fn isBoss(self: *const Herd, hog: *const Hog) bool {
     return self.options.has_boss.* and hog == &self.hogs[anatomy.BOSS];
 }
@@ -400,11 +417,11 @@ pub fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.Fram
         ram(self, hog, me);
     }
     decide(self, hog, t);
-    if (hog.mood != .charge and stranded(me.position)) return climbDown(me, t);
+    if (hog.mood != .charge and stranded(self, me.position)) return climbDown(self, me, t);
     if (threatens(hog, t)) return brace(self, hog, me, t);
     if (hog.mood == .raid) hog.goal = approach(self, hog);
     if (hog.mood != .graze and t % FEEL_TICKS == slot % FEEL_TICKS) {
-        const straight = onRamp(me.position) or (closing(self, hog, CLOSING_M) and std.meta.eql(hog.goal, goodAt(self, hog)));
+        const straight = onRamp(self, me.position) or (closing(self, hog, CLOSING_M) and std.meta.eql(hog.goal, goodAt(self, hog)));
         hog.detour = if (straight) 0 else wayAround(self, hog);
     }
     if (closing(self, hog, ramReach(self, hog))) return dash(self, hog, me, t);
@@ -495,7 +512,7 @@ fn victimFor(self: *const Herd, hog: *const Hog) u8 {
         for (self.hogs[0..self.options.count]) |*other| {
             if (other != hog and other.hp > 0 and other.mood == .charge and other.prey == index) rivals += 1;
         }
-        const cost = chargeLeft(hog.position, hunter.position) + CROWD_M * rivals;
+        const cost = chargeLeft(self, hog.position, hunter.position) + CROWD_M * rivals;
         if (cost >= best) continue;
         best = cost;
         victim = @intCast(index);
@@ -631,8 +648,8 @@ fn haunt(self: *const Herd, hog: *Hog, woke: bool) void {
 fn pursue(self: *const Herd, hog: *Hog) void {
     assert(hog.mood == .charge);
     const hunter = preyOf(self, hog);
-    hog.goal = chargeGoal(hog.position, hunter);
-    if (closesIn(hog.position, hunter)) hog.goal = placeAt(self, hog) orelse hunter;
+    hog.goal = chargeGoal(self, hog.position, hunter);
+    if (closesIn(self, hog.position, hunter)) hog.goal = placeAt(self, hog) orelse hunter;
     assert(hog.goal.isFinite());
 }
 
@@ -645,7 +662,7 @@ fn march(self: *const Herd, hog: *Hog) void {
         const over = @as(i32, @bitCast(self.tick -% hog.until)) >= 0;
         if (!over and self.hunters[hog.prey].hp > 0) {
             pursue(self, hog);
-            const there = closesIn(hog.position, preyOf(self, hog)) and flatDistance(hog.position, preyOf(self, hog)) < melee.REACH_M;
+            const there = closesIn(self, hog.position, preyOf(self, hog)) and flatDistance(hog.position, preyOf(self, hog)) < melee.REACH_M;
             if (there and hog.until -% self.tick > BOSS_MAUL_TICKS) hog.until = self.tick +% BOSS_MAUL_TICKS;
             return;
         }
@@ -824,20 +841,21 @@ fn hideSpot(bale: *const plans.Bale, hunter: math.Vec3) math.Vec3 {
 
 /// The next point on the way to the hunter. The stand can only be climbed by
 /// its ramp, which is behind it.
-fn chargeGoal(from: math.Vec3, hunter: math.Vec3) math.Vec3 {
+fn chargeGoal(self: *const Herd, from: math.Vec3, hunter: math.Vec3) math.Vec3 {
     assert(from.isFinite());
     assert(hunter.isFinite());
-    if (onRamp(from)) return math.Vec3.init(0, hog_field.RAMP.top_y + 0.6, from.z());
+    if (self.options.plan.site != .stand) return hunter;
+    if (onRamp(self, from)) return math.Vec3.init(0, hog_field.RAMP.top_y + 0.6, from.z());
     if (@abs(hunter.z() - from.z()) < LEVEL_M) return hunter;
     if (from.y() < CORNER_Y + 1) return math.Vec3.init(0, RAMP_FOOT_Y, from.z());
     return math.Vec3.init(if (from.x() < 0) -CORNER_X else CORNER_X, CORNER_Y, from.z());
 }
 
 /// How far a hog still has to run to the hunter, by the way of `chargeGoal`.
-fn chargeLeft(from: math.Vec3, hunter: math.Vec3) f32 {
-    const goal = chargeGoal(from, hunter);
+fn chargeLeft(self: *const Herd, from: math.Vec3, hunter: math.Vec3) f32 {
+    const goal = chargeGoal(self, from, hunter);
     assert(goal.isFinite());
-    if (onRamp(from) or @abs(hunter.z() - from.z()) < LEVEL_M) return flatDistance(from, hunter);
+    if (self.options.plan.site != .stand or onRamp(self, from) or @abs(hunter.z() - from.z()) < LEVEL_M) return flatDistance(from, hunter);
     const foot = math.Vec3.init(0, RAMP_FOOT_Y, from.z());
     const rest = flatDistance(goal, foot) + flatDistance(foot, hunter);
     assert(rest > 0);
@@ -850,7 +868,7 @@ fn headingOf(self: *const Herd, hog: *const Hog) f32 {
     assert(hog.hp > 0);
     const ahead = headingTo(hog.position, hog.goal);
     // The ramp and the deck are too narrow for that.
-    if ((hog.mood != .charge and hog.mood != .fight) or onRamp(hog.position) or hog.position.z() > LEVEL_M - anatomy.GROUND_Z) return ahead;
+    if ((hog.mood != .charge and hog.mood != .fight) or onRamp(self, hog.position) or hog.position.z() > LEVEL_M - anatomy.GROUND_Z) return ahead;
     var way = math.Vec3.init(@cos(ahead), @sin(ahead), 0);
     for (self.hogs[0..self.options.count]) |*other| {
         if (other == hog or other.hp == 0) continue;
@@ -864,10 +882,10 @@ fn headingOf(self: *const Herd, hog: *const Hog) f32 {
 }
 
 /// Whether a hog has only the hunter ahead of it, and no more ramp.
-fn closesIn(position: math.Vec3, hunter: math.Vec3) bool {
+fn closesIn(self: *const Herd, position: math.Vec3, hunter: math.Vec3) bool {
     assert(position.isFinite());
     assert(hunter.isFinite());
-    return @abs(hunter.z() - position.z()) < if (onRamp(position)) NEAR_LEVEL_M else LEVEL_M;
+    return @abs(hunter.z() - position.z()) < if (onRamp(self, position)) NEAR_LEVEL_M else LEVEL_M;
 }
 
 /// From where a hog attacks: straight on, or from the hunter's side if
@@ -875,12 +893,12 @@ fn closesIn(position: math.Vec3, hunter: math.Vec3) bool {
 fn placeAt(self: *const Herd, hog: *const Hog) ?math.Vec3 {
     const hunter = preyOf(self, hog);
     assert(hog.mood == .charge);
-    assert(closesIn(hog.position, hunter));
+    assert(closesIn(self, hog.position, hunter));
     const mine = flatDistance(hog.position, hunter);
     if (mine < melee.REACH_M) return hunter;
     var first: ?*const Hog = null;
     for (self.hogs[0..self.options.count]) |*other| {
-        if (other == hog or other.hp == 0 or !closesIn(other.position, hunter)) continue;
+        if (other == hog or other.hp == 0 or !closesIn(self, other.position, hunter)) continue;
         const near = flatDistance(other.position, hunter);
         if (near < mine and (first == null or near < flatDistance(first.?.position, hunter))) first = other;
     }
@@ -905,13 +923,13 @@ fn placeAt(self: *const Herd, hog: *const Hog) ?math.Vec3 {
 fn chargePace(self: *const Herd, hog: *const Hog) f32 {
     assert(hog.mood == .charge);
     const hunter = preyOf(self, hog);
-    if (closesIn(hog.position, hunter) and placeAt(self, hog) != null) return 1;
-    const left = chargeLeft(hog.position, hunter);
+    if (closesIn(self, hog.position, hunter) and placeAt(self, hog) != null) return 1;
+    const left = chargeLeft(self, hog.position, hunter);
     var pace: f32 = 1;
     for (self.hogs[0..self.options.count]) |*other| {
         // Two that wait for each other would need the same hunter in mind.
         if (other == hog or other.hp == 0 or other.mood != .charge or other.prey != hog.prey) continue;
-        const others = chargeLeft(other.position, hunter);
+        const others = chargeLeft(self, other.position, hunter);
         if (others > left or (others == left and @intFromPtr(other) > @intFromPtr(hog))) continue;
         pace = @min(pace, (flatDistance(other.position, hog.position) - HOLD_M) / (SPACE_M - HOLD_M));
     }
@@ -920,21 +938,22 @@ fn chargePace(self: *const Herd, hog: *const Hog) f32 {
 }
 
 /// Up on the deck or on the ramp. Only a charge has any business there.
-fn stranded(position: math.Vec3) bool {
+fn stranded(self: *const Herd, position: math.Vec3) bool {
     assert(position.isFinite());
+    if (self.options.plan.site != .stand) return false;
     const on_deck = position.z() > ALOFT_Z;
-    return on_deck or (onRamp(position) and position.y() > RAMP_FOOT_Y + ARRIVED_M);
+    return on_deck or (onRamp(self, position) and position.y() > RAMP_FOOT_Y + ARRIVED_M);
 }
 
 /// Walk to the top of the ramp and down. The rays that keep a hog off things
 /// would only show it the rails.
-fn climbDown(me: *const pawn.Player, t: u32) input_state.FrameCommand {
-    assert(stranded(me.position));
+fn climbDown(self: *const Herd, me: *const pawn.Player, t: u32) input_state.FrameCommand {
+    assert(stranded(self, me.position));
     var command = input_state.zero_command;
     command.view_tick = t;
     const top = math.Vec3.init(0, hog_field.RAMP.top_y + 0.7, me.position.z());
     const lined_up = @abs(me.position.x()) < 0.45;
-    const goal = if (lined_up or onRamp(me.position)) math.Vec3.init(0, RAMP_FOOT_Y - ARRIVED_M, me.position.z()) else top;
+    const goal = if (lined_up or onRamp(self, me.position)) math.Vec3.init(0, RAMP_FOOT_Y - ARRIVED_M, me.position.z()) else top;
     const turn = std.math.wrap(headingTo(me.position, goal) - me.yaw, std.math.pi);
     command.mouse_delta_x = points(turn, BOLT_TURN_RAD_S);
     command.mouse_delta_y = points(-me.pitch, NOD_RAD_S);
@@ -942,10 +961,11 @@ fn climbDown(me: *const pawn.Player, t: u32) input_state.FrameCommand {
     return command;
 }
 
-/// On the ramp, or in front of its foot and about to be.
-fn onRamp(position: math.Vec3) bool {
+/// On the ramp, or in front of its foot and about to be. On a trail there is
+/// none.
+fn onRamp(self: *const Herd, position: math.Vec3) bool {
     assert(position.isFinite());
-    return @abs(position.x()) < hog_field.RAMP.half and position.y() < hog_field.RAMP.top_y;
+    return self.options.plan.site == .stand and @abs(position.x()) < hog_field.RAMP.half and position.y() < hog_field.RAMP.top_y;
 }
 
 /// Look once per tick at every hunter, and where their bullets went.
@@ -1012,6 +1032,10 @@ fn lead(self: *Herd, t: u32) void {
         _ = advise(self, null);
         return;
     }
+    if (trails.orderAt(self.options.plan.site)) |order| {
+        self.leader.order = order;
+        return;
+    }
     const sight = look(self, t);
     const advice = advise(self, &sight);
     const before = self.leader.order;
@@ -1051,7 +1075,7 @@ fn muster(self: *Herd, ready: u32) void {
         for (self.hogs[0..self.options.count]) |*hog| {
             // Whoever has been sent is no longer hidden.
             if (!hidden(hog)) continue;
-            if (nearest) |other| if (chargeLeft(hog.position, preyOf(self, hog)) >= chargeLeft(other.position, preyOf(self, other))) continue;
+            if (nearest) |other| if (chargeLeft(self, hog.position, preyOf(self, hog)) >= chargeLeft(self, other.position, preyOf(self, other))) continue;
             nearest = hog;
         }
         nearest.?.prey = victimFor(self, nearest.?);
@@ -1078,7 +1102,10 @@ fn closeLevel(self: *Herd) void {
     noteAttack(self, self.leader.order);
     const state = self.options.match;
     assert(state.time_left_ticks <= state.time_limit_ticks);
-    const won = self.options.farm.lost();
+    // The herd also wins a trail that the hunters do not get to the end of. Its
+    // first slot stands for all of it.
+    const won = state.leader_slot < limits.MAX_HOGS;
+    if (self.options.farm.lost()) assert(won);
     self.options.memory.closeLevel(.{ .won = won, .kills = self.kills });
     self.outcome = .{ .won = won, .kills = self.kills, .wrecked = self.options.farm.wrecked(), .gored = self.gored, .seconds = (state.time_limit_ticks - state.time_left_ticks) / HZ };
     self.closed = true;
@@ -1298,7 +1325,8 @@ fn decide(self: *const Herd, hog: *Hog, t: u32) void {
     // Compared as a difference, which survives the tick's wrap.
     const over = @as(i32, @bitCast(t -% hog.until)) >= 0;
     if (hog.mood == .graze) {
-        if (over) wander(self, hog, t);
+        // One in an ambush stays where the hunter has to pass it.
+        if (over and self.options.plan.site != .ambush) wander(self, hog, t);
         return;
     }
     if (t % HZ == 0) {
@@ -1308,7 +1336,7 @@ fn decide(self: *const Herd, hog: *Hog, t: u32) void {
         const waiting = threatens(hog, t) or closing(self, hog, ramReach(self, hog) + bodies.TOUCH_M) or (hog.mood == .cover and flatDistance(hog.position, hog.goal) < HIDDEN_M);
         // Those who charge jostle around the stand or keep their distance, and
         // that sorts itself out.
-        const jostling = hog.mood == .charge and (hog.position.y() < STAND_Y or chargePace(self, hog) < 1);
+        const jostling = hog.mood == .charge and ((self.options.plan.site == .stand and hog.position.y() < STAND_Y) or chargePace(self, hog) < 1);
         if (stuck and !waiting and !jostling) {
             if (hog.mood == .wander) return settle(hog, hog.position, t);
             bolt(self, hog, hog.prey, t);
@@ -1671,6 +1699,24 @@ test "hog: left alone it grazes and wanders, on the field and never stuck" {
     for (grazed, walked) |eating, way| {
         try testing.expect(eating > 30 * HZ);
         try testing.expect(way > 25);
+    }
+}
+
+test "hog: an ambush lies in the wheat until the hunter comes by, then goes for him" {
+    for (0..12) |seed| {
+        const meadow = try Meadow.initOn(&plans.forSite(.farm, .ambush, seed), 3, seed);
+        defer testing.allocator.destroy(meadow);
+        // However long he takes to set out.
+        for (0..60 * HZ) |_| meadow.step();
+        for (meadow.herd.hogs[0..3], 0..) |*hog, index| {
+            const lair = meadow.level.plan.entry(index);
+            try testing.expect(flatDistance(hog.position, math.Vec3.init(lair.x, lair.y, 0)) < 1);
+            try testing.expect(@abs(hog.position.x() - plans.trackX(hog.position.y())) < 8);
+        }
+        const first = &meadow.herd.hogs[0];
+        meadow.hunter.position = math.Vec3.init(plans.trackX(first.position.y() - 8), first.position.y() - 8, first.position.z());
+        for (0..HZ) |_| meadow.step();
+        try testing.expectEqual(.fight, first.mood);
     }
 }
 

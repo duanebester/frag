@@ -16,6 +16,7 @@ const memories = @import("memory.zig");
 const plans = @import("plan.zig");
 const shaders = @import("shaders.zig");
 const terrains = @import("terrain.zig");
+const trails = @import("trail.zig");
 const vision = @import("vision.zig");
 const vitals = @import("../sim/health.zig");
 const wears = @import("wear.zig");
@@ -126,7 +127,7 @@ pub const Hunt = struct {
         self.victory_len = 0;
     }
 
-    /// Begin with another level than the first. Call before the engine starts.
+    /// Begin with this level. Call before the engine starts.
     pub fn startOn(self: *Hunt, level: u32) void {
         assert(self.shooter == null);
         assert(level <= limits.ZOMBIE_LEVEL);
@@ -264,7 +265,7 @@ fn press(context: *anyopaque, state: *commands.InputState, now_ns: u64) void {
             self.victory_len = @intCast(words.len);
         }
         show(self, shooter, now_ns);
-        self.score_len = @intCast(writeScore(&self.score, &.{ .wrecks = self.round.farm.wrecked(), .chances = if (self.round.undead) self.round.chances else null, .hogs = self.round.living, .quiet = if (state.settings.suppressor) self.round.wear.left[0] else null }).len);
+        self.score_len = @intCast(writeScore(&self.score, &.{ .wrecks = self.round.farm.wrecked(), .chances = if (self.round.undead or self.round.walk.walks()) self.round.chances else null, .stretch = self.round.walk.stretch, .hogs = self.round.living, .quiet = if (state.settings.suppressor) self.round.wear.left[0] else null }).len);
     }
     const has_lamp = state.settings.flashlight;
     if (!has_lamp and self.seeing == .lamp) self.seeing = .eyes;
@@ -334,12 +335,24 @@ fn notice(context: *const anyopaque, now_ns: u64) ?[]const u8 {
     if (self.shared and self.shooter == null) return "NO NETWORK. START THE APP AGAIN";
     const shooter = self.shooter orelse return null;
     const state = &shooter.sim.match;
-    const played_ticks = state.time_limit_ticks - state.time_left_ticks;
-    if (state.phase == .over or played_ticks >= NOTICE_TICKS) return null;
+    if (state.phase == .over) return null;
+    const walk = &self.round.walk;
+    if (walk.waiting > 0) return waiting_words[walk.waiting - 1];
+    const began = if (walk.walks()) walk.entered else state.time_limit_ticks;
+    // On a client the news may be a moment ahead of the clock.
+    if (began -| state.time_left_ticks >= NOTICE_TICKS) return null;
+    if (walk.walks()) return walk.here().words;
     if (self.round.undead) return "THE DEAD ARE BACK, AND THEY WANT YOU";
     if (self.round.boss_hp == 0) return null;
     return if (self.round.level.plan.land == .farm) "THE BOSS HOG IS COMING FOR THE FARM" else "THE BOSS HOG IS COMING FOR THE CAMP";
 }
+
+/// Written out ahead, because the words have to outlast the call.
+const waiting_words = words: {
+    var words: [limits.MAX_HUNTERS - 1][]const u8 = undefined;
+    for (&words, 1..) |*line, count| line.* = std.fmt.comptimePrint("WAITING FOR {d} HUNTER{s} AT THE GATE", .{ count, if (count == 1) "" else "S" });
+    break :words words;
+};
 
 /// The boss while it lives.
 fn foeOf(context: *const anyopaque) ?combat_hud.Foe {
@@ -377,8 +390,11 @@ fn heardAt(ear: math.Vec3, from: math.Vec3) math.Vec3 {
 fn marksOf(context: *const anyopaque) []const combat_hud.Mark {
     const self: *const Hunt = @ptrCast(@alignCast(context));
     assert(self.round.level_number > 0);
-    // Zombies do not touch the farm.
-    return if (self.round.undead) &.{} else &self.marks;
+    // Zombies do not touch the farm, and only on two stretches of a trail does
+    // it matter.
+    const walk = &self.round.walk;
+    const matters = !walk.walks() or walk.here().site == .yard or walk.here().site == .stand;
+    return if (self.round.undead or !matters) &.{} else &self.marks;
 }
 
 /// A whole farm, from west to east as the hunter sees it from the stand.
@@ -422,6 +438,7 @@ fn verdict(context: *const anyopaque) ?[]const u8 {
         return successOf(&self.round);
     }
     const camp = self.round.level.plan.land != .farm;
+    if (self.round.walk.hasGate() or (self.round.walk.walks() and self.round.chances == 0)) return "THE HERD STOPPED YOU ON THE TRAIL";
     if (self.round.farm.lost()) return if (camp) "THE HERD WRECKED THE CAMP" else "THE HERD WRECKED THE FARM";
     return if (self.victory_len > 0) self.victory[0..self.victory_len] else successOf(&self.round);
 }
@@ -430,6 +447,7 @@ fn verdict(context: *const anyopaque) ?[]const u8 {
 fn successOf(round: *const rounds.Round) []const u8 {
     assert(round.living <= limits.MAX_HOGS);
     if (round.undead) return if (round.living == 0) "NOW THEY ARE DEAD FOR GOOD" else "YOU LIVED THROUGH THE NIGHT";
+    if (round.walk.walks()) return "YOU MADE IT DOWN THE TRAIL";
     if (round.living == 0) return "YOU SHOT THE WHOLE HERD";
     return if (round.level.plan.land != .farm) "THE CAMP STILL STANDS" else "THE FARM STILL STANDS";
 }
@@ -468,20 +486,24 @@ fn note(context: *const anyopaque, now_ns: u64) ?[]const u8 {
     return self.seeing.note();
 }
 
-const SCORE_BYTES: u32 = 64;
+const SCORE_BYTES: u32 = 80;
 const VICTORY_BYTES: u32 = 64;
 /// `quiet` is what the suppressor still muffles, or null for a hunter without.
 /// `chances` is how often the hunters may still die, or null if it does not
-/// matter.
-const Score = struct { wrecks: u32, chances: ?u2, hogs: u32, quiet: ?u8 };
+/// matter, and `stretch` how far along a trail they are, or 0.
+const Score = struct { wrecks: u32, chances: ?u2, stretch: u8 = 0, hogs: u32, quiet: ?u8 };
 
 fn writeScore(buffer: *[SCORE_BYTES]u8, score: *const Score) []const u8 {
     assert(score.hogs <= limits.MAX_HOGS);
     var writer: std.Io.Writer = .fixed(buffer);
-    // The longest line has 54 letters.
+    // The longest line has 67 letters.
     const more = if (score.hogs == 1) "" else "S";
     if (score.chances) |chances| {
-        writer.print("{d} ZOMBIE{s} LEFT     {d} {s}", .{ score.hogs, more, chances, if (chances == 1) "LIFE" else "LIVES" }) catch unreachable;
+        if (score.stretch > 0) writer.print("TRAIL {d} OF {d}     ", .{ score.stretch, trails.LAST }) catch unreachable;
+        if (score.stretch > 0 and score.stretch < trails.LAST and score.hogs == 0) {
+            writer.writeAll("GO TO THE GATE") catch unreachable;
+        } else writer.print("{d} {s}{s} LEFT", .{ score.hogs, if (score.stretch > 0) "HOG" else "ZOMBIE", more }) catch unreachable;
+        writer.print("     {d} {s}", .{ chances, if (chances == 1) "LIFE" else "LIVES" }) catch unreachable;
     } else writer.print("WRECKED {d} OF {d}     {d} HOG{s} LEFT", .{ @min(score.wrecks, farms.WRECKS_TO_WIN), farms.WRECKS_TO_WIN, score.hogs, more }) catch unreachable;
     if (score.quiet) |left| {
         assert(left <= wears.SHOTS);
@@ -543,6 +565,9 @@ test "hunt: one press changes the light or the goggles once, says so for a momen
 test "hunt: the line on the farm and the herd names the suppressor only for who wears one" {
     var buffer: [SCORE_BYTES]u8 = undefined;
     try testing.expectEqualStrings("8 ZOMBIES LEFT     1 LIFE     43 QUIET SHOTS", writeScore(&buffer, &.{ .wrecks = 0, .chances = 1, .hogs = 8, .quiet = 43 }));
+    try testing.expectEqualStrings("TRAIL 3 OF 4     8 HOGS LEFT     3 LIVES     SUPPRESSOR WORN OUT", writeScore(&buffer, &.{ .wrecks = 0, .chances = 3, .stretch = 3, .hogs = 8, .quiet = 0 }));
+    try testing.expectEqualStrings("TRAIL 3 OF 4     GO TO THE GATE     1 LIFE", writeScore(&buffer, &.{ .wrecks = 0, .chances = 1, .stretch = 3, .hogs = 0, .quiet = null }));
+    try testing.expectEqualStrings("TRAIL 4 OF 4     0 HOGS LEFT     1 LIFE", writeScore(&buffer, &.{ .wrecks = 0, .chances = 1, .stretch = 4, .hogs = 0, .quiet = null }));
     try testing.expectEqualStrings("WRECKED 0 OF 5     1 HOG LEFT", writeScore(&buffer, &.{ .wrecks = 0, .chances = null, .hogs = 1, .quiet = null }));
     try testing.expectEqualStrings("WRECKED 2 OF 5     8 HOGS LEFT     43 QUIET SHOTS", writeScore(&buffer, &.{ .wrecks = 2, .chances = null, .hogs = 8, .quiet = 43 }));
     try testing.expectEqualStrings("WRECKED 5 OF 5     8 HOGS LEFT     SUPPRESSOR WORN OUT", writeScore(&buffer, &.{ .wrecks = 7, .chances = null, .hogs = 8, .quiet = 0 }));

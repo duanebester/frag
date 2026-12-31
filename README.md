@@ -239,6 +239,18 @@ It snows there when it would rain elsewhere. All three play by the same rules,
 and neither water nor snow slows anybody. The flashlight shows things in their
 own colors, but only ahead of you and up to about 40 m, and nobody else sees it.
 
+The first level is a trail that you walk instead of a farm that you guard. It has
+four stretches: hogs waiting in the wheat beside the track, a farm that is being
+raided, a marsh with hogs at the creek, and a last stand. The first three have a
+gate at the far end. Walk up to the gate and the next stretch takes this
+one's place at once. It is made up at that moment and depends on how you did: a
+hog fewer if somebody died, a hog more if you crossed unhurt in under 30 seconds.
+You need not shoot the hogs on the way, but those on the last stretch you do.
+All hunters together have three deaths, and the one who dies starts the stretch
+again. Half the farm still standing when you leave it gives a lost one back. The
+gate opens when every living hunter is there, or 20 seconds after the first. The
+12 minutes are for the whole trail.
+
 From the second level on the weather changes too: a level may stay clear, cloud
 over, turn foggy or rain, and that may start or pass while you play. It is the
 same for everybody in a game. Fog hides the far lanes from your eyes, but not
@@ -255,7 +267,7 @@ when you have shot every hog, or if the farm still stands when time runs out.
 Hogs come in several sizes. One round to the head kills any of them but
 the boss, and so do two to the body, from any gun. After the first a hog limps at half your speed.
 A hog you shoot stays dead until the next level, and the last one comes for
-you instead of hiding. Every level after the first is a new field, made up
+you instead of hiding. Every level is a new field, made up
 while the scoreboard is showing.
 
 The last level of each day, the 4th, 8th and 12th, has a boss hog. It is

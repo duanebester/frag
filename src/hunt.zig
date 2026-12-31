@@ -39,7 +39,7 @@ pub fn main(init: std.process.Init) !void {
     const memory: memories.Memory = if (home.len > 0) try memories.load(init.io, init.gpa, init.arena.allocator(), home) else .{};
     hunt.initInPlace(adviser, &memory, if (home.len > 0) .{ .io = init.io, .home = home } else null, net_config.mode != .offline);
     defer hunt.deinit();
-    if (net_config.level) |level| hunt.startOn(level);
+    hunt.startOn(net_config.level orelse 1);
     const game = hunt.game();
     return launch.run(init, &.{
         .net_config = net_config,

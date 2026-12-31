@@ -53,10 +53,10 @@ pub const TRACK_HALF: f32 = 1.7;
 /// Around the stand's foot.
 pub const CLEARING: struct { y: f32, radius: f32 } = .{ .y = 8, .radius = 7 };
 
-fn trackX(y: f32) f32 {
-    assert(std.math.isFinite(y));
-    return 3.5 * @sin(y * 0.05 + 0.6) - 2;
-}
+/// On a trail: the gate in the north hedge, and where hunters start in front of
+/// the one in the south.
+pub const GATE: struct { x: f32, y: f32, half: f32 } = .{ .x = plans.trackX(NORTH - HEDGE_DEEP), .y = NORTH - HEDGE_DEEP, .half = 2.4 };
+pub const START: Vec3 = v(plans.trackX(-9), -9, 1);
 
 const Solid = struct { brush: bake.BrushDesc, paint: Paint };
 
@@ -71,14 +71,16 @@ const TRUNK_RADIUS: f32 = 0.5;
 /// that no tree, however wide, hides what is on the ground behind it.
 const BRANCHES_Z: f32 = 4.6;
 
-/// The same on every field: the ground, the hedge and the stand.
-const fixed = [_]Solid{
+/// The same on every field: the ground and the hedge.
+const shell = [_]Solid{
     box(v(-EAST, SOUTH, -0.5), v(EAST, NORTH, 0), .ground),
     box(v(-EAST, SOUTH, 0), v(EAST, SOUTH + HEDGE_DEEP, HEDGE_HIGH), .leaf_dark),
     box(v(-EAST, NORTH - HEDGE_DEEP, 0), v(EAST, NORTH, HEDGE_HIGH), .leaf_dark),
     box(v(-EAST, SOUTH + HEDGE_DEEP, 0), v(-EAST + HEDGE_DEEP, NORTH - HEDGE_DEEP, HEDGE_HIGH), .leaf_dark),
     box(v(EAST - HEDGE_DEEP, SOUTH + HEDGE_DEEP, 0), v(EAST, NORTH - HEDGE_DEEP, HEDGE_HIGH), .leaf_dark),
-    // The stand: a deck, the ramp up to it from behind, and rails.
+};
+/// The stand: a deck, the ramp up to it from behind, and rails.
+const stand = [_]Solid{
     box(v(-2.6, -3, DECK - 0.2), v(2.6, 0.9, DECK), .timber),
     .{ .brush = .{ .wedge = .{ .min = v(-RAMP.half, RAMP.foot_y, 0), .max = v(RAMP.half, RAMP.top_y, DECK), .rising_axis = .y } }, .paint = .timber },
     box(v(-2.6, 0.72, DECK + 0.76), v(2.6, 0.84, DECK + 0.88), .timber),
@@ -89,8 +91,37 @@ const fixed = [_]Solid{
     box(v(-2.6, -3, 0), v(-2.44, -2.84, DECK + 0.76), .timber),
     box(v(2.44, -3, 0), v(2.6, -2.84, DECK + 0.76), .timber),
 };
+/// What a trail has instead: two gates, and a cart to climb on, where no hog
+/// gets at a hunter. The gates stand before the hedge and are as solid, because
+/// nobody walks through one: the next field takes the place of this one.
+const gates = gateAt(GATE.x, GATE.y, -1) ++ gateAt(START.x(), SOUTH + HEDGE_DEEP, 1) ++ [_]Solid{
+    box(v(4.6, 4.4, 0), v(7.2, 6, 1.1), .timber),
+};
+comptime {
+    // Every field has the same number of solids, whatever it is for.
+    assert(gates.len == stand.len);
+}
+
+/// Posts, a beam across them and a red door, `side` of the hedge at `y`.
+fn gateAt(x: f32, y: f32, side: f32) [4]Solid {
+    assert(@abs(side) == 1);
+    const Slab = struct {
+        fn of(from: f32, to: f32, edge: f32, deep: f32, low: f32, high: f32, paint: Paint) Solid {
+            return box(v(from, @min(edge, edge + deep), low), v(to, @max(edge, edge + deep), high), paint);
+        }
+    };
+    return .{
+        Slab.of(x - GATE.half - 0.4, x - GATE.half, y, 0.8 * side, 0, 3.7, .trim),
+        Slab.of(x + GATE.half, x + GATE.half + 0.4, y, 0.8 * side, 0, 3.7, .trim),
+        Slab.of(x - GATE.half - 0.7, x + GATE.half + 0.7, y, 0.85 * side, 3.7, 4.05, .trim),
+        // In front of the leaves that hang out of the hedge.
+        Slab.of(x - GATE.half, x + GATE.half, y, 0.65 * side, 0, 2.7, .barn),
+    };
+}
+
+const FIXED: u32 = shell.len + stand.len;
 /// The goods come last, so that their triangles are the end of the mesh.
-const FIRST_GOOD: u32 = fixed.len + plans.BALES + plans.TREES;
+const FIRST_GOOD: u32 = FIXED + plans.BALES + plans.TREES;
 const SOLIDS: u32 = FIRST_GOOD + plans.GOODS;
 
 /// A plan as the engine's map. It points into itself, so it must not move.
@@ -105,11 +136,11 @@ pub const Level = struct {
 
     pub noinline fn initInPlace(self: *Level, plan: *const plans.Plan) void {
         self.plan = plan.*;
-        self.solids[0..fixed.len].* = fixed;
-        for (self.solids[fixed.len..][0..plans.BALES], &plan.bales) |*solid, at| {
+        self.solids[0..FIXED].* = shell ++ if (plan.site == .stand) stand else gates;
+        for (self.solids[FIXED..][0..plans.BALES], &plan.bales) |*solid, at| {
             solid.* = .{ .brush = .{ .cylinder = .{ .center = v(at.x, at.y, 0), .radius = BALE_RADIUS, .height = BALE_HIGH, .segments = 12 } }, .paint = .hay };
         }
-        for (self.solids[fixed.len + plans.BALES ..][0..plans.TREES], &plan.trees) |*solid, at| {
+        for (self.solids[FIXED + plans.BALES ..][0..plans.TREES], &plan.trees) |*solid, at| {
             // Up into the leaves. This is also the top of the map, which has
             // to be above the head of a hunter on the stand.
             solid.* = .{ .brush = .{ .cylinder = .{ .center = v(at.x, at.y, 0), .radius = TRUNK_RADIUS, .height = BRANCHES_Z + 0.8, .segments = 7 } }, .paint = .trunk };
@@ -120,7 +151,7 @@ pub const Level = struct {
         }
         for (&self.solids, &self.brushes) |*solid, *brush| brush.* = solid.brush;
         // The hunter's, then the hogs' (`rules.spotFor`).
-        self.spawns[0] = STAND;
+        self.spawns[0] = if (plan.site == .stand) STAND else START;
         for (self.spawns[1..], 0..) |*spawn, index| {
             const at = plan.entry(index);
             spawn.* = v(at.x, at.y, 1);
@@ -929,7 +960,7 @@ const TUFT_SPACING_M: f32 = 0.40;
 fn sown(plan: *const plans.Plan, x: f32, y: f32) bool {
     if (@abs(x) > EAST - HEDGE_DEEP or y < SOUTH + HEDGE_DEEP or y > NORTH - HEDGE_DEEP) return false;
     for (&plan.lanes) |*lane| if (@abs(y - plans.laneY(lane, x)) < lane.half) return false;
-    if (@abs(x - trackX(y)) < TRACK_HALF) return false;
+    if (@abs(x - plans.trackX(y)) < TRACK_HALF) return false;
     if (@abs(x) < 4 and y < 3) return false;
     for (&plan.bales) |*bale| if (@abs(x - bale.x) < BALE_RADIUS and @abs(y - bale.y) < BALE_RADIUS) return false;
     // A stalk would stick out of a bush.
@@ -982,18 +1013,26 @@ const Built = struct {
 test "hog field: on any field every spawn has room, goods are in sight and a band is not" {
     // Against the real collision mesh: hogs must start in the open, the
     // hunter must be able to guard what the herd wrecks, and a hog behind
-    // either row has to be hidden from the stand.
+    // either row has to be hidden from the stand. On a trail he has to have room
+    // in front of both gates instead, and may not start below the ground.
     const built = try testing.allocator.create(Built);
     defer testing.allocator.destroy(built);
     const eye = v(0, -0.6, DECK + 1.6);
     for (0..60) |seed| {
-        const plan = if (seed == 0) plans.harvest() else plans.fromSeed(@fromBackingInt(@intCast(seed % 3)), seed);
+        const plan = if (seed == 0) plans.harvest() else plans.forSite(@fromBackingInt(@intCast(seed % 3)), @fromBackingInt(@intCast(seed / 3 % 4)), seed);
         try built.build(&plan);
         for (built.level.spawns[1..]) |spawn| {
             for ([_]Vec3{ Vec3.x_axis, Vec3.y_axis, Vec3.x_axis.neg(), Vec3.y_axis.neg() }) |way| {
                 try testing.expect(built.sees(spawn, spawn.add(way.scale(1.5)), 0));
             }
             try testing.expect(!built.sees(spawn, spawn.sub(v(0, 0, 1.1)), 0));
+        }
+        if (plan.site != .stand) {
+            for ([_]Vec3{ START, v(GATE.x, GATE.y - 1, 1) }) |place| {
+                for ([_]f32{ -2, 2 }) |aside| try testing.expect(built.sees(place, place.add(v(aside, 0, 0)), 0));
+                try testing.expect(!built.sees(place, place.sub(v(0, 0, 1.1)), 0));
+            }
+            continue;
         }
         for (&plan.goods) |good| {
             const top = v(good.x, good.y, shapeOf(good.ware).z() + 0.05);

@@ -21,8 +21,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-pub const SPEAKS: u16 = 5;
-pub const OLDEST: u16 = 3;
+pub const SPEAKS: u16 = 6;
+pub const OLDEST: u16 = 6;
 
 comptime {
     // 0 stands for the builds from before there were versions.

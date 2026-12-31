@@ -6,6 +6,7 @@ const std = @import("std");
 const testing = std.testing;
 
 const farms = @import("farm.zig");
+const hog_field = @import("hog_field.zig");
 const newspaper = @import("news.zig");
 const rounds = @import("round.zig");
 const rules = @import("rules.zig");
@@ -18,6 +19,7 @@ const geom = @import("../geom/comptime.zig");
 const limits = @import("../limits.zig");
 const map_bake = @import("../geom/bake.zig");
 const maps = @import("../maps/maps.zig");
+const math = @import("../core/math.zig");
 const net_cli = @import("../net/cli.zig");
 const network = @import("../net/net.zig");
 const referee = @import("../sim/systems/match.zig");
@@ -131,6 +133,8 @@ const Party = struct {
             try testing.expectEqual(host.forecast, phone.round.forecast);
             try testing.expectEqual(host.level_number, phone.round.level_number);
             try testing.expectEqual(host.has_boss, phone.round.has_boss);
+            try testing.expectEqual(host.walk.stretch, phone.round.walk.stretch);
+            try testing.expectEqual(host.chances, phone.round.chances);
             try testing.expectEqual(host.boss_hp, phone.round.boss_hp);
             // The same rules, so the boss is as large for whoever shoots at it
             // as it is drawn.
@@ -350,8 +354,91 @@ test "hunt: who has won every level meets the zombies, which die three times and
     // Then it is the first morning.
     party.run(limits.MATCH_OVER_TICKS);
     try testing.expectEqual(1, round.level_number);
-    try testing.expectEqual(limits.MAX_HOGS, guest.living);
+    try testing.expectEqual(3, guest.living);
     try party.expectOneHunt();
+}
+
+test "hunt: people walk a trail together, gate by gate, with three deaths for all of them" {
+    const wire = try testing.allocator.create(sim_network.SimNetwork);
+    defer testing.allocator.destroy(wire);
+    sim_network.initInPlace(wire, 7, .{ .latency_ns_min = 2 * std.time.ns_per_ms, .latency_ns_max = 25 * std.time.ns_per_ms, .drop_u16 = 1300, .duplicate_u16 = 600, .corrupt_u16 = 0 });
+    const usual_map = maps.active;
+    defer maps.active = usual_map;
+    var party: Party = .{ .wire = wire, .host = try Phone.init(wire, null), .guests = .{ null, null }, .ticks = 0 };
+    defer party.host.deinit();
+    defer for (party.guests) |guest| if (guest) |phone| phone.deinit();
+    party.guests[0] = try Phone.init(wire, party.host.peer.net.transport.sim_endpoint);
+    const round = &party.host.round;
+    const guest = party.guests[0].?;
+    const sim = &party.host.peer.sim;
+    const friend = &party.host.peer.peer_players.players[limits.MAX_HOGS];
+    party.run(3 * limits.SIM_HZ);
+    party.host.hold();
+    round.jumpTo(2, 98);
+    party.run(limits.SIM_HZ);
+    party.host.hold();
+    round.jumpTo(1, 99);
+    party.runUnharmed(limits.SIM_HZ);
+    try testing.expectEqual(1, round.walk.stretch);
+    try testing.expectEqual(3, round.living);
+    try party.expectOneHunt();
+
+    // Shooting them all does not end it, and one at the gate waits for the other.
+    for (0..3) |slot| kill(sim, @intCast(slot));
+    const gate = math.Vec3.init(hog_field.GATE.x, hog_field.GATE.y - 0.6, 1);
+    sim.player.position = gate;
+    party.runUnharmed(limits.SIM_HZ);
+    try testing.expectEqual(.live, sim.match.phase);
+    try testing.expectEqual(1, round.walk.stretch);
+    try testing.expectEqual(1, guest.round.walk.waiting);
+
+    // One of them died here, so the farm has a hog less. That death counts.
+    die(sim, vitals.HOST_INDEX);
+    party.runUnharmed(vitals.RESPAWN_DELAY_TICKS + limits.SIM_HZ);
+    try testing.expectEqual(2, guest.round.chances);
+    const clock = sim.match.time_left_ticks;
+    const shots = sim.weapon.shots_fired;
+    // Then they hurry on unhurt, which brings a hog more each time.
+    for ([_]u8{ 2, 3, 4 }, [_]u32{ 5, 4, 8 }) |stretch, hogs| {
+        sim.player.position = gate;
+        friend.position = gate.add(math.Vec3.init(2, -1, 0));
+        party.runUnharmed(limits.SIM_HZ / 2);
+        try testing.expectEqual(stretch, round.walk.stretch);
+        try testing.expectEqual(hogs, round.living);
+        try testing.expect(sim.player.position.y() < 0);
+        try testing.expect(guest.peer.sim.player.position.sub(friend.position).length() < 0.5);
+        // The farm still stood, which gave the life back.
+        try testing.expectEqual(@as(u2, if (stretch == 2) 2 else 3), guest.round.chances);
+        try party.expectOneHunt();
+    }
+    // It is one level: the clock and the guns went on.
+    try testing.expect(sim.match.time_left_ticks < clock);
+    try testing.expectEqual(shots, sim.weapon.shots_fired);
+    try testing.expectEqual(.stand, guest.round.level.plan.site);
+
+    // The last stretch is won with its last hog, and the next level has all.
+    for (0..8) |slot| kill(sim, @intCast(slot));
+    party.run(limits.SIM_HZ);
+    try testing.expectEqual(.over, sim.match.phase);
+    try testing.expectEqual(vitals.HOST_INDEX, guest.peer.sim.match.leader_slot);
+    party.run(limits.MATCH_OVER_TICKS);
+    try testing.expectEqual(2, round.level_number);
+    try testing.expectEqual(limits.MAX_HOGS, guest.round.living);
+    try testing.expect(!guest.round.walk.walks());
+    try party.expectOneHunt();
+
+    // Three deaths end a trail wherever it is.
+    party.host.hold();
+    round.jumpTo(1, 100);
+    party.runUnharmed(limits.SIM_HZ);
+    for (0..3) |_| {
+        try testing.expectEqual(.live, sim.match.phase);
+        die(sim, limits.MAX_HOGS);
+        party.runUnharmed(vitals.RESPAWN_DELAY_TICKS + limits.SIM_HZ);
+    }
+    try testing.expectEqual(.over, guest.peer.sim.match.phase);
+    try testing.expectEqual(0, guest.peer.sim.match.leader_slot);
+    try testing.expect(guest.round.undone());
 }
 
 fn kill(sim: *tick.SimState, slot: u32) void {
