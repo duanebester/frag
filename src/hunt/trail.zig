@@ -78,7 +78,7 @@ const DRIVE_MAX: i32 = 2;
 const TOUCH_M: f32 = 1.6;
 const WAIT_M: f32 = 8;
 /// One who does not come holds the others up for no longer than this.
-const PATIENCE_TICKS: u32 = 20 * limits.SIM_HZ;
+pub const PATIENCE_TICKS: u32 = 20 * limits.SIM_HZ;
 
 /// How a stretch went for the hunters.
 pub const Result = struct { deaths: u32, ticks: u32, unhurt: bool };

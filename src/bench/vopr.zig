@@ -89,7 +89,7 @@ const CALM_TICKS: u32 = 3 * limits.SIM_HZ;
 /// noise; a standing client with an idle network has no other excuse.
 /// It matches reconcile's own "in sync" band (`reconcile.zig`); when
 /// that band was ~22 cm, this check caught clients parked 10-22 cm off.
-const PREDICTION_TOLERANCE_M: f32 = 0.01;
+pub const PREDICTION_TOLERANCE_M: f32 = 0.01;
 
 /// Longest a `go_to` step may take: respawning (4 s) and then crossing
 /// the longest route on either map (about 12 s), with room to spare.
@@ -704,7 +704,7 @@ pub fn checkPlaces(course: *Course, positions: *[MAX_SEATS]?math.Vec3, sim: *con
 }
 
 /// Whether a player's axis is buried in, or just passed through, geometry.
-fn insideSolid(bvh: *const accel.Bvh, previous: ?math.Vec3, position: math.Vec3) bool {
+pub fn insideSolid(bvh: *const accel.Bvh, previous: ?math.Vec3, position: math.Vec3) bool {
     assert(position.isFinite());
     assert(bvh.tri_count > 0);
     const half_axis = pawn.PLAYER_HEIGHT * 0.5 - pawn.PLAYER_RADIUS;
@@ -1017,7 +1017,7 @@ fn outcomeOf(crowd: *const crowds.Crowd, server_fingerprint: u64) Outcome {
 /// when the snapshot lacks it. Same tick on both sides: a player standing
 /// on a ramp creeps downhill, so the client's position now is already a
 /// little past an old snapshot that agrees with it.
-fn predictionErrorM(client: *const soak_peer.SoakPeer) ?f32 {
+pub fn predictionErrorM(client: *const soak_peer.SoakPeer) ?f32 {
     assert(!client.is_host);
     const decoded = client.net.latest_decoded orelse return null;
     const my_id = clientPlayerId(client);

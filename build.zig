@@ -357,9 +357,13 @@ pub fn build(b: *std.Build) void {
     // It names its map by a path from here.
     pg_steps.setCwd(b.path("."));
     perf_gate_step.dependOn(&pg_steps.step);
+    const pg_hunt = b.addRunArtifact(pg_vopr_exe);
+    pg_hunt.step.dependOn(b.getInstallStep());
+    pg_hunt.addArgs(&.{ "--match", "hunt", "--base-seed", "0xF4A6", "--seeds", "32" });
+    perf_gate_step.dependOn(&pg_hunt.step);
     // Team matches try out every new layout of the map on all cores, which
     // would spoil anything measured meanwhile. The timings go first.
-    for ([_]*std.Build.Step{ &pg_vopr.step, &pg_teams.step, &pg_messy.step, &pg_steps.step }) |played| {
+    for ([_]*std.Build.Step{ &pg_vopr.step, &pg_teams.step, &pg_messy.step, &pg_steps.step, &pg_hunt.step }) |played| {
         for ([_]*std.Build.Step{ &pg_bench.step, &pg_bot_soak.step, &pg_stress.step, &pg_latency.step }) |timed| played.dependOn(timed);
     }
 
@@ -372,10 +376,14 @@ pub fn build(b: *std.Build) void {
     const tool_options = b.addOptions();
     tool_options.addOption(bool, "log", true);
     for ([_]*std.Build.Module{
-        bench_exe.root_module,  bot_soak_exe.root_module, vopr_exe.root_module,
-        vopr_tests.root_module, score_exe.root_module,    score_tests.root_module,
-        stress_exe.root_module, latency_exe.root_module,  pg_vopr_exe.root_module,
+        bench_exe.root_module,   bot_soak_exe.root_module, score_exe.root_module,
+        score_tests.root_module, stress_exe.root_module,   latency_exe.root_module,
     }) |module| module.addOptions("build_options", tool_options);
+    // The VOPR plays whole games for its own few lines, and theirs would bury
+    // them.
+    const quiet_options = b.addOptions();
+    quiet_options.addOption(bool, "log", false);
+    for ([_]*std.Build.Module{ vopr_exe.root_module, vopr_tests.root_module, pg_vopr_exe.root_module }) |module| module.addOptions("build_options", quiet_options);
 
     // `zig build check-layers` — architectural rot insurance. Scans every
     // `@import` under `src/` and fails if a lower layer reaches up into a

@@ -533,11 +533,14 @@ graph TD
 
 ## Simulate a match
 
-VOPR explores an arena, then plays seeded matches without a window. Its
-online mode exercises the real network code over a simulated connection.
-Team mode runs the offline director and moving geometry. The separate
-`map-score` tool compares bot duels. A passing simulation tells you the
-rules held, not whether a team of four can break a spawn trap.
+VOPR explores an arena, then plays seeded matches without a window. Its online
+mode exercises the real network code over a simulated connection. Team mode runs
+the offline director and moving geometry. Hunt mode plays the hog hunt with up
+to four people whose games crash and lose the host, often just as a field
+changes. It then checks that every guest is in the host's hunt, down to the
+walls and the words on the screen. The separate `map-score` tool compares bot
+duels. A passing simulation tells you the rules held, not whether a team of four
+can break a spawn trap.
 
 ```sh
 # Replay a 4v4 on shifting Skyline with a fixed match seed
@@ -548,6 +551,9 @@ zig build vopr -Doptimize=ReleaseSafe -- --map 42 --connections messy --seed 123
 
 # Crowd people together among low steps, where enemies could sink into each other
 zig build vopr -Doptimize=ReleaseSafe -- --scenario scenarios/step_fight.zon
+
+# Hunt together on random levels while people crash, drop out and come back
+zig build vopr -Doptimize=ReleaseSafe -- --match hunt --seeds 32
 
 # Compare reference arenas with deliberately broken variants
 zig build map-score -Doptimize=ReleaseFast

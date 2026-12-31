@@ -194,6 +194,16 @@ pub fn unbind(self: *SimNetwork, endpoint: socket.Endpoint) void {
     assert(endpointIndex(self, endpoint) == null);
 }
 
+/// Give a new endpoint the address of a closed one, as a program has that starts
+/// again on the same machine. What others send there reaches it from now on.
+pub fn takeOver(self: *SimNetwork, endpoint: socket.Endpoint, closed: socket.Endpoint) void {
+    assert(closed.host_port != 0);
+    assert(endpointIndex(self, closed) == null);
+    const index = endpointIndex(self, endpoint).?;
+    assert(self.inbox_heads[index] == NONE);
+    self.endpoints[index] = closed;
+}
+
 /// Trade an endpoint for a new one on the same machine. A cut link stays
 /// cut: a new socket does not mend the line it goes out on.
 pub fn rebind(self: *SimNetwork, endpoint: socket.Endpoint) socket.Endpoint {

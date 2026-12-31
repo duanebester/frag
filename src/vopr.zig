@@ -24,6 +24,8 @@
 //!                                             and return (bench/crowd.zig)
 //!   zig build vopr -- --match teams           bots, director and moving map
 //!                                             (bench/team_match.zig)
+//!   zig build vopr -- --match hunt            the hog hunt, on all its levels
+//!                                             (bench/hunt_match.zig)
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -32,6 +34,7 @@ const additions = @import("geom/addition.zig");
 const clock = @import("platform/clock.zig");
 const crowds = @import("bench/crowd.zig");
 const drafts = @import("frag/ai/drafts.zig");
+const hunt_match = @import("bench/hunt_match.zig");
 const limits = @import("limits.zig");
 const map_bake = @import("geom/bake.zig");
 const math = @import("core/math.zig");
@@ -50,6 +53,8 @@ const DEFAULT_TICKS: u32 = 2048;
 const DEFAULT_MESSY_TICKS: u32 = 40 * limits.SIM_HZ;
 /// Team matches run longer, to reach a win and the round after it.
 const DEFAULT_TEAM_TICKS: u32 = 120 * limits.SIM_HZ;
+/// Long enough to walk a trail or lose a farm.
+const DEFAULT_HUNT_TICKS: u32 = 100 * limits.SIM_HZ;
 /// The game's own map for them.
 const DEFAULT_TEAM_MAP = "skyline_shifting";
 /// Default random seeds per invocation.
@@ -61,6 +66,8 @@ const MAX_FILE_BYTES: u32 = 1 << 20;
 /// Smallest batch that must cover every zone when the scenario names
 /// none. A handful of short matches may miss one by chance.
 const COVERAGE_SEED_COUNT: u32 = DEFAULT_SEED_COUNT;
+/// The same for hunts. Few of them get to the end of a trail.
+const HUNT_COVERAGE_SEED_COUNT: u32 = 32;
 
 const Options = struct {
     seed: ?u64 = null,
@@ -77,8 +84,9 @@ const Options = struct {
 };
 
 /// `online` is players over a bad network. `teams`
-/// is the offline game: two sides of bots, the director and a moving map.
-const Match = enum { online, teams };
+/// is the offline game: two sides of bots, the director and a moving map. `hunt`
+/// is the other game, whose fields come from the seed.
+const Match = enum { online, teams, hunt };
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -86,12 +94,16 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
     const options = parseOptions(args) catch |err| {
         std.debug.print(
-            "vopr: {s}\nusage: vopr [--match online|teams] [--connections steady|messy] [--map NAME|FILE] [--scenario FILE] [--seed N] [--base-seed N] [--seeds COUNT] [--ticks N]\n",
+            "vopr: {s}\nusage: vopr [--match online|teams|hunt] [--connections steady|messy] [--map NAME|FILE] [--scenario FILE] [--seed N] [--base-seed N] [--seeds COUNT] [--ticks N]\n",
             .{@errorName(err)},
         );
         std.process.exit(2);
     };
     clock.init();
+    if (options.match == .hunt) {
+        if (!try runHunts(gpa, options)) std.process.exit(1);
+        return;
+    }
 
     const fight = [_]script.Step{.{ .fight = .{
         .seconds = @as(f32, @floatFromInt(options.ticks orelse if (options.messy) DEFAULT_MESSY_TICKS else DEFAULT_TICKS)) / limits.SIM_HZ,
@@ -106,6 +118,7 @@ pub fn main(init: std.process.Init) !void {
     const map_name = options.map orelse scenario.map orelse switch (options.match) {
         .online => catalog.named[0].name,
         .teams => DEFAULT_TEAM_MAP,
+        .hunt => unreachable, // Handled above.
     };
 
     const desc = catalog.find(map_name) orelse if (try drafts.fromName(arena, map_name)) |draft|
@@ -201,6 +214,10 @@ fn parseOptions(args: []const []const u8) !Options {
         if (options.scenario != null) return error.ScenarioSetsItsOwnLength;
     }
     if (options.match == .teams and options.scenario != null) return error.TeamsPlayNoScenario;
+    if (options.match == .hunt) {
+        if (options.map != null or options.scenario != null) return error.HuntsMakeTheirOwnFields;
+        if (options.messy) return error.HuntsAreAlwaysMessy;
+    }
     if (options.messy and options.scenario != null) return error.ScenarioSetsItsOwnConnections;
     if (options.messy and options.match == .teams) return error.TeamsPlayOffline;
     if (options.seed_count == 0 or options.seed_count > MAX_SEED_COUNT) return error.BadSeedCount;
@@ -465,6 +482,74 @@ fn reportBuilding(yard: *const team_match.Yard, totals: *const [2]team_match.Out
     return added > 0 and removed > 0 and committed > 0;
 }
 
+/// Play one hunt, or a batch of them, which also has to have seen everything
+/// that the checks are about.
+fn runHunts(gpa: std.mem.Allocator, options: Options) !bool {
+    assert(options.match == .hunt);
+    assert(options.seed_count > 0);
+    var total: hunt_match.Outcome = .{ .fingerprint = 0 };
+    if (options.seed) |seed| return runHuntSeed(gpa, seed, options, &total);
+    var state: u64 = options.base_seed orelse clock.nowNanoseconds();
+    std.debug.print("vopr: {d} hunts from base 0x{X}\n", .{ options.seed_count, state });
+    for (0..options.seed_count) |_| {
+        if (!try runHuntSeed(gpa, rng.splitMix64(&state), options, &total)) return false;
+    }
+    if (!reportHuntCoverage(&total, options.seed_count)) return false;
+    std.debug.print("vopr: all {d} hunts passed\n", .{options.seed_count});
+    return true;
+}
+
+fn runHuntSeed(gpa: std.mem.Allocator, seed: u64, options: Options, total: *hunt_match.Outcome) !bool {
+    const conditions = hunt_match.conditionsFrom(seed);
+    const ticks = options.ticks orelse DEFAULT_HUNT_TICKS;
+    assert(ticks > 0);
+    std.debug.print("seed 0x{X:0>16}  guests={d} level={d}{s} latency={d}-{d}ms drop={d:.1}%  ", .{
+        seed,                                                  conditions.guests,                                     conditions.level,                                             if (conditions.skips) "+" else "",
+        conditions.faults.latency_ns_min / std.time.ns_per_ms, conditions.faults.latency_ns_max / std.time.ns_per_ms, @as(f64, @floatFromInt(conditions.faults.drop_u16)) / 655.36,
+    });
+    const first = try hunt_match.run(gpa, seed, ticks);
+    const second = try hunt_match.run(gpa, seed, ticks);
+    const failure: ?[]const u8 = if (first.fingerprint != second.fingerprint)
+        "the same seed produced two different fingerprints"
+    else
+        hunt_match.violation(&first);
+    if (failure) |reason| {
+        std.debug.print("FAIL\n  {s}\n", .{reason});
+        if (first.apart) |what| std.debug.print("  it has {s} wrong\n", .{what});
+        if (first.stale) |line| std.debug.print("  \"{s}\"\n", .{line});
+        if (first.places.first orelse first.stuck_at) |at| std.debug.print("  first at ({d:.2}, {d:.2}, {d:.2})\n", .{ at.x(), at.y(), at.z() });
+        std.debug.print("  {any}\n", .{first});
+        printReplay(seed, options);
+        return false;
+    }
+    std.debug.print("ok  levels={d} fields={d} skips={d} restarts={d} rounds={d} kills={d} deaths={d} crashes={d} outages={d} lost={d} waits={d} timely={d}\n", .{
+        @popCount(first.levels), first.fields, first.skips, first.restarts, first.rounds, first.kills, first.deaths, first.crashes, first.outages, first.losses, first.waits, first.timely,
+    });
+    total.add(&first);
+    return true;
+}
+
+/// Fails a large enough batch that never saw a kind of level, a stretch of a
+/// trail, or one of the things that go wrong for people.
+fn reportHuntCoverage(total: *const hunt_match.Outcome, seed_count: u32) bool {
+    assert(seed_count > 0);
+    assert(total.fields >= seed_count);
+    std.debug.print("coverage: {d} of {d} levels on {d} fields, {d} of {d} stretches, {d} levels ended, {d} skipped; {d} host restarts, {d} crashes and {d} outages, {d} of them just when something changed, {d} connections lost, {d} waits at a gate\n", .{
+        @popCount(total.levels), limits.ZOMBIE_LEVEL, total.fields, @popCount(total.stretches), hunt_match.STRETCHES, total.rounds, total.skips, total.restarts, total.crashes, total.outages, total.timely, total.losses, total.waits,
+    });
+    var covered = @popCount(total.stretches) == hunt_match.STRETCHES;
+    // A trail, the farm with the boss, the marsh, the snow and the dead.
+    for ([_][2]u5{ .{ 1, 3 }, .{ 4, 4 }, .{ 5, 8 }, .{ 9, 12 }, .{ 13, 13 } }) |span| {
+        var seen = false;
+        for (span[0]..@as(u32, span[1]) + 1) |level| seen = seen or total.levels >> @intCast(level) & 1 == 1;
+        covered = covered and seen;
+    }
+    for ([_]u64{ total.skips, total.restarts, total.rounds, total.kills, total.deaths, total.crashes, total.outages, total.losses, total.waits, total.timely }) |count| covered = covered and count > 0;
+    if (covered or seed_count < HUNT_COVERAGE_SEED_COUNT) return true;
+    std.debug.print("  FAIL: the batch never saw one of these\n", .{});
+    return false;
+}
+
 /// A seed only replays with the map, scenario and length it failed on.
 fn printReplay(seed: u64, options: Options) void {
     assert(options.scenario == null or options.ticks == null);
@@ -481,6 +566,7 @@ test {
     _ = @import("frag/ai/routes.zig");
     _ = @import("frag/ai/drafts.zig");
     _ = @import("bench/scenario.zig");
+    _ = @import("bench/hunt_match.zig");
     _ = @import("bench/vopr.zig");
     _ = @import("frag/maps/file.zig");
 }
@@ -496,6 +582,9 @@ test "vopr: parseOptions reads every flag and rejects bad input" {
     try testing.expectEqualStrings("a.zon", batch.scenario.?);
     try testing.expectEqual(@as(u32, 3), batch.seed_count);
     try testing.expectEqual(Match.teams, (try parseOptions(&.{ "vopr", "--match", "teams" })).match);
+    try testing.expectEqual(Match.hunt, (try parseOptions(&.{ "vopr", "--match", "hunt", "--seed", "3" })).match);
+    try testing.expectError(error.HuntsMakeTheirOwnFields, parseOptions(&.{ "vopr", "--match", "hunt", "--map", "skyline" }));
+    try testing.expectError(error.HuntsAreAlwaysMessy, parseOptions(&.{ "vopr", "--match", "hunt", "--connections", "messy" }));
     try testing.expectError(error.UnknownMatch, parseOptions(&.{ "vopr", "--match", "solo" }));
     try testing.expect((try parseOptions(&.{ "vopr", "--connections", "messy" })).messy);
     try testing.expectError(error.UnknownConnections, parseOptions(&.{ "vopr", "--connections", "bad" }));

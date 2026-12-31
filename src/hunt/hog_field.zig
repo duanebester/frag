@@ -58,6 +58,10 @@ pub const CLEARING: struct { y: f32, radius: f32 } = .{ .y = 8, .radius = 7 };
 pub const GATE: struct { x: f32, y: f32, half: f32 } = .{ .x = plans.trackX(NORTH - HEDGE_DEEP), .y = NORTH - HEDGE_DEEP, .half = 2.4 };
 pub const START: Vec3 = v(plans.trackX(-9), -9, 1);
 
+/// What the hedges enclose, where everybody stays, up to more than a jump over
+/// the stand.
+pub const BOUNDS: struct { low: Vec3, high: Vec3 } = .{ .low = v(-EAST + HEDGE_DEEP, SOUTH + HEDGE_DEEP, 0), .high = v(EAST - HEDGE_DEEP, NORTH - HEDGE_DEEP, 2 * HEDGE_HIGH + 2) };
+
 const Solid = struct { brush: bake.BrushDesc, paint: Paint };
 
 fn box(low: Vec3, high: Vec3, paint: Paint) Solid {

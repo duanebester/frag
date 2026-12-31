@@ -25,7 +25,6 @@ const packet = @import("../net/packet.zig");
 const rng = @import("../core/rng.zig");
 const script = @import("scenario.zig");
 const sim_network = @import("../net/sim_network.zig");
-const snapshot = @import("../core/snapshot.zig");
 const soak_peer = @import("soak_peer.zig");
 const socket = @import("../platform/socket.zig");
 const teams = @import("../sim/teams.zig");
@@ -36,7 +35,7 @@ const transport = @import("../net/transport.zig");
 const COSTLY_OUTAGE_TICKS: u32 = handshake.DEFAULT_CONFIG.timeout_ticks - limits.SIM_HZ / 2;
 /// How long after an outage the loss may show. When only one direction was
 /// cut, the server gives up first and the client a timeout later.
-const EXCUSE_TICKS: u32 = handshake.DEFAULT_CONFIG.timeout_ticks + limits.SIM_HZ;
+pub const EXCUSE_TICKS: u32 = handshake.DEFAULT_CONFIG.timeout_ticks + limits.SIM_HZ;
 
 comptime {
     assert(COSTLY_OUTAGE_TICKS < handshake.DEFAULT_CONFIG.timeout_ticks);
@@ -48,13 +47,70 @@ pub const Seat = struct {
     client: ?*soak_peer.SoakPeer,
     /// When something next happens to them.
     next_tick: u32,
-    /// When their line comes back, during an outage.
-    link_back_tick: ?u32,
-    /// A lost connection is explained up to here.
-    excused_until: u32,
-    /// Lost connections of this client judged so far.
-    losses_judged: u64,
+    line: Line,
 };
+
+/// Somebody's line to the server: its outages, and whether one explains each
+/// connection it lost.
+pub const Line = struct {
+    /// When it comes back, during an outage.
+    back_tick: ?u32 = null,
+    /// A lost connection is explained up to here.
+    excused_until: u32 = 0,
+    /// Lost connections of this client judged so far.
+    losses_judged: u64 = 0,
+
+    pub const Loss = enum { none, explained, unexplained };
+
+    /// Cut it, in one direction or both. Usually the outage is short enough to
+    /// survive. Returns how many ticks it lasts.
+    pub fn cut(self: *Line, sim_net: *sim_network.SimNetwork, client: *const soak_peer.SoakPeer, random: *rng.Rng, t: u32) u32 {
+        assert(!client.is_host);
+        assert(self.back_tick == null);
+        const long = rng.next_u32_below(random, 3) == 0;
+        const length = if (long) 5 * limits.SIM_HZ + secondsBelow(random, 5) else secondsBelow(random, 4);
+        const directions = [_]sim_network.Link{
+            .{ .sends = false, .hears = false },
+            .{ .sends = false, .hears = true },
+            .{ .sends = true, .hears = false },
+        };
+        sim_network.setLink(sim_net, client.net.transport.sim_endpoint, directions[rng.next_u32_below(random, directions.len)]);
+        self.back_tick = t + length;
+        if (length >= COSTLY_OUTAGE_TICKS) self.excused_until = t + length + EXCUSE_TICKS;
+        return length;
+    }
+
+    /// Restore it once its outage is over, and judge a connection lost since the
+    /// last call.
+    pub fn mend(self: *Line, sim_net: *sim_network.SimNetwork, client: *const soak_peer.SoakPeer, t: u32) Loss {
+        assert(!client.is_host);
+        if (self.back_tick) |back| {
+            if (t >= back) {
+                sim_network.setLink(sim_net, client.net.transport.sim_endpoint, sim_network.LINK_UP);
+                self.back_tick = null;
+                self.excused_until = @min(self.excused_until, t + EXCUSE_TICKS);
+            }
+        }
+        const lost = client.net.counters.reconnects_total;
+        if (lost == self.losses_judged) return .none;
+        assert(lost == self.losses_judged + 1);
+        self.losses_judged = lost;
+        return if (t <= self.excused_until) .explained else .unexplained;
+    }
+
+    /// End an outage at `t`, if it would last longer.
+    pub fn hurry(self: *Line, t: u32) void {
+        if (self.back_tick) |back| self.back_tick = @min(back, t);
+        assert(self.back_tick == null or self.back_tick.? <= t);
+    }
+};
+
+/// Up to `seconds`, in ticks, and never none.
+pub fn secondsBelow(random: *rng.Rng, seconds: u32) u32 {
+    assert(seconds > 0);
+    assert(seconds <= 60);
+    return 1 + rng.next_u32_below(random, seconds * limits.SIM_HZ);
+}
 
 pub const Tally = struct {
     joins: u32 = 0,
@@ -105,7 +161,7 @@ pub const Crowd = struct {
         rng.initInPlace(&self.random, seed ^ 0xC203_DC20_3DC2_03DC);
         rng.initInPlace(&self.whims, seed ^ 0x51DE_0F_51DE_0F);
         self.count = count;
-        self.seats = @splat(.{ .client = null, .next_tick = 0, .link_back_tick = null, .excused_until = 0, .losses_judged = 0 });
+        self.seats = @splat(.{ .client = null, .next_tick = 0, .line = .{} });
         self.vandal = null;
         self.tally = .{};
     }
@@ -133,9 +189,7 @@ pub const Crowd = struct {
             .side = self.whim(),
         }, index + 1, self.seed, self.sim_net, start_tick);
         seat.client = client;
-        seat.link_back_tick = null;
-        seat.excused_until = 0;
-        seat.losses_judged = 0;
+        seat.line = .{};
         self.tally.joins += 1;
         self.tally.early += @intFromBool(start_tick > self.server.sim.tick_index);
     }
@@ -145,7 +199,7 @@ pub const Crowd = struct {
     fn startTick(self: *Crowd) u32 {
         assert(self.server.is_host);
         if (rng.next_u32_below(&self.random, 4) > 0) return 0;
-        const tick = @as(u32, @intCast(self.server.sim.tick_index)) + self.secondsBelow(60);
+        const tick = @as(u32, @intCast(self.server.sim.tick_index)) + secondsBelow(&self.random, 60);
         assert(tick > self.server.sim.tick_index);
         return tick;
     }
@@ -158,7 +212,7 @@ pub const Crowd = struct {
         soak_peer.soakPeerDeinit(client);
         self.gpa.destroy(client);
         seat.client = null;
-        seat.link_back_tick = null;
+        seat.line = .{};
         assert(seat.client == null);
     }
 
@@ -187,7 +241,7 @@ pub const Crowd = struct {
         for (0..self.count) |index| {
             const late = rng.next_u32_below(&self.random, 2) == 0;
             if (!late) try self.join(@intCast(index), self.startTick());
-            self.seats[index].next_tick = 1 + if (late) self.secondsBelow(15) else self.calmTicks();
+            self.seats[index].next_tick = 1 + if (late) secondsBelow(&self.random, 15) else self.calmTicks();
         }
         if (with_vandal) self.vandal = .{ .endpoint = sim_network.bind(self.sim_net, 0), .random = rng.init(self.seed ^ 0xBAD) };
         assert(self.vandal != null or !with_vandal);
@@ -214,7 +268,7 @@ pub const Crowd = struct {
         assert(t > 0);
         if (self.vandal) |*vandal| vandal.drain(self.sim_net);
         for (self.seats[0..self.count], 0..) |*seat, index| {
-            if (seat.link_back_tick) |back| seat.link_back_tick = @min(back, t);
+            seat.line.hurry(t);
             self.mend(seat, t);
             if (seat.client == null) try self.join(@intCast(index), self.startTick());
         }
@@ -223,22 +277,10 @@ pub const Crowd = struct {
     /// Restore a line whose outage is over, and judge a lost connection.
     fn mend(self: *Crowd, seat: *Seat, t: u32) void {
         const client = seat.client orelse return;
-        assert(!client.is_host);
-        if (seat.link_back_tick) |back| {
-            if (t >= back) {
-                sim_network.setLink(self.sim_net, client.net.transport.sim_endpoint, sim_network.LINK_UP);
-                seat.link_back_tick = null;
-                seat.excused_until = @min(seat.excused_until, t + EXCUSE_TICKS);
-            }
-        }
-        const lost = client.net.counters.reconnects_total;
-        if (lost == seat.losses_judged) return;
-        assert(lost == seat.losses_judged + 1);
-        seat.losses_judged = lost;
-        if (t <= seat.excused_until) {
-            self.tally.losses += 1;
-        } else {
-            self.tally.losses_unexplained += 1;
+        switch (seat.line.mend(self.sim_net, client, t)) {
+            .none => {},
+            .explained => self.tally.losses += 1,
+            .unexplained => self.tally.losses_unexplained += 1,
         }
     }
 
@@ -249,35 +291,19 @@ pub const Crowd = struct {
         if (rng.next_u32_below(&self.random, 3) == 0) {
             self.tally.crashes += 1;
             self.leave(seat);
-            seat.next_tick = t + self.secondsBelow(8);
+            seat.next_tick = t + secondsBelow(&self.random, 8);
             return;
         }
         self.tally.outages += 1;
-        const long = rng.next_u32_below(&self.random, 3) == 0;
-        const length = if (long) 5 * limits.SIM_HZ + self.secondsBelow(5) else self.secondsBelow(4);
-        const directions = [_]sim_network.Link{
-            .{ .sends = false, .hears = false },
-            .{ .sends = false, .hears = true },
-            .{ .sends = true, .hears = false },
-        };
-        const cut = directions[rng.next_u32_below(&self.random, directions.len)];
-        sim_network.setLink(self.sim_net, client.net.transport.sim_endpoint, cut);
-        seat.link_back_tick = t + length;
-        seat.next_tick = t + length + self.secondsBelow(8);
-        if (length >= COSTLY_OUTAGE_TICKS) seat.excused_until = t + length + EXCUSE_TICKS;
+        const length = seat.line.cut(self.sim_net, client, &self.random, t);
+        seat.next_tick = t + length + secondsBelow(&self.random, 8);
     }
 
     /// How long someone who just joined is left alone. Often not long: while
     /// the clocks are still settling, trouble does the most harm.
     fn calmTicks(self: *Crowd) u32 {
         const soon = rng.next_u32_below(&self.random, 3) == 0;
-        return self.secondsBelow(if (soon) 1 else 10);
-    }
-
-    fn secondsBelow(self: *Crowd, seconds: u32) u32 {
-        assert(seconds > 0);
-        assert(seconds <= 60);
-        return 1 + rng.next_u32_below(&self.random, seconds * limits.SIM_HZ);
+        return secondsBelow(&self.random, if (soon) 1 else 10);
     }
 };
 
