@@ -261,8 +261,9 @@ while the scoreboard is showing.
 The last level of each day, the 4th, 8th and 12th, has a boss hog. It is
 larger than any other, black with a white ridge and long tusks, and its health
 shows at the top of the screen. It does not hide or limp, and it never rests. It
-runs from one good to the next and rams each twice before it moves on, unless you
-come close on foot: then it turns on you. Its hide stops most of a bullet, so aim
+rams a good twice, each time as hard as two others, and then charges you, up the
+stand's ramp too. After that it is another good's turn. On foot it comes for you
+from 30 m away. Four hits from its tusks kill you. Its hide stops most of a bullet, so aim
 for the head. Five rounds there from the sniper kill it, 20 from the pistol or 39
 from the honey badger. To the body it takes about three times as many.
 

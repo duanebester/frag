@@ -40,9 +40,9 @@ pub const Rules = struct {
     /// Whether people who hunt beasts together can hurt one another. Killing
     /// one costs a kill.
     friendly_fire: bool = false,
-    /// What a beast's swing takes. A person's takes a whole shield, or
-    /// everything once it is down.
-    beast_melee_damage: u16 = 0,
+    /// What a swing of the beast in `slot` takes. A person's takes a whole
+    /// shield, or everything once it is down. A game with beasts needs it.
+    goreOf: ?*const fn (slot: u32) u16 = null,
     /// How close the middles of two beasts may come. Two people touch at this
     /// distance, and a longer animal needs more.
     beast_touch_m: f32 = 2 * pawn.PLAYER_RADIUS,

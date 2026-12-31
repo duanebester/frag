@@ -29,6 +29,8 @@ const DAMAGE_PER_GORE: u16 = 15;
 /// that nobody does it with one magazine.
 const BOSS_HIDE = std.enums.EnumArray(snapshot.WeaponKind, u16).init(.{ .rifle = 1, .pistol = 2, .sniper = 8 });
 const BOSS_HEAD: u16 = 3;
+/// Four gores of the boss are enough.
+const BOSS_GORE: u16 = 2 * DAMAGE_PER_GORE;
 /// Nine swings. A player's way would be two, whatever the hide.
 const BOSS_SWING: u16 = 14;
 
@@ -54,6 +56,11 @@ fn rulesWith(comptime has_boss: bool) rulebook.Rules {
             return if (has_boss and target == anatomy.BOSS) harmToBoss(blow) else harmToHog(blow, usual);
         }
 
+        fn goreOf(slot: u32) u16 {
+            assert(slot < limits.MAX_HOGS);
+            return if (has_boss and slot == anatomy.BOSS) BOSS_GORE else DAMAGE_PER_GORE;
+        }
+
         fn sizeOf(slot: u32) f32 {
             return if (has_boss and slot == anatomy.BOSS) anatomy.BOSS_SIZE else anatomy.sizeOf(slot);
         }
@@ -70,7 +77,7 @@ fn rulesWith(comptime has_boss: bool) rulebook.Rules {
         .grenades = false,
         .beasts = limits.MAX_HOGS,
         .friendly_fire = true,
-        .beast_melee_damage = DAMAGE_PER_GORE,
+        .goreOf = Herd.goreOf,
         .beast_touch_m = anatomy.TOUCH_M,
         .spotFor = spotFor,
         .sizeOf = Herd.sizeOf,

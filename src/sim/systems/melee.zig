@@ -120,7 +120,7 @@ fn land(self: *SimState, landing: Landing) void {
     if (hp == 0) return; // Another swing got there first this tick.
     const by_host = landing.attacker == snapshot.PLAYER_ID_HOST;
     const by_beast = self.rules.isBeast(vitals.healthIndexForId(landing.attacker));
-    const usual = if (by_beast) self.rules.beast_melee_damage else damageTo(hp);
+    const usual = if (by_beast) self.rules.goreOf.?(vitals.healthIndexForId(landing.attacker)) else damageTo(hp);
     const amount = if (by_beast or self.rules.harm == null) usual else self.rules.harm.?(vitals.healthIndexForId(landing.target), .melee, usual);
     const outcome = damage.strike(self, .{ .attacker = landing.attacker, .target = landing.target, .damage = amount, .kind = .melee, .from = attacker.position });
     assert(outcome != .already_dead);
