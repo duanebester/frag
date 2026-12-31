@@ -408,7 +408,7 @@ pub const HUNT_LEVELS: u32 = 12;
 pub const ZOMBIE_LEVEL: u32 = HUNT_LEVELS + 1;
 
 /// Past pictures of the scene that a game's overlay can show, for a sight that
-/// lags (`hunt/vision.zig`): the one on show, the next one or two, and the one
+/// lags (`gfx/vision.zig`): the one on show, the next one or two, and the one
 /// being taken.
 pub const PAST_PICTURES: u32 = 4;
 /// Most rows in one, about what a real thermal sensor has. At four bytes a pixel

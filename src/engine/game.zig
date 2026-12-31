@@ -57,7 +57,7 @@ pub const Game = struct {
     scenery: ?frame.Scenery,
     /// Painted over the finished scene and under the HUD, or null. What it
     /// returns has to last until the frame is encoded.
-    overlay: ?*const fn (context: *anyopaque, view: View) ?frame.Overlay,
+    overlay: ?*const fn (context: *anyopaque, view: frame.View) ?frame.Overlay,
     /// A line beside the stats, or null.
     note: ?*const fn (context: *const anyopaque, now_ns: u64) ?[]const u8,
     /// A line across the screen when the engine has nothing to say there.
@@ -87,15 +87,4 @@ pub const Light = struct {
     /// too are only for a game's own shaders.
     cloud: f32,
     mist: f32,
-};
-
-pub const View = struct {
-    night: f32,
-    aspect: f32,
-    now_ns: u64,
-    /// Where an overlay can have the finished scene put (`frame.Overlay`), and
-    /// the past ones it had kept, smaller and one a layer. A new texture means
-    /// that they are gone.
-    scene: objc.Id,
-    past: objc.Id,
 };

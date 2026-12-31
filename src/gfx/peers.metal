@@ -62,6 +62,8 @@ static float peer_alpha(VsPeerOut in);
 #endif
 
 constant float GRAVITY = 14.0;
+// How warm a person is to a thermal sight (`vision.metal`).
+constant float PERSON_HEAT = 0.80;
 
 static float hash(float n) { return fract(sin(n) * 43758.5453); }
 
@@ -223,7 +225,7 @@ fragment Surface peer_fragment(VsPeerOut in [[stage_in]], constant PeerUniforms&
 #if SPECIES
     float alpha = peer_alpha(in);
 #else
-    float alpha = 1.0;
+    float alpha = 1.0 - PERSON_HEAT;
 #endif
     return { float4(light_figure(in, U, direct), alpha), -1.0 / in.position.w };
 }

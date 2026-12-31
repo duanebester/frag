@@ -17,7 +17,6 @@ const plans = @import("plan.zig");
 const shaders = @import("shaders.zig");
 const terrains = @import("terrain.zig");
 const trails = @import("trail.zig");
-const vision = @import("vision.zig");
 const vitals = @import("../sim/health.zig");
 const wears = @import("wear.zig");
 
@@ -42,6 +41,7 @@ const pipelines = @import("../gfx/pipelines.zig");
 const outdoor = @import("../maps/outdoor.zig");
 const socket = @import("../platform/socket.zig");
 const sounds = @import("../audio/sounds.zig");
+const vision = @import("../gfx/vision.zig");
 const weapons = @import("../sim/weapons.zig");
 
 /// How high a good's bar floats, above the goods and the hogs that ram them.
@@ -51,8 +51,6 @@ const SQUEAL_FAR_M: f32 = 10;
 /// How long the screen says at the start of a level that the boss or the
 /// zombies are on it.
 const NOTICE_TICKS: u32 = 6 * limits.SIM_HZ;
-/// How long the screen says which goggles are on.
-const NOTE_NS: u64 = 1500 * std.time.ns_per_ms;
 /// The sound of rain starts again this often. It lasts longer, and its slow
 /// edges overlap into one.
 const PATTER_NS: u64 = 1100 * std.time.ns_per_ms;
@@ -89,14 +87,10 @@ pub const Hunt = struct {
     informed: bool,
     /// When the sound of rain last started.
     pattered_ns: u64,
-    /// These four set by `initGraphics`.
+    /// Both set by `initGraphics`.
     wheat: crop.Crop,
     drops: pipelines.SolidPso,
-    night_vision: pipelines.HudPso,
-    thermal: pipelines.HudPso,
-    /// What the hunter sees through, and when they last changed it.
-    seeing: vision.Vision,
-    changed_ns: u64,
+    goggles: vision.Goggles,
     /// How the farm, the herd and the suppressor are doing, in words. Here
     /// because a note has to outlast the call.
     score: [SCORE_BYTES]u8,
@@ -105,10 +99,6 @@ pub const Hunt = struct {
     /// does not know what the host has won.
     victory: [VICTORY_BYTES]u8,
     victory_len: u32,
-    /// What the thermal sight has seen lately.
-    feed: vision.Feed,
-    /// What the goggles paint this frame with.
-    painted: vision.Context,
 
     pub fn initInPlace(self: *Hunt, adviser: ?socket.Endpoint, memory: *const memories.Memory, shelf: ?rounds.Shelf, shared: bool) void {
         self.round.initInPlace(adviser, memory, shelf);
@@ -119,10 +109,8 @@ pub const Hunt = struct {
         self.shooter = null;
         self.shared = shared;
         self.informed = false;
-        self.seeing = .eyes;
-        self.changed_ns = 0;
+        self.goggles.initInPlace();
         self.pattered_ns = 0;
-        self.feed.clear();
         self.score_len = 0;
         self.victory_len = 0;
     }
@@ -141,8 +129,8 @@ pub const Hunt = struct {
     }
 
     pub fn game(self: *Hunt) gameplay.Game {
-        assert(self.seeing == .eyes);
-        assert(self.changed_ns == 0);
+        assert(self.goggles.seeing == .eyes);
+        assert(self.shooter == null);
         return .{
             .context = self,
             .species = &hog,
@@ -183,8 +171,7 @@ fn initGraphics(context: *anyopaque, device: objc.Id, formats: pipelines.Formats
     assert(formats.sample_count > 0);
     try crop.initInPlace(&self.wheat, device, formats, &self.round.level.plan);
     try rain.initInPlace(&self.drops, device, formats);
-    try pipelines.hudInitInPlace(&self.night_vision, device, vision.night_program, formats.color, formats.depth, formats.surface, formats.sample_count);
-    try pipelines.hudInitInPlace(&self.thermal, device, vision.thermal_program, formats.color, formats.depth, formats.surface, formats.sample_count);
+    try self.goggles.initGraphics(device, formats);
 }
 
 /// The wheat, and the rain over it.
@@ -245,11 +232,10 @@ fn groundOf(shooter: *engine.Engine) rounds.Ground {
     return .{ .sim = &shooter.sim, .peer_players = shooter.peer_players, .pool = shooter.map_pool, .bvh = shooter.bvh };
 }
 
-/// One press goes on to the next goggles.
+/// Play the round on, and go on to the next goggles at a press.
 fn press(context: *anyopaque, state: *commands.InputState, now_ns: u64) void {
     const self: *Hunt = @ptrCast(@alignCast(context));
     assert(now_ns > 0);
-    assert(self.changed_ns <= now_ns);
     if (self.shooter) |shooter| {
         if (state.level_wish) |level| {
             assert(shooter.bot_count > 0); // A guest's panel offers none.
@@ -267,11 +253,7 @@ fn press(context: *anyopaque, state: *commands.InputState, now_ns: u64) void {
         show(self, shooter, now_ns);
         self.score_len = @intCast(writeScore(&self.score, &.{ .wrecks = self.round.farm.wrecked(), .chances = if (self.round.undead or self.round.walk.walks()) self.round.chances else null, .stretch = self.round.walk.stretch, .hogs = self.round.living, .quiet = if (state.settings.suppressor) self.round.wear.left[0] else null }).len);
     }
-    const has_lamp = state.settings.flashlight;
-    if (!has_lamp and self.seeing == .lamp) self.seeing = .eyes;
-    if (!state.vision_tapped) return;
-    self.seeing = self.seeing.next(has_lamp);
-    self.changed_ns = now_ns;
+    self.goggles.press(.{ .tapped = state.vision_tapped, .has_lamp = state.settings.flashlight, .now_ns = now_ns });
 }
 
 /// Show and sound what the round did since the last frame.
@@ -457,33 +439,20 @@ fn lightOf(context: *const anyopaque) gameplay.Light {
     assert(self.round.night >= -1);
     assert(self.round.night <= 1);
     const weather = &self.round.weather;
-    return .{ .night = self.round.night, .lamp = if (self.seeing == .lamp) 1 else 0, .cloud = weather.cloud, .mist = weather.mist };
+    return .{ .night = self.round.night, .lamp = self.goggles.lamp(), .cloud = weather.cloud, .mist = weather.mist };
 }
 
-fn overlay(context: *anyopaque, view: gameplay.View) ?frame.Overlay {
+fn overlay(context: *anyopaque, view: frame.View) ?frame.Overlay {
     const self: *Hunt = @ptrCast(@alignCast(context));
-    assert(view.night >= -1);
-    assert(view.aspect > 0);
-    if (self.seeing != .thermal) self.feed.clear();
-    if (!self.seeing.repaints()) return null;
-    const turn: vision.Feed.Turn = if (self.seeing == .thermal) self.feed.advance(view.past, view.now_ns) else .{ .show = null, .keep = null };
-    self.painted = .{
-        .pso = if (self.seeing == .thermal) &self.thermal else &self.night_vision,
-        .past = if (self.seeing == .thermal) view.past else null,
-        .uniforms = vision.uniformsFor(.{ .night = view.night, .aspect = view.aspect, .now_ns = view.now_ns, .picture = turn.show }),
-    };
-    return .{ .ctx = &self.painted, .encode = vision.encode, .scene = if (self.seeing == .thermal) view.scene else null, .keep = turn.keep };
+    return self.goggles.overlay(view);
 }
 
 /// What the hunter sees through, just after a switch, and otherwise how the
 /// farm and the herd are doing.
 fn note(context: *const anyopaque, now_ns: u64) ?[]const u8 {
     const self: *const Hunt = @ptrCast(@alignCast(context));
-    assert(self.changed_ns <= now_ns);
-    if (self.changed_ns == 0 or now_ns - self.changed_ns >= NOTE_NS) {
-        return if (self.score_len == 0) null else self.score[0..self.score_len];
-    }
-    return self.seeing.note();
+    assert(self.score_len <= SCORE_BYTES);
+    return self.goggles.note(now_ns) orelse if (self.score_len == 0) null else self.score[0..self.score_len];
 }
 
 const SCORE_BYTES: u32 = 80;
@@ -522,44 +491,6 @@ test "hunt: a squeal comes from where the hog is, and from nearer if that is far
     const heard = heardAt(ear, math.Vec3.init(-27, 20, 1)).sub(ear);
     try testing.expectApproxEqAbs(-6, heard.x(), 1e-3);
     try testing.expectApproxEqAbs(-8, heard.y(), 1e-3);
-}
-
-test "hunt: one press changes the light or the goggles once, says so for a moment, and four come back" {
-    var self: Hunt = undefined;
-    self.initInPlace(null, &.{}, null, false);
-    var state: commands.InputState = undefined;
-    commands.initInPlace(&state);
-    const view: gameplay.View = .{ .night = 0, .aspect = 1.6, .now_ns = 1, .scene = null, .past = null };
-    press(&self, &state, 5);
-    try testing.expect(overlay(&self, view) == null);
-    try testing.expect(note(&self, 5) == null);
-    state.vision_tapped = true;
-    try testing.expectEqual(0, lightOf(&self).lamp);
-    press(&self, &state, 10);
-    // The flashlight comes first, and paints nothing over.
-    try testing.expectEqual(1, lightOf(&self).lamp);
-    try testing.expect(overlay(&self, view) == null);
-    try testing.expect(note(&self, 10) != null);
-    try testing.expect(note(&self, 10 + NOTE_NS) == null);
-    for ([_]u64{ 20, 30 }) |now_ns| {
-        press(&self, &state, now_ns);
-        try testing.expect(overlay(&self, view) != null);
-        try testing.expectEqual(0, lightOf(&self).lamp);
-    }
-    press(&self, &state, 40);
-    try testing.expect(overlay(&self, view) == null);
-    try testing.expectEqual(0, lightOf(&self).lamp);
-    // Back to the flashlight, which goes out when it is left at home, and the
-    // next press skips it.
-    press(&self, &state, 50);
-    try testing.expectEqual(1, lightOf(&self).lamp);
-    state.vision_tapped = false;
-    state.settings.flashlight = false;
-    press(&self, &state, 60);
-    try testing.expectEqual(.eyes, self.seeing);
-    state.vision_tapped = true;
-    press(&self, &state, 70);
-    try testing.expectEqual(.night, self.seeing);
 }
 
 test "hunt: the line on the farm and the herd names the suppressor only for who wears one" {

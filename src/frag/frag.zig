@@ -20,14 +20,18 @@ const accel = @import("../core/bvh.zig");
 const clock = @import("../platform/clock.zig");
 const commands = @import("../game/input_state.zig");
 const engine = @import("../engine.zig");
+const frame = @import("../gfx/frame.zig");
 const gameplay = @import("../engine/game.zig");
 const limits = @import("../limits.zig");
 const map_bake = @import("../geom/bake.zig");
 const maps = @import("../maps/maps.zig");
 const network = @import("../net/net.zig");
+const objc = @import("../platform/objc.zig");
 const peers = @import("../sim/peer_players.zig");
+const pipelines = @import("../gfx/pipelines.zig");
 const rulebook = @import("../sim/rules.zig");
 const tick = @import("../sim/tick.zig");
+const vision = @import("../gfx/vision.zig");
 const vitals = @import("../sim/health.zig");
 
 /// A match between people is what the sim's defaults describe.
@@ -51,6 +55,7 @@ pub const Frag = struct {
     builder: builders.Builder,
     /// `--adviser` only.
     adviser: ?*advisers.Adviser,
+    goggles: vision.Goggles,
 
     /// `map` is the one the engine is about to bake.
     pub fn initInPlace(self: *Frag, map: *const map_bake.MapDesc) void {
@@ -65,6 +70,7 @@ pub const Frag = struct {
         self.dispatch = null;
         self.builder = .{};
         self.adviser = null;
+        self.goggles.initInPlace();
     }
 
     pub fn game(self: *Frag) gameplay.Game {
@@ -78,7 +84,7 @@ pub const Frag = struct {
             .map_msl = null,
             .figure_msl = null,
             .finishMap = null,
-            .initGraphics = null,
+            .initGraphics = initGraphics,
             .startBots = startBots,
             .follow = null,
             .stop = stop,
@@ -86,8 +92,8 @@ pub const Frag = struct {
             .think = think,
             .light = null,
             .scenery = null,
-            .overlay = null,
-            .note = null,
+            .overlay = overlay,
+            .note = note,
             .notice = notice,
             .marks = null,
             .foe = null,
@@ -253,9 +259,26 @@ fn think(context: *anyopaque, now_ns: u64) void {
 
 fn press(context: *anyopaque, state: *commands.InputState, now_ns: u64) void {
     const self: *Frag = @ptrCast(@alignCast(context));
-    const key = state.build_tapped orelse return;
     assert(now_ns > 0);
+    // Nobody has a flashlight, because it is always day here.
+    self.goggles.press(.{ .tapped = state.vision_tapped, .has_lamp = false, .now_ns = now_ns });
+    const key = state.build_tapped orelse return;
     builders.press(self, key, now_ns);
+}
+
+fn initGraphics(context: *anyopaque, device: objc.Id, formats: pipelines.Formats) !void {
+    const self: *Frag = @ptrCast(@alignCast(context));
+    try self.goggles.initGraphics(device, formats);
+}
+
+fn overlay(context: *anyopaque, view: frame.View) ?frame.Overlay {
+    const self: *Frag = @ptrCast(@alignCast(context));
+    return self.goggles.overlay(view);
+}
+
+fn note(context: *const anyopaque, now_ns: u64) ?[]const u8 {
+    const self: *const Frag = @ptrCast(@alignCast(context));
+    return self.goggles.note(now_ns);
 }
 
 fn notice(context: *const anyopaque, now_ns: u64) ?[]const u8 {

@@ -91,7 +91,8 @@ zig build run
 # Optimized build (recommended for anything perf-related)
 zig build run -Doptimize=ReleaseFast
 
-# Four against four on Skyline: you and three blue bots against four red
+# Four against four on Skyline: you and three blue bots against four red.
+# N switches between night vision, thermal and your own eyes
 zig build run -Doptimize=ReleaseFast -- --skyline --windowed
 
 # Hunt a herd of hogs on a farm, in a marsh and in the snow, from day into the night: N switches between
@@ -492,14 +493,14 @@ A walk through the source tree (`src/`):
 | **Geometry**  | `src/geom/`      | comptime geometry generators, per-vertex AO bake, bot/figure proxies             |
 | **Maps**      | `src/maps/`      | the map being played, how a rooftop is drawn and lit, and fixed test fixtures    |
 | **Sim**       | `src/sim/`       | 128 Hz tick driver, physics (AABB sweep, capsule-vs-mesh), weapons, health, decal/tracer/spark rings, broadphase, history rings, replay |
-| **Graphics**  | `src/gfx/`       | tiny render graph, pipelines, camera, HUD (system font, baked at startup), FX, peer proxies, GPU timers |
+| **Graphics**  | `src/gfx/`       | tiny render graph, pipelines, camera, HUD (system font, baked at startup), FX, peer proxies, night vision and thermal, GPU timers |
 | **Audio**     | `src/audio/`     | comptime synth, mixer, SPSC event ring, sound table                              |
 | **Net**       | `src/net/`       | UDP transport, connection table, handshake, snapshot delta encode/decode, baseline + history rings, client prediction, reconciliation, quantisation |
 | **Telemetry** | `src/telemetry/` | frame/GPU/pass stats, hitch counter, latency stats                               |
 | **Engine**    | `src/engine/`    | frame loop + diagnostics; `src/engine.zig` ties everything together              |
 | **Looks**     | `src/looks/`     | restyled shaders that either game can wear                                       |
 | **frag**      | `src/frag/`      | frag as a game: its maps and generator, the bots and their squad, the director on its own thread, its team plays, a language model as commander, building during play |
-| **Hog Hunt**  | `src/hunt/`      | the hunt as a game: the herd and its mind, the farm, the fields, the goggles     |
+| **Hog Hunt**  | `src/hunt/`      | the hunt as a game: the herd and its mind, the farm, the fields, the weather     |
 | **Benches**   | `src/bench/`     | the headless soak/stress harnesses (see below)                                   |
 
 The overall dependency shape is a strict layer DAG — lower layers never

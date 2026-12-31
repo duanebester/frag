@@ -1,8 +1,12 @@
-//! What the hunter sees through: their own eyes, with or without a flashlight,
-//! night vision or a thermal sight. The flashlight lights the scene where it is
-//! drawn (`harvest.metal`). The last two repaint the finished scene in one draw
-//! before the HUD (`vision.metal`): night vision in the encoder the scene used, and
-//! the thermal sight from a picture taken a moment ago, because it lags.
+//! Ways of seeing, for any game that wants them: the player's own eyes, with or
+//! without a flashlight, night vision and a thermal sight. The flashlight is
+//! for the game's own shaders to draw (`Goggles.lamp`). The other two repaint the
+//! finished scene in one draw before the HUD (`vision.metal`): night vision in the
+//! encoder the scene used, and the thermal sight from a picture taken a moment
+//! ago, because it lags.
+//!
+//! A game keeps a `Goggles` and passes its own hooks on to it
+//! (`engine/game.zig`).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -10,7 +14,11 @@ const assert = std.debug.assert;
 const limits = @import("../limits.zig");
 const objc = @import("../platform/objc.zig");
 const metal_api = @import("../platform/metal_api.zig");
-const pipelines = @import("../gfx/pipelines.zig");
+const frame = @import("frame.zig");
+const pipelines = @import("pipelines.zig");
+
+/// How long the screen says which goggles are on.
+const NOTE_NS: u64 = 1500 * std.time.ns_per_ms;
 
 pub const Vision = enum(u32) {
     eyes = 0,
@@ -18,8 +26,8 @@ pub const Vision = enum(u32) {
     thermal = 2,
     lamp = 3,
 
-    /// What one press of the key changes it to, for a hunter with a flashlight
-    /// or one who left it at home.
+    /// What one press of the key changes it to, for a player with a flashlight
+    /// or one without.
     pub fn next(self: Vision, has_lamp: bool) Vision {
         return switch (self) {
             .eyes => if (has_lamp) .lamp else .night,
@@ -36,7 +44,7 @@ pub const Vision = enum(u32) {
 
     pub fn note(self: Vision) []const u8 {
         return switch (self) {
-            .eyes => KEY_HINT ++ "LIGHT AND GOGGLES OFF",
+            .eyes => KEY_HINT ++ "GOGGLES OFF",
             .lamp => KEY_HINT ++ "FLASHLIGHT",
             .night => KEY_HINT ++ "NIGHT VISION",
             .thermal => KEY_HINT ++ "THERMAL",
@@ -48,7 +56,7 @@ pub const Vision = enum(u32) {
 const KEY_HINT = if (@import("builtin").target.os.tag == .ios) "" else "N: ";
 
 /// Mirrored in `vision.metal`.
-pub const Uniforms = extern struct {
+const Uniforms = extern struct {
     gain: f32,
     seed: f32,
     aspect: f32,
@@ -63,9 +71,9 @@ comptime {
 
 /// The thermal sight's video. As on a real one the picture is new only so many
 /// times a second, and late. The crosshair is not, so whoever turns or shoots at
-/// a running hog has to lead. That is its price for showing hogs in the dark and
-/// in fog: sharp and live, nobody would use anything else.
-pub const Feed = struct {
+/// something that runs has to lead. That is its price for showing the living in
+/// the dark and in fog: sharp and live, nobody would use anything else.
+const Feed = struct {
     /// Whose layers the pictures are in.
     image: objc.Id,
     /// When each was taken, or 0 for none.
@@ -112,15 +120,79 @@ pub const Feed = struct {
     }
 };
 
-pub const night_program = programOf("night_fragment");
-pub const thermal_program = programOf("thermal_fragment");
+/// What one player sees through.
+pub const Goggles = struct {
+    seeing: Vision,
+    /// When they last changed it, or 0 for never.
+    changed_ns: u64,
+    feed: Feed,
+    /// What this frame is painted with. Here because it has to last until the
+    /// frame is encoded.
+    painted: Context,
+    /// Both set by `initGraphics`.
+    night_vision: pipelines.HudPso,
+    thermal: pipelines.HudPso,
+
+    pub fn initInPlace(self: *Goggles) void {
+        self.seeing = .eyes;
+        self.changed_ns = 0;
+        self.feed.clear();
+        assert(!self.seeing.repaints());
+    }
+
+    pub fn initGraphics(self: *Goggles, device: objc.Id, formats: pipelines.Formats) !void {
+        assert(device != null);
+        assert(formats.sample_count > 0);
+        try pipelines.hudInitInPlace(&self.night_vision, device, programOf("night_fragment"), formats.color, formats.depth, formats.surface, formats.sample_count);
+        try pipelines.hudInitInPlace(&self.thermal, device, programOf("thermal_fragment"), formats.color, formats.depth, formats.surface, formats.sample_count);
+    }
+
+    /// Go on to the next way of seeing if the player `tapped` for it. A
+    /// flashlight that was left at home goes out.
+    pub fn press(self: *Goggles, options: struct { tapped: bool, has_lamp: bool, now_ns: u64 }) void {
+        assert(options.now_ns > 0);
+        assert(self.changed_ns <= options.now_ns);
+        if (!options.has_lamp and self.seeing == .lamp) self.seeing = .eyes;
+        if (!options.tapped) return;
+        self.seeing = self.seeing.next(options.has_lamp);
+        self.changed_ns = options.now_ns;
+    }
+
+    /// How bright the flashlight is, from 0 for off to 1.
+    pub fn lamp(self: *const Goggles) f32 {
+        return if (self.seeing == .lamp) 1 else 0;
+    }
+
+    /// What the player sees through, just after a switch.
+    pub fn note(self: *const Goggles, now_ns: u64) ?[]const u8 {
+        assert(self.changed_ns <= now_ns);
+        if (self.changed_ns == 0 or now_ns - self.changed_ns >= NOTE_NS) return null;
+        return self.seeing.note();
+    }
+
+    /// What to paint over the finished scene, if anything.
+    pub fn overlay(self: *Goggles, view: frame.View) ?frame.Overlay {
+        assert(view.night >= -1);
+        assert(view.aspect > 0);
+        const lags = self.seeing == .thermal;
+        if (!lags) self.feed.clear();
+        if (!self.seeing.repaints()) return null;
+        const turn: Feed.Turn = if (lags) self.feed.advance(view.past, view.now_ns) else .{ .show = null, .keep = null };
+        self.painted = .{
+            .pso = if (lags) &self.thermal else &self.night_vision,
+            .past = if (lags) view.past else null,
+            .uniforms = uniformsFor(.{ .night = view.night, .aspect = view.aspect, .now_ns = view.now_ns, .picture = turn.show }),
+        };
+        return .{ .ctx = &self.painted, .encode = encode, .scene = if (lags) view.scene else null, .keep = turn.keep };
+    }
+};
 
 fn programOf(fragment: [:0]const u8) pipelines.Program {
     assert(fragment.len > 0);
     return .{ .msl = @embedFile("vision.metal"), .vertex = "vision_vertex", .fragment = fragment };
 }
 
-pub const Context = struct {
+const Context = struct {
     pso: *const pipelines.HudPso,
     /// What the thermal sight reads, and null for night vision.
     past: objc.Id,
@@ -128,10 +200,10 @@ pub const Context = struct {
 };
 
 /// At night the scene is about a quarter as bright as at dusk. Goggles make up
-/// for it, so they show the field equally well at any hour.
+/// for it, so they show the scene equally well at any hour.
 const NIGHT_GAIN: f32 = 2.9;
 
-pub fn uniformsFor(options: struct { night: f32, aspect: f32, now_ns: u64, picture: ?u32 }) Uniforms {
+fn uniformsFor(options: struct { night: f32, aspect: f32, now_ns: u64, picture: ?u32 }) Uniforms {
     assert(options.night >= -1);
     assert(options.night <= 1);
     assert(options.aspect > 0);
@@ -146,7 +218,7 @@ pub fn uniformsFor(options: struct { night: f32, aspect: f32, now_ns: u64, pictu
 }
 
 /// The `rg.EncodeFn` of the pass.
-pub fn encode(encoder: objc.Id, ctx: ?*const anyopaque) void {
+fn encode(encoder: objc.Id, ctx: ?*const anyopaque) void {
     assert(encoder != null);
     assert(ctx != null);
     const self: *const Context = @ptrCast(@alignCast(ctx.?));
@@ -171,8 +243,8 @@ test "vision: the thermal sight is dark at first, then late by the same little w
         const start_ns: u64 = std.time.ns_per_s;
         var taken: [limits.PAST_PICTURES]u64 = @splat(0);
         var kept: u32 = 0;
-        for (0..rate) |frame| {
-            const now_ns = start_ns + frame * std.time.ns_per_s / rate;
+        for (0..rate) |shot| {
+            const now_ns = start_ns + shot * std.time.ns_per_s / rate;
             const turn = feed.advance(@ptrCast(image), now_ns);
             if (turn.show) |show| {
                 const late_ns = now_ns - taken[show];
@@ -190,4 +262,36 @@ test "vision: the thermal sight is dark at first, then late by the same little w
         feed.taken_ns = @splat(0);
         feed.image = null;
     }
+}
+
+test "vision: one press goes on to the next way of seeing once, says so for a moment, and skips a flashlight left at home" {
+    const testing = std.testing;
+    var self: Goggles = undefined;
+    self.initInPlace();
+    const view: frame.View = .{ .night = 0, .aspect = 1.6, .now_ns = 1, .scene = null, .past = null };
+    self.press(.{ .tapped = false, .has_lamp = true, .now_ns = 5 });
+    try testing.expect(self.overlay(view) == null);
+    try testing.expect(self.note(5) == null);
+    try testing.expectEqual(0, self.lamp());
+    // The flashlight comes first, and paints nothing over.
+    self.press(.{ .tapped = true, .has_lamp = true, .now_ns = 10 });
+    try testing.expectEqual(1, self.lamp());
+    try testing.expect(self.overlay(view) == null);
+    try testing.expect(self.note(10) != null);
+    try testing.expect(self.note(10 + NOTE_NS) == null);
+    for ([_]u64{ 20, 30 }) |now_ns| {
+        self.press(.{ .tapped = true, .has_lamp = true, .now_ns = now_ns });
+        try testing.expect(self.overlay(view) != null);
+        try testing.expectEqual(0, self.lamp());
+    }
+    self.press(.{ .tapped = true, .has_lamp = true, .now_ns = 40 });
+    try testing.expect(self.overlay(view) == null);
+    try testing.expectEqual(0, self.lamp());
+    // It goes out when it is left at home, and the next press skips it.
+    self.press(.{ .tapped = true, .has_lamp = true, .now_ns = 50 });
+    try testing.expectEqual(1, self.lamp());
+    self.press(.{ .tapped = false, .has_lamp = false, .now_ns = 60 });
+    try testing.expectEqual(.eyes, self.seeing);
+    self.press(.{ .tapped = true, .has_lamp = false, .now_ns = 70 });
+    try testing.expectEqual(.night, self.seeing);
 }

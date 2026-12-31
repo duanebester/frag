@@ -100,6 +100,18 @@ pub const Scenery = struct {
     draw: *const fn (ctx: *const anyopaque, encoder: objc.Id, now_ns: u64) void,
 };
 
+/// What a game gets to make an overlay from.
+pub const View = struct {
+    night: f32,
+    aspect: f32,
+    now_ns: u64,
+    /// Where an overlay can have the finished scene put (`Overlay`), and
+    /// the past ones it had kept, smaller and one a layer. A new texture means
+    /// that they are gone.
+    scene: objc.Id,
+    past: objc.Id,
+};
+
 /// A game's own paint over the finished scene, which the HUD goes on top of.
 pub const Overlay = struct {
     ctx: *const anyopaque,
