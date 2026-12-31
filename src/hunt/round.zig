@@ -96,6 +96,11 @@ pub const Round = struct {
     /// How many deaths they had to begin with. It never falls, or somebody who
     /// leaves could end the level for the others.
     granted: u8,
+    /// How often hunters have died on this level. The match forgets the deaths of
+    /// whoever leaves, and lives would come back with them. `tallied` is what it
+    /// said when they were last added up.
+    deaths: u32,
+    tallied: [match.FRAG_TABLE_SIZE - limits.MAX_HOGS]u16,
     /// How far along the trail they are, on the level that is one. A client
     /// knows the stretch, when it began and whom the others wait for.
     walk: trails.Walk,
@@ -158,6 +163,8 @@ pub const Round = struct {
         self.rises = @splat(0);
         self.chances = 0;
         self.granted = 0;
+        self.deaths = 0;
+        self.tallied = @splat(0);
         self.walk = .none;
         self.summoned = false;
         self.planted = 1;
@@ -260,6 +267,7 @@ pub const Round = struct {
         clearWrecks(self);
         countShots(self);
         if (self.undead and sim.match.phase == .live) wake(self);
+        tallyDeaths(self);
         if (self.walk.walks() and sim.match.phase == .live) walkOn(self, seed);
         if (self.undead or self.walk.walks()) countDeaths(self);
         self.living = 0;
@@ -420,6 +428,7 @@ fn setLevel(self: *Round, number: u32, kind: Kind) void {
     self.rises = @splat(if (self.undead) ZOMBIE_LIVES - 1 else 0);
     self.chances = if (self.undead) CHANCES_ALONE else if (self.walk.walks()) trails.LIVES else 0;
     self.granted = self.chances;
+    self.deaths = 0;
     if (self.ground) |*ground| ground.sim.rules = switch (kind) {
         .usual => &rules.rules,
         .boss => &rules.boss_rules,
@@ -485,7 +494,7 @@ fn walkOn(self: *Round, seed: u64) void {
     if (!self.walk.passes(places[0..living])) return;
     // They may have lost one before, or it is one more than they came with.
     if (self.walk.here().site == .yard and plans.GOODS - self.farm.wrecked() >= trails.GOODS_FOR_LIFE and self.chances < trails.LIVES) self.granted += 1;
-    self.walk.advance(&.{ .deaths = deathsOf(self) - self.walk.deaths, .ticks = self.walk.entered - sim.match.time_left_ticks, .unhurt = unhurt });
+    self.walk.advance(&.{ .deaths = self.deaths - self.walk.deaths, .ticks = self.walk.entered - sim.match.time_left_ticks, .unhurt = unhurt });
     plant(self, &planFor(self, self.level_number, seed));
     bringHunters(self);
     herds.scatter(&self.herd);
@@ -545,10 +554,16 @@ fn followWalk(self: *Round, level: u32, news: ?newspaper.Trail) void {
     self.walk.waiting = trail.waiting;
 }
 
-fn deathsOf(self: *const Round) u32 {
-    var deaths: u32 = 0;
-    for (self.ground.?.sim.match.deaths[limits.MAX_HOGS..]) |count| deaths += count;
-    return deaths;
+/// Add up how often hunters died since the last tick.
+fn tallyDeaths(self: *Round) void {
+    assert(self.hogs > 0);
+    const before = self.deaths;
+    for (self.ground.?.sim.match.deaths[limits.MAX_HOGS..], &self.tallied) |count, *tallied| {
+        // It starts from 0 again for whoever comes next, and in a new round.
+        self.deaths += if (count < tallied.*) count else count - tallied.*;
+        tallied.* = count;
+    }
+    assert(self.deaths >= before);
 }
 
 /// See how many deaths the hunters have left.
@@ -559,7 +574,7 @@ fn countDeaths(self: *Round) void {
         };
     }
     assert(self.granted > 0);
-    self.chances = @intCast(self.granted -| deathsOf(self));
+    self.chances = @intCast(self.granted -| self.deaths);
 }
 
 /// Let those get up whose time has come, where they fell.

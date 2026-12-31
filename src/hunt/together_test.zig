@@ -365,6 +365,49 @@ test "hunt: people walk a trail together, gate by gate, with three deaths for al
     try testing.expect(guest.round.undone());
 }
 
+test "hunt: a death still counts when whoever died has left" {
+    // The farm gives back the life that the guest lost, and then the guest's
+    // game ends. Their row in the match is empty after that, which must not make
+    // a fourth life of three.
+    const wire = try testing.allocator.create(sim_network.SimNetwork);
+    defer testing.allocator.destroy(wire);
+    sim_network.initInPlace(wire, 8, sim_network.FAULTS_NONE);
+    const usual_map = maps.active;
+    defer maps.active = usual_map;
+    var party: Party = .{ .wire = wire, .host = try Phone.init(testing.allocator, wire, null, 0), .guests = .{ null, null }, .ticks = 0 };
+    defer party.host.deinit();
+    defer for (party.guests) |guest| if (guest) |phone| phone.deinit();
+    party.guests[0] = try Phone.init(testing.allocator, wire, party.host.peer.net.transport.sim_endpoint, 0);
+    const round = &party.host.round;
+    const sim = &party.host.peer.sim;
+    party.run(2 * limits.SIM_HZ);
+    party.host.hold();
+    round.jumpTo(2, 98);
+    party.runUnharmed(limits.SIM_HZ);
+    try testing.expectEqual(3, round.chances);
+
+    die(sim, limits.MAX_HOGS);
+    party.runUnharmed(vitals.RESPAWN_DELAY_TICKS + limits.SIM_HZ);
+    const gate = math.Vec3.init(hog_field.GATE.x, hog_field.GATE.y - 0.6, 1);
+    for ([_]u8{ 2, 3 }, [_]u2{ 2, 3 }) |stretch, chances| {
+        sim.player.position = gate;
+        party.host.peer.peer_players.players[limits.MAX_HOGS].position = gate.add(math.Vec3.init(2, -1, 0));
+        party.runUnharmed(limits.SIM_HZ / 2);
+        try testing.expectEqual(stretch, round.walk.stretch);
+        try testing.expectEqual(chances, round.chances);
+    }
+
+    party.guests[0].?.deinit();
+    party.guests[0] = null;
+    party.runUnharmed(6 * limits.SIM_HZ);
+    try testing.expect(party.host.peer.peer_players.state[limits.MAX_HOGS] != .active);
+    try testing.expectEqual(3, round.chances);
+    // Nor does the death count twice.
+    die(sim, vitals.HOST_INDEX);
+    party.runUnharmed(limits.SIM_HZ);
+    try testing.expectEqual(2, round.chances);
+}
+
 fn kill(sim: *tick.SimState, slot: u32) void {
     sim.health.hp[slot] = 0;
     sim.health.death_tick[slot] = @intCast(sim.tick_index);
