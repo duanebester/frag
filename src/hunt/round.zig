@@ -112,8 +112,6 @@ pub const Round = struct {
     /// Whether the zombies are next, because the hunters have just won the last
     /// level that they missed.
     summoned: bool,
-    /// Whether the player began with them without having earned it.
-    trespassed: bool,
     /// Hogs that live, or will get up again. No other comes back before the
     /// next level.
     living: u32,
@@ -153,7 +151,6 @@ pub const Round = struct {
         self.chances = 0;
         self.granted = 0;
         self.summoned = false;
-        self.trespassed = false;
         self.planted = 1;
         self.field = 0;
         self.farm.initInPlace();
@@ -183,7 +180,6 @@ pub const Round = struct {
         const seed = HERD_SEED +% number;
         self.level.initInPlace(&plans.fromSeed(landOn(number), seed));
         setLevel(self, number, kindOf(number));
-        self.trespassed = self.undead;
         self.forecast = forecastOn(number, seed);
         self.night = nightOn(number, 0);
         self.weather = self.forecast.at(0);
@@ -271,11 +267,6 @@ pub const Round = struct {
     /// Whether the hunters have lost.
     pub fn undone(self: *const Round) bool {
         return if (self.undead) self.chances == 0 else self.farm.lost();
-    }
-
-    /// How many levels the player may choose from.
-    pub fn levelsOpen(self: *const Round) u32 {
-        return if (self.trespassed or self.memory.allBeaten()) limits.ZOMBIE_LEVEL else limits.HUNT_LEVELS;
     }
 
     /// What a server has to say about this round.

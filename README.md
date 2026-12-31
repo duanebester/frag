@@ -276,8 +276,8 @@ a death, while the body takes six from the honey badger. The dead are cold, so
 thermal hardly shows them. Four hits kill you, and the level is lost
 with your second death, or the third of all of you together if you are not alone.
 The result of each level says how many you have won, and that is kept in
-`herd.zon` too. After that you can choose level 13 in the settings, and on a Mac
-`--level 13` starts there at once.
+`herd.zon` too. You need not wait for that: level 13 can be chosen in the settings
+like any other, and on a Mac `--level 13` starts there at once.
 
 The herd learns from the hogs you shoot, and one more lesson every two
 minutes. After the first it hides behind the bales while you fire, and after

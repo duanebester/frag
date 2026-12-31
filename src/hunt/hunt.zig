@@ -164,7 +164,7 @@ pub const Hunt = struct {
             .notice = notice,
             .marks = marksOf,
             .foe = foeOf,
-            .levels = limits.HUNT_LEVELS,
+            .levels = limits.ZOMBIE_LEVEL,
             .progress = progress,
             .verdict = verdict,
         };
@@ -259,7 +259,6 @@ fn press(context: *anyopaque, state: *commands.InputState, now_ns: u64) void {
         if (shooter.bot_count > 0) lead(self, shooter, now_ns) else hear(self, shooter.net.?);
         if (shooter.bot_count > 0) {
             state.level = self.round.level_number;
-            shooter.panel.offer.levels = self.round.levelsOpen();
             assert(state.level <= shooter.panel.offer.levels);
             const words = std.fmt.bufPrint(&self.victory, "{s}. {d} OF {d} LEVELS WON", .{ successOf(&self.round), @popCount(self.round.memory.beaten), limits.HUNT_LEVELS }) catch unreachable;
             self.victory_len = @intCast(words.len);

@@ -307,11 +307,9 @@ test "hunt: who has won every level meets the zombies, which die three times and
 
     // Level 1 is the last that they missed.
     for (2..limits.HUNT_LEVELS + 1) |level| try testing.expect(!round.memory.beat(@intCast(level)));
-    try testing.expectEqual(limits.HUNT_LEVELS, round.levelsOpen());
     for (0..limits.MAX_HOGS) |slot| kill(sim, @intCast(slot));
     party.run(limits.SIM_HZ + limits.MATCH_OVER_TICKS);
     try testing.expectEqual(limits.ZOMBIE_LEVEL, round.level_number);
-    try testing.expectEqual(limits.ZOMBIE_LEVEL, round.levelsOpen());
     try testing.expectEqual(1, round.night);
     try testing.expect(guest.undead);
     try testing.expectEqual(3, guest.chances);
@@ -349,10 +347,9 @@ test "hunt: who has won every level meets the zombies, which die three times and
     // The herd of the living learned nothing from it.
     try testing.expectEqual(lives, round.memory.levels);
 
-    // Then it is the first morning, and they may come here again.
+    // Then it is the first morning.
     party.run(limits.MATCH_OVER_TICKS);
     try testing.expectEqual(1, round.level_number);
-    try testing.expectEqual(limits.ZOMBIE_LEVEL, round.levelsOpen());
     try testing.expectEqual(limits.MAX_HOGS, guest.living);
     try party.expectOneHunt();
 }
