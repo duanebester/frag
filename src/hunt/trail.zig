@@ -15,8 +15,6 @@ const math = @import("../core/math.zig");
 const orders = @import("orders.zig");
 const plans = @import("plan.zig");
 
-/// The level that is a trail.
-pub const LEVEL: u32 = 1;
 /// Deaths that all hunters together can afford, the last one included.
 pub const LIVES: u8 = 3;
 
@@ -28,20 +26,44 @@ const Stretch = struct {
     words: []const u8,
 };
 
-pub const stretches = [_]Stretch{
-    .{ .site = .ambush, .land = .farm, .hogs = 3, .words = "FOLLOW THE TRACK. SOMETHING IS IN THE WHEAT" },
-    .{ .site = .yard, .land = .farm, .hogs = 6, .words = "THE HERD IS AT THE FARM. SAVE HALF OF IT FOR A LIFE" },
-    .{ .site = .crossing, .land = .marsh, .hogs = 4, .words = "HOGS AT THE CREEK. GO QUIETLY" },
-    // The stand, as on any other level.
-    .{ .site = .stand, .land = .farm, .hogs = 8, .words = "LAST STAND. SHOOT THEM ALL" },
+/// The first levels, one row each. Every trail mixes the same three fights in
+/// another order, with more hogs than the one before, and ends at the stand like
+/// a level that is no trail.
+const trails = [_][LAST]Stretch{
+    .{
+        .{ .site = .ambush, .land = .farm, .hogs = 3, .words = "FOLLOW THE TRACK. SOMETHING IS IN THE WHEAT" },
+        .{ .site = .yard, .land = .farm, .hogs = 6, .words = "THE HERD IS AT THE FARM. SAVE HALF OF IT FOR A LIFE" },
+        .{ .site = .crossing, .land = .marsh, .hogs = 4, .words = "HOGS AT THE CREEK. GO QUIETLY" },
+        .{ .site = .stand, .land = .farm, .hogs = 8, .words = "LAST STAND. SHOOT THEM ALL" },
+    },
+    // Through the marsh, where the reeds hide the next ambush.
+    .{
+        .{ .site = .crossing, .land = .marsh, .hogs = 5, .words = "THROUGH THE MARSH. HOGS AT THE CREEKS" },
+        .{ .site = .yard, .land = .farm, .hogs = 7, .words = "THE HERD IS AT THE FARM. SAVE HALF OF IT FOR A LIFE" },
+        .{ .site = .ambush, .land = .marsh, .hogs = 4, .words = "SOMETHING IS IN THE REEDS" },
+        .{ .site = .stand, .land = .farm, .hogs = 8, .words = "LAST STAND. SHOOT THEM ALL" },
+    },
+    // From sunset into the night. The farm comes late, when a life is worth most.
+    .{
+        .{ .site = .ambush, .land = .farm, .hogs = 4, .words = "THE SUN IS GOING DOWN. THEY ARE IN THE WHEAT" },
+        .{ .site = .crossing, .land = .marsh, .hogs = 6, .words = "HOGS ALL OVER THE MARSH" },
+        .{ .site = .yard, .land = .farm, .hogs = 8, .words = "THEY RAID THE FARM BY NIGHT. SAVE HALF FOR A LIFE" },
+        .{ .site = .stand, .land = .farm, .hogs = 8, .words = "LAST STAND IN THE DARK. SHOOT THEM ALL" },
+    },
 };
-pub const LAST: u8 = stretches.len;
+/// Levels from the first that are trails, and stretches in each.
+pub const LEVELS: u32 = trails.len;
+pub const LAST: u8 = 4;
 
 comptime {
     // The news has three bits for it.
     assert(LAST < 8);
-    assert(stretches[LAST - 1].site == .stand);
-    for (stretches) |stretch| assert(stretch.hogs <= limits.MAX_HOGS);
+    // The last level of a day has the boss, who needs a farm to wreck.
+    assert(LEVELS < 4);
+    for (trails) |trail| {
+        assert(trail[LAST - 1].site == .stand);
+        for (trail) |stretch| assert(stretch.hogs <= limits.MAX_HOGS);
+    }
 }
 
 /// As many goods as this still standing at the farm are worth a life.
@@ -62,6 +84,8 @@ const PATIENCE_TICKS: u32 = 20 * limits.SIM_HZ;
 pub const Result = struct { deaths: u32, ticks: u32, unhurt: bool };
 
 pub const Walk = struct {
+    /// The level whose trail this is, or 0 without one.
+    level: u32,
     /// Which stretch this is, from 1, or 0 on a level without a trail.
     stretch: u8,
     /// How many hunters those at the gate wait for.
@@ -76,13 +100,13 @@ pub const Walk = struct {
     /// Whether its hogs are in their places.
     posted: bool,
 
-    pub const none: Walk = .{ .stretch = 0, .waiting = 0, .queued = 0, .entered = 0, .deaths = 0, .drive = 0, .posted = true };
-    /// The first stretch of a trail with all its time ahead.
-    pub const first: Walk = .{ .stretch = 1, .waiting = 0, .queued = 0, .entered = limits.HUNT_TIME_LIMIT_TICKS, .deaths = 0, .drive = 0, .posted = false };
-
+    pub const none: Walk = .{ .level = 0, .stretch = 0, .waiting = 0, .queued = 0, .entered = 0, .deaths = 0, .drive = 0, .posted = true };
+    /// The start of a level: the first stretch with all its time ahead, if it is
+    /// a trail.
     pub fn onLevel(level: u32) Walk {
         assert(level > 0);
-        return if (level == LEVEL) first else none;
+        if (level > LEVELS) return none;
+        return .{ .level = level, .stretch = 1, .waiting = 0, .queued = 0, .entered = limits.HUNT_TIME_LIMIT_TICKS, .deaths = 0, .drive = 0, .posted = false };
     }
 
     pub fn walks(self: *const Walk) bool {
@@ -98,7 +122,9 @@ pub const Walk = struct {
 
     pub fn here(self: *const Walk) *const Stretch {
         assert(self.walks());
-        return &stretches[self.stretch - 1];
+        assert(self.level > 0);
+        // A newer host may have more trails, and then any words will do.
+        return &trails[@min(self.level, LEVELS) - 1][self.stretch - 1];
     }
 
     pub fn hogs(self: *const Walk) u32 {
@@ -113,6 +139,7 @@ pub const Walk = struct {
         assert(self.entered >= result.ticks);
         const step: i32 = if (result.deaths > 0) -1 else if (result.unhurt and result.ticks < FAST_TICKS) 1 else 0;
         self.* = .{
+            .level = self.level,
             .stretch = self.stretch + 1,
             .waiting = 0,
             .queued = 0,
@@ -166,28 +193,44 @@ fn at(x: f32, y: f32) math.Vec3 {
 }
 
 test "hunt trail: the gate opens when all who live are at it, or after a while without the last" {
-    var walk = Walk.first;
+    var walk = Walk.onLevel(1);
     // Near it, but nobody has touched it.
     try testing.expect(!walk.passes(&.{at(0, -5)}));
     try testing.expect(!walk.passes(&.{at(4, -0.5)}));
     try testing.expect(walk.passes(&.{at(1, -0.5)}));
 
-    walk = .first;
+    walk = .onLevel(1);
     const apart = [_]math.Vec3{ at(0, -0.5), at(5, -6), at(0, -60) };
     try testing.expect(!walk.passes(&apart));
     try testing.expectEqual(1, walk.waiting);
     try testing.expect(walk.passes(&.{ at(0, -0.5), at(5, -6), at(-6, -7) }));
 
-    walk = .first;
+    walk = .onLevel(1);
     var ticks: u32 = 0;
     while (!walk.passes(&apart)) ticks += 1;
     try testing.expectEqual(PATIENCE_TICKS - 1, ticks);
 
     // Whoever turns back has changed their mind.
-    walk = .first;
+    walk = .onLevel(1);
     _ = walk.passes(&apart);
     try testing.expect(!walk.passes(&.{ at(0, -30), at(0, -40), at(0, -60) }));
     try testing.expectEqual(0, walk.waiting);
+}
+
+test "hunt trail: only the first levels are trails, and each has more hogs than the one before" {
+    var before: u32 = 0;
+    for (1..limits.ZOMBIE_LEVEL + 1) |level| {
+        var walk = Walk.onLevel(@intCast(level));
+        try testing.expectEqual(level <= 3, walk.walks());
+        if (!walk.walks()) continue;
+        var hogs = walk.hogs();
+        while (walk.hasGate()) {
+            walk.advance(&.{ .deaths = 0, .ticks = FAST_TICKS, .unhurt = true });
+            hogs += walk.hogs();
+        }
+        try testing.expect(hogs > before);
+        before = hogs;
+    }
 }
 
 test "hunt trail: a stretch has fewer hogs after a death and more after an easy one, within limits" {
@@ -198,14 +241,14 @@ test "hunt trail: a stretch has fewer hogs after a death and more after an easy 
         .{ .result = .{ .deaths = 0, .ticks = FAST_TICKS - 1, .unhurt = false }, .hogs = 6 },
         .{ .result = .{ .deaths = 2, .ticks = 1, .unhurt = true }, .hogs = 5 },
     }) |case| {
-        var walk = Walk.first;
+        var walk = Walk.onLevel(1);
         walk.advance(&case.result);
         try testing.expectEqual(2, walk.stretch);
         try testing.expectEqual(case.hogs, walk.hogs());
         try testing.expectEqual(case.result.deaths, walk.deaths);
         try testing.expectEqual(limits.HUNT_TIME_LIMIT_TICKS - case.result.ticks, walk.entered);
     }
-    var walk = Walk.first;
+    var walk = Walk.onLevel(1);
     while (walk.hasGate()) walk.advance(&.{ .deaths = 0, .ticks = 1, .unhurt = true });
     try testing.expectEqual(limits.MAX_HOGS, walk.hogs());
 }

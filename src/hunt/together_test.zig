@@ -215,9 +215,11 @@ test "hunt: guests share the host's field, farm, herd and victory, and one may c
         try testing.expectEqual(vitals.HOST_INDEX, heard.leader_slot);
     }
 
-    // The next level is another field, whole and with a whole herd.
+    // The next level is another field, whole and with a whole herd. This goes to
+    // the first that is no trail.
+    party.host.round.level_number = 3;
     party.run(limits.MATCH_OVER_TICKS);
-    try testing.expectEqual(2, party.host.round.level_number);
+    try testing.expectEqual(4, party.host.round.level_number);
     try testing.expect(party.host.round.field != first_field);
     try testing.expectEqual(limits.MAX_HOGS, party.host.round.living);
     try testing.expectEqual(.live, first.peer.sim.match.phase);
@@ -416,15 +418,18 @@ test "hunt: people walk a trail together, gate by gate, with three deaths for al
     try testing.expectEqual(shots, sim.weapon.shots_fired);
     try testing.expectEqual(.stand, guest.round.level.plan.site);
 
-    // The last stretch is won with its last hog, and the next level has all.
+    // The last stretch is won with its last hog, and the next level is another
+    // trail. It says so from its own beginning, not from the old clock.
     for (0..8) |slot| kill(sim, @intCast(slot));
     party.run(limits.SIM_HZ);
     try testing.expectEqual(.over, sim.match.phase);
     try testing.expectEqual(vitals.HOST_INDEX, guest.peer.sim.match.leader_slot);
     party.run(limits.MATCH_OVER_TICKS);
     try testing.expectEqual(2, round.level_number);
-    try testing.expectEqual(limits.MAX_HOGS, guest.round.living);
-    try testing.expect(!guest.round.walk.walks());
+    try testing.expectEqual(5, guest.round.living);
+    try testing.expectEqual(.crossing, guest.round.level.plan.site);
+    try testing.expectEqual(round.walk.here(), guest.round.walk.here());
+    try testing.expectEqual(limits.HUNT_TIME_LIMIT_TICKS, guest.round.walk.entered);
     try party.expectOneHunt();
 
     // Three deaths end a trail wherever it is.

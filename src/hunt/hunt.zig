@@ -392,8 +392,8 @@ fn marksOf(context: *const anyopaque) []const combat_hud.Mark {
     assert(self.round.level_number > 0);
     // Zombies do not touch the farm, and only on two stretches of a trail does
     // it matter.
-    const walk = &self.round.walk;
-    const matters = !walk.walks() or walk.here().site == .yard or walk.here().site == .stand;
+    const site = self.round.level.plan.site;
+    const matters = site == .yard or site == .stand;
     return if (self.round.undead or !matters) &.{} else &self.marks;
 }
 

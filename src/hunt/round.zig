@@ -326,7 +326,7 @@ pub const Round = struct {
         if (!over) self.ready = false;
         self.astray = news.field != self.field;
         if (news.level != self.level_number and renews(self.level_number, news.level)) self.wear.renew();
-        followWalk(self, news.trail);
+        followWalk(self, news.level, news.trail);
         setLevel(self, news.level, if (news.zombies != null) .undead else if (news.boss) .boss else .usual);
         self.farm = news.farm;
         self.squeals = news.squeals;
@@ -528,17 +528,19 @@ fn bringHunters(self: *Round) void {
 }
 
 /// A client's part of a trail: what the server says about it.
-fn followWalk(self: *Round, news: ?newspaper.Trail) void {
+fn followWalk(self: *Round, level: u32, news: ?newspaper.Trail) void {
     assert(self.hogs == 0);
     const trail = news orelse {
         self.walk = .none;
         return;
     };
     assert(trail.stretch <= trails.LAST);
-    if (trail.stretch != self.walk.stretch) {
+    if (trail.stretch != self.walk.stretch or level != self.walk.level) {
         self.walk = .none;
+        self.walk.level = level;
         self.walk.stretch = trail.stretch;
-        self.walk.entered = self.ground.?.sim.match.time_left_ticks;
+        // A new level is announced while the clock of the last one still shows.
+        self.walk.entered = if (trail.stretch == 1) limits.HUNT_TIME_LIMIT_TICKS else self.ground.?.sim.match.time_left_ticks;
     }
     self.walk.waiting = trail.waiting;
 }
