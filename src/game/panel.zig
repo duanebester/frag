@@ -30,7 +30,7 @@ pub const Box = struct {
     }
 };
 
-pub const Row = enum { sensitivity, tilt, first_gun, second_gun, suppressor, flashlight };
+pub const Row = enum { level, sensitivity, tilt, first_gun, second_gun, suppressor, flashlight };
 const ROWS = @typeInfo(Row).@"enum".field_names.len;
 /// Next to one another in a row. One for every gun.
 pub const CELLS: u32 = 3;
@@ -64,15 +64,21 @@ pub const Offer = struct {
     titles: [snapshot.WEAPON_KINDS]?[]const u8,
     suppressor: bool,
     flashlight: bool,
+    /// How many levels there are to choose from, or 0.
+    levels: u32,
 };
 
 pub const Panel = struct {
     offer: Offer,
     open: bool,
+    /// The level chosen since the panel opened. It counts once the panel
+    /// closes, or every tap on the way to it would start another level.
+    level: ?u32,
 
     pub fn initInPlace(self: *Panel, offer: Offer) void {
         self.offer = offer;
         self.open = false;
+        self.level = null;
         assert(self.offers(.sensitivity));
     }
 
@@ -103,6 +109,11 @@ pub const Panel = struct {
 
     /// Open it or close it.
     fn turn(self: *Panel, state: *keys.InputState) void {
+        if (self.level) |chosen| {
+            assert(self.open);
+            if (chosen != state.level) state.level_wish = chosen;
+        }
+        self.level = null;
         self.open = !self.open;
         keys.letGo(state);
         // A Mac's cursor is free while the panel is open, to click on it.
@@ -122,13 +133,29 @@ pub const Panel = struct {
                 const slack = (ROW - CELL_HEIGHT) * 0.5 * unitOf(area);
                 target.y -= slack;
                 target.height += 2 * slack;
-                if (target.holds(at)) return choose(state, cell);
+                if (target.holds(at)) return if (row == .level) self.turnLevel(state, cell.place) else choose(state, cell);
             }
         }
     }
 
+    /// The middle cell only shows the number. After the last comes the first.
+    fn turnLevel(self: *Panel, state: *const keys.InputState, place: u32) void {
+        assert(self.offer.levels > 0);
+        if (place == 1) return;
+        const shown = self.levelShown(state);
+        const step = if (place == 0) self.offer.levels - 1 else 1;
+        self.level = (@max(shown, 1) - 1 + step) % self.offer.levels + 1;
+    }
+
+    pub fn levelShown(self: *const Panel, state: *const keys.InputState) u32 {
+        const shown = self.level orelse state.level;
+        assert(self.offer.levels == 0 or shown <= self.offer.levels);
+        return shown;
+    }
+
     pub fn offers(self: *const Panel, row: Row) bool {
         return switch (row) {
+            .level => self.offer.levels > 0,
             .sensitivity => true,
             .tilt => self.offer.tilts,
             .first_gun, .second_gun => titles: {
@@ -145,7 +172,7 @@ pub const Panel = struct {
         assert(cell.place < CELLS);
         if (!self.offers(cell.row)) return false;
         return switch (cell.row) {
-            .sensitivity => true,
+            .level, .sensitivity => true,
             .tilt, .suppressor, .flashlight => cell.place < 2,
             .first_gun, .second_gun => cell.place < snapshot.WEAPON_KINDS and self.offer.titles[cell.place] != null,
         };
@@ -196,11 +223,12 @@ pub fn unitOf(area: *const touch.Area) f32 {
     return area.height * limits.HUD_SCALE / 1080.0;
 }
 
-/// Whether a cell shows what is set now. The sensitivity has no such cell.
+/// Whether a cell shows what is set now. The two rows with a number have no such
+/// cell.
 pub fn isChosen(chosen: *const settings.Settings, cell: Cell) bool {
     assert(cell.place < CELLS);
     return switch (cell.row) {
-        .sensitivity => false,
+        .level, .sensitivity => false,
         .tilt => chosen.tilt_aims == (cell.place == 0),
         .suppressor => chosen.suppressor == (cell.place == 0),
         .flashlight => chosen.flashlight == (cell.place == 0),
@@ -213,6 +241,8 @@ fn choose(state: *keys.InputState, cell: Cell) void {
     assert(cell.place < CELLS);
     const chosen = &state.settings;
     switch (cell.row) {
+        // The panel keeps that one until it closes.
+        .level => unreachable,
         // The middle one only shows the number. Two steps of the keys, or it
         // would take twenty taps to double it.
         .sensitivity => if (cell.place != 1) {
@@ -243,7 +273,7 @@ const Desk = struct {
     state: keys.InputState,
 
     fn initInPlace(self: *Desk, area: touch.Area) void {
-        self.panel.initInPlace(.{ .has_settings = true, .tilts = true, .titles = .{ "A", "B", "C" }, .suppressor = true, .flashlight = true });
+        self.panel.initInPlace(.{ .has_settings = true, .tilts = true, .titles = .{ "A", "B", "C" }, .suppressor = true, .flashlight = true, .levels = 12 });
         self.area = area;
         keys.initInPlace(&self.state);
         self.state.look_captured = true;
@@ -326,6 +356,31 @@ test "panel: every cell sets what it says" {
     try testing.expect(desk.panel.open);
     desk.click(.{ .x = 2, .y = 200 });
     try testing.expect(!desk.panel.open);
+}
+
+test "panel: a level counts once the panel closes, and only if it is another" {
+    var desk: Desk = undefined;
+    desk.initInPlace(PHONE);
+    desk.state.level = 11;
+    const Case = struct { taps: []const u32, wish: ?u32 };
+    for ([_]Case{
+        .{ .taps = &.{}, .wish = null },
+        .{ .taps = &.{ 2, 0 }, .wish = null },
+        .{ .taps = &.{ 0, 1, 0 }, .wish = 9 },
+        // Past the last to the first, and back.
+        .{ .taps = &.{ 2, 2 }, .wish = 1 },
+        .{ .taps = &.{ 2, 2, 0 }, .wish = 12 },
+    }) |case| {
+        desk.key(.key_down, keys.KEY_COMMA);
+        for (case.taps) |place| desk.choosing(.level, place);
+        try testing.expectEqual(null, desk.state.level_wish);
+        desk.key(.key_down, keys.KEY_COMMA);
+        try testing.expectEqual(case.wish, desk.state.level_wish);
+        desk.state.level_wish = null;
+    }
+    // A guest plays the host's.
+    desk.panel.offer.levels = 0;
+    try testing.expect(!desk.panel.offers(.level));
 }
 
 test "panel: it fits the smallest phone, nothing on it overlaps, and a game without settings has none" {

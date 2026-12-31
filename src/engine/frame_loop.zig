@@ -1239,6 +1239,7 @@ fn producePeerFrame(self: *Engine, now_ns: u64) void {
         .body_hp = vitals.BODY_HP,
         .teams = self.sim.teams,
         .species = self.game.species,
+        .sizeOf = self.sim.rules.sizeOf,
     });
 }
 
@@ -1392,6 +1393,8 @@ fn updateCombatHud(self: *Engine, now_ns: u64, view_proj: *const math.Mat4) void
         .progress = if (self.game.progress) |progress| progress(self.game.context) else null,
         .verdict = if (self.game.verdict) |verdict| verdict(self.game.context) else null,
         .marks = if (self.game.marks) |marks| marks(self.game.context) else &.{},
+        // Behind the settings it would only get in the way of the words.
+        .foe = if (self.panel.open) null else if (self.game.foe) |foe| foe(self.game.context) else null,
         .view_proj = view_proj.*,
         .notice = if (client) |ns| switch (network.clientLink(ns)) {
             .joining => "CONNECTING TO THE SERVER",
@@ -1400,13 +1403,13 @@ fn updateCombatHud(self: *Engine, now_ns: u64, view_proj: *const math.Mat4) void
             .wrong_map => "THE SERVER PLAYS ANOTHER MAP. START THE GAME AGAIN",
             .guest_is_old => "UPDATE YOUR APP TO JOIN",
             .host_is_old => "THE HOST NEEDS TO UPDATE",
-        } else looks.notice(&self.look, now_ns) orelse if (self.game.notice) |notice| notice(self.game.context, now_ns) else null,
+        } else looks.notice(&self.look, now_ns) orelse if (self.panel.open) null else if (self.game.notice) |notice| notice(self.game.context, now_ns) else null,
         .letters = &self.glyph_atlas.letters,
         .side_inset_px = if (engine_root.on_phone) self.touch.area.left * @as(f32, @floatCast(self.window.scale_factor)) else 0,
     });
     const scale: f32 = @floatCast(self.window.scale_factor);
     if (self.panel.open) {
-        gfx_panel_hud.append(&self.hud, &.{ .panel = &self.panel, .chosen = &self.input_state.settings, .area = &self.touch.area, .letters = &self.glyph_atlas.letters, .scale = scale, .paused = standsStill(self) });
+        gfx_panel_hud.append(&self.hud, &.{ .panel = &self.panel, .chosen = &self.input_state.settings, .level = self.panel.levelShown(&self.input_state), .area = &self.touch.area, .letters = &self.glyph_atlas.letters, .scale = scale, .paused = standsStill(self) });
     } else {
         gfx_touch_hud.append(&self.touch, &self.hud, &self.glyph_atlas.letters, scale, self.input_state.held_stats);
     }

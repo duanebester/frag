@@ -10,7 +10,7 @@
 //! `core/version.zig` and drop the recordings that nobody has to play any more.
 //! After raising `SPEAKS`, record a game and add it to `recordings`:
 //!
-//!   RECORD_HUNT=src/hunt/recordings/v3.bin zig build test -Dtest-filter=recording
+//!   RECORD_HUNT=src/hunt/recordings/v4.bin zig build test -Dtest-filter=recording
 //!
 //! The host and the guest are on two networks, and `play` carries the packets
 //! from one to the other. So it can write them down, or change them on the way
@@ -42,6 +42,7 @@ const versions = @import("../core/version.zig");
 const Recording = struct { version: u16, rows: []const u8 };
 const recordings = [_]Recording{
     .{ .version = 3, .rows = @embedFile("recordings/v3.bin") },
+    .{ .version = 4, .rows = @embedFile("recordings/v4.bin") },
 };
 
 const STEPS: u32 = 8 * limits.SIM_HZ + QUIET;

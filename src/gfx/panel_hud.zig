@@ -17,6 +17,7 @@ const WHITE = [3]f32{ 0.92, 0.95, 1.0 };
 pub const View = struct {
     panel: *const panels.Panel,
     chosen: *const settings.Settings,
+    level: u32,
     area: *const touch.Area,
     letters: *const glyphs.Letters,
     /// Pixels per point.
@@ -54,6 +55,7 @@ fn appendRow(frame: *hud.HudFrame, view: *const View, row: panels.Row) void {
     label.x = view.panel.box(view.area).x + panels.PADDING * panels.unitOf(view.area);
     label.width = panels.LABELS * panels.unitOf(view.area);
     write(frame, view, .feed, switch (row) {
+        .level => "LEVEL",
         .sensitivity => "SENSITIVITY",
         .tilt => "TILT TO AIM",
         .first_gun => "FIRST GUN",
@@ -70,6 +72,11 @@ fn appendRow(frame: *hud.HudFrame, view: *const View, row: panels.Row) void {
 fn appendCell(frame: *hud.HudFrame, view: *const View, cell: panels.Cell) void {
     var number: [8]u8 = undefined;
     const words: []const u8 = switch (cell.row) {
+        .level => switch (cell.place) {
+            0 => "-",
+            1 => std.fmt.bufPrint(&number, "{d}", .{view.level}) catch unreachable, // Two digits
+            else => "+",
+        },
         .sensitivity => switch (cell.place) {
             0 => "-",
             1 => std.fmt.bufPrint(&number, "{d:.2}", .{view.chosen.sensitivity}) catch unreachable, // At most 10.00
@@ -81,9 +88,10 @@ fn appendCell(frame: *hud.HudFrame, view: *const View, cell: panels.Cell) void {
     assert(words.len > 0);
     const box = view.panel.boxOf(view.area, cell.row, cell.place);
     const chosen = panels.isChosen(view.chosen, cell);
-    const is_button = cell.row != .sensitivity or cell.place != 1;
+    const has_number = cell.row == .sensitivity or cell.row == .level;
+    const is_button = !has_number or cell.place != 1;
     if (is_button) hud.appendRect(frame, pixels(view, box), paint(WHITE, if (chosen) 0.95 else 0.12));
-    const style: glyphs.Style = if (cell.row == .sensitivity) .body else .small;
+    const style: glyphs.Style = if (has_number) .body else .small;
     write(frame, view, style, words, box, .middle, paint(if (chosen) PLATE else WHITE, 1));
 }
 
@@ -122,14 +130,14 @@ test "panel: with every row and the longest gun names it stays within its share 
     const frame = try testing.allocator.create(hud.HudFrame);
     defer testing.allocator.destroy(frame);
     var panel: panels.Panel = undefined;
-    panel.initInPlace(.{ .has_settings = true, .tilts = true, .titles = @splat("WWWWWWWWWWWW"), .suppressor = true, .flashlight = true });
+    panel.initInPlace(.{ .has_settings = true, .tilts = true, .titles = @splat("WWWWWWWWWWWW"), .suppressor = true, .flashlight = true, .levels = 12 });
     panel.open = true;
     // A small window and a large screen. `append` asserts the rest.
     for ([_]f32{ 600, 2234 }) |height_px| {
         const area: touch.Area = .{ .width = height_px * 0.8, .height = height_px * 0.5 };
         try letters.bake(pixel_bytes, height_px * @import("../limits.zig").HUD_SCALE);
         hud.initInPlace(frame);
-        append(frame, &.{ .panel = &panel, .chosen = &.{ .sensitivity = 10 }, .area = &area, .letters = letters, .scale = 2, .paused = false });
+        append(frame, &.{ .panel = &panel, .chosen = &.{ .sensitivity = 10 }, .level = 12, .area = &area, .letters = letters, .scale = 2, .paused = false });
         try testing.expect(frame.instance_count > 100);
     }
 }

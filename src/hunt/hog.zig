@@ -23,6 +23,8 @@ pub const FRONT_HIP: [2]f32 = .{ 0.24, 0.52 };
 pub const REAR_HIP: [2]f32 = .{ -0.52, 0.52 };
 pub const KNEE_Z: f32 = 0.30;
 pub const NECK: [2]f32 = .{ 0.46, 0.68 };
+/// Where the left tusk leaves the jaw.
+pub const JAW: [3]f32 = .{ 0.80, 0.06, 0.45 };
 
 /// How far the head turns down to graze, in radians.
 pub const DIP_MAX: f32 = 0.55;
@@ -85,7 +87,7 @@ fn face(comptime side: f32) [4]Piece {
     return .{
         part(.{ 0.56, side * 0.09, 0.76 }, .{ 0.47, side * 0.17, 0.92 }, .{ 0.02, 0.055 }, .{ 0.008, 0.012 }, .hide, .head),
         part(.{ 0.675, side * 0.102, 0.655 }, .{ 0.72, side * 0.093, 0.632 }, .{ 0.020, 0.014 }, .{ 0.014, 0.012 }, .eye, .head),
-        part(.{ 0.80, side * 0.06, 0.45 }, .{ 0.86, side * 0.115, 0.52 }, .{ 0.018, 0.016 }, .{ 0.013, 0.011 }, .tusk, .head),
+        part(.{ JAW[0], side * JAW[1], JAW[2] }, .{ 0.86, side * 0.115, 0.52 }, .{ 0.018, 0.016 }, .{ 0.013, 0.011 }, .tusk, .head),
         part(.{ 0.86, side * 0.115, 0.52 }, .{ 0.835, side * 0.12, 0.60 }, .{ 0.013, 0.011 }, .{ 0.003, 0.003 }, .tusk, .head),
     };
 }
@@ -145,7 +147,14 @@ pub fn sizeOf(slot: u32) f32 {
     return size;
 }
 
+/// The slot of the boss, on a level that has one, and its size there. It is
+/// larger than any bale, but it never hides behind one.
+pub const BOSS: u32 = 0;
+pub const BOSS_SIZE: f32 = 1.6;
+
 comptime {
+    // By its size alone the shader tells it from the others.
+    for (SIZES) |size| assert(size < BOSS_SIZE - 0.2);
     var sum: f32 = 0;
     for (SIZES) |size| sum += size;
     assert(@abs(sum / limits.MAX_HOGS - 1) < 0.01);

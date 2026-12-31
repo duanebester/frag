@@ -17,6 +17,7 @@ const plans = @import("plan.zig");
 const shaders = @import("shaders.zig");
 const terrains = @import("terrain.zig");
 const vision = @import("vision.zig");
+const vitals = @import("../sim/health.zig");
 const wears = @import("wear.zig");
 
 const combat_hud = @import("../gfx/combat_hud.zig");
@@ -46,6 +47,8 @@ const weapons = @import("../sim/weapons.zig");
 const MARK_Z: f32 = 1.8;
 /// A squeal is never fainter than from here. Nobody hears past 32 m.
 const SQUEAL_FAR_M: f32 = 10;
+/// How long the screen says at the start of a level that the boss is on it.
+const BOSS_NOTICE_TICKS: u32 = 6 * limits.SIM_HZ;
 /// How long the screen says which goggles are on.
 const NOTE_NS: u64 = 1500 * std.time.ns_per_ms;
 /// The sound of rain starts again this often. It lasts longer, and its slow
@@ -62,7 +65,6 @@ const hog: figures.Species = .{
     .tint = .{ 1.0, 0.62, 0.18 },
     .step_m = 1.25,
     .bound_m = 2.8,
-    .sizeOf = anatomy.sizeOf,
     .dipOf = anatomy.dipOf,
 };
 
@@ -114,6 +116,14 @@ pub const Hunt = struct {
         self.score_len = 0;
     }
 
+    /// Begin with another level than the first. Call before the engine starts.
+    pub fn startOn(self: *Hunt, level: u32) void {
+        assert(self.shooter == null);
+        assert(level <= limits.HUNT_LEVELS);
+        self.round.startOn(level);
+        setMarks(self);
+    }
+
     /// Ends the counsel's thread, which uses this memory.
     pub fn deinit(self: *Hunt) void {
         self.round.deinit();
@@ -143,6 +153,8 @@ pub const Hunt = struct {
             .note = note,
             .notice = notice,
             .marks = marksOf,
+            .foe = foeOf,
+            .levels = limits.HUNT_LEVELS,
             .progress = progress,
             .verdict = verdict,
         };
@@ -228,7 +240,14 @@ fn press(context: *anyopaque, state: *commands.InputState, now_ns: u64) void {
     assert(now_ns > 0);
     assert(self.changed_ns <= now_ns);
     if (self.shooter) |shooter| {
+        if (state.level_wish) |level| {
+            assert(shooter.bot_count > 0); // A guest's panel offers none.
+            state.level_wish = null;
+            // The last one may have ended while the panel was open.
+            if (level != self.round.level_number) self.round.jumpTo(level, now_ns);
+        }
         if (shooter.bot_count > 0) lead(self, shooter, now_ns) else hear(self, shooter.net.?);
+        if (shooter.bot_count > 0) state.level = self.round.level_number;
         show(self, shooter, now_ns);
         self.score_len = @intCast(writeScore(&self.score, &.{ .wrecks = self.round.farm.wrecked(), .hogs = self.round.living, .quiet = if (state.settings.suppressor) self.round.wear.left[0] else null }).len);
     }
@@ -298,7 +317,19 @@ fn notice(context: *const anyopaque, now_ns: u64) ?[]const u8 {
     if (self.round.astray) return "THE HOST HAS ANOTHER VERSION OF THE GAME";
     // The engine goes on offline without a socket, where a guest has no herd.
     if (self.shared and self.shooter == null) return "NO NETWORK. START THE APP AGAIN";
-    return null;
+    const shooter = self.shooter orelse return null;
+    const state = &shooter.sim.match;
+    const played_ticks = state.time_limit_ticks - state.time_left_ticks;
+    if (self.round.boss_hp == 0 or state.phase == .over or played_ticks >= BOSS_NOTICE_TICKS) return null;
+    return if (self.round.level.plan.land == .farm) "THE BOSS HOG IS COMING FOR THE FARM" else "THE BOSS HOG IS COMING FOR THE CAMP";
+}
+
+/// The boss while it lives.
+fn foeOf(context: *const anyopaque) ?combat_hud.Foe {
+    const self: *const Hunt = @ptrCast(@alignCast(context));
+    assert(self.round.boss_hp <= vitals.MAX_HP);
+    if (self.round.boss_hp == 0) return null;
+    return .{ .name = "BOSS HOG", .left = @as(f32, @floatFromInt(self.round.boss_hp)) / vitals.MAX_HP };
 }
 
 /// Draw the field that the round has just built, whole.

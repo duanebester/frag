@@ -199,8 +199,6 @@ pub const Species = struct {
     /// Ground covered by one full stride at a walk and at a full run.
     step_m: f32,
     bound_m: f32,
-    /// How large the one in `slot` is drawn, where 1 is the mesh as it is.
-    sizeOf: *const fn (slot: u32) f32,
     /// How far down the head is of one that looks along `pitch`.
     dipOf: *const fn (pitch: f32) f32,
 };
@@ -343,6 +341,8 @@ pub const ProduceInputs = struct {
     teams: ?*const teams.Teams,
     /// Null while all peers are people.
     species: ?*const Species,
+    /// From the rules in force, which know how large each of the species is.
+    sizeOf: ?*const fn (slot: u32) f32,
 };
 
 /// The local viewer, always from this machine's own simulation: online the
@@ -406,7 +406,7 @@ fn appendPeers(frame: *PeerFrame, inputs: *const ProduceInputs, species: ?*const
         if (player.health > 0) {
             reaction.pose = blendedPose(inputs.prev, player, id, inputs.alpha);
             if (species) |own| {
-                reaction.size = own.sizeOf(id);
+                reaction.size = inputs.sizeOf.?(id);
                 reaction.dip = own.dipOf(player.look_pitch);
             }
             // Longer legs take longer steps, or their feet would slide.
@@ -603,7 +603,7 @@ fn emptySnapshot() snapshot.WorldSnapshot {
 }
 
 fn testInputs(prev: *const snapshot.WorldSnapshot, snap: *const snapshot.WorldSnapshot, alpha: f32) ProduceInputs {
-    return .{ .prev = prev, .snap = snap, .alpha = alpha, .own = .{ .before = &prev.players[0], .latest = &snap.players[0], .alpha = alpha }, .now_ns = std.time.ns_per_s, .eye = math.Vec3.zero, .body_hp = 45, .teams = null, .species = null };
+    return .{ .prev = prev, .snap = snap, .alpha = alpha, .own = .{ .before = &prev.players[0], .latest = &snap.players[0], .alpha = alpha }, .now_ns = std.time.ns_per_s, .eye = math.Vec3.zero, .body_hp = 45, .teams = null, .species = null, .sizeOf = null };
 }
 
 test "peerFrameInitInPlace produces an empty frame" {

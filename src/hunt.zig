@@ -39,6 +39,7 @@ pub fn main(init: std.process.Init) !void {
     const memory: memories.Memory = if (home.len > 0) try memories.load(init.io, init.gpa, init.arena.allocator(), home) else .{};
     hunt.initInPlace(adviser, &memory, if (home.len > 0) .{ .io = init.io, .home = home } else null, net_config.mode != .offline);
     defer hunt.deinit();
+    if (net_config.level) |level| hunt.startOn(level);
     const game = hunt.game();
     return launch.run(init, &.{
         .net_config = net_config,
@@ -65,6 +66,7 @@ const HOGS_DEFAULT: u32 = limits.MAX_HOGS;
 /// must not see it, or it would lead a team of people with it.
 fn fill(net_config: *net_cli.Config) !?socket.Endpoint {
     if (net_config.map != null) return error.HuntElsewhere;
+    if (net_config.level) |level| if (level > limits.HUNT_LEVELS) return error.NoSuchLevel;
     const adviser = net_config.adviser;
     // `--adviser` turns the director on as well.
     if (adviser != null) net_config.director = false;
@@ -90,7 +92,7 @@ fn fill(net_config: *net_cli.Config) !?socket.Endpoint {
 
 fn printUsage(err: anyerror) void {
     std.debug.print(
-        "error: {s}\nusage: fraghunt [--server [PORT] | --client HOST:PORT] [--bots N] [--adviser HOST:PORT] [--gun NAME] [--look NAME] [--screen N] [--windowed] [--no-sync]\n" ++
+        "error: {s}\nusage: fraghunt [--server [PORT] | --client HOST:PORT] [--bots N] [--level N] [--adviser HOST:PORT] [--gun NAME] [--look NAME] [--screen N] [--windowed] [--no-sync]\n" ++
             "  Hunt hogs in a wheat field by day, at dusk and at night. N switches between\n" ++
             "  your eyes, a flashlight, night vision and a thermal sight, and Q between your two guns.\n" ++
             "  A comma opens the settings, where you choose those guns\n" ++
@@ -102,12 +104,13 @@ fn printUsage(err: anyerror) void {
             "  --server      let others on this network join, on an iPhone from its start screen\n" ++
             "  --client HOST:PORT  join a hunt at that address\n" ++
             "  --bots N      N hogs, up to {d} (default {d})\n" ++
+            "  --level N     start on level N, up to {d}; the settings have it too\n" ++
             "  --adviser HOST:PORT  let a local language model lead the herd (llama-server)\n" ++
             "  --gun NAME    hold another gun: battle_rifle, carbine, honey_badger, fix, pistol or your own .zon file\n" ++
             "  --look NAME   start in another look: tron, noir, sumi or your own .metal file; L switches\n" ++
             "  --screen N    open on that screen; 1 has the menu bar\n" ++
             "  --no-sync     two frames per refresh, shown at once; may tear; Y switches\n",
-        .{ @errorName(err), limits.MAX_HOGS, HOGS_DEFAULT },
+        .{ @errorName(err), limits.MAX_HOGS, HOGS_DEFAULT, limits.HUNT_LEVELS },
     );
 }
 
@@ -131,6 +134,11 @@ test "hunt: a herd unless told otherwise or a guest, and never elsewhere or in t
     try testing.expectEqual(0, guest.bot_count);
     // Or the host would turn the guest away.
     try testing.expectEqual(host.map_card.id, guest.map_card.id);
+    var late = try net_cli.parseArgs(&.{ "fraghunt", "--level", "12" });
+    _ = try fill(&late);
+    try testing.expectEqual(12, late.level);
+    for ([_][]const u8{ "0", "x" }) |bad| try testing.expectError(error.BadLevel, net_cli.parseArgs(&.{ "fraghunt", "--level", bad }));
+    try testing.expectError(error.ConflictingModes, net_cli.parseArgs(&.{ "fraghunt", "--level", "4", "--client", "10.0.0.2:24816" }));
     const Case = struct { args: []const []const u8, wanted: anyerror };
     for ([_]Case{
         .{ .args = &.{ "fraghunt", "--server", "--bots", "0" }, .wanted = error.HuntWithoutHogs },
@@ -138,6 +146,7 @@ test "hunt: a herd unless told otherwise or a guest, and never elsewhere or in t
         .{ .args = &.{ "fraghunt", "--director" }, .wanted = error.HuntWithTeams },
         .{ .args = &.{ "fraghunt", "--teammates", "1" }, .wanted = error.HuntWithTeams },
         .{ .args = &.{ "fraghunt", "--bots", "9" }, .wanted = error.TooManyHogs },
+        .{ .args = &.{ "fraghunt", "--level", "13" }, .wanted = error.NoSuchLevel },
     }) |case| {
         var config = try net_cli.parseArgs(case.args);
         try testing.expectError(case.wanted, fill(&config));

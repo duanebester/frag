@@ -182,6 +182,9 @@ Tap the gear on an iPhone, or press `,` on a Mac. Offline, and while nobody has
 joined your game, the hunt waits until you close the panel. With others in it, it
 goes on.
 
+- Level, 1 to 12. The one you pick starts when you close the panel, for your
+  guests too, and the herd learns nothing from the one you left. Guests cannot
+  pick.
 - Sensitivity, for the mouse and for the thumb and the phone.
 - Tilt to aim, only on an iPhone. Off, only your thumb aims. Taps on the phone and
   the flick still work.
@@ -222,7 +225,8 @@ A Mac hosts with `--server`, and iPhones see it like any other game. It joins wi
 ### Hog Hunt's flags
 
 `zig build hunt` forwards what follows `--`. Without `--server` or `--client` the
-hunt is offline. It is always on its own maps. It starts with eight hogs, or fewer with `--bots N`. A level
+hunt is offline. It is always on its own maps. It starts with eight hogs, or fewer with `--bots N`,
+and on the first level, or on another with `--level N`. A level
 lasts up to 12 minutes. The first starts by day, the second in the afternoon,
 the third at sunset and the fourth at night. The fifth is the next morning, and
 after the twelfth the hunt starts over at the first. Hold the `i` on an iPhone
@@ -247,11 +251,19 @@ unless `--gun` names another. It fires for as long as you hold the trigger, and
 Hogs are pests. Eight things stand in the lanes: crates, troughs, beehives and
 pumpkins, in the marsh crates, boats, racks of fish and barrels, and in the snow crates, sleds, woodpiles and tents. The herd wins the level when it has wrecked five of them. You win
 when you have shot every hog, or if the farm still stands when time runs out.
-Hogs come in several sizes. One round to the head kills any of them, and so do
-two to the body, from any gun. After the first a hog limps at half your speed.
+Hogs come in several sizes. One round to the head kills any of them but
+the boss, and so do two to the body, from any gun. After the first a hog limps at half your speed.
 A hog you shoot stays dead until the next level, and the last one comes for
 you instead of hiding. Every level after the first is a new field, made up
 while the scoreboard is showing.
+
+The last level of each day, the 4th, 8th and 12th, has a boss hog. It is
+larger than any other, black with a white ridge and long tusks, and its health
+shows at the top of the screen. It does not hide, run or limp. It walks from
+one good to the next and breaks each twice as fast, unless you come close on
+foot: then it turns on you. Its hide stops most of a bullet, so aim for the head.
+Four rounds there from the sniper kill it, 15 from the pistol or 29 from the honey
+badger. To the body it takes about four times as many.
 
 The herd learns from the hogs you shoot, and one more lesson every two
 minutes. After the first it hides behind the bales while you fire, and after

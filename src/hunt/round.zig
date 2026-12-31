@@ -14,6 +14,7 @@ const herds = @import("herd.zig");
 const hog_field = @import("hog_field.zig");
 const memories = @import("memory.zig");
 const newspaper = @import("news.zig");
+const anatomy = @import("hog.zig");
 const plans = @import("plan.zig");
 const rules = @import("rules.zig");
 const terrains = @import("terrain.zig");
@@ -27,6 +28,7 @@ const map_bake = @import("../geom/bake.zig");
 const maps = @import("../maps/maps.zig");
 const match = @import("../game/match.zig");
 const peers = @import("../sim/peer_players.zig");
+const referee = @import("../sim/systems/match.zig");
 const snapshot = @import("../core/snapshot.zig");
 const socket = @import("../platform/socket.zig");
 const tick = @import("../sim/tick.zig");
@@ -69,6 +71,9 @@ pub const Round = struct {
     /// The field being played, and which one it is, from 1.
     level: hog_field.Level,
     level_number: u32,
+    /// Whether the boss is on it (`setLevel`), and how much health it has left.
+    has_boss: bool,
+    boss_hp: u16,
     /// What the sky will do on this level.
     forecast: skies.Forecast,
     /// Fields built so far. Whoever draws them sees by this that one is new.
@@ -118,6 +123,8 @@ pub const Round = struct {
         self.level.initInPlace(&plans.harvest());
         self.forecast = skies.forecastFor(0);
         self.level_number = 1;
+        self.has_boss = hasBoss(1);
+        self.boss_hp = 0;
         self.planted = 1;
         self.field = 0;
         self.farm.initInPlace();
@@ -135,6 +142,34 @@ pub const Round = struct {
         self.ground = null;
         self.people = null;
         self.hogs = 0;
+    }
+
+    /// Begin with another level than the first. Call before `start`, and before
+    /// anybody bakes the field. The same level always has the same field.
+    pub fn startOn(self: *Round, number: u32) void {
+        assert(self.ground == null);
+        assert(self.planted == 1);
+        // The first has a field of its own, which it keeps.
+        if (number == 1) return;
+        const seed = HERD_SEED +% number;
+        self.level.initInPlace(&plans.fromSeed(landOn(number), seed));
+        setLevel(self, number, hasBoss(number));
+        self.forecast = skies.forecastFor(seed);
+        self.night = nightOn(number, 0);
+        self.weather = self.forecast.at(0);
+    }
+
+    /// Leave this level for another at once. Call between ticks. `seed` is as
+    /// for `step`.
+    pub fn jumpTo(self: *Round, number: u32, seed: u64) void {
+        assert(self.hogs > 0);
+        assert(number != self.level_number);
+        turnTo(self, number, seed);
+        referee.restart(self.ground.?.sim);
+        herds.restart(&self.herd);
+        self.ready = false;
+        self.living = self.hogs;
+        darken(self);
     }
 
     /// Ends the counsel's thread, which uses this memory.
@@ -188,6 +223,7 @@ pub const Round = struct {
         countShots(self);
         self.living = 0;
         for (sim.health.hp[0..self.hogs]) |hp| self.living += @intFromBool(hp > 0);
+        self.boss_hp = if (self.has_boss) sim.health.hp[anatomy.BOSS] else 0;
         if (self.memory.changed and sim.match.phase == .over) keep(self);
         if (sim.match.phase == .live) {
             self.ready = false;
@@ -199,17 +235,13 @@ pub const Round = struct {
         self.ready = true;
         // After the last level the hunt starts over, on a new field and with a
         // herd that remembers.
-        self.level_number = self.level_number % limits.HUNT_LEVELS + 1;
-        if (isMorning(self.level_number)) self.wear.renew();
-        self.forecast = skies.forecastFor(seed);
-        plant(self, &plans.fromSeed(landOn(self.level_number), seed));
-        log.note("hunt: level {d}, seed {d}\n", .{ self.level_number, seed });
+        turnTo(self, self.level_number % limits.HUNT_LEVELS + 1, seed);
     }
 
     /// What a server has to say about this round.
     pub fn tell(self: *const Round) newspaper.News {
         assert(self.level_number > 0);
-        return .{ .level = @intCast(self.level_number), .farm = self.farm, .squeals = self.squeals, .field = self.field, .worn = wornGuests(&self.wear) };
+        return .{ .level = @intCast(self.level_number), .farm = self.farm, .squeals = self.squeals, .field = self.field, .worn = wornGuests(&self.wear), .boss = self.has_boss };
     }
 
     /// The same about what it is played on, which is worth saying once.
@@ -242,16 +274,18 @@ pub const Round = struct {
         }
         if (!over) self.ready = false;
         self.astray = news.field != self.field;
-        if (news.level != self.level_number and isMorning(news.level)) self.wear.renew();
-        self.level_number = news.level;
+        if (news.level != self.level_number and renews(self.level_number, news.level)) self.wear.renew();
+        setLevel(self, news.level, news.boss);
         self.farm = news.farm;
         self.squeals = news.squeals;
         // The packet decides the slot too.
         const known = slot >= limits.MAX_HOGS and slot < limits.MAX_HOGS + limits.MAX_HUNTERS;
         self.wear.countAsGuest(&self.ground.?.sim.weapon, known and news.worn >> @intCast(slot - limits.MAX_HOGS) & 1 != 0);
         self.living = 0;
+        self.boss_hp = 0;
         for (world.player_ids[0..world.player_count], world.players[0..world.player_count]) |id, *player| {
             self.living += @intFromBool(id < limits.MAX_HOGS and player.health > 0);
+            if (self.has_boss and id == anatomy.BOSS) self.boss_hp = @min(player.health, vitals.MAX_HP);
         }
         // The packet may name one twice.
         self.living = @min(self.living, limits.MAX_HOGS);
@@ -263,6 +297,7 @@ fn settleOn(self: *Round, ground: *const Ground) void {
     assert(maps.active == &ground.pool.map);
     assert(ground.sim.rules.beasts == limits.MAX_HOGS);
     self.ground = ground.*;
+    setLevel(self, self.level_number, self.has_boss);
     self.field = @truncate(maps.fingerprint(maps.active));
     const state = &ground.sim.match;
     // The herd decides when a level ends, and no number of kills does.
@@ -284,6 +319,7 @@ fn gatherHerd(self: *Round) void {
         .memory = &self.memory,
         .match = &ground.sim.match,
         .night = &self.night,
+        .has_boss = &self.has_boss,
         .counsel = if (self.counselled) &self.counsel else null,
         .count = self.hogs,
         .seed = HERD_SEED,
@@ -299,6 +335,25 @@ fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.FrameCom
     }
     const people = self.people orelse return null;
     return people.lookup(people.context, slot, tick_index);
+}
+
+/// Go on to a level, on a new field.
+fn turnTo(self: *Round, number: u32, seed: u64) void {
+    assert(self.hogs > 0);
+    if (renews(self.level_number, number)) self.wear.renew();
+    setLevel(self, number, hasBoss(number));
+    self.forecast = skies.forecastFor(seed);
+    plant(self, &plans.fromSeed(landOn(number), seed));
+    log.note("hunt: level {d}, seed {d}\n", .{ number, seed });
+}
+
+/// The boss is larger and tougher than the hog whose place it takes, and the
+/// simulation learns that from its rules.
+fn setLevel(self: *Round, number: u32, has_boss: bool) void {
+    assert(number > 0);
+    self.level_number = number;
+    self.has_boss = has_boss;
+    if (self.ground) |*ground| ground.sim.rules = if (has_boss) &rules.boss_rules else &rules.rules;
 }
 
 /// Put another field in place of this one, in the memory it already has.
@@ -374,10 +429,20 @@ fn landOn(level_number: u32) plans.Land {
     };
 }
 
-/// Whether a day begins with this level, and everybody gets a new suppressor.
-fn isMorning(level_number: u32) bool {
+/// Whether the boss is on this level, the last and darkest of each day. Only a
+/// host decides by this. Its guests hear of it.
+fn hasBoss(level_number: u32) bool {
     assert(level_number > 0);
-    return (level_number - 1) % DAY_LEVELS == 0;
+    return level_number % DAY_LEVELS == 0;
+}
+
+/// Whether everybody gets a new suppressor on the way from one level to
+/// another: each morning, or when the player skips to another day.
+fn renews(from: u32, to: u32) bool {
+    assert(from > 0);
+    assert(to > 0);
+    const is_morning = (to - 1) % DAY_LEVELS == 0;
+    return is_morning or (from - 1) / DAY_LEVELS != (to - 1) / DAY_LEVELS;
 }
 
 /// A bit for each guest whose suppressor is worn out.

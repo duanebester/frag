@@ -53,9 +53,9 @@ struct VsPeerOut {
 // Its materials start after the runner's, which people wear there too.
 constant float SPECIES_MATERIAL = 3.0;
 // Where a point of the standing figure is while it moves.
-static float3 gait(float3 p, float joint, PeerInstance peer);
+static float3 gait(float3 p, Vertex v, PeerInstance peer);
 // Sets the tint, the heat and the glow of a vertex.
-static void wear(thread VsPeerOut& out, float material, float3 color, float dead);
+static void wear(thread VsPeerOut& out, float material, PeerInstance peer);
 static float3 light_figure(VsPeerOut in, constant PeerUniforms& U, float direct);
 // What the frame's alpha says about it, for an overlay to read.
 static float peer_alpha(VsPeerOut in);
@@ -84,7 +84,7 @@ static float3 stride(float3 p, float joint, float4 facing) {
 // Where a point of the standing figure is while it moves.
 static float3 limb(float3 p, Vertex v, PeerInstance peer) {
 #if SPECIES
-    if (v.normal.w >= SPECIES_MATERIAL) return gait(p, v.position.w, peer);
+    if (v.normal.w >= SPECIES_MATERIAL) return gait(p, v, peer);
 #endif
     return stride(p, v.position.w, peer.facing);
 }
@@ -173,7 +173,7 @@ vertex VsPeerOut peer_vertex(
     out.sun_uvz = sun_place(sun_matrix, posed.world, normalize(posed.normal));
 #endif
 #if SPECIES
-    wear(out, v.normal.w, peer.color.rgb, dead);
+    wear(out, v.normal.w, peer);
 #else
     // Charcoal suit, team-coloured armour, bright visor.
     bool visor = v.normal.w == 2.0;

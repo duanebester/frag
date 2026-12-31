@@ -3,7 +3,7 @@
 // here and comes first. `harvest.metal` comes before both.
 
 // A hog's materials start after the runner's.
-constant float HOG_HIDE = 3.0, HOG_EYE = 7.0, HOG_HEAD_JOINT = 11.0;
+constant float HOG_HIDE = 3.0, HOG_TUSK = 6.0, HOG_EYE = 7.0, HOG_HEAD_JOINT = 11.0;
 // When each leg swings: front left, front right, rear left, rear right.
 // Walking, opposite corners go together. Galloping, front and rear take turns.
 constant float WALK[4] = { 0.0, M_PI_F, M_PI_F, 0.0 };
@@ -17,8 +17,19 @@ static float3 hinge(float3 p, float2 pivot, float angle) {
     return p;
 }
 
+// `facing` comes scaled by the size, and only the boss is this large.
+static float size_of(PeerInstance peer) { return length(peer.facing.xy); }
+static bool is_boss(PeerInstance peer) { return size_of(peer) > HOG_BOSS_SIZE - 0.1; }
+
 // `push.w` is how far the head is turned down to graze.
-static float3 gait(float3 p, float joint, PeerInstance peer) {
+static float3 gait(float3 p, Vertex v, PeerInstance peer) {
+    float joint = v.position.w;
+    // The boss has had years to grow its tusks. They get longer from the jaw,
+    // and stay inside what a bullet can hit.
+    if (v.normal.w == HOG_TUSK && is_boss(peer)) {
+        float3 jaw = float3(HOG_JAW.x, copysign(HOG_JAW.y, v.position.y), HOG_JAW.z);
+        p = jaw + (p - jaw) * 2.0;
+    }
     float angle = peer.facing.z;
     float run = smoothstep(0.35, 0.75, peer.facing.w);
     if (joint == HOG_HEAD_JOINT) {
@@ -36,12 +47,14 @@ static float3 gait(float3 p, float joint, PeerInstance peer) {
     p.z += run * (0.06 * abs(sin(angle)) + 0.07 * sin(angle + 0.8) * p.x);
     // `pose` turns it with `facing`, which also scales what is level. The rest
     // grows from the ground up, so that every hog stands on it.
-    p.z = HOG_GROUND_Z + (p.z - HOG_GROUND_Z) * length(peer.facing.xy);
+    p.z = HOG_GROUND_Z + (p.z - HOG_GROUND_Z) * size_of(peer);
     return p;
 }
 
 // Hide, bristle, snout, tusk, eye and hoof.
 constant uint HOG_INKS[6] = { 0x34454f, 0xd9391e, 0xd98b84, 0xfff6e2, 0xffc83d, 0x1d1d22 };
+// The boss is old: a nearly black hide, a ridge gone white, and red eyes.
+constant uint BOSS_INKS[6] = { 0x352e33, 0xf3e7cf, 0x9c5a57, 0xfff6e2, 0xff2a12, 0x0e0d10 };
 // How warm each of them is to a thermal sight (`vision.metal`).
 constant float HOG_HEAT[6] = { 0.72, 0.50, 0.95, 0.45, 1.00, 0.55 };
 
@@ -55,10 +68,11 @@ static void wear_suit(thread VsPeerOut& out, float material, float3 color, float
     out.glow = dead > 0.0 ? 0.9 * exp(-9.0 * dead) : visor ? 1.0 : 0.0;
 }
 
-static void wear(thread VsPeerOut& out, float material, float3 color, float dead) {
-    if (material < HOG_HIDE) return wear_suit(out, material, color, dead);
+static void wear(thread VsPeerOut& out, float material, PeerInstance peer) {
+    float dead = peer.centre.w;
+    if (material < HOG_HIDE) return wear_suit(out, material, peer.color.rgb, dead);
     uint part = uint(max(material - HOG_HIDE, 0.0));
-    out.tint = ink(HOG_INKS[part]);
+    out.tint = ink(is_boss(peer) ? BOSS_INKS[part] : HOG_INKS[part]);
     out.heat = HOG_HEAT[part];
     out.glow = dead > 0.0 ? 0.9 * exp(-9.0 * dead) : material == HOG_EYE ? 1.0 : 0.0;
 }

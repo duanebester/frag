@@ -158,6 +158,9 @@ pub const Config = struct {
     director: bool = false,
     /// `--adviser HOST:PORT`: a language model the director may listen to.
     adviser: ?socket.Endpoint = null,
+    /// `--level N`, counted from 1: where to begin, in a game with levels. How
+    /// many there are is for the game to check.
+    level: ?u32 = null,
     /// `--drill PLACES`: the bots walk this path and nobody shoots. The
     /// engine reads the names once it knows the map.
     drill: ?[]const u8 = null,
@@ -216,6 +219,8 @@ pub const ParseError = error{
     /// exceeded `MAX_BOTS = MAX_NET_PLAYERS`. Valid range is
     /// `[0, MAX_BOTS]`.
     BadBotCount,
+    /// `--level` was not a number from 1.
+    BadLevel,
     /// `--side` was neither `blue` nor `red`.
     BadSide,
     /// `--screen` was not a number from 1 to `limits.MAX_SCREENS`.
@@ -346,6 +351,7 @@ const ValueFlag = enum {
     @"--map",
     @"--gun",
     @"--look",
+    @"--level",
     @"--bots",
     @"--teammates",
     @"--side",
@@ -415,6 +421,11 @@ fn parseValue(cfg: *Config, flag: ValueFlag, value: []const u8) ParseError!void 
         .@"--map" => cfg.map = value,
         .@"--gun" => cfg.gun = value,
         .@"--look" => cfg.look = value,
+        .@"--level" => {
+            const level = std.fmt.parseInt(u32, value, 10) catch return ParseError.BadLevel;
+            if (level == 0) return ParseError.BadLevel;
+            cfg.level = level;
+        },
         .@"--bots" => {
             cfg.bot_count = try parseBotCount(value);
             cfg.bots_explicit = true;
@@ -447,6 +458,8 @@ fn checkConfig(cfg: *const Config) ParseError!void {
     if (cfg.side != null and cfg.mode == .offline) return ParseError.ConflictingModes;
     // The server picks the map, and a client asks it which.
     if (cfg.map != null and cfg.mode == .client) return ParseError.ConflictingModes;
+    // The same goes for the level, but a guest hears that while it plays.
+    if (cfg.level != null and cfg.mode == .client) return ParseError.ConflictingModes;
 }
 
 /// Parse `--loss FRACTION`'s argument. Accepts a decimal float

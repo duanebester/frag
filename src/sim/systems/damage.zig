@@ -16,6 +16,7 @@ const audio_event_ring = @import("../../audio/event_ring.zig");
 const combat_log = @import("../combat_log.zig");
 const math = @import("../../core/math.zig");
 const pawn = @import("../../game/player.zig");
+const rulebook = @import("../rules.zig");
 const snapshot = @import("../../core/snapshot.zig");
 const sounds = @import("../../audio/sounds.zig");
 const vitals = @import("../health.zig");
@@ -87,12 +88,18 @@ pub fn applyDamageFromCapsuleHit(
     // Region selects the damage magnitude. The switch is total over
     // `HitRegion` (CLAUDE rule 11: every case handled), so adding a
     // future region (e.g. `.limb`) lights up here.
-    const spec = weapons.specOf(weaponOf(self, firer_id).kind);
+    const gun = weaponOf(self, firer_id).kind;
+    const spec = weapons.specOf(gun);
     const target_slot = vitals.healthIndexForId(target_id);
-    const damage: u16 = switch (weapon_out.last_shot_region) {
-        .head => if (spec.pierces_shield or (self.rules.head_kills and self.rules.isBeast(target_slot))) vitals.MAX_HP else vitals.headshotDamage(&self.health, target_id),
-        .body => if (self.rules.bodyDamageMin) |least| @max(spec.body_damage, least(target_slot)) else spec.body_damage,
+    const usual: u16 = switch (weapon_out.last_shot_region) {
+        .head => if (spec.pierces_shield) vitals.MAX_HP else vitals.headshotDamage(&self.health, target_id),
+        .body => spec.body_damage,
     };
+    const blow: rulebook.Blow = switch (weapon_out.last_shot_region) {
+        .head => .{ .head = gun },
+        .body => .{ .body = gun },
+    };
+    const damage = if (self.rules.harm) |harm| harm(target_slot, blow, usual) else usual;
 
     _ = strike(self, .{
         .attacker = firer_id,

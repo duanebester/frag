@@ -3,7 +3,8 @@
 //!
 //! The defaults are a match between people: shields, healing, and a return to
 //! the safest spot. Everyone who takes part in one match needs the same rules,
-//! so they are set once, before the first tick.
+//! so they are set before the first tick. A game may change them between two
+//! rounds, on every machine.
 //!
 //! A game may also have beasts, which people hunt together. They fill the
 //! first slots, on a server as well as offline, so a slot alone says which of
@@ -15,16 +16,14 @@ const assert = std.debug.assert;
 const limits = @import("../limits.zig");
 const math = @import("../core/math.zig");
 const pawn = @import("../game/player.zig");
+const snapshot = @import("../core/snapshot.zig");
 const teams = @import("teams.zig");
 const weapons = @import("weapons.zig");
 
 pub const Rules = struct {
-    /// Whether any gun kills a beast with one hit to the head. People keep their
-    /// shield.
-    head_kills: bool = false,
-    /// What a hit to the body of `target`, a slot in the health table, does at
-    /// least, whatever the gun says. Null leaves it to the gun.
-    bodyDamageMin: ?*const fn (target: u32) u16 = null,
+    /// What a blow by a person does to `target`, a slot in the health table.
+    /// `usual` is what it would do to a player. Null leaves it at that.
+    harm: ?*const fn (target: u32, blow: Blow, usual: u16) u16 = null,
     /// Whether anyone has grenades to throw.
     grenades: bool = true,
     /// Whether everybody carries two guns and may change between them at any
@@ -47,7 +46,11 @@ pub const Rules = struct {
     /// How close the middles of two beasts may come. Two people touch at this
     /// distance, and a longer animal needs more.
     beast_touch_m: f32 = 2 * pawn.PLAYER_RADIUS,
-    /// Adds what can be hit of a living beast. A game with beasts needs it.
+    /// How large the beast in `slot` is, where 1 is its mesh as it was made.
+    /// Whoever draws it asks here, so that it looks as large as `appendVolumes`
+    /// makes it. A game with beasts needs both.
+    sizeOf: ?*const fn (slot: u32) f32 = null,
+    /// Adds what can be hit of a living beast.
     appendVolumes: ?*const fn (out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u32, beast: *const Stance, id: u32) void = null,
     /// Where `who` starts their life number `turn`. Null picks the safest of
     /// the map's spots, or of their team's.
@@ -72,6 +75,9 @@ pub const Rules = struct {
         return self.friends(one, other) and (self.isBeast(one) or !self.friendly_fire);
     }
 };
+
+/// What hit somebody, and where if it was a bullet.
+pub const Blow = union(enum) { head: snapshot.WeaponKind, body: snapshot.WeaponKind, melee };
 
 /// How somebody stands, as far as it decides where they can be hit.
 pub const Stance = struct {

@@ -69,6 +69,9 @@ const MARK_OVER_WIDTH: f32 = 84;
 /// Longer than the pause between two blows, so it lasts as long as they do.
 const MARK_NS: u64 = 2_500 * std.time.ns_per_ms;
 
+/// The bar of the one big opponent.
+const FOE_WIDTH: f32 = 360;
+
 const RADAR_RADIUS: f32 = 84;
 const RADAR_MARGIN: f32 = 30;
 const RADAR_RANGE_M: f32 = 25;
@@ -206,6 +209,13 @@ pub const Mark = struct {
     hit_ns: u64,
 };
 
+/// One opponent who counts for more than the others.
+pub const Foe = struct {
+    name: []const u8,
+    /// Its health, from 1 down to more than 0.
+    left: f32,
+};
+
 pub const View = struct {
     now_ns: u64,
     width_px: f32,
@@ -238,6 +248,7 @@ pub const View = struct {
     verdict: ?[]const u8 = null,
     /// In the order of their bars, from the left.
     marks: []const Mark = &.{},
+    foe: ?Foe = null,
     /// From the world to the screen, for what floats in the world.
     view_proj: math.Mat4 = .identity,
     letters: *const glyphs.Letters,
@@ -318,7 +329,10 @@ pub fn append(self: *const CombatHud, frame: *hud.HudFrame, view: *const View) v
         if (view.world) |world| appendTable(state, &canvas, view, world);
     }
     switch (state.phase) {
-        .live => if (!view.show_stats and state.time_left_ticks < LAST_CALL_TICKS) appendLastCall(state, &canvas),
+        .live => if (!view.show_stats) {
+            if (state.time_left_ticks < LAST_CALL_TICKS) appendLastCall(state, &canvas);
+            if (view.foe) |*foe| appendFoe(foe, &canvas);
+        },
         .over => appendResult(state, &canvas, view.teams, view.verdict),
     }
 }
@@ -674,6 +688,21 @@ fn appendLastCall(state: *const match.MatchState, canvas: *const Canvas) void {
     const width = canvas.letters.widthOf(.body, words) + 40 * unit;
     hud.appendRect(canvas.frame, .{ .x = (canvas.width - width) * 0.5, .y = 14 * unit, .width = width, .height = 44 * unit }, paint(PLATE, 0.68));
     canvas.centred(.body, words, canvas.width * 0.5, 14 * unit + 11 * unit, paint(if (state.time_left_ticks == 0) YELLOW else WHITE, 1));
+}
+
+/// Its name and health at the top of the screen, below the last call.
+fn appendFoe(foe: *const Foe, canvas: *const Canvas) void {
+    assert(foe.name.len > 0);
+    assert(foe.left > 0);
+    assert(foe.left <= 1);
+    const unit = canvas.unit;
+    const width = FOE_WIDTH * unit;
+    const left = (canvas.width - width) * 0.5;
+    const top = 68 * unit;
+    hud.appendRect(canvas.frame, .{ .x = left - 12 * unit, .y = top, .width = width + 24 * unit, .height = 50 * unit }, paint(PLATE, 0.68));
+    canvas.centred(.small, foe.name, canvas.width * 0.5, top + 9 * unit, paint(WHITE, 1));
+    hud.appendRect(canvas.frame, .{ .x = left, .y = top + 31 * unit, .width = width, .height = 10 * unit }, paint(PLATE, 0.8));
+    hud.appendRect(canvas.frame, .{ .x = left, .y = top + 31 * unit, .width = width * foe.left, .height = 10 * unit }, paint(RED, 1));
 }
 
 /// Everyone's kills and deaths: a column per team, or one for all.

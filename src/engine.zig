@@ -719,7 +719,7 @@ pub noinline fn initInPlace(
     try initFx(self);
     try initPeerGraphics(self);
     try initRifle(self, gpa, guns);
-    initPanel(self, guns, net_config.phone.buttons.contains(.settings));
+    initPanel(self, guns, net_config.phone.buttons.contains(.settings), if (net_config.mode == .client) 0 else game.levels);
     try initLook(self, description, io, net_config.look);
 
     try initAudio(self, gpa);
@@ -1495,12 +1495,13 @@ fn initPeerGraphics(self: *Engine) !void {
 }
 
 /// `has_settings` is whether the game has any. A Mac opens them with a key.
-fn initPanel(self: *Engine, guns: []const rifle.Gun, has_settings: bool) void {
+/// `levels` is how many this player may choose from. A guest may not.
+fn initPanel(self: *Engine, guns: []const rifle.Gun, has_settings: bool, levels: u32) void {
     assert(guns.len > 0);
     assert(guns.len <= GUN_KINDS);
     var titles: [GUN_KINDS]?[]const u8 = @splat(null);
     for (guns) |*gun| titles[@backingInt(gun.kind)] = gun.title;
-    self.panel.initInPlace(.{ .has_settings = has_settings, .tilts = on_phone and self.touch.kit.motion, .titles = titles, .suppressor = self.game.rules.suppressors, .flashlight = self.game.light != null });
+    self.panel.initInPlace(.{ .has_settings = has_settings, .tilts = on_phone and self.touch.kit.motion, .titles = titles, .suppressor = self.game.rules.suppressors, .flashlight = self.game.light != null, .levels = levels });
 }
 
 /// The first of `guns` is held at the start.

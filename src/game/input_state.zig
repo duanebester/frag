@@ -170,6 +170,12 @@ pub const InputState = struct {
     /// What the gun in hand shoots like. The engine sets it once at startup.
     weapon: snapshot.WeaponKind,
 
+    /// The level being played, which the game keeps up to date, and the one the
+    /// player wants instead. The game clears that once it has acted. Level 0
+    /// is for a game without any.
+    level: u32,
+    level_wish: ?u32,
+
     /// How far the mouse turns the view, 1 without zoom. The engine lowers
     /// it with the zoom so a target crosses the screen at the usual speed.
     /// Applied as motion arrives, so the server and the prediction both get
@@ -229,6 +235,8 @@ pub fn initInPlace(self: *InputState) void {
     self.fire_tapped = false;
     self.zoomed = false;
     self.weapon = .rifle;
+    self.level = 0;
+    self.level_wish = null;
     self.mouse_delta_x = 0;
     self.mouse_delta_y = 0;
     self.look_scale = 1;

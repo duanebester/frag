@@ -64,6 +64,11 @@ pub const Game = struct {
     notice: ?*const fn (context: *const anyopaque, now_ns: u64) ?[]const u8,
     /// What the player protects, for the HUD, or null.
     marks: ?*const fn (context: *const anyopaque) []const combat_hud.Mark,
+    /// The one opponent whose health everybody sees, or null.
+    foe: ?*const fn (context: *const anyopaque) ?combat_hud.Foe,
+    /// How many levels the game has, from which the player may choose one in
+    /// the settings (`InputState.level_wish`). 0 for a game without.
+    levels: u32,
     /// How far the game has got, for the head of the table, or null.
     progress: ?*const fn (context: *const anyopaque) ?[]const u8,
     /// Why the round that just ended was won or lost, under the result. Null

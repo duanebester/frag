@@ -51,6 +51,10 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
 
+    if (net_config.level != null) {
+        std.debug.print("error: only the hunt has levels: zig build hunt -- --level N\n", .{});
+        return error.NoLevelsHere;
+    }
     if (net_config.director and net_config.mode == .offline and net_config.map == null) net_config.map = "skyline_shifting";
     const map = (try chooseMap(init.gpa, init.arena.allocator(), &net_config)).desc;
     try fillTeams(&net_config, map);

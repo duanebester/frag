@@ -141,6 +141,17 @@ fn applyTransition(self: *SimState, next: match.MatchPhase, winner: ?u32, now_ti
     assert(self.match.phase == next);
 }
 
+/// Begin a round at once, on whatever ground the game has put under everybody.
+/// The one before it ends without a winner. Call between ticks.
+pub fn restart(self: *SimState) void {
+    assert(damage.mayHurt(self));
+    roundReset(self);
+    self.called_winner = null;
+    self.match.phase = .live;
+    self.match.phase_started_tick = @truncate(self.tick_index);
+    assert(self.match.time_left_ticks == self.match.time_limit_ticks);
+}
+
 /// Round reset on the `.over → .live` edge: re-pose + re-arm every
 /// slot at full HP (via the respawn machinery) and zero the frag/death
 /// table so the next round starts clean.

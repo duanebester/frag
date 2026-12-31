@@ -120,6 +120,11 @@ const Party = struct {
             try testing.expectEqualDeep(host.level.plan, phone.round.level.plan);
             try testing.expectEqual(host.forecast, phone.round.forecast);
             try testing.expectEqual(host.level_number, phone.round.level_number);
+            try testing.expectEqual(host.has_boss, phone.round.has_boss);
+            try testing.expectEqual(host.boss_hp, phone.round.boss_hp);
+            // The same rules, so the boss is as large for whoever shoots at it
+            // as it is drawn.
+            try testing.expectEqual(self.host.peer.sim.rules, phone.peer.sim.rules);
             try testing.expectEqual(host.farm.left, phone.round.farm.left);
             try testing.expectEqual(host.living, phone.round.living);
             // Broken goods included, or a guest would run into some.
@@ -219,5 +224,58 @@ test "hunt: guests share the host's field, farm, herd and victory, and one may c
     try testing.expectEqual(1, party.host.round.level_number);
     try testing.expect(party.host.round.wear.left[0] > 0);
     try testing.expect(!first.peer.sim.weapon.suppressor_worn);
+    try party.expectOneHunt();
+}
+
+test "hunt: the host goes to another level at once, with its guests, and the herd learns nothing from it" {
+    const wire = try testing.allocator.create(sim_network.SimNetwork);
+    defer testing.allocator.destroy(wire);
+    sim_network.initInPlace(wire, 7, .{ .latency_ns_min = 2 * std.time.ns_per_ms, .latency_ns_max = 25 * std.time.ns_per_ms, .drop_u16 = 1300, .duplicate_u16 = 600, .corrupt_u16 = 0 });
+    const usual_map = maps.active;
+    defer maps.active = usual_map;
+    var party: Party = .{ .wire = wire, .host = try Phone.init(wire, null), .guests = .{ null, null }, .ticks = 0 };
+    defer party.host.deinit();
+    defer for (party.guests) |guest| if (guest) |phone| phone.deinit();
+    party.guests[0] = try Phone.init(wire, party.host.peer.net.transport.sim_endpoint);
+    const round = &party.host.round;
+    const sim = &party.host.peer.sim;
+    party.run(3 * limits.SIM_HZ);
+    try testing.expect(!round.has_boss);
+    round.wear.left[0] = 0;
+
+    // To the boss in the marsh, with a hog dead and a good gone on the way.
+    sim.health.hp[2] = 0;
+    sim.health.death_tick[2] = @intCast(sim.tick_index);
+    while (round.farm.stands(3)) _ = round.farm.ram(3);
+    party.run(limits.SIM_HZ / 2);
+    party.host.hold();
+    round.jumpTo(8, 99);
+    party.run(limits.SIM_HZ);
+    try testing.expectEqual(8, round.level_number);
+    try testing.expectEqual(.marsh, round.level.plan.land);
+    try testing.expectEqual(limits.MAX_HOGS, round.living);
+    try testing.expectEqual(0, round.farm.wrecked());
+    try testing.expect(round.wear.left[0] > 0);
+    try testing.expectEqual(.live, sim.match.phase);
+    try testing.expect(sim.match.time_limit_ticks - sim.match.time_left_ticks <= limits.SIM_HZ);
+    try testing.expectEqual(vitals.MAX_HP, round.boss_hp);
+    try testing.expectEqual(0, round.memory.levels);
+    try testing.expectEqual(0, round.memory.kills);
+    try party.expectOneHunt();
+
+    // From the scoreboard to a level without a boss.
+    for (0..limits.MAX_HOGS) |slot| {
+        sim.health.hp[slot] = 0;
+        sim.health.death_tick[slot] = @intCast(sim.tick_index);
+    }
+    party.run(limits.SIM_HZ);
+    try testing.expectEqual(.over, sim.match.phase);
+    try testing.expectEqual(0, round.boss_hp);
+    party.host.hold();
+    round.jumpTo(9, 100);
+    party.run(limits.SIM_HZ);
+    try testing.expectEqual(.live, party.guests[0].?.peer.sim.match.phase);
+    try testing.expect(!round.has_boss);
+    try testing.expectEqual(1, round.memory.levels);
     try party.expectOneHunt();
 }
