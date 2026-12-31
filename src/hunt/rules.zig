@@ -25,11 +25,10 @@ const WOUND: u16 = std.math.divCeil(u16, vitals.MAX_HP, ROUNDS_TO_KILL) catch un
 const DAMAGE_PER_GORE: u16 = 15;
 /// What gets through the boss's hide, so little that shooting at its body is
 /// nearly a waste: 115 rounds from the rifle, 58 from the pistol or 15 from the
-/// sniper. Its head takes four times as much, which makes 29, 15 or 4, the
-/// sniper's whole magazine. When 13 from the rifle were enough, it was dead
-/// before it had left its place.
+/// sniper. Its head takes three times as much, which makes 39, 20 or 5, so
+/// that nobody does it with one magazine.
 const BOSS_HIDE = std.enums.EnumArray(snapshot.WeaponKind, u16).init(.{ .rifle = 1, .pistol = 2, .sniper = 8 });
-const BOSS_HEAD: u16 = 4;
+const BOSS_HEAD: u16 = 3;
 /// Nine swings. A player's way would be two, whatever the hide.
 const BOSS_SWING: u16 = 14;
 
@@ -289,10 +288,10 @@ test "hunt: a hog of any size dies of one round to the head or two to the body, 
 test "hunt: the boss takes many rounds, far fewer to the head, and the hogs beside it are as weak as ever" {
     const Case = struct { gun: snapshot.WeaponKind, slot: u32 = anatomy.BOSS, aside: f32, height: f32 = 0.95, rounds: u32 };
     for ([_]Case{
-        .{ .gun = .sniper, .aside = 1.17, .rounds = 4 },
+        .{ .gun = .sniper, .aside = 1.17, .rounds = 5 },
         .{ .gun = .sniper, .aside = -0.80, .rounds = 15 },
-        .{ .gun = .pistol, .aside = 1.17, .rounds = 15 },
-        .{ .gun = .rifle, .aside = 1.17, .rounds = 29 },
+        .{ .gun = .pistol, .aside = 1.17, .rounds = 20 },
+        .{ .gun = .rifle, .aside = 1.17, .rounds = 39 },
         .{ .gun = .rifle, .aside = -0.80, .rounds = 115 },
         .{ .gun = .rifle, .slot = 7, .aside = -0.80, .height = 0.60, .rounds = 2 },
     }) |case| {

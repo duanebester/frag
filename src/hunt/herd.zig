@@ -165,13 +165,15 @@ const RAM_TICKS: u32 = 6 * HZ / 5;
 /// More than this many at one good would be in each other's way.
 const SHARE_MAX: u32 = 2;
 
-/// The boss takes no orders and fears nobody. It walks from one good to the
+/// The boss takes no orders and fears nobody. It runs from one good to the
 /// next, at this share of a player's run, wounded or not, and turns only on a
-/// hunter who comes close on foot.
-const BOSS_PACE: f32 = 0.5;
-/// It is longer than the others, and each of its rams counts for more.
+/// hunter who comes close on foot. At half of that it was an easy target.
+const BOSS_PACE: f32 = 0.95;
+/// It rams a good this often and runs on to another, broken or not. One that
+/// stayed until the good broke stood still for half of its life.
+const BOSS_STAY: u8 = 2;
+/// It is longer than the others.
 const BOSS_RAM_M: f32 = 2.6;
-const BOSS_RAMS: u32 = 2;
 
 /// `charge` follows an order, and `fight` is a hog's own answer to a hunter who
 /// comes too close.
@@ -189,6 +191,8 @@ const Hog = struct {
     /// The good it rams, or null, and when it may ram again.
     good: ?u8,
     ram_at: u32,
+    /// How often it has rammed that one since it came.
+    rams: u8,
     /// Until when it only threatens, and whether nobody has heard that yet.
     warns_until: u32,
     squeals: bool,
@@ -288,7 +292,7 @@ pub const Herd = struct {
         self.advised_at = 0;
         var state = options.seed;
         for (&self.hogs, 0..) |*hog, index| {
-            hog.* = .{ .stride = @as(u32, @intCast(index)) * SWERVE_TICKS / 3, .mood = .graze, .until = 0, .goal = math.Vec3.zero, .prey = 0, .bale = null, .good = null, .ram_at = 0, .warns_until = 0, .squeals = false, .detour = 0, .random = rng.init(rng.splitMix64(&state)), .hp = 0, .position = math.Vec3.zero, .mark = math.Vec3.zero };
+            hog.* = .{ .stride = @as(u32, @intCast(index)) * SWERVE_TICKS / 3, .mood = .graze, .until = 0, .goal = math.Vec3.zero, .prey = 0, .bale = null, .good = null, .ram_at = 0, .rams = 0, .warns_until = 0, .squeals = false, .detour = 0, .random = rng.init(rng.splitMix64(&state)), .hp = 0, .position = math.Vec3.zero, .mark = math.Vec3.zero };
         }
     }
 
@@ -565,14 +569,12 @@ fn follow(self: *Herd, hog: *Hog) void {
     hog.goal = hideSpot(&self.options.plan.bales[hog.bale.?], preyOf(self, hog));
 }
 
-/// Send the boss to the next good once it has caught its breath. It squeals
-/// first, so that the hunter knows where from.
+/// Send the boss to a good. It never rests. It squeals after a wreck or a fight,
+/// so that the hunter knows where it is, but not on every way.
 fn march(self: *const Herd, hog: *Hog) void {
     assert(isBoss(self, hog));
     assert(hog.mood != .cover);
     if (hog.mood == .raid or hog.mood == .bolt or self.closed) return;
-    const rested = @as(i32, @bitCast(self.tick -% hog.until)) >= 0;
-    if (hog.mood == .graze and !rested) return;
     if (seek(self, hog)) hog.squeals = true;
 }
 
@@ -585,20 +587,21 @@ fn raiders(self: *const Herd) u32 {
 }
 
 /// Set off for the nearest good that still stands, on the order's side if
-/// there is one. Returns whether there was any.
+/// there is one, but not for the one it is at already. Returns whether there
+/// was any.
 fn seek(self: *const Herd, hog: *Hog) bool {
     assert(hog.hp > 0);
     var best = std.math.inf(f32);
     var found: ?u8 = null;
     for (&self.options.plan.goods, 0..) |*good, index| {
-        if (!self.options.farm.stands(index)) continue;
+        if (!self.options.farm.stands(index) or hog.good == @as(u8, @intCast(index))) continue;
         var takers: u32 = 0;
         for (self.hogs[0..self.options.count]) |*other| takers += @intFromBool(other != hog and other.good == @as(u8, @intCast(index)));
         if (takers >= SHARE_MAX) continue;
         const away = flatDistance(hog.position, math.Vec3.init(good.x, good.y, 0));
         // Better to spread out than to queue. The last part is farther than
         // the field is long, so any on the right side comes first.
-        const cost = away + 12 * @as(f32, @floatFromInt(takers)) + @as(f32, if (self.leader.order.side.covers(flankOf(good))) 0 else 1000);
+        const cost = away + 12 * @as(f32, @floatFromInt(takers)) + @as(f32, if (isBoss(self, hog) or self.leader.order.side.covers(flankOf(good))) 0 else 1000);
         if (cost >= best) continue;
         best = cost;
         found = @intCast(index);
@@ -606,6 +609,7 @@ fn seek(self: *const Herd, hog: *Hog) bool {
     const index = found orelse return false;
     const good = &self.options.plan.goods[index];
     hog.good = index;
+    hog.rams = 0;
     hog.mood = .raid;
     hog.until = self.tick + GOAL_TICKS;
     hog.goal = math.Vec3.init(good.x, good.y, hog.position.z());
@@ -662,9 +666,11 @@ fn ram(self: *Herd, hog: *Hog, me: *const pawn.Player) void {
     if (pawn.swingAge(me) != RAM_AGE) return;
     hog.ram_at = self.tick + RAM_TICKS;
     // Whoever draws the farm notices what broke.
-    for (0..if (isBoss(self, hog)) BOSS_RAMS else 1) |_| {
-        if (self.options.farm.ram(good)) break;
-    }
+    _ = self.options.farm.ram(good);
+    if (!isBoss(self, hog) or !self.options.farm.stands(good)) return;
+    hog.rams +|= 1;
+    // With no other left it stays at this one.
+    if (hog.rams >= BOSS_STAY) _ = seek(self, hog);
 }
 
 /// Face the good and throw itself against it, with a pause in between.
@@ -1373,7 +1379,6 @@ const Meadow = struct {
         self.tick = 0;
         return self;
     }
-
 
     fn step(self: *Meadow) void {
         for (0..self.herd.options.count) |slot| {

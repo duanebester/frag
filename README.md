@@ -259,11 +259,11 @@ while the scoreboard is showing.
 
 The last level of each day, the 4th, 8th and 12th, has a boss hog. It is
 larger than any other, black with a white ridge and long tusks, and its health
-shows at the top of the screen. It does not hide, run or limp. It walks from
-one good to the next and breaks each twice as fast, unless you come close on
-foot: then it turns on you. Its hide stops most of a bullet, so aim for the head.
-Four rounds there from the sniper kill it, 15 from the pistol or 29 from the honey
-badger. To the body it takes about four times as many.
+shows at the top of the screen. It does not hide or limp, and it never rests. It
+runs from one good to the next and rams each twice before it moves on, unless you
+come close on foot: then it turns on you. Its hide stops most of a bullet, so aim
+for the head. Five rounds there from the sniper kill it, 20 from the pistol or 39
+from the honey badger. To the body it takes about three times as many.
 
 The herd learns from the hogs you shoot, and one more lesson every two
 minutes. After the first it hides behind the bales while you fire, and after
