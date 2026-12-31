@@ -271,6 +271,8 @@ fn patter(self: *Hunt, sim: *driver.SimState, now_ns: u64) void {
     const strength = self.round.weather.rain;
     assert(strength >= 0);
     assert(ear.isFinite());
+    // Snow falls without a sound.
+    if (self.round.level.plan.land == .snow) return;
     if (strength == 0 or now_ns -| self.pattered_ns < PATTER_NS) return;
     self.pattered_ns = now_ns;
     damage.play(sim, sounds.SOUND_ID_RAIN, sounds.RAIN_VOICE_PRIORITY, ear.add(math.Vec3.init(0, 0, PATTER_FAR_M * (1 - strength))));
@@ -365,9 +367,9 @@ fn verdict(context: *const anyopaque) ?[]const u8 {
     assert(self.round.level_number > 0);
     // The next farm is whole again, a moment before the result goes.
     if (self.round.ready) return null;
-    const marsh = self.round.level.plan.land == .marsh;
-    if (self.round.farm.lost()) return if (marsh) "THE HERD WRECKED THE CAMP" else "THE HERD WRECKED THE FARM";
-    return if (self.round.living == 0) "YOU SHOT THE WHOLE HERD" else if (marsh) "THE CAMP STILL STANDS" else "THE FARM STILL STANDS";
+    const camp = self.round.level.plan.land != .farm;
+    if (self.round.farm.lost()) return if (camp) "THE HERD WRECKED THE CAMP" else "THE HERD WRECKED THE FARM";
+    return if (self.round.living == 0) "YOU SHOT THE WHOLE HERD" else if (camp) "THE CAMP STILL STANDS" else "THE FARM STILL STANDS";
 }
 
 fn lightOf(context: *const anyopaque) gameplay.Light {

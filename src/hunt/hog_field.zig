@@ -5,8 +5,9 @@
 //! seen whole, and cross the wheat, where only their red ridge shows.
 //!
 //! Or it is a marsh: reeds for the wheat, creeks for the lanes, stumps for the
-//! bales and a fishing camp for the farm. All that is solid has the same shape
-//! on both, so the herd finds its way on either.
+//! bales and a fishing camp for the farm. Or it is a logging camp in the snow:
+//! frosted grass, lanes of snow, and boulders. All that is solid has the same
+//! shape on each, so the herd finds its way on any.
 //!
 //! `plan.zig` says where things stand, and that differs from level to level.
 //!
@@ -261,7 +262,7 @@ const Ring = struct {
 
 /// How many vertices every field is drawn with. The rest is filled up with
 /// triangles that show nothing, so one level fits into another's buffers.
-pub const FIELD_VERTICES: u32 = 175_500;
+pub const FIELD_VERTICES: u32 = 180_000;
 
 /// Draw the field into what is left of the map's pool.
 pub fn finish(level: *Level, pool: *bake.MapPool, ambient: *occlusion.AoPool) outdoor.Surface {
@@ -276,28 +277,39 @@ pub fn finish(level: *Level, pool: *bake.MapPool, ambient: *occlusion.AoPool) ou
     level.goods_first = easel.vertex_count;
     for (&plan.goods) |*good| {
         const first = easel.vertex_count;
-        if (plan.land == .marsh) drawGear(&easel, good) else drawGood(&easel, good);
+        switch (plan.land) {
+            .farm => drawGood(&easel, good),
+            .marsh => drawGear(&easel, good),
+            .snow => drawSupplies(&easel, good),
+        }
         easel.fill(first + GOOD_VERTICES);
     }
     drawHedgeTop(&easel);
-    if (plan.land == .marsh) for (plan.bales) |bale| drawStump(&easel, v(bale.x, bale.y, 0));
-    for (&plan.trees, 0..) |at, index| {
-        const seed: f32 = @floatFromInt(index);
-        if (plan.land == .marsh) {
-            drawCypress(&easel, v(at.x, at.y, 0), .{ .low = BRANCHES_Z, .high = 15 + 2.5 * @sin(seed * 2.1), .radius = 3.6, .seed = seed, .paint = .leaf_light });
-            continue;
-        }
-        drawFir(&easel, v(at.x, at.y, 0), .{ .low = BRANCHES_Z, .high = 17 + 2.5 * @sin(seed * 2.1), .radius = 4.3 + 0.5 * @sin(seed * 1.3), .seed = seed, .paint = .leaf_light });
-    }
+    for (plan.bales) |bale| switch (plan.land) {
+        .farm => {},
+        .marsh => drawStump(&easel, v(bale.x, bale.y, 0)),
+        .snow => drawBoulder(&easel, v(bale.x, bale.y, 0)),
+    };
+    for (&plan.trees, 0..) |at, index| drawTree(&easel, plan.land, v(at.x, at.y, 0), @floatFromInt(index));
     for (&plan.shrubs, 0..) |*shrub, index| drawShrub(&easel, shrub, @floatFromInt(index));
     drawWoods(&easel, plan.land);
     drawHills(&easel, plan.land);
-    if (plan.land == .marsh) {
-        drawBoathouse(&easel, v(27, 86, 0));
-        drawTank(&easel, v(-20, 81, 0));
-    } else {
-        drawBarn(&easel, v(27, 86, 0));
-        drawPump(&easel, v(-20, 81, 0));
+    // One landmark in the east and one in the west.
+    const east = v(27, 86, 0);
+    const west = v(-20, 81, 0);
+    switch (plan.land) {
+        .farm => {
+            drawBarn(&easel, east);
+            drawPump(&easel, west);
+        },
+        .marsh => {
+            drawBoathouse(&easel, east);
+            drawTank(&easel, west);
+        },
+        .snow => {
+            drawCabin(&easel, east);
+            drawLookout(&easel, west);
+        },
     }
     drawSky(&easel);
     easel.fill(FIELD_VERTICES);
@@ -347,12 +359,26 @@ pub fn wreck(level: *const Level, pool: *bake.MapPool, index: u32) Patch {
 /// Splinters lying every which way, low enough to see that it is lost.
 fn drawWreck(easel: *Easel, land: plans.Land, good: *const plans.Good, seed: f32) void {
     assert(@abs(good.x) < EAST);
-    const marsh = land == .marsh;
-    const paints: [2]Paint = switch (good.ware) {
-        .crates => .{ .timber, .trim },
-        .trough => if (marsh) .{ .barn, .timber } else .{ .timber, .leaf_light },
-        .hives => if (marsh) .{ .trunk, .gourd } else .{ .trim, .barn },
-        .pumpkins => if (marsh) .{ .gourd, .roof } else .{ .gourd, .leaf_dark },
+    const paints: [2]Paint = switch (land) {
+        .farm => switch (good.ware) {
+            .crates => .{ .timber, .trim },
+            .trough => .{ .timber, .leaf_light },
+            .hives => .{ .trim, .barn },
+            .pumpkins => .{ .gourd, .leaf_dark },
+        },
+        .marsh => switch (good.ware) {
+            .crates => .{ .timber, .trim },
+            .trough => .{ .barn, .timber },
+            .hives => .{ .trunk, .gourd },
+            .pumpkins => .{ .gourd, .roof },
+        },
+        // Nothing pale, which would be lost on the snow.
+        .snow => switch (good.ware) {
+            .crates => .{ .timber, .trunk },
+            .trough => .{ .barn, .timber },
+            .hives => .{ .trunk, .timber },
+            .pumpkins => .{ .gourd, .trunk },
+        },
     };
     for (0..14) |piece| {
         const f: f32 = @floatFromInt(piece);
@@ -461,6 +487,85 @@ fn drawStump(easel: *Easel, at: Vec3) void {
     }
 }
 
+/// The same for the logging camp: crates of supplies, a sled of firewood, a
+/// woodpile and a tent.
+fn drawSupplies(easel: *Easel, good: *const plans.Good) void {
+    assert(@abs(good.x) < EAST);
+    const at = v(good.x, good.y, 0);
+    switch (good.ware) {
+        .crates => drawGood(easel, good),
+        .trough => {
+            for ([_]f32{ -0.28, 0.28 }) |y| {
+                easel.beam(at.add(v(-0.95, y, 0.05)), at.add(v(0.7, y, 0.05)), .{ 0.04, 0.04 }, .barn);
+                easel.beam(at.add(v(0.68, y, 0.05)), at.add(v(0.96, y, 0.36)), .{ 0.04, 0.04 }, .barn);
+                for ([_]f32{ -0.7, 0.4 }) |x| block(easel, at.add(v(x, y, 0.05)), .{ 0.04, 0.04 }, 0.17, .barn);
+            }
+            block(easel, at.add(v(-0.12, 0, 0.2)), .{ 0.8, 0.36 }, 0.05, .timber);
+            for ([_][2]f32{ .{ -0.2, 0.36 }, .{ 0.06, 0.36 }, .{ -0.07, 0.54 } }) |place| {
+                drawLog(easel, at.add(v(-0.8, place[0], place[1])), at.add(v(0.5, place[0], place[1])), 0.12);
+            }
+        },
+        .hives => for (0..3) |row| for (0..5 - row) |index| {
+            const up: f32 = @floatFromInt(row);
+            const x = (@as(f32, @floatFromInt(index)) - 0.5 * (4 - up)) * 0.34;
+            const z = 0.17 + 0.295 * up;
+            drawLog(easel, at.add(v(x, -0.33, z)), at.add(v(x, 0.33, z)), 0.17);
+        },
+        .pumpkins => {
+            const middle = at.add(v(0, 0, 0.2));
+            const ridge = [2]Vec3{ at.add(v(0, -0.6, 0.62)), at.add(v(0, 0.6, 0.62)) };
+            for ([_]f32{ -0.78, 0.78 }) |x| easel.quad(middle, .{ at.add(v(x, -0.6, 0)), at.add(v(x, 0.6, 0)), ridge[1], ridge[0] }, .gourd);
+            for ([_]f32{ -0.58, 0.58 }, ridge) |y, top| easel.facet(middle, .{ at.add(v(-0.75, y, 0)), at.add(v(0.75, y, 0)), top }, .gourd);
+            // Open toward the stand.
+            easel.facet(middle, .{ at.add(v(-0.34, -0.61, 0)), at.add(v(0.34, -0.61, 0)), at.add(v(0, -0.61, 0.5)) }, .trunk);
+            easel.beam(at.add(v(0, -0.62, 0)), at.add(v(0, -0.62, 0.64)), .{ 0.02, 0.02 }, .timber);
+        },
+    }
+}
+
+/// A log lying down, with pale cuts.
+fn drawLog(easel: *Easel, from: Vec3, to: Vec3, radius: f32) void {
+    assert(radius > 0);
+    const sides = 6;
+    const along = to.sub(from).normalize();
+    const level = Vec3.z_axis.cross(along).normalize();
+    const middle = from.lerp(to, 0.5);
+    for (0..sides) |side| {
+        var ring: [2]Vec3 = undefined;
+        for (&ring, [_]usize{ side, side + 1 }) |*point, step| {
+            const angle = std.math.tau * @as(f32, @floatFromInt(step)) / sides;
+            point.* = level.scale(radius * @cos(angle)).add(v(0, 0, radius * @sin(angle)));
+        }
+        easel.quad(middle, .{ from.add(ring[0]), from.add(ring[1]), to.add(ring[1]), to.add(ring[0]) }, .trunk);
+        for ([_]Vec3{ from, to }) |end| easel.facet(middle, .{ end, end.add(ring[0]), end.add(ring[1]) }, .timber);
+    }
+}
+
+/// What makes the round solid of a bale a boulder. Its corners stand out less
+/// than a hand's width past what stops a shot. `field.metal` puts snow on top.
+fn drawBoulder(easel: *Easel, at: Vec3) void {
+    assert(@abs(at.x()) < EAST);
+    assert(at.z() == 0);
+    const seed = at.x() + at.y();
+    easel.stack(at, 7, &.{
+        .{ .z = 0, .radius = 0.96, .turn = seed, .lump = 0.04, .seed = seed },
+        .{ .z = 0.55, .radius = 0.95, .turn = seed + 0.2, .lump = 0.05, .seed = seed + 2 },
+        .{ .z = BALE_HIGH - 0.12, .radius = 0.91, .turn = seed + 0.4, .lump = 0.02, .seed = seed },
+        .{ .z = BALE_HIGH + 0.14, .radius = 0.5, .turn = seed + 0.5, .lump = 0.1, .seed = seed + 1 },
+    }, .hay);
+}
+
+/// One of the few trees inside the hedge.
+fn drawTree(easel: *Easel, land: plans.Land, at: Vec3, seed: f32) void {
+    assert(@abs(at.x()) < EAST);
+    assert(at.z() == 0);
+    if (land == .marsh) {
+        drawCypress(easel, at, .{ .low = BRANCHES_Z, .high = 15 + 2.5 * @sin(seed * 2.1), .radius = 3.6, .seed = seed, .paint = .leaf_light });
+    } else {
+        drawFir(easel, at, .{ .low = BRANCHES_Z, .high = 17 + 2.5 * @sin(seed * 2.1), .radius = 4.3 + 0.5 * @sin(seed * 1.3), .seed = seed, .paint = .leaf_light, .snowy = land == .snow });
+    }
+}
+
 /// A cypress behind the hedge, where nobody sees its limbs. There are over a
 /// hundred, so each has about as many triangles as one of the farm's firs.
 fn drawFarCypress(easel: *Easel, at: Vec3, tree: Fir) void {
@@ -526,6 +631,40 @@ fn drawTank(easel: *Easel, at: Vec3) void {
     for ([_]f32{ -1, 1 }) |side| easel.beam(at.add(v(-1.7 * side, -1.7, 1)), at.add(v(1.3 * side, -1.3, top)), .{ 0.07, 0.07 }, .trunk);
     easel.stack(at, 10, &.{ .{ .z = top, .radius = 2.1 }, .{ .z = top + 3, .radius = 2.1 } }, .gourd);
     easel.stack(at, 10, &.{ .{ .z = top + 3, .radius = 2.4 }, .{ .z = top + 4.3, .radius = 0.05 } }, .roof);
+}
+
+/// All roof, down to the ground: the logging camp's landmark in the east.
+fn drawCabin(easel: *Easel, at: Vec3) void {
+    const wide = 7.5;
+    const deep = 5;
+    const high = 10.5;
+    const middle = at.add(v(0, 0, 3));
+    for ([_]f32{ -1, 1 }) |side| {
+        easel.quad(middle, .{ at.add(v(side * wide, -deep - 0.8, 0)), at.add(v(side * wide, deep, 0)), at.add(v(0, deep, high)), at.add(v(0, -deep - 0.8, high)) }, .roof);
+        easel.facet(middle, .{ at.add(v(-wide, side * deep, 0)), at.add(v(wide, side * deep, 0)), at.add(v(0, side * deep, high)) }, .barn);
+        easel.beam(at.add(v(side * wide, -deep - 0.8, 0)), at.add(v(0, -deep - 0.8, high)), .{ 0.16, 0.12 }, .trunk);
+    }
+    const front = -deep - 0.08;
+    block(easel, at.add(v(0, front, 0)), .{ 0.9, 0.06 }, 2.7, .trunk);
+    for ([_]f32{ -3, 3 }) |x| block(easel, at.add(v(x, front, 1.3)), .{ 0.8, 0.06 }, 1.3, .gourd);
+    block(easel, at.add(v(0, front, 4.6)), .{ 1.1, 0.06 }, 1.7, .gourd);
+    block(easel, at.add(v(3.4, 1.5, 3)), .{ 0.7, 0.7 }, 7.2, .hay);
+}
+
+/// A fire lookout on legs: the one in the west.
+fn drawLookout(easel: *Easel, at: Vec3) void {
+    const top = 8.5;
+    const corners = [_][2]f32{ .{ -1, -1 }, .{ 1, -1 }, .{ 1, 1 }, .{ -1, 1 } };
+    for (corners, 0..) |side, index| {
+        const next = corners[(index + 1) % corners.len];
+        easel.beam(at.add(v(side[0] * 2.2, side[1] * 2.2, 0)), at.add(v(side[0] * 1.5, side[1] * 1.5, top)), .{ 0.14, 0.14 }, .trunk);
+        easel.beam(at.add(v(side[0] * 2.1, side[1] * 2.1, 1.2)), at.add(v(next[0] * 1.55, next[1] * 1.55, top - 0.6)), .{ 0.07, 0.07 }, .trunk);
+    }
+    block(easel, at.add(v(0, 0, top)), .{ 2.7, 2.7 }, 0.25, .timber);
+    block(easel, at.add(v(0, 0, top + 0.25)), .{ 1.9, 1.9 }, 1, .barn);
+    block(easel, at.add(v(0, 0, top + 1.25)), .{ 1.8, 1.8 }, 1, .gourd);
+    for (corners) |side| block(easel, at.add(v(side[0] * 1.8, side[1] * 1.8, top + 1.25)), .{ 0.12, 0.12 }, 1, .trunk);
+    easel.stack(at, 4, &.{ .{ .z = top + 2.25, .radius = 3.7, .turn = std.math.pi / 4.0 }, .{ .z = top + 4, .radius = 0.05, .turn = std.math.pi / 4.0 } }, .roof);
 }
 
 /// An upright box on `foot`, `half` as wide and deep.
@@ -618,6 +757,7 @@ const WOODS: u32 = 150;
 
 /// Trees behind the hedge, thick enough to end the view.
 fn drawWoods(easel: *Easel, land: plans.Land) void {
+    const snowy = land == .snow;
     var random = rng.init(0x40_6F1E1D);
     for (0..WOODS) |index| {
         const angle = 2 * std.math.pi * @as(f32, @floatFromInt(index)) / @as(f32, WOODS) + rng.next_range_f32(&random, -0.03, 0.03);
@@ -640,29 +780,45 @@ fn drawWoods(easel: *Easel, land: plans.Land) void {
             drawCrown(easel, at.add(v(0, 0, 4.6 * size)), 3 * size, 2.7 * size, seed, paint);
             continue;
         }
-        drawFir(easel, at, .{ .low = 1.5 * size, .high = (9 + 4 * @abs(@sin(seed))) * size, .radius = 2.9 * size, .seed = seed, .paint = paint });
+        drawFir(easel, at, .{ .low = 1.5 * size, .high = (9 + 4 * @abs(@sin(seed))) * size, .radius = 2.9 * size, .seed = seed, .paint = paint, .snowy = snowy, .tiers = if (snowy) 3 else 5 });
     }
 }
 
-const Fir = struct { low: f32, high: f32, radius: f32, seed: f32, paint: Paint };
-const FIR_TIERS = 5;
+const Fir = struct {
+    low: f32,
+    high: f32,
+    radius: f32,
+    seed: f32,
+    paint: Paint,
+    /// Snow takes as many triangles as the branches under it, so the many firs
+    /// behind the hedge have fewer tiers with it.
+    snowy: bool = false,
+    tiers: u32 = 5,
+};
 
 /// The branches of a fir: tiers of jagged skirts, each one tucked into the one
 /// above. The trunk is drawn apart from them, because some can be shot at.
 fn drawFir(easel: *Easel, at: Vec3, fir: Fir) void {
     assert(fir.high > fir.low);
     assert(fir.radius > 0);
-    const step = (fir.high - fir.low) / (FIR_TIERS + 0.6);
-    for (0..FIR_TIERS) |tier| {
+    const tiers: f32 = @floatFromInt(fir.tiers);
+    const step = (fir.high - fir.low) / (tiers + 0.6);
+    for (0..fir.tiers) |tier| {
         const f: f32 = @floatFromInt(tier);
-        const wide = fir.radius * (1 - 0.82 * f / FIR_TIERS);
+        const wide = fir.radius * (1 - 0.82 * f / tiers);
         const foot = fir.low + step * f;
         const turn = fir.seed + 0.9 * f;
-        const tip: f32 = if (tier + 1 == FIR_TIERS) 0.02 else 0.24 * wide;
+        const tip: f32 = if (tier + 1 == fir.tiers) 0.02 else 0.24 * wide;
         easel.stack(at, 8, &.{
             .{ .z = foot, .radius = wide, .turn = turn, .lump = 0.2, .seed = turn * 2.7 },
             .{ .z = foot + 1.45 * step, .radius = tip, .turn = turn + 0.2 },
         }, fir.paint);
+        if (!fir.snowy) continue;
+        // It lies on the branches and leaves their tips free.
+        easel.stack(at, 8, &.{
+            .{ .z = foot + 0.68 * step, .radius = 0.72 * wide, .turn = turn + 0.06, .lump = 0.2, .seed = turn * 2.7 },
+            .{ .z = foot + 1.5 * step, .radius = 1.1 * tip, .turn = turn + 0.2 },
+        }, .trim);
     }
 }
 
@@ -671,10 +827,14 @@ const HILL_SIDES = 64;
 /// Rings of low-poly hills, one behind the other, all nearer than the far
 /// plane.
 fn drawHills(easel: *Easel, land: plans.Land) void {
-    // A marsh lies in flat country.
-    const flat: f32 = if (land == .marsh) 0.45 else 1;
+    // A marsh lies in flat country, and the snow in the mountains.
+    const steep: f32 = switch (land) {
+        .farm => 1,
+        .marsh => 0.45,
+        .snow => 1.3,
+    };
     for ([_]f32{ 98, 116, 134 }, [_]f32{ 11, 22, 36 }, [_]Paint{ .hill_near, .hill_middle, .hill_far }, 0..) |radius, full, paint, number| {
-        const high = full * flat;
+        const high = full * steep;
         const shift: f32 = @floatFromInt(number);
         for (0..HILL_SIDES) |side| {
             const here = slope(side, .{ .radius = radius, .high = high, .shift = shift });
@@ -827,7 +987,7 @@ test "hog field: on any field every spawn has room, goods are in sight and a ban
     defer testing.allocator.destroy(built);
     const eye = v(0, -0.6, DECK + 1.6);
     for (0..60) |seed| {
-        const plan = if (seed == 0) plans.harvest() else plans.fromSeed(@fromBackingInt(@intCast(seed % 2)), seed);
+        const plan = if (seed == 0) plans.harvest() else plans.fromSeed(@fromBackingInt(@intCast(seed % 3)), seed);
         try built.build(&plan);
         for (built.level.spawns[1..]) |spawn| {
             for ([_]Vec3{ Vec3.x_axis, Vec3.y_axis, Vec3.x_axis.neg(), Vec3.y_axis.neg() }) |way| {
@@ -874,7 +1034,7 @@ test "hog field: wheat fits its cap and keeps out of the lanes on any field" {
     const tufts = try testing.allocator.create([limits.MAX_CROP_TUFTS]Tuft);
     defer testing.allocator.destroy(tufts);
     for (0..40) |seed| {
-        const plan = if (seed == 0) plans.harvest() else plans.fromSeed(@fromBackingInt(@intCast(seed % 2)), seed);
+        const plan = if (seed == 0) plans.harvest() else plans.fromSeed(@fromBackingInt(@intCast(seed % 3)), seed);
         const count = plant(&plan, tufts);
         // Fewer would leave the ground showing.
         try testing.expect(count > 28_000);
@@ -892,7 +1052,7 @@ test "hog field: every field draws into the room of the first, and its lanes rea
     const ambient = try testing.allocator.create(occlusion.AoPool);
     defer testing.allocator.destroy(ambient);
     for (0..20) |seed| {
-        const plan = if (seed == 0) plans.harvest() else plans.fromSeed(@fromBackingInt(@intCast(seed % 2)), seed);
+        const plan = if (seed == 0) plans.harvest() else plans.fromSeed(@fromBackingInt(@intCast(seed % 3)), seed);
         try built.build(&plan);
         const surface = finish(&built.level, &built.pool, ambient);
         try testing.expectEqual(FIELD_VERTICES, surface.vertices.len);

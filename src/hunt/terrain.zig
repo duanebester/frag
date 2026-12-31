@@ -115,7 +115,7 @@ test "hunt terrain: a guest gets the very same field and sky, whatever the seed"
     var state: u64 = 3;
     for (0..2000) |round| {
         const seed = if (round == 0) 0 else rng.splitMix64(&state);
-        const sent: Terrain = .{ .field = @truncate(seed), .forecast = skies.forecastFor(seed), .plan = if (seed == 0) plans.harvest() else plans.fromSeed(@fromBackingInt(@intCast(round % 2)), seed) };
+        const sent: Terrain = .{ .field = @truncate(seed), .forecast = skies.forecastFor(seed), .plan = if (seed == 0) plans.harvest() else plans.fromSeed(@fromBackingInt(@intCast(round % 3)), seed) };
         const wire = write(&sent);
         try testing.expectEqualDeep(sent, read(&wire).?);
         try testing.expectEqual(null, read(wire[0 .. BYTES - 1]));

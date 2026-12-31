@@ -94,7 +94,7 @@ zig build run -Doptimize=ReleaseFast
 # Four against four on Skyline: you and three blue bots against four red
 zig build run -Doptimize=ReleaseFast -- --skyline --windowed
 
-# Hunt a herd of hogs on a farm and in a marsh, from day into the night: N switches between
+# Hunt a herd of hogs on a farm, in a marsh and in the snow, from day into the night: N switches between
 # a flashlight, night vision, thermal and your own eyes
 zig build hunt -Doptimize=ReleaseFast
 
@@ -226,10 +226,12 @@ hunt is offline. It is always on its own maps. It starts with eight hogs, or few
 lasts up to 12 minutes. The first starts by day, the second in the afternoon,
 the third at sunset and the fourth at night. The fifth is the next morning, and
 after the twelfth the hunt starts over at the first. Hold the `i` on an iPhone
-or Tab on a Mac to see which level it is. Levels 1 to 4 and 9 to 12 are on the
+or Tab on a Mac to see which level it is. Levels 1 to 4 are on the
 farm. Levels 5 to 8 are in a marsh, with reeds for wheat, creeks for the mown
-lanes and a fishing camp to guard. It plays by the same rules, and nobody wades
-any slower. The flashlight shows things in their
+lanes and a fishing camp to guard. Levels 9 to 12 are at a logging camp in the
+mountains, with frosted grass, straighter lanes of snow, and boulders for bales.
+It snows there when it would rain elsewhere. All three play by the same rules,
+and neither water nor snow slows anybody. The flashlight shows things in their
 own colors, but only ahead of you and up to about 40 m, and nobody else sees it.
 
 From the second level on the weather changes too: a level may stay clear, cloud
@@ -243,7 +245,7 @@ unless `--gun` names another. It fires for as long as you hold the trigger, and
 `--screen`, `--windowed` and `--no-sync` work as below.
 
 Hogs are pests. Eight things stand in the lanes: crates, troughs, beehives and
-pumpkins, or in the marsh crates, boats, racks of fish and barrels. The herd wins the level when it has wrecked five of them. You win
+pumpkins, in the marsh crates, boats, racks of fish and barrels, and in the snow crates, sleds, woodpiles and tents. The herd wins the level when it has wrecked five of them. You win
 when you have shot every hog, or if the farm still stands when time runs out.
 Hogs come in several sizes. One round to the head kills any of them, and so do
 two to the body, from any gun. After the first a hog limps at half your speed.

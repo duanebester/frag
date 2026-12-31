@@ -31,13 +31,24 @@ pub const Land = enum(u8) {
     /// Reeds, with shallow creeks for lanes. They wind more, so less of one is
     /// in view from its end.
     marsh = 1,
+    /// Frosted grass, with lanes of snow. They are the straightest, so shots
+    /// are longer here.
+    snow = 2,
 
     /// How far a lane swings to either side, in metres, and how fast.
     pub fn sway(self: Land) f32 {
-        return if (self == .farm) 2.2 else 3.2;
+        return switch (self) {
+            .farm => 2.2,
+            .marsh => 3.2,
+            .snow => 1.5,
+        };
     }
     pub fn bend(self: Land) f32 {
-        return if (self == .farm) 0.06 else 0.09;
+        return switch (self) {
+            .farm => 0.06,
+            .marsh => 0.09,
+            .snow => 0.05,
+        };
     }
 };
 
@@ -212,9 +223,9 @@ fn attempt(land: Land, random: *rng.Rng) ?Plan {
     var plan: Plan = undefined;
     plan.land = land;
     // Even at their widest, these leave wheat between the lanes.
-    const farm = [LANES][4]f32{ .{ 14.5, 17.5, 2.6, 3.2 }, .{ 31, 38, 2.8, 4 }, .{ 54, 62, 3.8, 5 } };
+    const dry = [LANES][4]f32{ .{ 14.5, 17.5, 2.6, 3.2 }, .{ 31, 38, 2.8, 4 }, .{ 54, 62, 3.8, 5 } };
     const marsh = [LANES][4]f32{ .{ 16, 18, 2.6, 3 }, .{ 35, 39, 2.8, 3.6 }, .{ 57, 61, 3.8, 4.4 } };
-    for (&plan.lanes, if (land == .farm) farm else marsh) |*lane, most| {
+    for (&plan.lanes, if (land == .marsh) marsh else dry) |*lane, most| {
         lane.* = .{ .y = stepped(rng.next_range_f32(random, most[0], most[1])), .half = stepped(rng.next_range_f32(random, most[2], most[3])), .turn = stepped(rng.next_range_f32(random, 0, 2 * std.math.pi)), .sway = land.sway(), .bend = land.bend() };
     }
     for ([_]Flank{ .west, .east }) |flank| {
@@ -403,11 +414,13 @@ test "hog plan: a seed gives the same field again, another seed another, and mos
     const two = fromSeed(.farm, 8);
     try testing.expect(one.lanes[1].y != two.lanes[1].y);
     try testing.expect(one.goods[0].x != two.goods[0].x);
-    var worked: u32 = 0;
-    for (0..2000) |seed| {
-        var random = rng.init(seed);
-        worked += @intFromBool(attempt(.marsh, &random) != null);
+    for (std.enums.values(Land)) |land| {
+        var worked: u32 = 0;
+        for (0..2000) |seed| {
+            var random = rng.init(seed);
+            worked += @intFromBool(attempt(land, &random) != null);
+        }
+        // At this rate 64 failures in a row never happen.
+        try testing.expect(worked > 1000);
     }
-    // At this rate 64 failures in a row never happen.
-    try testing.expect(worked > 1000);
 }
