@@ -183,6 +183,19 @@ const BOSS_FIGHT_M: f32 = 30;
 const BOSS_RAM_M: f32 = 2.6;
 const BOSS_RAMS: u32 = 2;
 
+/// A zombie wants the hunters and nothing else. It is slower than a hog that
+/// charges, but there is no order to wait for, and all of them come at once.
+/// These are its shares of a player's run, by how often it has died. It gets
+/// angrier each time, and a wound does not slow what is dead.
+const ZOMBIE_PACES = [_]f32{ 0.75, 0.85, 0.95 };
+/// It stands for this long after it got up, while its pieces come together.
+const ZOMBIE_WAKE_TICKS: u32 = 3 * HZ / 2;
+/// Once the hunters are down it goes away for this long, or it would wait for
+/// them where they come back to life.
+const ZOMBIE_LEAVE_TICKS: u32 = 5 * HZ;
+/// How long it goes another way when it is stuck.
+const ZOMBIE_ASIDE_TICKS: u32 = 2 * HZ;
+
 /// `charge` follows an order, and `fight` is a hog's own answer to a hunter who
 /// comes too close.
 const Mood = enum { graze, wander, bolt, raid, cover, charge, fight };
@@ -208,6 +221,8 @@ const Hog = struct {
     detour: f32,
     /// Its own beat to swerve to, so that two do not move as one.
     stride: u32,
+    /// How often it has died on this level. Only the undead get past one.
+    deaths: u8,
     random: rng.Rng,
     hp: u16,
     position: math.Vec3,
@@ -256,6 +271,8 @@ pub const Options = struct {
     night: *const f32,
     /// Whether the hog in `anatomy.BOSS` is the boss on this level.
     has_boss: *const bool,
+    /// Whether all of them are undead (`haunt`).
+    undead: *const bool,
     /// Null when the herd leads itself.
     counsel: ?*counsels.Counsel,
     count: u32,
@@ -300,7 +317,7 @@ pub const Herd = struct {
         self.advised_at = 0;
         var state = options.seed;
         for (&self.hogs, 0..) |*hog, index| {
-            hog.* = .{ .stride = @as(u32, @intCast(index)) * SWERVE_TICKS / 3, .mood = .graze, .until = 0, .goal = math.Vec3.zero, .prey = 0, .bale = null, .good = null, .ram_at = 0, .rams = 0, .warns_until = 0, .squeals = false, .detour = 0, .random = rng.init(rng.splitMix64(&state)), .hp = 0, .position = math.Vec3.zero, .mark = math.Vec3.zero };
+            hog.* = .{ .stride = @as(u32, @intCast(index)) * SWERVE_TICKS / 3, .deaths = 0, .mood = .graze, .until = 0, .goal = math.Vec3.zero, .prey = 0, .bale = null, .good = null, .ram_at = 0, .rams = 0, .warns_until = 0, .squeals = false, .detour = 0, .random = rng.init(rng.splitMix64(&state)), .hp = 0, .position = math.Vec3.zero, .mark = math.Vec3.zero };
         }
     }
 
@@ -340,6 +357,7 @@ fn openLevel(self: *Herd) void {
     self.gored_then = 0;
     self.wrecked_then = 0;
     self.closed = false;
+    for (&self.hogs) |*hog| hog.deaths = 0;
     self.leader.initInPlace(self.tick);
     assert(!self.leader.attacking());
 }
@@ -361,17 +379,26 @@ pub fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.Fram
     hog.position = me.position;
     if (hp > 0) watch(self, hog);
     if (hp == 0) {
-        if (before > 0) self.kills += 1;
+        if (before > 0) {
+            self.kills += 1;
+            hog.deaths +|= 1;
+        }
         hog.good = null;
         return input_state.zero_command;
     }
 
-    if (before == 0 or moved > TELEPORT_M) {
+    const woke = before == 0 or moved > TELEPORT_M;
+    if (woke) {
         hog.bale = null;
         settle(hog, me.position, t);
-    } else if (hog.mood != .charge) startle(self, hog, if (hp < before) attackerOf(self, slot) else null, t);
-    follow(self, hog);
-    ram(self, hog, me);
+    }
+    if (self.options.undead.*) {
+        haunt(self, hog, woke);
+    } else {
+        if (!woke and hog.mood != .charge) startle(self, hog, if (hp < before) attackerOf(self, slot) else null, t);
+        follow(self, hog);
+        ram(self, hog, me);
+    }
     decide(self, hog, t);
     if (hog.mood != .charge and stranded(me.position)) return climbDown(me, t);
     if (threatens(hog, t)) return brace(self, hog, me, t);
@@ -570,6 +597,34 @@ fn follow(self: *Herd, hog: *Hog) void {
     hog.mood = .cover;
     if (hog.bale == null) claim(self, hog);
     hog.goal = hideSpot(&self.options.plan.bales[hog.bale.?], preyOf(self, hog));
+}
+
+/// All that a zombie does: go for the nearest hunter, wherever he is. It fears
+/// nothing, does not hide and leaves the farm alone.
+fn haunt(self: *const Herd, hog: *Hog, woke: bool) void {
+    assert(self.options.undead.*);
+    assert(hog.hp > 0);
+    if (self.closed or hog.mood == .bolt) return;
+    const chases = hog.mood == .charge and self.hunters[hog.prey].hp > 0;
+    const victim = if (chases) hog.prey else victimFor(self, hog);
+    if (self.hunters[victim].hp == 0) {
+        if (hog.mood != .charge) return;
+        bolt(self, hog, victim, self.tick);
+        hog.until = self.tick +% ZOMBIE_LEAVE_TICKS;
+        return;
+    }
+    hog.prey = victim;
+    if (woke) {
+        rouse(self, hog, .charge);
+        hog.warns_until = self.tick +% ZOMBIE_WAKE_TICKS;
+    } else if (hog.mood != .charge) {
+        hog.mood = .charge;
+        hog.good = null;
+        hog.detour = 0;
+        // It may have stood still until now, which is not being stuck.
+        hog.mark = preyOf(self, hog);
+    }
+    pursue(self, hog);
 }
 
 /// Set the goal of a hog that charges: the next point on the way to its prey.
@@ -947,10 +1002,11 @@ fn lead(self: *Herd, t: u32) void {
     assert(t == self.tick);
     const time_left = self.options.match.time_left_ticks;
     if (time_left > self.time_left) {
-        self.options.memory.fade();
+        if (!self.options.undead.*) self.options.memory.fade();
         openLevel(self);
     }
     self.time_left = time_left;
+    if (self.options.undead.*) return leadDead(self);
     if (self.options.match.phase == .over) {
         if (!self.closed) closeLevel(self);
         _ = advise(self, null);
@@ -974,6 +1030,16 @@ fn lead(self: *Herd, t: u32) void {
             if (!wanted(order, &self.options.plan.bales[bale])) hog.bale = null;
         }
     }
+}
+
+/// The dead take no orders and learn nothing, and the living learn nothing
+/// from them.
+fn leadDead(self: *Herd) void {
+    assert(self.options.undead.*);
+    if (self.options.match.phase != .over or self.closed) return;
+    self.closed = true;
+    for (self.hogs[0..self.options.count]) |*hog| if (hog.hp > 0) settle(hog, hog.position, self.tick);
+    assert(self.leader.order.kind == .forage);
 }
 
 /// Send those in cover who are nearest to a hunter, but never all of them.
@@ -1203,7 +1269,7 @@ fn wander(self: *const Herd, hog: *Hog, t: u32) void {
     const from = hog.position;
     assert(from.isFinite());
     // Not over the scoreboard, where a wreck would count for nothing.
-    const strays = self.leader.order.kind == .forage and !self.closed and rng.next_f32(&hog.random) < PEST_SHARE;
+    const strays = self.leader.order.kind == .forage and !self.closed and !self.options.undead.* and rng.next_f32(&hog.random) < PEST_SHARE;
     if (strays and seek(self, hog)) return;
     const stay = rng.next_f32(&hog.random) < 0.75;
     const lanes = &self.options.plan.lanes;
@@ -1243,7 +1309,12 @@ fn decide(self: *const Herd, hog: *Hog, t: u32) void {
         // Those who charge jostle around the stand or keep their distance, and
         // that sorts itself out.
         const jostling = hog.mood == .charge and (hog.position.y() < STAND_Y or chargePace(self, hog) < 1);
-        if (stuck and !waiting and !jostling) return if (hog.mood == .wander) settle(hog, hog.position, t) else bolt(self, hog, hog.prey, t);
+        if (stuck and !waiting and !jostling) {
+            if (hog.mood == .wander) return settle(hog, hog.position, t);
+            bolt(self, hog, hog.prey, t);
+            if (self.options.undead.*) hog.until = t +% ZOMBIE_ASIDE_TICKS;
+            return;
+        }
     }
     // The herd's orders end these, and a wreck ends a raid.
     if (hog.mood == .cover or hog.mood == .charge or hog.mood == .fight) return;
@@ -1337,7 +1408,9 @@ fn press(self: *const Herd, hog: *const Hog, me: *const pawn.Player, t: u32) inp
         .charge => chargePace(self, hog) * @as(f32, if (isBoss(self, hog)) BOSS_PACE else 1),
         .cover => std.math.clamp(left / BRAKE_M, AMBLE, 1),
     };
-    const pace = if (hog.hp < vitals.MAX_HP and !isBoss(self, hog)) @min(sound, LIMP) else sound;
+    const limps = hog.hp < vitals.MAX_HP and !isBoss(self, hog) and !self.options.undead.*;
+    const own = if (self.options.undead.*) sound * ZOMBIE_PACES[@min(hog.deaths, ZOMBIE_PACES.len - 1)] else sound;
+    const pace = if (limps) @min(own, LIMP) else own;
     // It walks where it faces, so it slows down until it faces its way.
     command.move_forward = if (@abs(turn) < 0.6) pace else pace * 0.4;
     assert(command.move_forward <= pawn.SPRINT_MAX);
@@ -1390,6 +1463,7 @@ const Meadow = struct {
     memory: memories.Memory,
     herd: Herd,
     has_boss: bool,
+    undead: bool,
     tick: u32,
 
     const map_bake = @import("../geom/bake.zig");
@@ -1414,7 +1488,8 @@ const Meadow = struct {
         self.farm.initInPlace();
         self.memory = .{};
         self.has_boss = false;
-        self.herd.initInPlace(&.{ .match = &self.match, .farm = &self.farm, .memory = &self.memory, .night = &DUSK, .has_boss = &self.has_boss, .counsel = null, .peer_players = &self.peer_players, .health = &self.health, .host = .{ .player = &self.hunter, .weapon = &self.weapon }, .bvh = &self.bvh, .plan = &self.level.plan, .count = count, .seed = seed });
+        self.undead = false;
+        self.herd.initInPlace(&.{ .match = &self.match, .farm = &self.farm, .memory = &self.memory, .night = &DUSK, .has_boss = &self.has_boss, .undead = &self.undead, .counsel = null, .peer_players = &self.peer_players, .health = &self.health, .host = .{ .player = &self.hunter, .weapon = &self.weapon }, .bvh = &self.bvh, .plan = &self.level.plan, .count = count, .seed = seed });
         self.tick = 0;
         return self;
     }
@@ -1956,4 +2031,41 @@ test "hog: the boss turns on a hunter who walks up to it, and goes back to the f
         break :farm farm;
     };
     try testing.expect(!std.meta.eql(whole.left, meadow.farm.left));
+}
+
+test "hog: a zombie leaves the farm alone, climbs the stand for the hunter, and goes away while he is down" {
+    const meadow = try Meadow.init(limits.MAX_HOGS, 7);
+    defer testing.allocator.destroy(meadow);
+    meadow.undead = true;
+    const whole = meadow.farm.left;
+    const kept = meadow.memory;
+    meadow.weapon.shots_fired += 1;
+    var fastest: f32 = 0;
+    var bitten: ?u32 = null;
+    for (0..60 * HZ) |_| {
+        meadow.step();
+        for (meadow.peer_players.players[0..limits.MAX_HOGS], 0..) |*player, slot| {
+            const speed = math.Vec3.init(player.velocity.x(), player.velocity.y(), 0).length();
+            // The lunge at the end is another matter.
+            if (flatDistance(player.position, meadow.hunter.position) > 5) fastest = @max(fastest, speed);
+            if (melee.reaches(player, &meadow.hunter, &meadow.bvh) != null) bitten = @intCast(slot);
+        }
+        if (bitten != null) break;
+    } else return error.TestUnexpectedResult;
+    // Not quite as fast as a hog that charges, which runs like a player.
+    try testing.expect(fastest < 0.8 * pawn.WALK_SPEED_M_S);
+    try testing.expect(fastest > 0.6 * pawn.WALK_SPEED_M_S);
+
+    meadow.health.hp[vitals.HOST_INDEX] = 0;
+    for (0..vitals.RESPAWN_DELAY_TICKS) |_| meadow.step();
+    var nearest = std.math.inf(f32);
+    for (meadow.peer_players.players[0..limits.MAX_HOGS]) |*player| nearest = @min(nearest, flatDistance(player.position, meadow.hunter.position));
+    try testing.expect(nearest > 5);
+    meadow.health.hp[vitals.HOST_INDEX] = vitals.MAX_HP;
+    for (0..60 * HZ) |_| {
+        meadow.step();
+        if (melee.reaches(&meadow.peer_players.players[bitten.?], &meadow.hunter, &meadow.bvh) != null) break;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(whole, meadow.farm.left);
+    try testing.expectEqualDeep(kept, meadow.memory);
 }

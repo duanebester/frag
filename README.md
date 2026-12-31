@@ -267,6 +267,18 @@ from 30 m away. Four hits from its tusks kill you. Its hide stops most of a bull
 for the head. Five rounds there from the sniper kill it, 20 from the pistol or 39
 from the honey badger. To the body it takes about three times as many.
 
+Win all 12 levels, in any order, and the dead come back. Level 13 is a foggy night
+on the farm with eight zombies that leave the farm alone and only want you. They
+are a little slower than a hog that charges, but all of them come at once, and
+they get faster each time they die. Each has to die three times: it lies there for
+four seconds, and then its pieces find each other again. One round to the head is
+a death, while the body takes six from the honey badger. The dead are cold, so
+thermal hardly shows them. Four hits kill you, and the level is lost
+with your second death, or the third of all of you together if you are not alone.
+The result of each level says how many you have won, and that is kept in
+`herd.zon` too. After that you can choose level 13 in the settings, and on a Mac
+`--level 13` starts there at once.
+
 The herd learns from the hogs you shoot, and one more lesson every two
 minutes. After the first it hides behind the bales while you fire, and after
 the second it raids the farm. After the third it also gathers out of your sight

@@ -31,10 +31,18 @@ const BOSS_HIDE = std.enums.EnumArray(snapshot.WeaponKind, u16).init(.{ .rifle =
 const BOSS_HEAD: u16 = 3;
 /// Four gores of the boss are enough.
 const BOSS_GORE: u16 = 2 * DAMAGE_PER_GORE;
-/// Nine swings. A player's way would be two, whatever the hide.
+/// What a round does to a zombie's body: six from the rifle, four from the
+/// pistol or two from the sniper bring it down, once. Rotten flesh feels
+/// nothing, and with a hog's two rounds a burst was enough for a herd. One to
+/// the head is still all it takes.
+const ZOMBIE_FLESH = std.enums.EnumArray(snapshot.WeaponKind, u16).init(.{ .rifle = 20, .pistol = 30, .sniper = 60 });
+/// Four gores of a zombie are enough.
+const ZOMBIE_GORE: u16 = 29;
+/// Nine swings for the boss. A player's way would be two, whatever the hide.
 const BOSS_SWING: u16 = 14;
 
 comptime {
+    assert(4 * @as(u32, ZOMBIE_GORE) >= vitals.MAX_HP);
     assert(WOUND < vitals.MAX_HP);
     assert(ROUNDS_TO_KILL * WOUND >= vitals.MAX_HP);
     assert(7 * @as(u32, DAMAGE_PER_GORE) < vitals.MAX_HP);
@@ -43,21 +51,26 @@ comptime {
     assert(limits.MAX_HOGS * anatomy.VOLUME_COUNT + limits.MAX_HUNTERS * 2 <= limits.MAX_HIT_CAPSULES);
 }
 
-pub const rules = rulesWith(false);
+pub const rules = rulesWith(.usual);
 /// On a level where the first hog is the boss.
-pub const boss_rules = rulesWith(true);
+pub const boss_rules = rulesWith(.boss);
+/// On the level where they come back. Each death of one is like a hog's.
+pub const undead_rules = rulesWith(.undead);
 
-fn rulesWith(comptime has_boss: bool) rulebook.Rules {
+fn rulesWith(comptime kind: enum { usual, boss, undead }) rulebook.Rules {
+    const has_boss = kind == .boss;
     const Herd = struct {
         fn harm(target: u32, blow: rulebook.Blow, usual: u16) u16 {
             assert(target < vitals.HEALTH_TABLE_SIZE);
             // Another hunter takes what the gun does to anybody.
             if (target >= limits.MAX_HOGS) return usual;
+            if (kind == .undead) return harmToZombie(blow, usual);
             return if (has_boss and target == anatomy.BOSS) harmToBoss(blow) else harmToHog(blow, usual);
         }
 
         fn goreOf(slot: u32) u16 {
             assert(slot < limits.MAX_HOGS);
+            if (kind == .undead) return ZOMBIE_GORE;
             return if (has_boss and slot == anatomy.BOSS) BOSS_GORE else DAMAGE_PER_GORE;
         }
 
@@ -81,6 +94,7 @@ fn rulesWith(comptime has_boss: bool) rulebook.Rules {
         .beast_touch_m = anatomy.TOUCH_M,
         .spotFor = spotFor,
         .sizeOf = Herd.sizeOf,
+        .undead = kind == .undead,
         .appendVolumes = Herd.append,
     };
 }
@@ -120,6 +134,15 @@ fn harmToHog(blow: rulebook.Blow, usual: u16) u16 {
     return switch (blow) {
         .head => vitals.MAX_HP,
         .body => @max(usual, WOUND),
+        .melee => usual,
+    };
+}
+
+fn harmToZombie(blow: rulebook.Blow, usual: u16) u16 {
+    assert(usual > 0);
+    return switch (blow) {
+        .head => vitals.MAX_HP,
+        .body => |gun| ZOMBIE_FLESH.get(gun),
         .melee => usual,
     };
 }
@@ -292,8 +315,8 @@ test "hunt: a hog of any size dies of one round to the head or two to the body, 
     }
 }
 
-test "hunt: the boss takes many rounds, far fewer to the head, and the hogs beside it are as weak as ever" {
-    const Case = struct { gun: snapshot.WeaponKind, slot: u32 = anatomy.BOSS, aside: f32, height: f32 = 0.95, rounds: u32 };
+test "hunt: the boss takes many rounds, far fewer to the head, the hogs beside it are as weak as ever, and a zombie wants its head shot" {
+    const Case = struct { gun: snapshot.WeaponKind, slot: u32 = anatomy.BOSS, aside: f32, height: f32 = 0.95, rounds: u32, rules: *const rulebook.Rules = &boss_rules };
     for ([_]Case{
         .{ .gun = .sniper, .aside = 1.17, .rounds = 5 },
         .{ .gun = .sniper, .aside = -0.80, .rounds = 15 },
@@ -301,6 +324,10 @@ test "hunt: the boss takes many rounds, far fewer to the head, and the hogs besi
         .{ .gun = .rifle, .aside = 1.17, .rounds = 39 },
         .{ .gun = .rifle, .aside = -0.80, .rounds = 115 },
         .{ .gun = .rifle, .slot = 7, .aside = -0.80, .height = 0.60, .rounds = 2 },
+        .{ .gun = .rifle, .slot = 7, .aside = -0.80, .height = 0.60, .rounds = 6, .rules = &undead_rules },
+        .{ .gun = .pistol, .slot = 7, .aside = -0.80, .height = 0.60, .rounds = 4, .rules = &undead_rules },
+        .{ .gun = .sniper, .slot = 7, .aside = -0.80, .height = 0.60, .rounds = 2, .rules = &undead_rules },
+        .{ .gun = .rifle, .slot = 6, .aside = 0.75, .height = 0.60, .rounds = 1, .rules = &undead_rules },
     }) |case| {
         var rig = try stand.TestRig.init(testing.allocator);
         defer rig.deinit(testing.allocator);
@@ -308,7 +335,7 @@ test "hunt: the boss takes many rounds, far fewer to the head, and the hogs besi
         defer testing.allocator.destroy(pp);
         var stub: stand.FireWithViewTickStub = .{ .target_slot = 999, .view_tick = 0, .fire_value = 0, .calls_total = 0 };
         driver.simAttachPeerPlayers(&rig.sim, pp, @ptrCast(&stub), stand.fireWithViewTickLookupFn);
-        rig.sim.rules = &boss_rules;
+        rig.sim.rules = case.rules;
         peers.peerActivate(pp, case.slot, math.Vec3.init(8, 0, 1), std.math.pi / 2.0);
         var cmd = input_state.zero_command;
         cmd.weapon = case.gun;

@@ -66,7 +66,7 @@ const HOGS_DEFAULT: u32 = limits.MAX_HOGS;
 /// must not see it, or it would lead a team of people with it.
 fn fill(net_config: *net_cli.Config) !?socket.Endpoint {
     if (net_config.map != null) return error.HuntElsewhere;
-    if (net_config.level) |level| if (level > limits.HUNT_LEVELS) return error.NoSuchLevel;
+    if (net_config.level) |level| if (level > limits.ZOMBIE_LEVEL) return error.NoSuchLevel;
     const adviser = net_config.adviser;
     // `--adviser` turns the director on as well.
     if (adviser != null) net_config.director = false;
@@ -110,7 +110,7 @@ fn printUsage(err: anyerror) void {
             "  --look NAME   start in another look: tron, noir, sumi or your own .metal file; L switches\n" ++
             "  --screen N    open on that screen; 1 has the menu bar\n" ++
             "  --no-sync     two frames per refresh, shown at once; may tear; Y switches\n",
-        .{ @errorName(err), limits.MAX_HOGS, HOGS_DEFAULT, limits.HUNT_LEVELS },
+        .{ @errorName(err), limits.MAX_HOGS, HOGS_DEFAULT, limits.ZOMBIE_LEVEL },
     );
 }
 
@@ -146,7 +146,7 @@ test "hunt: a herd unless told otherwise or a guest, and never elsewhere or in t
         .{ .args = &.{ "fraghunt", "--director" }, .wanted = error.HuntWithTeams },
         .{ .args = &.{ "fraghunt", "--teammates", "1" }, .wanted = error.HuntWithTeams },
         .{ .args = &.{ "fraghunt", "--bots", "9" }, .wanted = error.TooManyHogs },
-        .{ .args = &.{ "fraghunt", "--level", "13" }, .wanted = error.NoSuchLevel },
+        .{ .args = &.{ "fraghunt", "--level", "14" }, .wanted = error.NoSuchLevel },
     }) |case| {
         var config = try net_cli.parseArgs(case.args);
         try testing.expectError(case.wanted, fill(&config));

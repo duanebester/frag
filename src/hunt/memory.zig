@@ -49,6 +49,7 @@ const FLANKS = std.enums.values(plans.Flank).len;
 const COUNT_MAX: u32 = 1_000_000;
 /// All that a herd can know at the start of a level.
 pub const SKILL_MAX: u32 = 4;
+const ALL: u16 = (1 << limits.HUNT_LEVELS) - 1;
 const KILLS_PER_SKILL: u32 = 25;
 const FILE_BYTES_MAX: u32 = 4096;
 const FOLDER = "Library/Application Support/frag";
@@ -62,6 +63,7 @@ const Saved = struct {
     raids: [FLANKS]Tally = @splat(.{}),
     charges: [FLANKS]Tally = @splat(.{}),
     plan: []const u8 = "",
+    beaten: u16 = 0,
 };
 
 pub const Memory = struct {
@@ -76,6 +78,9 @@ pub const Memory = struct {
     /// The model's advice to itself.
     plan: [limits.MAX_ADVISER_REASON_BYTES]u8 = @splat(0),
     plan_len: u32 = 0,
+    /// The levels that the hunters have won, a bit for each from the first. It
+    /// is kept here because a hunt is long, and a phone may end the app.
+    beaten: u16 = 0,
     /// Set by every change, cleared by whoever saves it.
     changed: bool = false,
 
@@ -112,6 +117,22 @@ pub const Memory = struct {
         self.kills = @min(self.kills + result.kills, COUNT_MAX);
         self.changed = true;
         assert(self.levels > 0);
+    }
+
+    /// The hunters have won a level. Returns whether it was the last they missed.
+    pub fn beat(self: *Memory, level: u32) bool {
+        assert(level >= 1);
+        assert(level <= limits.HUNT_LEVELS);
+        const bit = @as(u16, 1) << @intCast(level - 1);
+        if (self.beaten & bit != 0) return false;
+        self.beaten |= bit;
+        self.changed = true;
+        return self.allBeaten();
+    }
+
+    pub fn allBeaten(self: *const Memory) bool {
+        assert(self.beaten & ~ALL == 0);
+        return self.beaten == ALL;
     }
 
     /// A new level: what is long past counts for less. Without this the herd
@@ -152,11 +173,11 @@ pub fn load(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, home: 
 fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const u8) !Memory {
     var diagnostics: std.zon.parse.Diagnostics = undefined;
     const saved = try std.zon.parse.fromSlice(Saved, .{ .gpa = gpa, .arena = arena, .source = source, .diagnostics = &diagnostics, .ignore_unknown_fields = true });
-    if (saved.levels > COUNT_MAX or saved.wins > saved.levels or saved.kills > COUNT_MAX) return error.BadCount;
+    if (saved.levels > COUNT_MAX or saved.wins > saved.levels or saved.kills > COUNT_MAX or saved.beaten & ~ALL != 0) return error.BadCount;
     for ([_]*const [FLANKS]Tally{ &saved.raids, &saved.charges }) |tallies| for (tallies) |tally| {
         if (tally.tried > FADE_AFTER or tally.gained > COUNT_MAX or tally.lost > COUNT_MAX) return error.BadCount;
     };
-    var self: Memory = .{ .levels = saved.levels, .wins = saved.wins, .kills = saved.kills, .raids = saved.raids, .charges = saved.charges };
+    var self: Memory = .{ .levels = saved.levels, .wins = saved.wins, .kills = saved.kills, .raids = saved.raids, .charges = saved.charges, .beaten = saved.beaten };
     if (saved.plan.len > self.plan.len) return error.PlanTooLong;
     // It goes back into a prompt and onto the terminal.
     for (saved.plan) |char| if (!std.ascii.isPrint(char)) return error.BadPlan;
@@ -180,7 +201,7 @@ pub fn save(io: std.Io, home: []const u8, self: *const Memory) !void {
 
 fn write(buffer: []u8, self: *const Memory) ![]const u8 {
     var writer: std.Io.Writer = .fixed(buffer);
-    const saved: Saved = .{ .levels = self.levels, .wins = self.wins, .kills = self.kills, .raids = self.raids, .charges = self.charges, .plan = self.planText() };
+    const saved: Saved = .{ .levels = self.levels, .wins = self.wins, .kills = self.kills, .raids = self.raids, .charges = self.charges, .plan = self.planText(), .beaten = self.beaten };
     try std.zon.stringify.serialize(saved, .{}, &writer);
     try writer.writeByte('\n');
     assert(writer.buffered().len > 1);
@@ -195,6 +216,7 @@ test "hog memory: what was written is read back, quotes and all, and a broken fi
     memory.note(.raid, &.{.east}, .{ .gained = 2, .lost = 1 });
     memory.note(.charge, &.{ .west, .east }, .{ .gained = 0, .lost = 3 });
     memory.setPlan("Raid \"east\" first \\ then hide");
+    try testing.expect(!memory.beat(3));
     var buffer: [FILE_BYTES_MAX]u8 = undefined;
     var storage = std.heap.ArenaAllocator.init(testing.allocator);
     defer storage.deinit();

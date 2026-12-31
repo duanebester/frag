@@ -50,6 +50,9 @@ pub const Rules = struct {
     /// Whoever draws it asks here, so that it looks as large as `appendVolumes`
     /// makes it. A game with beasts needs both.
     sizeOf: ?*const fn (slot: u32) f32 = null,
+    /// Whether the beasts are dead already. They look it, and one that gets up
+    /// where it fell is put together again piece by piece.
+    undead: bool = false,
     /// Adds what can be hit of a living beast.
     appendVolumes: ?*const fn (out: *[limits.MAX_HIT_CAPSULES]weapons.CapsuleTarget, count: *u32, beast: *const Stance, id: u32) void = null,
     /// Where `who` starts their life number `turn`. Null picks the safest of

@@ -46,6 +46,15 @@ comptime {
 /// How far the night comes on during a level that takes all its time. The next
 /// one starts there, however soon this one is over.
 const LEVEL_NIGHT: f32 = 2.0 / @as(f32, DAY_LEVELS - 1);
+/// How often a zombie has to be shot dead, and how long it lies there before it
+/// gets up.
+const ZOMBIE_LIVES: u8 = 3;
+const RISE_TICKS: u32 = 4 * limits.SIM_HZ;
+/// The zombies win once the hunters have died this often, all of them together.
+/// They leave the farm alone, so nothing there could end the level. One who
+/// hunts alone has a chance less.
+const CHANCES: u2 = 3;
+const CHANCES_ALONE: u2 = 2;
 /// The next field is built this long before the scoreboard goes, so that
 /// everybody comes to life on it. Longer than any frame takes ticks.
 const BUILD_AHEAD_TICKS: u32 = 4 * limits.MAX_SUBSTEPS_PER_FRAME;
@@ -74,6 +83,14 @@ pub const Round = struct {
     /// Whether the boss is on it (`setLevel`), and how much health it has left.
     has_boss: bool,
     boss_hp: u16,
+    /// Whether the hogs on it are undead, how often each will still get up, and
+    /// how many deaths are left to the hunters. A client does not know `rises`.
+    undead: bool,
+    rises: [limits.MAX_HOGS]u8,
+    chances: u2,
+    /// How many deaths they had to begin with. It never falls, or somebody who
+    /// leaves could end the level for the others.
+    granted: u2,
     /// What the sky will do on this level.
     forecast: skies.Forecast,
     /// Fields built so far. Whoever draws them sees by this that one is new.
@@ -92,7 +109,13 @@ pub const Round = struct {
     /// How worn everybody's suppressor is. A client knows only its own, which
     /// is the first.
     wear: wears.Wear,
-    /// Hogs that live. None comes back before the next level.
+    /// Whether the zombies are next, because the hunters have just won the last
+    /// level that they missed.
+    summoned: bool,
+    /// Whether the player began with them without having earned it.
+    trespassed: bool,
+    /// Hogs that live, or will get up again. No other comes back before the
+    /// next level.
     living: u32,
     /// Whether the field for the next level stands already.
     ready: bool,
@@ -125,6 +148,12 @@ pub const Round = struct {
         self.level_number = 1;
         self.has_boss = hasBoss(1);
         self.boss_hp = 0;
+        self.undead = false;
+        self.rises = @splat(0);
+        self.chances = 0;
+        self.granted = 0;
+        self.summoned = false;
+        self.trespassed = false;
         self.planted = 1;
         self.field = 0;
         self.farm.initInPlace();
@@ -153,8 +182,9 @@ pub const Round = struct {
         if (number == 1) return;
         const seed = HERD_SEED +% number;
         self.level.initInPlace(&plans.fromSeed(landOn(number), seed));
-        setLevel(self, number, hasBoss(number));
-        self.forecast = skies.forecastFor(seed);
+        setLevel(self, number, kindOf(number));
+        self.trespassed = self.undead;
+        self.forecast = forecastOn(number, seed);
         self.night = nightOn(number, 0);
         self.weather = self.forecast.at(0);
     }
@@ -221,27 +251,37 @@ pub const Round = struct {
         for (0..limits.MAX_HOGS) |_| self.squeals[self.herd.nextSqueal() orelse break] +%= 1;
         clearWrecks(self);
         countShots(self);
+        if (self.undead and sim.match.phase == .live) wake(self);
         self.living = 0;
-        for (sim.health.hp[0..self.hogs]) |hp| self.living += @intFromBool(hp > 0);
+        for (sim.health.hp[0..self.hogs], self.rises[0..self.hogs]) |hp, rises| self.living += @intFromBool(hp > 0 or rises > 0);
         self.boss_hp = if (self.has_boss) sim.health.hp[anatomy.BOSS] else 0;
+        if (sim.match.phase == .over and !self.ready) credit(self);
         if (self.memory.changed and sim.match.phase == .over) keep(self);
         if (sim.match.phase == .live) {
             self.ready = false;
-            sim.called_winner = winnerOf(&self.farm, self.living, &sim.match);
+            sim.called_winner = winnerOf(self.undone(), self.living, &sim.match);
             return;
         }
         const shown_ticks = @as(u32, @truncate(sim.tick_index)) -% sim.match.phase_started_tick;
         if (self.ready or shown_ticks + BUILD_AHEAD_TICKS < limits.MATCH_OVER_TICKS) return;
         self.ready = true;
-        // After the last level the hunt starts over, on a new field and with a
-        // herd that remembers.
-        turnTo(self, self.level_number % limits.HUNT_LEVELS + 1, seed);
+        turnTo(self, nextAfter(self), seed);
+    }
+
+    /// Whether the hunters have lost.
+    pub fn undone(self: *const Round) bool {
+        return if (self.undead) self.chances == 0 else self.farm.lost();
+    }
+
+    /// How many levels the player may choose from.
+    pub fn levelsOpen(self: *const Round) u32 {
+        return if (self.trespassed or self.memory.allBeaten()) limits.ZOMBIE_LEVEL else limits.HUNT_LEVELS;
     }
 
     /// What a server has to say about this round.
     pub fn tell(self: *const Round) newspaper.News {
         assert(self.level_number > 0);
-        return .{ .level = @intCast(self.level_number), .farm = self.farm, .squeals = self.squeals, .field = self.field, .worn = wornGuests(&self.wear), .boss = self.has_boss };
+        return .{ .level = @intCast(self.level_number), .farm = self.farm, .squeals = self.squeals, .field = self.field, .worn = wornGuests(&self.wear), .boss = self.has_boss, .zombies = if (self.undead) .{ .chances = self.chances, .left = @intCast(self.living) } else null };
     }
 
     /// The same about what it is played on, which is worth saying once.
@@ -275,7 +315,7 @@ pub const Round = struct {
         if (!over) self.ready = false;
         self.astray = news.field != self.field;
         if (news.level != self.level_number and renews(self.level_number, news.level)) self.wear.renew();
-        setLevel(self, news.level, news.boss);
+        setLevel(self, news.level, if (news.zombies != null) .undead else if (news.boss) .boss else .usual);
         self.farm = news.farm;
         self.squeals = news.squeals;
         // The packet decides the slot too.
@@ -289,6 +329,10 @@ pub const Round = struct {
         }
         // The packet may name one twice.
         self.living = @min(self.living, limits.MAX_HOGS);
+        if (news.zombies) |zombies| {
+            self.living = zombies.left;
+            self.chances = zombies.chances;
+        }
         clearWrecks(self);
     }
 };
@@ -297,7 +341,7 @@ fn settleOn(self: *Round, ground: *const Ground) void {
     assert(maps.active == &ground.pool.map);
     assert(ground.sim.rules.beasts == limits.MAX_HOGS);
     self.ground = ground.*;
-    setLevel(self, self.level_number, self.has_boss);
+    setLevel(self, self.level_number, if (self.undead) .undead else if (self.has_boss) .boss else .usual);
     self.field = @truncate(maps.fingerprint(maps.active));
     const state = &ground.sim.match;
     // The herd decides when a level ends, and no number of kills does.
@@ -320,6 +364,7 @@ fn gatherHerd(self: *Round) void {
         .match = &ground.sim.match,
         .night = &self.night,
         .has_boss = &self.has_boss,
+        .undead = &self.undead,
         .counsel = if (self.counselled) &self.counsel else null,
         .count = self.hogs,
         .seed = HERD_SEED,
@@ -341,19 +386,70 @@ fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.FrameCom
 fn turnTo(self: *Round, number: u32, seed: u64) void {
     assert(self.hogs > 0);
     if (renews(self.level_number, number)) self.wear.renew();
-    setLevel(self, number, hasBoss(number));
-    self.forecast = skies.forecastFor(seed);
+    setLevel(self, number, kindOf(number));
+    self.summoned = false;
+    self.forecast = forecastOn(number, seed);
     plant(self, &plans.fromSeed(landOn(number), seed));
     log.note("hunt: level {d}, seed {d}\n", .{ number, seed });
 }
 
+const Kind = enum { usual, boss, undead };
+
 /// The boss is larger and tougher than the hog whose place it takes, and the
 /// simulation learns that from its rules.
-fn setLevel(self: *Round, number: u32, has_boss: bool) void {
+fn setLevel(self: *Round, number: u32, kind: Kind) void {
     assert(number > 0);
     self.level_number = number;
-    self.has_boss = has_boss;
-    if (self.ground) |*ground| ground.sim.rules = if (has_boss) &rules.boss_rules else &rules.rules;
+    self.has_boss = kind == .boss;
+    self.undead = kind == .undead;
+    self.rises = @splat(if (self.undead) ZOMBIE_LIVES - 1 else 0);
+    self.chances = if (self.undead) CHANCES_ALONE else 0;
+    self.granted = self.chances;
+    if (self.ground) |*ground| ground.sim.rules = switch (kind) {
+        .usual => &rules.rules,
+        .boss => &rules.boss_rules,
+        .undead => &rules.undead_rules,
+    };
+}
+
+/// Let those get up whose time has come, where they fell, and count what the
+/// night has cost the hunters.
+fn wake(self: *Round) void {
+    const sim = self.ground.?.sim;
+    assert(self.undead);
+    assert(sim.match.phase == .live);
+    const now: u32 = @truncate(sim.tick_index);
+    for (self.rises[0..self.hogs], 0..) |*rises, index| {
+        const slot: u32 = @intCast(index);
+        if (rises.* == 0 or !vitals.isRespawnReadyWithDelay(&sim.health, slot, now, RISE_TICKS)) continue;
+        rises.* -= 1;
+        vitals.completeRespawn(&sim.health, slot);
+    }
+    var deaths: u32 = 0;
+    for (sim.match.deaths[limits.MAX_HOGS..]) |count| deaths += count;
+    const everybody = self.ground.?.peer_players;
+    for (everybody.state[limits.MAX_HOGS..]) |state| if (state == .active) {
+        self.granted = CHANCES;
+    };
+    assert(self.granted > 0);
+    self.chances = @intCast(self.granted -| deaths);
+}
+
+/// Note a level that the hunters have won. Only while the scoreboard is up.
+fn credit(self: *Round) void {
+    assert(self.ground.?.sim.match.phase == .over);
+    if (self.undone() or self.level_number > limits.HUNT_LEVELS) return;
+    if (self.memory.beat(self.level_number)) self.summoned = true;
+    assert(self.memory.beaten != 0);
+}
+
+/// After the last level the hunt starts over, on a new field and with a herd
+/// that remembers. Before that the dead come back, if every level is won.
+fn nextAfter(self: *const Round) u32 {
+    assert(self.level_number > 0);
+    const last = self.level_number == limits.HUNT_LEVELS;
+    if (self.summoned or (last and self.memory.allBeaten())) return limits.ZOMBIE_LEVEL;
+    return if (self.level_number >= limits.HUNT_LEVELS) 1 else self.level_number + 1;
 }
 
 /// Put another field in place of this one, in the memory it already has.
@@ -395,13 +491,13 @@ fn clearWrecks(self: *Round) void {
     assert(std.mem.countScalar(bool, &self.cleared, true) == self.farm.wrecked());
 }
 
-/// Who has won: the herd once it has wrecked enough, whose first slot stands
+/// Who has won: the herd once the hunters are undone, whose first slot stands
 /// for all of it, and otherwise the hunters once no hog is left or the time is
 /// up. Just before that, or whoever leads in kills would win first.
-fn winnerOf(farm: *const farms.Farm, hogs_left: u32, state: *const match.MatchState) ?u32 {
+fn winnerOf(undone: bool, hogs_left: u32, state: *const match.MatchState) ?u32 {
     assert(state.phase == .live);
     assert(hogs_left <= limits.MAX_HOGS);
-    if (farm.lost()) return 0;
+    if (undone) return 0;
     comptime assert(vitals.HOST_INDEX >= limits.MAX_HOGS);
     if (hogs_left == 0) return vitals.HOST_INDEX;
     return if (state.time_left_ticks <= limits.MAX_SUBSTEPS_PER_FRAME) vitals.HOST_INDEX else null;
@@ -420,7 +516,9 @@ fn keep(self: *Round) void {
 /// Which map a level is on. A new one comes with each morning.
 fn landOn(level_number: u32) plans.Land {
     assert(level_number > 0);
-    assert(level_number <= limits.HUNT_LEVELS);
+    assert(level_number <= limits.ZOMBIE_LEVEL);
+    // Back to where it began.
+    if (level_number == limits.ZOMBIE_LEVEL) return .farm;
     return switch ((level_number - 1) / DAY_LEVELS) {
         0 => .farm,
         1 => .marsh,
@@ -433,7 +531,17 @@ fn landOn(level_number: u32) plans.Land {
 /// host decides by this. Its guests hear of it.
 fn hasBoss(level_number: u32) bool {
     assert(level_number > 0);
-    return level_number % DAY_LEVELS == 0;
+    return level_number <= limits.HUNT_LEVELS and level_number % DAY_LEVELS == 0;
+}
+
+fn kindOf(level_number: u32) Kind {
+    if (level_number == limits.ZOMBIE_LEVEL) return .undead;
+    return if (hasBoss(level_number)) .boss else .usual;
+}
+
+fn forecastOn(level_number: u32, seed: u64) skies.Forecast {
+    assert(level_number <= limits.ZOMBIE_LEVEL);
+    return if (level_number == limits.ZOMBIE_LEVEL) skies.haunted else skies.forecastFor(seed);
 }
 
 /// Whether everybody gets a new suppressor on the way from one level to
@@ -459,6 +567,8 @@ fn nightOn(level_number: u32, spent: f32) f32 {
     assert(level_number > 0);
     assert(spent >= 0);
     assert(spent <= 1);
+    // A newer host may have more levels, and then any light will do.
+    if (level_number == limits.ZOMBIE_LEVEL) return 1;
     const past: f32 = @floatFromInt((level_number - 1) % DAY_LEVELS);
     return @min(-1 + LEVEL_NIGHT * (past + spent), 1);
 }
@@ -491,6 +601,7 @@ test "hunt: the first level starts by day, the fourth at night, and none is ligh
         // The next morning.
         .{ .level = 5, .night = -1 },
         .{ .level = 8, .night = 1 },
+        .{ .level = limits.ZOMBIE_LEVEL, .night = 1 },
     }) |case| try testing.expectApproxEqAbs(case.night, nightOn(case.level, case.spent), 1e-5);
 }
 
@@ -501,15 +612,15 @@ test "hunt: the herd wins with the farm, the hunters with the last hog or the cl
     farm.initInPlace();
     // A hog leads in kills, but the farm stands when the time is up.
     state.recordFrag(2, vitals.HOST_INDEX);
-    try testing.expectEqual(null, winnerOf(&farm, 1, &state));
-    try testing.expectEqual(vitals.HOST_INDEX, winnerOf(&farm, 0, &state).?);
+    try testing.expectEqual(null, winnerOf(farm.lost(), 1, &state));
+    try testing.expectEqual(vitals.HOST_INDEX, winnerOf(farm.lost(), 0, &state).?);
     state.time_left_ticks = 1;
-    try testing.expectEqual(vitals.HOST_INDEX, winnerOf(&farm, 1, &state).?);
+    try testing.expectEqual(vitals.HOST_INDEX, winnerOf(farm.lost(), 1, &state).?);
     // In the last moment the fifth good falls after all.
     for (0..farms.WRECKS_TO_WIN) |index| while (farm.stands(index)) {
         _ = farm.ram(index);
     };
-    try testing.expectEqual(0, winnerOf(&farm, 1, &state).?);
+    try testing.expectEqual(0, winnerOf(farm.lost(), 1, &state).?);
 }
 
 test "hunt: levels 1 to 4 are on the farm, 5 to 8 in the marsh and 9 to 12 in the snow" {

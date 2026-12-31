@@ -386,6 +386,38 @@ pub fn squeal(comptime seed: u64, comptime duration_s: f32) [samplesFor(duration
     return out;
 }
 
+/// A throat that should be still: slow pulses that sink and falter, heard
+/// through a mouth that closes. A small speaker cannot play the pulses, so it is
+/// the ringing of the mouth after each that carries.
+pub fn groan(comptime seed: u64, comptime duration_s: f32) [samplesFor(duration_s)]i16 {
+    comptime assert(duration_s >= 0.5); // Shorter is a cough.
+    @setEvalBranchQuota(16_000_000);
+    const n = comptime samplesFor(duration_s);
+    const fs: f32 = @floatFromInt(limits.AUDIO_SAMPLE_RATE);
+    var rng = std.Random.Xoshiro256.init(seed);
+    var out: [n]i16 = @splat(0);
+    var pulse: f32 = 0;
+    for (&out, 0..) |*sample, i| {
+        const t: f32 = @as(f32, @floatFromInt(i)) / fs;
+        const share = t / duration_s;
+        const high: i32 = @bitCast(@as(u32, @truncate(rng.next() >> 32)));
+        const white: f32 = @as(f32, @floatFromInt(high)) / 2147483648.0;
+        const pitch = 96.0 - 38.0 * share + 7.0 * @sin(2.0 * std.math.pi * 5.3 * t);
+        pulse += pitch / fs;
+        if (pulse >= 1) pulse -= 1;
+        // Seconds since the last pulse, which rings out in two places.
+        const since = pulse / pitch;
+        const mouth = 640.0 - 260.0 * share;
+        const ring = @exp(-190.0 * since) * @sin(2.0 * std.math.pi * mouth * since) + 0.5 * @exp(-260.0 * since) * @sin(2.0 * std.math.pi * 1250.0 * since);
+        const breath = 0.16 * white * (0.4 + 0.6 * @exp(-120.0 * since));
+        const loud = @min(1.0, t / 0.18) * @min(1.0, 2.2 * (1.0 - share));
+        const driven = 2.4 * (ring + breath) * loud;
+        assert(std.math.isFinite(driven));
+        sample.* = @intFromFloat(driven / (1.0 + @abs(driven)) * 31000.0);
+    }
+    return out;
+}
+
 /// Stone dragged over steel: dark noise that shudders, over a low drone.
 pub fn rumble(comptime seed: u64, comptime duration_s: f32) [samplesFor(duration_s)]i16 {
     @setEvalBranchQuota(4_000_000);

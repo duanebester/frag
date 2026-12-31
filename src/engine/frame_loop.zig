@@ -1240,6 +1240,7 @@ fn producePeerFrame(self: *Engine, now_ns: u64) void {
         .teams = self.sim.teams,
         .species = self.game.species,
         .sizeOf = self.sim.rules.sizeOf,
+        .undead = self.sim.rules.undead,
     });
 }
 

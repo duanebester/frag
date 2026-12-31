@@ -43,6 +43,7 @@ const Recording = struct { version: u16, rows: []const u8 };
 const recordings = [_]Recording{
     .{ .version = 3, .rows = @embedFile("recordings/v3.bin") },
     .{ .version = 4, .rows = @embedFile("recordings/v4.bin") },
+    .{ .version = 5, .rows = @embedFile("recordings/v5.bin") },
 };
 
 const STEPS: u32 = 8 * limits.SIM_HZ + QUIET;

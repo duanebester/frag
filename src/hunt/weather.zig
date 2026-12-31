@@ -78,6 +78,10 @@ pub fn forecastFor(seed: u64) Forecast {
     return .{ .most = heightOf(kind), .from = from, .to = to };
 }
 
+/// The night on which the dead come back: mist over the field from beginning to
+/// end, and enough of a moon left to see them come.
+pub const haunted: Forecast = .{ .most = .{ .cloud = 0.35, .rain = 0, .mist = 0.8 }, .from = -1, .to = 2 };
+
 fn kindFor(luck: f32) Kind {
     assert(luck >= 0);
     assert(luck <= 1);

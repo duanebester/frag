@@ -404,6 +404,8 @@ pub const MATCH_TIME_LIMIT_TICKS: u32 = 10 * 60 * SIM_HZ;
 pub const HUNT_TIME_LIMIT_TICKS: u32 = 12 * 60 * SIM_HZ;
 /// Levels in a hunt: three such days. Then it starts over.
 pub const HUNT_LEVELS: u32 = 12;
+/// The one after them, for hunters who have won them all: the dead come back.
+pub const ZOMBIE_LEVEL: u32 = HUNT_LEVELS + 1;
 
 /// Past pictures of the scene that a game's overlay can show, for a sight that
 /// lags (`hunt/vision.zig`): the one on show, the next one or two, and the one
@@ -720,7 +722,7 @@ pub const MAX_SOUND_DURATION_SAMPLES: u32 = 96000;
 /// Index 0 is reserved for silence so a stray `sound_id = 0` event is a
 /// no-op rather than a buffer-OOB read; indices 1..N hold the palette
 /// (`SOUND_ID_FIRE`, `SOUND_ID_IMPACT`, …). Every slot is in use.
-pub const MAX_SOUND_IDS: u32 = 24;
+pub const MAX_SOUND_IDS: u32 = 25;
 
 // =============================================================================
 // Window / platform (Phase 1)

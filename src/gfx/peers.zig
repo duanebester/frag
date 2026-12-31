@@ -118,6 +118,8 @@ const Reaction = struct {
     hit_ns: u64,
     /// 0 while alive, or if the peer was already dead when first seen.
     death_ns: u64,
+    /// When one that is undead got up again, or 0.
+    rise_ns: u64,
     stride_angle: f32,
     stride_size: f32,
     /// Always 1 for people.
@@ -139,6 +141,7 @@ pub fn peerFrameInitInPlace(self: *PeerFrame) void {
         .push = math.Vec3.zero,
         .hit_ns = 0,
         .death_ns = 0,
+        .rise_ns = 0,
         .stride_angle = 0,
         .stride_size = 0,
         .size = 1,
@@ -194,8 +197,10 @@ pub const Species = struct {
     slots: u32,
     /// Made by `besideRunner`.
     mesh: plates.Mesh,
-    /// What flies off one that is hit for good.
+    /// What flies off one that is hit for good, and the same of one that is
+    /// undead. Its shader tells the two apart by this.
     tint: [3]f32,
+    undead_tint: [3]f32,
     /// Ground covered by one full stride at a walk and at a full run.
     step_m: f32,
     bound_m: f32,
@@ -314,6 +319,8 @@ pub fn peerBuffersUpload(
 /// How long a killed figure's pieces stay. `peers.metal` shrinks them
 /// away by the end, and no one respawns sooner.
 const WRECK_SECONDS: f32 = 1.6;
+/// How long the pieces of one that gets up take to find each other.
+pub const RISE_SECONDS: f32 = 1.2;
 const HIT_FLASH_SECONDS: f32 = 0.18;
 /// Speed a kill throws the pieces away from the viewer, in m/s.
 const KILL_PUSH_MPS: f32 = 4.5;
@@ -343,6 +350,8 @@ pub const ProduceInputs = struct {
     species: ?*const Species,
     /// From the rules in force, which know how large each of the species is.
     sizeOf: ?*const fn (slot: u32) f32,
+    /// Whether the species is, by the same rules.
+    undead: bool,
 };
 
 /// The local viewer, always from this machine's own simulation: online the
@@ -402,6 +411,7 @@ fn appendPeers(frame: *PeerFrame, inputs: *const ProduceInputs, species: ?*const
         if ((id < beast_slots) != (species != null)) continue;
         const fighter = if (id == snapshot.PLAYER_ID_HOST) limits.MAX_NET_PLAYERS else id;
         const reaction = &frame.reactions[fighter];
+        if (species != null and inputs.undead and reaction.death_ns != 0 and player.health > 0) reaction.rise_ns = inputs.now_ns;
         observe(reaction, player, inputs);
         if (player.health > 0) {
             reaction.pose = blendedPose(inputs.prev, player, id, inputs.alpha);
@@ -416,7 +426,7 @@ fn appendPeers(frame: *PeerFrame, inputs: *const ProduceInputs, species: ?*const
             if (reaction.death_ns == 0) continue;
             if (secondsSince(reaction.death_ns, inputs.now_ns) >= WRECK_SECONDS) continue;
         }
-        const tint = if (species) |own| own.tint else if (inputs.teams) |table| sideColor(table.sides[fighter]) else colorForId(id);
+        const tint = if (species) |own| (if (inputs.undead) own.undead_tint else own.tint) else if (inputs.teams) |table| sideColor(table.sides[fighter]) else colorForId(id);
         appendPeer(frame, reaction, tint, inputs.now_ns);
     }
 }
@@ -440,6 +450,7 @@ fn observe(reaction: *Reaction, player: *const snapshot.PlayerSnapshot, inputs: 
         if (before == 0) return;
         assert(reaction.death_ns == 0);
         reaction.death_ns = inputs.now_ns;
+        reaction.rise_ns = 0;
         reaction.shielded = false;
         // The snapshot does not say who fired. Away from the viewer is
         // right for the viewer's own kills, the ones they watch closely.
@@ -546,7 +557,7 @@ fn instanceOf(reaction: *const Reaction, tint: [3]f32, now_ns: u64) shaders.Peer
     const fade = 1.0 - @min(secondsSince(reaction.hit_ns, now_ns) / HIT_FLASH_SECONDS, 1.0);
     const flash = if (reaction.hit_ns == 0) 0.0 else fade * fade;
     // At least a hair above 0, which the shader reads as alive.
-    const dead_s = if (reaction.death_ns == 0) 0.0 else @max(secondsSince(reaction.death_ns, now_ns), 1e-4);
+    const dead_s = if (reaction.death_ns != 0) @max(secondsSince(reaction.death_ns, now_ns), 1e-4) else gathering(reaction, now_ns);
 
     return .{
         .centre = math.Vec4.fromVec3(pose.position, dead_s),
@@ -554,6 +565,15 @@ fn instanceOf(reaction: *const Reaction, tint: [3]f32, now_ns: u64) shaders.Peer
         .color = math.Vec4.init(tint[0], tint[1], tint[2], flash),
         .push = math.Vec4.fromVec3(reaction.push, reaction.dip orelse if (reaction.shielded) 1.0 else 0.0),
     };
+}
+
+/// One that gets up plays its death backwards, a little faster.
+fn gathering(reaction: *const Reaction, now_ns: u64) f32 {
+    assert(reaction.death_ns == 0);
+    if (reaction.rise_ns == 0) return 0;
+    const share = secondsSince(reaction.rise_ns, now_ns) / RISE_SECONDS;
+    assert(share >= 0);
+    return WRECK_SECONDS * @max(1 - share, 0);
 }
 
 /// Teams wear the colour their end of the map is painted in, so one glance
@@ -603,7 +623,7 @@ fn emptySnapshot() snapshot.WorldSnapshot {
 }
 
 fn testInputs(prev: *const snapshot.WorldSnapshot, snap: *const snapshot.WorldSnapshot, alpha: f32) ProduceInputs {
-    return .{ .prev = prev, .snap = snap, .alpha = alpha, .own = .{ .before = &prev.players[0], .latest = &snap.players[0], .alpha = alpha }, .now_ns = std.time.ns_per_s, .eye = math.Vec3.zero, .body_hp = 45, .teams = null, .species = null, .sizeOf = null };
+    return .{ .prev = prev, .snap = snap, .alpha = alpha, .own = .{ .before = &prev.players[0], .latest = &snap.players[0], .alpha = alpha }, .now_ns = std.time.ns_per_s, .eye = math.Vec3.zero, .body_hp = 45, .teams = null, .species = null, .sizeOf = null, .undead = false };
 }
 
 test "peerFrameInitInPlace produces an empty frame" {

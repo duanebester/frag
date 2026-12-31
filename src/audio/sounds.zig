@@ -25,6 +25,7 @@
 //!  20 — `SOUND_ID_SQUEAL`   (a hog is about to charge).
 //!  21 — `SOUND_ID_RAIN`     (repeated while it rains).
 //!  22 — `SOUND_ID_PISTOL`   (a short, dry shot).
+//!  24 — `SOUND_ID_GROAN`    (a dead hog gets up).
 //!
 //! Enemy-hit confirm (hitsound) note
 //! ---------------------------------
@@ -287,6 +288,10 @@ pub const SOUND_ID_SQUEAL: u8 = 20;
 
 const squeal_pcm = synth.squeal(0x5351_4C4C, 0.60); // seed "SQLL"
 
+pub const SOUND_ID_GROAN: u8 = 24;
+
+const groan_pcm = synth.groan(0x4752_4F4E, 1.30); // seed "GRON"
+
 pub const SOUND_ID_RAIN: u8 = 21;
 /// Below everything, because nobody misses a second of rain.
 pub const RAIN_VOICE_PRIORITY: u8 = 60;
@@ -306,7 +311,7 @@ pub fn pitchSpread(sound_id: u8) f32 {
     return switch (sound_id) {
         FIRE, SNIPER, PISTOL, SUPPRESSED => 0.035,
         IMPACT, SOUND_ID_CLINK => 0.08,
-        SOUND_ID_STEP, SOUND_ID_OWN_STEP, SOUND_ID_JUMP, SOUND_ID_LAND, SOUND_ID_SQUEAL => 0.10,
+        SOUND_ID_STEP, SOUND_ID_OWN_STEP, SOUND_ID_JUMP, SOUND_ID_LAND, SOUND_ID_SQUEAL, SOUND_ID_GROAN => 0.10,
         else => 0,
     };
 }
@@ -392,6 +397,7 @@ const sounds: [limits.MAX_SOUND_IDS]Sound = .{
     .{ .pcm_ptr = &rain_pcm, .pcm_len = rain_pcm.len, .gain = 0.10 }, // 21 rain
     .{ .pcm_ptr = &pistol_pcm, .pcm_len = pistol_pcm.len, .gain = 0.8 }, // 22 pistol
     .{ .pcm_ptr = &suppressed_pcm, .pcm_len = suppressed_pcm.len, .gain = 0.45 }, // 23 any gun, suppressed
+    .{ .pcm_ptr = &groan_pcm, .pcm_len = groan_pcm.len, .gain = 0.9 }, // 24 groan
 };
 
 /// Look up a sound by `sound_id`. Returns the silence sentinel for
@@ -512,7 +518,8 @@ test "totalBytes: sums all PCM lengths" {
         @as(u32, squeal_pcm.len * @sizeOf(i16)) + // slot 20
         @as(u32, rain_pcm.len * @sizeOf(i16)) + // slot 21
         @as(u32, pistol_pcm.len * @sizeOf(i16)) + // slot 22
-        @as(u32, suppressed_pcm.len * @sizeOf(i16)); // slot 23
+        @as(u32, suppressed_pcm.len * @sizeOf(i16)) + // slot 23
+        @as(u32, groan_pcm.len * @sizeOf(i16)); // slot 24
     try testing.expectEqual(expected, totalBytes());
 }
 

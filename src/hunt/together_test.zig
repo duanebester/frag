@@ -112,6 +112,16 @@ const Party = struct {
         }
     }
 
+    /// The same, while nothing can kill a hunter, who only stand there.
+    fn runUnharmed(self: *Party, count: u32) void {
+        for (0..count) |_| {
+            for (self.host.peer.sim.health.hp[limits.MAX_HOGS..]) |*hp| if (hp.* > 0) {
+                hp.* = vitals.MAX_HP;
+            };
+            self.run(1);
+        }
+    }
+
     /// Everybody has the host's field, farm and herd.
     fn expectOneHunt(self: *const Party) !void {
         const host = &self.host.round;
@@ -278,4 +288,82 @@ test "hunt: the host goes to another level at once, with its guests, and the her
     try testing.expect(!round.has_boss);
     try testing.expectEqual(1, round.memory.levels);
     try party.expectOneHunt();
+}
+
+test "hunt: who has won every level meets the zombies, which die three times and win with the third dead hunter" {
+    const wire = try testing.allocator.create(sim_network.SimNetwork);
+    defer testing.allocator.destroy(wire);
+    sim_network.initInPlace(wire, 7, .{ .latency_ns_min = 2 * std.time.ns_per_ms, .latency_ns_max = 25 * std.time.ns_per_ms, .drop_u16 = 1300, .duplicate_u16 = 600, .corrupt_u16 = 0 });
+    const usual_map = maps.active;
+    defer maps.active = usual_map;
+    var party: Party = .{ .wire = wire, .host = try Phone.init(wire, null), .guests = .{ null, null }, .ticks = 0 };
+    defer party.host.deinit();
+    defer for (party.guests) |guest| if (guest) |phone| phone.deinit();
+    party.guests[0] = try Phone.init(wire, party.host.peer.net.transport.sim_endpoint);
+    const round = &party.host.round;
+    const guest = &party.guests[0].?.round;
+    const sim = &party.host.peer.sim;
+    party.run(3 * limits.SIM_HZ);
+
+    // Level 1 is the last that they missed.
+    for (2..limits.HUNT_LEVELS + 1) |level| try testing.expect(!round.memory.beat(@intCast(level)));
+    try testing.expectEqual(limits.HUNT_LEVELS, round.levelsOpen());
+    for (0..limits.MAX_HOGS) |slot| kill(sim, @intCast(slot));
+    party.run(limits.SIM_HZ + limits.MATCH_OVER_TICKS);
+    try testing.expectEqual(limits.ZOMBIE_LEVEL, round.level_number);
+    try testing.expectEqual(limits.ZOMBIE_LEVEL, round.levelsOpen());
+    try testing.expectEqual(1, round.night);
+    try testing.expect(guest.undead);
+    try testing.expectEqual(3, guest.chances);
+    try party.expectOneHunt();
+
+    // One gets up twice, where it fell, and not before its time.
+    const lives = round.memory.levels;
+    for (0..3) |death| {
+        const before = sim.peer_players.?.players[4].position;
+        kill(sim, 4);
+        party.runUnharmed(3 * limits.SIM_HZ);
+        try testing.expectEqual(0, sim.health.hp[4]);
+        try testing.expectEqual(@as(u32, if (death < 2) 8 else 7), guest.living);
+        party.runUnharmed(limits.SIM_HZ + 8);
+        try testing.expectEqual(@as(u16, if (death < 2) vitals.MAX_HP else 0), sim.health.hp[4]);
+        const moved = sim.peer_players.?.players[4].position.sub(before);
+        try testing.expect(moved.length() < 1.5);
+    }
+    party.runUnharmed(limits.SIM_HZ);
+    try testing.expectEqual(.live, sim.match.phase);
+
+    // Two hunters die, and one of them again.
+    for ([_]u32{ limits.MAX_HOGS, vitals.HOST_INDEX }, 1..) |slot, deaths| {
+        die(sim, slot);
+        party.runUnharmed(limits.SIM_HZ / 2);
+        try testing.expectEqual(3 - deaths, guest.chances);
+    }
+    party.runUnharmed(vitals.RESPAWN_DELAY_TICKS);
+    try testing.expectEqual(.live, sim.match.phase);
+    die(sim, vitals.HOST_INDEX);
+    party.run(limits.SIM_HZ / 2);
+    try testing.expectEqual(.over, sim.match.phase);
+    try testing.expectEqual(0, party.guests[0].?.peer.sim.match.leader_slot);
+    try testing.expect(guest.undone());
+    // The herd of the living learned nothing from it.
+    try testing.expectEqual(lives, round.memory.levels);
+
+    // Then it is the first morning, and they may come here again.
+    party.run(limits.MATCH_OVER_TICKS);
+    try testing.expectEqual(1, round.level_number);
+    try testing.expectEqual(limits.ZOMBIE_LEVEL, round.levelsOpen());
+    try testing.expectEqual(limits.MAX_HOGS, guest.living);
+    try party.expectOneHunt();
+}
+
+fn kill(sim: *tick.SimState, slot: u32) void {
+    sim.health.hp[slot] = 0;
+    sim.health.death_tick[slot] = @intCast(sim.tick_index);
+}
+
+/// As a gore does, which also counts in the table.
+fn die(sim: *tick.SimState, slot: u32) void {
+    kill(sim, slot);
+    sim.match.recordFrag(0, slot);
 }
