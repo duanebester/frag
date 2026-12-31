@@ -50,7 +50,7 @@ pub fn sow(self: *Crop, plan: *const plans.Plan) void {
 }
 
 /// Draw the wheat with what the level left bound: the frame's uniforms, the
-/// sun's matrix and its shadows.
+/// sun's matrix, its shadows and which land this is.
 pub fn draw(context: *const anyopaque, encoder: objc.Id, now_ns: u64) void {
     const self: *const Crop = @ptrCast(@alignCast(context));
     assert(encoder != null);

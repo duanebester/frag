@@ -14,6 +14,7 @@
 //!   goods  : 8 x (x, y)
 //!   wares  : 8 x u8
 //!   shrubs : 40 x (x, y, radius)
+//!   land   : u8                (`plan.Land`)
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -25,7 +26,7 @@ const skies = @import("weather.zig");
 
 const SKY_FLOATS: u32 = 5;
 const NUMBERS: u32 = 3 * plans.LANES + 2 * plans.BALES + 2 * plans.TREES + 2 * plans.GOODS + 3 * plans.SHRUBS;
-pub const BYTES: u32 = 4 + 4 * SKY_FLOATS + 2 * NUMBERS + plans.GOODS;
+pub const BYTES: u32 = 4 + 4 * SKY_FLOATS + 2 * NUMBERS + plans.GOODS + 1;
 
 comptime {
     assert(BYTES <= limits.MAX_TERRAIN_BYTES);
@@ -51,7 +52,8 @@ pub fn write(terrain: *const Terrain) [BYTES]u8 {
         pen.at += 1;
     }
     for (plan.shrubs) |shrub| pen.put(&.{ shrub.x, shrub.y, shrub.radius });
-    assert(pen.at == BYTES);
+    wire[pen.at] = @backingInt(plan.land);
+    assert(pen.at + 1 == BYTES);
     return wire;
 }
 
@@ -82,7 +84,8 @@ pub fn read(wire: []const u8) ?Terrain {
     if (!terrain.forecast.isSane()) return null;
     var eye: Eye = .{ .wire = wire, .at = 4 + 4 * SKY_FLOATS };
     const plan = &terrain.plan;
-    for (&plan.lanes) |*lane| lane.* = .{ .y = eye.next(), .half = eye.next(), .turn = eye.next() };
+    plan.land = std.enums.fromInt(plans.Land, wire[BYTES - 1]) orelse return null;
+    for (&plan.lanes) |*lane| lane.* = .{ .y = eye.next(), .half = eye.next(), .turn = eye.next(), .sway = plan.land.sway(), .bend = plan.land.bend() };
     for (&plan.bales, 0..) |*bale, index| bale.* = .{ .x = eye.next(), .y = eye.next(), .row = plans.rowOf(@intCast(index)) };
     for (&plan.trees) |*tree| tree.* = .{ .x = eye.next(), .y = eye.next() };
     for (&plan.goods) |*good| good.* = .{ .x = eye.next(), .y = eye.next(), .ware = undefined };
@@ -91,7 +94,7 @@ pub fn read(wire: []const u8) ?Terrain {
         eye.at += 1;
     }
     for (&plan.shrubs) |*shrub| shrub.* = .{ .x = eye.next(), .y = eye.next(), .radius = eye.next() };
-    assert(eye.at == BYTES);
+    assert(eye.at + 1 == BYTES);
     return if (plan.canBeBuilt()) terrain else null;
 }
 
@@ -112,14 +115,14 @@ test "hunt terrain: a guest gets the very same field and sky, whatever the seed"
     var state: u64 = 3;
     for (0..2000) |round| {
         const seed = if (round == 0) 0 else rng.splitMix64(&state);
-        const sent: Terrain = .{ .field = @truncate(seed), .forecast = skies.forecastFor(seed), .plan = if (seed == 0) plans.harvest() else plans.fromSeed(seed) };
+        const sent: Terrain = .{ .field = @truncate(seed), .forecast = skies.forecastFor(seed), .plan = if (seed == 0) plans.harvest() else plans.fromSeed(@fromBackingInt(@intCast(round % 2)), seed) };
         const wire = write(&sent);
         try testing.expectEqualDeep(sent, read(&wire).?);
         try testing.expectEqual(null, read(wire[0 .. BYTES - 1]));
     }
     var longer: [BYTES + 5]u8 = @splat(0xAA);
-    longer[0..BYTES].* = write(&.{ .field = 7, .forecast = skies.forecastFor(9), .plan = plans.fromSeed(9) });
-    try testing.expectEqualDeep(plans.fromSeed(9), read(&longer).?.plan);
+    longer[0..BYTES].* = write(&.{ .field = 7, .forecast = skies.forecastFor(9), .plan = plans.fromSeed(.marsh, 9) });
+    try testing.expectEqualDeep(plans.fromSeed(.marsh, 9), read(&longer).?.plan);
 }
 
 /// Everything anywhere that `canBeBuilt` allows, so also in each other, where
@@ -130,10 +133,10 @@ fn scatter(random: *rng.Rng) plans.Plan {
             return @round(rng.next_range_f32(source, low, high) / plans.STEP_M) * plans.STEP_M;
         }
     };
-    var plan = plans.fromSeed(rng.next_u64(random));
+    var plan = plans.fromSeed(.marsh, rng.next_u64(random));
     var y: f32 = 0;
     for (&plan.lanes) |*lane| {
-        lane.* = .{ .y = Dice.between(random, y + 8, y + 26), .half = Dice.between(random, 2, 6), .turn = Dice.between(random, -120, 120) };
+        lane.* = .{ .y = Dice.between(random, y + 8, y + 26), .half = Dice.between(random, 2, 6), .turn = Dice.between(random, -120, 120), .sway = plan.land.sway(), .bend = plan.land.bend() };
         y = lane.y;
     }
     inline for (.{ &plan.bales, &plan.trees, &plan.goods, &plan.shrubs }) |things| for (things) |*thing| {

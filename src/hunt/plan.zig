@@ -24,17 +24,32 @@ fn stepped(value: f32) f32 {
     return @round(value / STEP_M) * STEP_M;
 }
 
+/// Which map a field is on. The numbers go over the wire and to the shader.
+pub const Land = enum(u8) {
+    /// Wheat, with mown lanes through it.
+    farm = 0,
+    /// Reeds, with shallow creeks for lanes. They wind more, so less of one is
+    /// in view from its end.
+    marsh = 1,
+
+    /// How far a lane swings to either side, in metres, and how fast.
+    pub fn sway(self: Land) f32 {
+        return if (self == .farm) 2.2 else 3.2;
+    }
+    pub fn bend(self: Land) f32 {
+        return if (self == .farm) 0.06 else 0.09;
+    }
+};
+
 /// Where a lane's middle runs, and half its width. It winds, so that nobody
 /// sees all of one from its end.
-pub const Lane = struct { y: f32, half: f32, turn: f32 };
-pub const LANE_SWAY: f32 = 2.2;
-pub const LANE_BEND: f32 = 0.06;
+pub const Lane = struct { y: f32, half: f32, turn: f32, sway: f32 = Land.farm.sway(), bend: f32 = Land.farm.bend() };
 
 /// The middle of a lane at `x`. `field.metal` paints the same line.
 pub fn laneY(lane: *const Lane, x: f32) f32 {
     assert(std.math.isFinite(x));
     assert(lane.half > 0);
-    return lane.y + LANE_SWAY * @sin(x * LANE_BEND + lane.turn);
+    return lane.y + lane.sway * @sin(x * lane.bend + lane.turn);
 }
 
 /// As seen from the stand, which looks north.
@@ -100,6 +115,7 @@ const PLACE_TRIES: u32 = 24;
 const FIELD_TRIES: u32 = 64;
 
 pub const Plan = struct {
+    land: Land,
     lanes: [LANES]Lane,
     /// The loose ones, then the row in the west, then the one in the east.
     bales: [BALES]Bale,
@@ -113,7 +129,7 @@ pub const Plan = struct {
         for (&self.lanes) |*lane| if (lane.half < 2 or lane.half > 6 or lane.y < 8 or lane.y > 66) return false;
         // Two lanes in one would leave more wheat than there is room for.
         for (self.lanes[0 .. LANES - 1], self.lanes[1..]) |*near, *far| {
-            if (far.y - near.y < far.half + near.half + 2 * LANE_SWAY) return false;
+            if (far.y - near.y < far.half + near.half + far.sway + near.sway) return false;
         }
         for (&self.bales) |*bale| if (!isInside(bale.x, bale.y)) return false;
         for (&self.trees) |*tree| if (!isInside(tree.x, tree.y)) return false;
@@ -143,6 +159,7 @@ pub fn rowOf(index: u32) ?Flank {
 /// The field of the first level.
 pub fn harvest() Plan {
     var plan: Plan = undefined;
+    plan.land = .farm;
     plan.lanes = .{
         .{ .y = 16, .half = stepped(2.7), .turn = 0 },
         .{ .y = 34, .half = stepped(3.4), .turn = 2 },
@@ -179,23 +196,26 @@ pub fn harvest() Plan {
 /// Where the first field's brush stands comes from this.
 const HARVEST_BRUSH: u64 = 0xB2054;
 
-/// The field that belongs to `seed`.
-pub fn fromSeed(seed: u64) Plan {
+/// The field on `land` that belongs to `seed`.
+pub fn fromSeed(land: Land, seed: u64) Plan {
     var state = seed;
     for (0..FIELD_TRIES) |_| {
         var random = rng.init(rng.splitMix64(&state));
-        if (attempt(&random)) |plan| return plan;
+        if (attempt(land, &random)) |plan| return plan;
     }
     // More than half of all attempts work, which a test holds them to.
     @panic("no field for this seed");
 }
 
 /// One field, or null if something found no place.
-fn attempt(random: *rng.Rng) ?Plan {
+fn attempt(land: Land, random: *rng.Rng) ?Plan {
     var plan: Plan = undefined;
+    plan.land = land;
     // Even at their widest, these leave wheat between the lanes.
-    for (&plan.lanes, [LANES][4]f32{ .{ 14.5, 17.5, 2.6, 3.2 }, .{ 31, 38, 2.8, 4 }, .{ 54, 62, 3.8, 5 } }) |*lane, most| {
-        lane.* = .{ .y = stepped(rng.next_range_f32(random, most[0], most[1])), .half = stepped(rng.next_range_f32(random, most[2], most[3])), .turn = stepped(rng.next_range_f32(random, 0, 2 * std.math.pi)) };
+    const farm = [LANES][4]f32{ .{ 14.5, 17.5, 2.6, 3.2 }, .{ 31, 38, 2.8, 4 }, .{ 54, 62, 3.8, 5 } };
+    const marsh = [LANES][4]f32{ .{ 16, 18, 2.6, 3 }, .{ 35, 39, 2.8, 3.6 }, .{ 57, 61, 3.8, 4.4 } };
+    for (&plan.lanes, if (land == .farm) farm else marsh) |*lane, most| {
+        lane.* = .{ .y = stepped(rng.next_range_f32(random, most[0], most[1])), .half = stepped(rng.next_range_f32(random, most[2], most[3])), .turn = stepped(rng.next_range_f32(random, 0, 2 * std.math.pi)), .sway = land.sway(), .bend = land.bend() };
     }
     for ([_]Flank{ .west, .east }) |flank| {
         const side: f32 = if (flank == .west) -1 else 1;
@@ -374,19 +394,19 @@ fn expectPlayable(plan: *const Plan) !void {
 test "hog plan: the first field and those of many seeds can all be played" {
     try expectPlayable(&harvest());
     var state: u64 = 5;
-    for (0..5000) |_| try expectPlayable(&fromSeed(rng.splitMix64(&state)));
+    for (0..5000) |_| for (std.enums.values(Land)) |land| try expectPlayable(&fromSeed(land, rng.splitMix64(&state)));
 }
 
 test "hog plan: a seed gives the same field again, another seed another, and most attempts work" {
-    try testing.expectEqualDeep(fromSeed(7), fromSeed(7));
-    const one = fromSeed(7);
-    const two = fromSeed(8);
+    try testing.expectEqualDeep(fromSeed(.farm, 7), fromSeed(.farm, 7));
+    const one = fromSeed(.farm, 7);
+    const two = fromSeed(.farm, 8);
     try testing.expect(one.lanes[1].y != two.lanes[1].y);
     try testing.expect(one.goods[0].x != two.goods[0].x);
     var worked: u32 = 0;
     for (0..2000) |seed| {
         var random = rng.init(seed);
-        worked += @intFromBool(attempt(&random) != null);
+        worked += @intFromBool(attempt(.marsh, &random) != null);
     }
     // At this rate 64 failures in a row never happen.
     try testing.expect(worked > 1000);

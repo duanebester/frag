@@ -4,18 +4,17 @@ const std = @import("std");
 
 const anatomy = @import("hog.zig");
 const hog_field = @import("hog_field.zig");
-const plans = @import("plan.zig");
 const shaders = @import("../gfx/shaders.zig");
 
 /// The field is twice as wide as a roof, so its shadows' texels are too.
 const sunlight = shaders.sunlightStepping(0.15);
 
-/// The field and its wheat. How lanes wind comes from the plan, so the paint
+/// The field and its wheat. How lanes wind comes with the mesh, so the paint
 /// and the gaps in the wheat cannot part.
 pub const field_msl: [:0]const u8 = shaders.opaque_common ++ sunlight ++ places ++ @embedFile("harvest.metal") ++ @embedFile("field.metal");
 const places = std.fmt.comptimePrint(
-    "constant float LANE_SWAY = {d}, LANE_BEND = {d}, TRACK_HALF = {d};\nconstant float2 CLEARING = float2({d}, {d});\n",
-    .{ plans.LANE_SWAY, plans.LANE_BEND, hog_field.TRACK_HALF, hog_field.CLEARING.y, hog_field.CLEARING.radius },
+    "constant float TRACK_HALF = {d};\nconstant float2 CLEARING = float2({d}, {d});\n",
+    .{ hog_field.TRACK_HALF, hog_field.CLEARING.y, hog_field.CLEARING.radius },
 );
 
 /// The rain.

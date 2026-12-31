@@ -1750,7 +1750,7 @@ test "hog: the last one comes for the hunter from anywhere, and does not wait be
 
 test "hog: the last one gets past whatever stands in its way" {
     // On this field it used to push against a tree until time was up.
-    const meadow = try Meadow.initOn(&plans.fromSeed(147), 2, 247);
+    const meadow = try Meadow.initOn(&plans.fromSeed(.farm, 147), 2, 247);
     defer testing.allocator.destroy(meadow);
     meadow.hunter.pitch = 1.2;
     for (0..37 * HZ) |_| meadow.step();

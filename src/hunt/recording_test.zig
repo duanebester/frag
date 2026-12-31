@@ -41,7 +41,7 @@ const versions = @import("../core/version.zig");
 
 const Recording = struct { version: u16, rows: []const u8 };
 const recordings = [_]Recording{
-    .{ .version = 1, .rows = @embedFile("recordings/v1.bin") },
+    .{ .version = 2, .rows = @embedFile("recordings/v2.bin") },
 };
 
 const STEPS: u32 = 8 * limits.SIM_HZ + QUIET;
@@ -210,7 +210,7 @@ const Watch = struct {
         try testing.expect(newest - said < AHEAD_MAX);
         // Tick by tick, because a gun that is a little faster may well end with
         // as many shots.
-        try testing.expectEqual(network.clientPlayer(net).?.shots_fired, self.shots[said % AHEAD_MAX]);
+        try testing.expectEqual((network.clientPlayer(net) orelse return error.TurnedAway).shots_fired, self.shots[said % AHEAD_MAX]);
         try testing.expectEqual(self.settled, net.reconcile_counters.snapped_total);
     }
 
@@ -274,7 +274,7 @@ fn shotsIn(rows: []const u8) !u32 {
         try old.deliver(&guest, @intCast(index));
         guest.phone.follow(&commands.zero_command);
     }
-    return network.clientPlayer(guest.phone.peer.net).?.shots_fired;
+    return (network.clientPlayer(guest.phone.peer.net) orelse return error.TurnedAway).shots_fired;
 }
 
 test "recording: two phones of this build agree, and what they sent can be kept" {

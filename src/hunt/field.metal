@@ -9,6 +9,11 @@ constant uint GROUND = 0, HILLS = 10, SKYBOX = 13;
 constant uint PAINTS[13] = {
     0, 0x1f6b66, 0x2d827a, 0x5b3a35, 0xc8371f, 0x27434a, 0xfdeecb, 0xfadb76, 0x9a6040, 0xf07c1e, 0x4a9a92, 0x9a8fb4, 0xf0a08e,
 };
+constant uint MARSH_PAINTS[13] = {
+    0, 0x47694a, 0x71904f, 0x6d5b52, 0x3c7088, 0x573a36, 0xf2e8d0, 0x86664a, 0x9b7650, 0xb9582c, 0x5d8f86, 0x8fa5b5, 0xd0b7b6,
+};
+constant uint REED_ROOT = 0x4d6b3f, REED_EAR = 0xb7c269, CATTAIL = 0x7b4a2f;
+constant uint WATER = 0x74bdbb, RIPPLE = 0x62aaad, MUD = 0x8d7355, PLANK = 0xb98f62;
 constant uint CROP_ROOT = 0xdc8a24, CROP_EAR = 0xf6bd45;
 constant uint MOWN_PALE = 0xf4d28c, MOWN_DARK = 0xebc071, DIRT = 0xd99a5b;
 constant uint SUN_DISC = 0xfff6dc, MOON = 0xe9eefc;
@@ -24,6 +29,8 @@ struct FieldOut {
     float3 lane_near [[flat]];
     float3 lane_middle [[flat]];
     float3 lane_far [[flat]];
+    // Which land this is (`Land` in `plan.zig`), and how its lanes wind.
+    float3 land [[flat]];
 };
 
 // The hills and the sky are pushed out of view. Trees outside the map still
@@ -122,6 +129,7 @@ vertex FieldOut opaque_vertex(uint id [[vertex_id]], device const Vertex* vertic
     out.lane_near = lanes[0];
     out.lane_middle = lanes[1];
     out.lane_far = lanes[2];
+    out.land = lanes[3];
     out.world = vertices[id].position.xyz;
     out.normal = vertices[id].normal.xyz;
     out.paint = uint(vertices[id].normal.w);
@@ -134,18 +142,38 @@ vertex FieldOut opaque_vertex(uint id [[vertex_id]], device const Vertex* vertic
     return out;
 }
 
-// Whether `p` is in a lane.
-static float mown(float2 p, float3 lane) {
-    return edge(lane.y - abs(p.y - lane.x - LANE_SWAY * sin(p.x * LANE_BEND + lane.z)));
+// Whether `p` is in a lane, at least `rim` from its side.
+static float mown(float2 p, float3 lane, float3 land, float rim) {
+    return edge(lane.y - rim - abs(p.y - lane.x - land.y * sin(p.x * land.z + lane.z)));
+}
+
+static float in_lanes(float2 p, FieldOut in, float rim) {
+    return max(mown(p, in.lane_near, in.land, rim), max(mown(p, in.lane_middle, in.land, rim), mown(p, in.lane_far, in.land, rim)));
+}
+
+// Creeks with muddy banks and flat ripples, and a boardwalk over them where
+// the farm has its track.
+static float3 marsh_ground(float2 p, FieldOut in) {
+    float3 color = ink(REED_ROOT) * 0.80;
+    float bank = max(edge(CLEARING.y - length(p - float2(0, CLEARING.x))), in_lanes(p, in, 0.0));
+    color = mix(color, ink(MUD), bank);
+    float ripple = edge(abs(fract((p.y + 0.5 * sin(p.x * 0.7)) / 1.7) - 0.5) * 1.7 - 0.55);
+    color = mix(color, mix(ink(WATER), ink(RIPPLE), ripple), in_lanes(p, in, 0.55));
+    float track = abs(p.x - 3.5 * sin(p.y * 0.05 + 0.6) + 2.0);
+    float inside = edge(60.0 - abs(p.y - 20.0));
+    // Far off the gaps between the planks are finer than a pixel.
+    float gap = edge(abs(fract(p.y / 0.55) - 0.5) * 0.55 - 0.235) * saturate(1.5 - 6.0 * fwidth(p.y));
+    return mix(color, ink(PLANK) * (1.0 - 0.35 * gap), edge(1.05 - track) * inside);
 }
 
 // Mown stripes in the lanes, two ruts along the track, and bare earth in the
 // color of roots under the wheat.
 static float3 ground(float2 p, FieldOut in) {
+    if (in.land.x > 0.5) return marsh_ground(p, in);
     float stripe = edge(abs(fract((p.y + 0.12 * p.x) / 3.0) - 0.5) * 3.0 - 0.75);
     float3 stubble = mix(ink(MOWN_PALE), ink(MOWN_DARK), stripe);
     float open = edge(CLEARING.y - length(p - float2(0, CLEARING.x)));
-    open = max(open, max(mown(p, in.lane_near), max(mown(p, in.lane_middle), mown(p, in.lane_far))));
+    open = max(open, in_lanes(p, in, 0.0));
     float3 color = mix(ink(CROP_ROOT) * 0.86, stubble, open);
     float track = abs(p.x - 3.5 * sin(p.y * 0.05 + 0.6) + 2.0);
     // Past the hedge there is no track.
@@ -166,7 +194,7 @@ fragment Surface opaque_fragment(FieldOut in [[stage_in]], constant FrameUniform
         // Level ground is always fully lit. By its angle it would be grey.
         color = ground(in.world.xy, in) * mix(SHADE_INK * 1.03, float3(1.0), 0.90 * sun);
     } else {
-        color = print(ink(PAINTS[in.paint]), in.normal, to_sun, sun);
+        color = print(ink(in.land.x > 0.5 ? MARSH_PAINTS[in.paint] : PAINTS[in.paint]), in.normal, to_sun, sun);
     }
     float3 eye = camera_position(U.view_proj);
     float lamp = lamplight(in.world, eye, U.view_proj, U.ground.w);
@@ -186,12 +214,13 @@ struct CropOut {
     float rise; // 0 at the root, about 1 at the ear
     float3 sun_uvz [[flat]];
     float tone [[flat]];
+    float marsh [[flat]];
 };
 
 // Six stalks lean out of each tuft, each one triangle. They need no mesh: a
 // stalk's number says where it stands. `time_s` moves them in the wind.
 vertex CropOut crop_vertex(uint id [[vertex_id]], uint which [[instance_id]],
-    device const Tuft* tufts [[buffer(0)]], constant FrameUniforms& U [[buffer(2)]],
+    device const Tuft* tufts [[buffer(0)]], device const packed_float3* lanes [[buffer(1)]], constant FrameUniforms& U [[buffer(2)]],
     constant float4x4& sun_matrix [[buffer(3)]], constant float& time_s [[buffer(4)]]) {
     Tuft tuft = tufts[which];
     uint stalk = id / 3, corner = id % 3;
@@ -208,6 +237,7 @@ vertex CropOut crop_vertex(uint id [[vertex_id]], uint which [[instance_id]],
     CropOut out;
     out.rise = p.z / tuft.size;
     out.tone = fract(tuft.turn * 7.13);
+    out.marsh = float3(lanes[3]).x;
     out.world = p + float3(tuft.place, 0);
     // One reading for the whole tuft keeps each stalk a single flat shape.
     out.sun_uvz = sun_place(sun_matrix, float3(tuft.place, 0.7), float3(0));
@@ -221,7 +251,9 @@ fragment Surface crop_fragment(CropOut in [[stage_in]], constant FrameUniforms& 
     depth2d<float> sun_map [[texture(0)]], depth2d<float> figures [[texture(2)]], constant uint* near [[buffer(6)]]) {
     float band = floor(clamp(in.rise * 1.15 + in.tone * 0.5 - 0.12, 0.0, 0.99) * 3.0) / 2.0;
     float sun = beam(U.sun_dir.w, sunlight(sun_map, figures, near, in.sun_uvz), U.air.x);
-    float3 color = mix(ink(CROP_ROOT), ink(CROP_EAR), band) * mix(SHADE_INK, float3(1.0), 0.25 + 0.75 * sun);
+    float3 plant = mix(ink(CROP_ROOT), ink(CROP_EAR), band);
+    if (in.marsh > 0.5) plant = band > 0.9 && in.tone > 0.72 ? ink(CATTAIL) : mix(ink(REED_ROOT), ink(REED_EAR), band);
+    float3 color = plant * mix(SHADE_INK, float3(1.0), 0.25 + 0.75 * sun);
     float3 eye = camera_position(U.view_proj);
     float lamp = lamplight(in.world, eye, U.view_proj, U.ground.w);
     return { float4(to_light(hazed(color, distance(in.world, eye), U.sun_dir.w, lamp, U.air.xy)), 1), -1.0 / in.position.w };

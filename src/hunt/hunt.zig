@@ -365,8 +365,9 @@ fn verdict(context: *const anyopaque) ?[]const u8 {
     assert(self.round.level_number > 0);
     // The next farm is whole again, a moment before the result goes.
     if (self.round.ready) return null;
-    if (self.round.farm.lost()) return "THE HERD WRECKED THE FARM";
-    return if (self.round.living == 0) "YOU SHOT THE WHOLE HERD" else "THE FARM STILL STANDS";
+    const marsh = self.round.level.plan.land == .marsh;
+    if (self.round.farm.lost()) return if (marsh) "THE HERD WRECKED THE CAMP" else "THE HERD WRECKED THE FARM";
+    return if (self.round.living == 0) "YOU SHOT THE WHOLE HERD" else if (marsh) "THE CAMP STILL STANDS" else "THE FARM STILL STANDS";
 }
 
 fn lightOf(context: *const anyopaque) gameplay.Light {

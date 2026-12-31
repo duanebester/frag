@@ -202,7 +202,7 @@ pub const Round = struct {
         self.level_number = self.level_number % limits.HUNT_LEVELS + 1;
         if (isMorning(self.level_number)) self.wear.renew();
         self.forecast = skies.forecastFor(seed);
-        plant(self, &plans.fromSeed(seed));
+        plant(self, &plans.fromSeed(landOn(self.level_number), seed));
         log.note("hunt: level {d}, seed {d}\n", .{ self.level_number, seed });
     }
 
@@ -362,6 +362,14 @@ fn keep(self: *Round) void {
     memories.save(shelf.io, shelf.home, &self.memory) catch |err| std.debug.print("warning: the herd forgets this level: {s}\n", .{@errorName(err)});
 }
 
+/// Which map a level is on. A new one comes with a morning: the farm, the
+/// marsh, and the farm again.
+fn landOn(level_number: u32) plans.Land {
+    assert(level_number > 0);
+    assert(level_number <= limits.HUNT_LEVELS);
+    return if ((level_number - 1) / DAY_LEVELS == 1) .marsh else .farm;
+}
+
 /// Whether a day begins with this level, and everybody gets a new suppressor.
 fn isMorning(level_number: u32) bool {
     assert(level_number > 0);
@@ -433,4 +441,11 @@ test "hunt: the herd wins with the farm, the hunters with the last hog or the cl
         _ = farm.ram(index);
     };
     try testing.expectEqual(0, winnerOf(&farm, 1, &state).?);
+}
+
+test "hunt: levels 5 to 8 are on the marsh and all others on the farm" {
+    for (1..limits.HUNT_LEVELS + 1) |level| {
+        const wanted: plans.Land = if (level >= 5 and level <= 8) .marsh else .farm;
+        try testing.expectEqual(wanted, landOn(@intCast(level)));
+    }
 }
