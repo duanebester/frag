@@ -1371,23 +1371,28 @@ fn wayAround(self: *const Herd, hog: *const Hog) f32 {
         if (accel.traceRay(bvh, math.Ray.init(low.add(left), way), reach).hit) continue;
         if (accel.traceRay(bvh, math.Ray.init(low.sub(left), way), reach).hit) continue;
         // The others mostly get out of the way by themselves, but not from
-        // their place behind a bale.
-        if (hog.mood == .cover and hogAhead(self, hog, way, reach)) continue;
+        // their place behind a bale or while they graze.
+        if ((hog.mood == .cover or hog.mood == .bolt) and hogAhead(self, hog, way, reach)) continue;
         return turn;
     }
     return 0;
 }
 
-/// Whether another hog stands in the way within `reach`.
+/// Whether another hog stands in the way within `reach`. One that runs away only
+/// minds those that graze, because the others run too. It has to pass them at
+/// full width, or two of them side by side would stop it.
 fn hogAhead(self: *const Herd, hog: *const Hog, way: math.Vec3, reach: f32) bool {
     assert(@abs(way.lengthSquared() - 1) < 1e-3);
     assert(reach > 0);
+    const runs = hog.mood == .bolt;
+    const width: f32 = if (runs) anatomy.TOUCH_M else bodies.TOUCH_M;
     for (self.hogs[0..self.options.count]) |*other| {
         if (other == hog or other.hp == 0) continue;
+        if (runs and other.mood != .graze) continue;
         const between = other.position.sub(hog.position);
         const along = between.x() * way.x() + between.y() * way.y();
         const aside = between.y() * way.x() - between.x() * way.y();
-        if (along > 0 and along < reach and @abs(aside) < bodies.TOUCH_M) return true;
+        if (along > 0 and along < reach and @abs(aside) < width) return true;
     }
     return false;
 }

@@ -523,6 +523,32 @@ test "hog: the last one gets past whatever stands in its way" {
     } else return error.TestUnexpectedResult;
 }
 
+test "hog: one that runs away gets around two that stand in its way" {
+    // The gap between them is too narrow, and it used to run on the spot there
+    // for as long as they grazed. From every spot behind them it has to get out.
+    for (0..9) |start| {
+        const meadow = try Meadow.init(3, 5);
+        defer testing.allocator.destroy(meadow);
+        meadow.step();
+        const middle = math.Vec3.init(-4, 46, 0.9);
+        const aside = 0.1 * (@as(f32, @floatFromInt(start)) - 4);
+        for ([_]math.Vec3{ .init(-1.1, 0, 0), .init(1.1, 0, 0), .init(aside, -1.7, 0) }, 0..) |offset, slot| {
+            meadow.peer_players.players[slot].position = middle.add(offset);
+        }
+        // It takes a hog that was moved for one that came to life, and has it
+        // graze. Only after that can this one run.
+        meadow.step();
+        const runner = &meadow.herd.hogs[2];
+        runner.mood = .bolt;
+        runner.goal = middle.add(math.Vec3.init(0, 20, 0));
+        runner.until = meadow.herd.tick + 12 * HZ;
+        meadow.step();
+        try testing.expectEqual(.bolt, runner.mood);
+        for (0..4 * HZ) |_| meadow.step();
+        try testing.expect(herds.flatDistance(meadow.peer_players.players[2].position, middle) > 6);
+    }
+}
+
 test "hog: after a charge nobody stays up on the stand" {
     // The hunter survives here, so the charge runs out of time with hogs all
     // around him. They have to find the ramp again, or no raid ever follows.
