@@ -511,8 +511,9 @@ const Hunt = struct {
         self.outcome.fields += @intFromBool(planted);
         self.outcome.waits += @intFromBool(round.walk.waiting > 0 and self.waiting == 0);
         // The gate looks before the tick, so by who lived after the one before.
-        // One of them is at it.
-        if (round.walk.waiting > 0) self.outcome.waits_vain += @intFromBool(round.walk.waiting >= self.living);
+        // One of them is at it. Once the level is over it looks no more, and the
+        // last count stands where no screen shows it.
+        if (round.walk.waiting > 0 and !over) self.outcome.waits_vain += @intFromBool(round.walk.waiting >= self.living);
         self.outcome.rounds += @intFromBool(over and !self.phase_over);
         self.outcome.levels |= @as(u32, 1) << @intCast(round.level_number);
         if (round.walk.walks()) self.outcome.stretches |= @as(u32, 1) << @intCast(round.walk.stretch);
