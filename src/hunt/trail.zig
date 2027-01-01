@@ -29,7 +29,7 @@ const Stretch = struct {
 const Trail = struct { level: u32, stretches: [LAST]Stretch };
 
 /// The levels that are trails, in their order. Each mixes the same three fights
-/// in another order, with more hogs than the one before, and ends at the stand
+/// in another order, with no fewer hogs than the one before, and ends at the stand
 /// like a level that is no trail. An ambush has four places beside the track, so
 /// more hogs than a few there would never meet anybody.
 const trails = [_]Trail{
@@ -72,6 +72,26 @@ const trails = [_]Trail{
         .{ .site = .ambush, .land = .marsh, .hogs = 6, .words = "SOMETHING IS IN THE REEDS AGAIN" },
         .{ .site = .yard, .land = .marsh, .hogs = 8, .words = "THEY RAID THE CAMP BY NIGHT. SAVE HALF FOR A LIFE" },
         .{ .site = .stand, .land = .marsh, .hogs = 8, .words = "LAST STAND IN THE DARK. SHOOT THEM ALL" },
+    } },
+    // The third day is all snow. No field holds more hogs than these have.
+    .{ .level = 9, .stretches = .{
+        .{ .site = .ambush, .land = .snow, .hogs = 6, .words = "A COLD MORNING. THEY LIE IN THE FROSTED GRASS" },
+        .{ .site = .crossing, .land = .snow, .hogs = 8, .words = "THE HERD IS OUT IN THE SNOW" },
+        .{ .site = .yard, .land = .snow, .hogs = 8, .words = "THE HERD IS AT THE CAMP. SAVE HALF OF IT FOR A LIFE" },
+        .{ .site = .stand, .land = .snow, .hogs = 8, .words = "LAST STAND. SHOOT THEM ALL" },
+    } },
+    .{ .level = 10, .stretches = .{
+        .{ .site = .crossing, .land = .snow, .hogs = 8, .words = "HOGS IN EVERY LANE" },
+        .{ .site = .yard, .land = .snow, .hogs = 8, .words = "THE HERD IS AT THE CAMP. SAVE HALF OF IT FOR A LIFE" },
+        .{ .site = .ambush, .land = .snow, .hogs = 6, .words = "THEY LIE IN THE GRASS ON BOTH SIDES" },
+        .{ .site = .stand, .land = .snow, .hogs = 8, .words = "LAST STAND. SHOOT THEM ALL" },
+    } },
+    // The camp comes first, so whoever dies later gets no life back.
+    .{ .level = 11, .stretches = .{
+        .{ .site = .yard, .land = .snow, .hogs = 8, .words = "THEY RAID THE CAMP AT SUNSET. SAVE HALF FOR A LIFE" },
+        .{ .site = .crossing, .land = .snow, .hogs = 8, .words = "IT GETS DARK, AND THE HERD IS OUT IN THE SNOW" },
+        .{ .site = .ambush, .land = .snow, .hogs = 6, .words = "SOMETHING IS IN THE GRASS" },
+        .{ .site = .stand, .land = .snow, .hogs = 8, .words = "LAST STAND IN THE DARK. SHOOT THEM ALL" },
     } },
 };
 /// The levels that are trails.
@@ -253,18 +273,18 @@ test "hunt trail: the gate opens when all who live are at it, or after a while w
     try testing.expectEqual(0, walk.waiting);
 }
 
-test "hunt trail: no boss or zombies are on a trail, and each has more hogs than the one before" {
+test "hunt trail: no boss or zombies are on a trail, and none has fewer hogs than the one before" {
     var before: u32 = 0;
     for (1..limits.ZOMBIE_LEVEL + 1) |level| {
         var walk = Walk.onLevel(@intCast(level));
-        try testing.expectEqual(level < 8 and level != 4, walk.walks());
+        try testing.expectEqual(level < 12 and level % 4 != 0, walk.walks());
         if (!walk.walks()) continue;
         var hogs = walk.hogs();
         while (walk.hasGate()) {
             walk.advance(&.{ .deaths = 0, .ticks = FAST_TICKS, .unhurt = true });
             hogs += walk.hogs();
         }
-        try testing.expect(hogs > before);
+        try testing.expect(hogs >= before);
         before = hogs;
     }
 }

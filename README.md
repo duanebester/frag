@@ -240,21 +240,21 @@ It snows there when it would rain elsewhere. All three play by the same rules,
 and neither water nor snow slows anybody. The flashlight shows things in their
 own colors, but only ahead of you and up to about 40 m, and nobody else sees it.
 
-Levels 1 to 3 and 5 to 7 are trails that you walk instead of a farm that you
-guard. Each has four stretches. Three are fights on foot: hogs waiting in the
-wheat or the reeds beside the track, a farm or a camp that is being raided, and
-a marsh with hogs at the creeks. Every trail has them in another order and more
-hogs than the one before, and all end with a last stand. The first three cross
-farm and marsh, and the others stay in the marsh. The third and the seventh run
-from sunset into the night. The first three stretches have a gate at the far
-end. Walk up to it and the next stretch takes this one's place at once. It is
-made up at that moment and depends on how you did: a hog fewer if somebody died,
-a hog more if you crossed unhurt in under 30 seconds. You need not shoot the
-hogs on the way, but those on the last stretch you do. All hunters together have
-three deaths, and the one who dies starts the stretch again. Half the farm or
-camp still standing when you leave it gives a lost one back. The gate opens when
-every living hunter is there, or 20 seconds after the first. The 12 minutes are
-for the whole trail.
+Levels 1 to 3, 5 to 7 and 9 to 11 are trails that you walk instead of a farm
+that you guard. Each has four stretches. Three are fights on foot: hogs waiting
+in the wheat, the reeds or the grass beside the track, a farm or a camp that is
+being raided, and hogs in the creeks or lanes that the track crosses. The order
+changes from trail to trail, none has fewer hogs than the one before, and all
+end with a last stand. Levels 1 to 3 cross farm and marsh, 5 to 7 stay in the
+marsh and 9 to 11 in the snow. The last of each three runs from sunset into the
+night. The first three stretches have a gate at the far end. Walk up to it and
+the next stretch takes this one's place at once. It is made up at that moment
+and depends on how you did: a hog fewer if somebody died, a hog more if you
+crossed unhurt in under 30 seconds. You need not shoot the hogs on the way, but
+those on the last stretch you do. All hunters together have three deaths, and
+the one who dies starts the stretch again. Half the farm or camp still standing
+when you leave it gives a lost one back. The gate opens when every living hunter
+is there, or 20 seconds after the first. The 12 minutes are for the whole trail.
 
 From the second level on the weather changes too: a level may stay clear, cloud
 over, turn foggy or rain, and that may start or pass while you play. It is the
