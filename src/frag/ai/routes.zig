@@ -752,6 +752,20 @@ pub fn steerCommand(command: *input_state.FrameCommand, me: *const pawn.Player, 
     command.jump = if (push.jump) 1 else 0;
 }
 
+/// The first place on the way that is at least `distance_m` from `position`,
+/// or the last one. Null without a route.
+pub fn placeAhead(walker: *const Walker, self: *const Routes, position: math.Vec3, distance_m: f32) ?math.Vec3 {
+    assert(distance_m > 0);
+    assert(walker.step_index <= walker.step_count);
+    if (walker.goal == null or walker.step_index == walker.step_count) return null;
+    const steps = walker.steps[walker.step_index..walker.step_count];
+    for (steps) |step| {
+        const target = self.positions[step.place];
+        if (target.sub(position).length() >= distance_m) return target;
+    }
+    return self.positions[steps[steps.len - 1].place];
+}
+
 fn nextStep(walker: *Walker, self: *const Routes) void {
     assert(walker.step_index < walker.step_count);
     beginStep(walker, self, walker.step_index + 1);

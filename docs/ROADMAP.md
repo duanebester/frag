@@ -150,6 +150,7 @@ First drill: four humans have to retake Skyline's bridge. Two bots hold crossing
 - [ ] Start with staggered 8 Hz tactics and 8–16 Hz path updates. Keep aim, movement and shooting at 128 Hz. Cap work per tick and test the busiest tick, not just the average.
 - [x] Give simulated bots distinct styles: rusher, flanker and holder (`bench/duel.zig`). They see only what is in front of them, react late, miss more at range and run to cover when hurt.
 - [x] Give the same styles to the bots people play against (`frag/ai/tactics.zig`). They take turns to shoot, two at a time, and share where they last saw the player (`frag/ai/squad.zig`).
+- [x] Make them fight more like people. Their aim speeds up, overshoots and settles like a hand on a mouse. They watch where someone went out of sight and never know where that person really is, turn to shots and footsteps nearby, dodge without a rhythm, reload in cover and run from a grenade that lands beside them.
 
 ## Give the director two distinct jobs
 
@@ -218,6 +219,8 @@ That table is from before melee. With melee, and bots that stay in a fight until
 
 With magazines and reloading, 13 of 14 are caught on that seed, all but the watched door, and pacing on the arena is back to 0.50. The dead end passes by less than 0.01, so read this as no worse, not as progress.
 
+With bots that aim, listen and remember more like people, fights end sooner and fewer hurt bots get away: 55% on the arena against 63%. Pacing falls to 0.22 there and 0.17 on Skyline, so compare scores only between maps scored by the same bots. The scoring test still fails, on three checks where it failed on six just before.
+
 Use the score to reject maps with no cover or a useless lane. It cannot yet judge high ground: bots gain little from a perch, and nobody has checked whether people would gain more. Playtest the three perch maps before changing the bots or the limits for them. All 14 maps have now been seen, so new limits need new broken maps.
 
 ### Search many maps for good ones
@@ -241,7 +244,7 @@ Duels run without the network, because hosting and lag would bias every balance 
 
 ## Keep customisation fair and readable
 
-- [ ] Describe an avatar as a short list of shapes. The bots' bodies already work this way, with 22 plates each. Bake it once when the player joins, into memory reserved at startup, so a late join never causes a hitch.
+- [ ] Describe an avatar as a short list of shapes. The bots' bodies already work this way, with 65 plates each. Bake it once when the player joins, into memory reserved at startup, so a late join never causes a hitch.
 - [ ] Keep the same two hit cylinders for every body. Limit how far shapes can extend past them or fall short, so an avatar can neither hide its hitbox nor mislead a shooter.
 - [ ] Keep silhouettes readable and team colours visible. Cap the shape count so a full server stays within the GPU budget.
 - [ ] Send the description when a player joins and validate it on the server like any untrusted input.

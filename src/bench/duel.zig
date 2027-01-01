@@ -217,6 +217,8 @@ fn step(space: *Workspace, ground: *const tactics.Ground, t: u32) void {
             .foe_alive = alive[1 - side],
             .foe_lagged = foe.trail[(t + 1) % tactics.AIM_LAG_TICKS],
             .rounds = fighter.weapon.rounds,
+            .reloading = weapons.reloadAge(&fighter.weapon) != null,
+            .danger = null,
             .t = t,
         });
         if (fighter.mind.seen_since != null) meet(&space.outcome, fighter, t);

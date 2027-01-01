@@ -203,7 +203,9 @@ pub const PlayerSnapshot = extern struct {
     velocity: transform.Velocity,
     health: u16,
     /// Bitfield: bit 0 = on_ground, bit 1 = crouched, bit 2 = firing,
-    /// bits 3 and 4 = grenades left, bits 5 to 10 = rounds in the rifle.
+    /// bits 3 and 4 = grenades left, bits 5 to 10 = rounds in the rifle,
+    /// bits 11 and 12 = the gun, bit 13 = suppressed,
+    /// bit 14 = reloading, bit 15 = swinging.
     /// Producer (sim) sets bit 0 from `Player.on_ground`; bits 1/2
     /// stay zero in v1 and are reserved for Pass 7.2/7.3.
     flags: u16,
@@ -280,6 +282,17 @@ pub fn packWeapon(kind: WeaponKind) u16 {
     const bits = @as(u16, @backingInt(kind)) << PLAYER_WEAPON_SHIFT;
     assert(bits & (PLAYER_ROUNDS_MAX << PLAYER_ROUNDS_SHIFT) == 0);
     return bits;
+}
+
+/// What the hands are busy with, so that others see it. They work out how far
+/// along it is from when the bit came on.
+pub const PLAYER_FLAG_RELOADING: u16 = 1 << 14;
+pub const PLAYER_FLAG_SWINGING: u16 = 1 << 15;
+
+comptime {
+    const others = PLAYER_FLAG_ON_GROUND | PLAYER_FLAG_CROUCHED | PLAYER_FLAG_FIRING |
+        (PLAYER_GRENADES_MAX << PLAYER_GRENADES_SHIFT) | (PLAYER_ROUNDS_MAX << PLAYER_ROUNDS_SHIFT) | (PLAYER_WEAPON_MAX << PLAYER_WEAPON_SHIFT) | PLAYER_FLAG_SUPPRESSED;
+    assert((PLAYER_FLAG_RELOADING | PLAYER_FLAG_SWINGING) & others == 0);
 }
 
 pub fn unpackWeapon(flags: u16) WeaponKind {

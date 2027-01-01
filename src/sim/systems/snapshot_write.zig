@@ -108,6 +108,14 @@ fn writeHitSparks(self: *const SimState, buf: *snapshot.WorldSnapshot) void {
     }
 }
 
+fn busyHands(player: *const pawn.Player, weapon: *const weapons.Weapon) u16 {
+    comptime assert(snapshot.PLAYER_FLAG_RELOADING != snapshot.PLAYER_FLAG_SWINGING);
+    var flags: u16 = 0;
+    if (weapons.reloadAge(weapon) != null) flags |= snapshot.PLAYER_FLAG_RELOADING;
+    if (pawn.swingAge(player) != null) flags |= snapshot.PLAYER_FLAG_SWINGING;
+    return flags;
+}
+
 /// Write `players[0]` from the local player capsule. Out-pointer
 /// per CLAUDE rule 13. Body rotation is yaw-only (CS-style); pitch
 /// rides on the explicit `look_pitch` field.
@@ -120,7 +128,7 @@ fn writePlayerZero(self: *const SimState, buf: *snapshot.WorldSnapshot) void {
     const p = &self.player;
     var flags: u16 = 0;
     if (p.on_ground) flags |= snapshot.PLAYER_FLAG_ON_GROUND;
-    flags |= snapshot.packGrenades(self.weapon.grenades) | snapshot.packRounds(self.weapon.rounds) | snapshot.packWeapon(self.weapon.kind);
+    flags |= snapshot.packGrenades(self.weapon.grenades) | snapshot.packRounds(self.weapon.rounds) | snapshot.packWeapon(self.weapon.kind) | busyHands(p, &self.weapon);
     if (self.weapon.suppressed) flags |= snapshot.PLAYER_FLAG_SUPPRESSED;
     if (self.weapon.event_flags & weapons.EVENT_FIRED_THIS_TICK != 0) {
         flags |= snapshot.PLAYER_FLAG_FIRING;
@@ -269,7 +277,7 @@ fn writePeerSnapshotSlot(
 
     var flags: u16 = 0;
     if (p.on_ground) flags |= snapshot.PLAYER_FLAG_ON_GROUND;
-    flags |= snapshot.packGrenades(w.grenades) | snapshot.packRounds(w.rounds) | snapshot.packWeapon(w.kind);
+    flags |= snapshot.packGrenades(w.grenades) | snapshot.packRounds(w.rounds) | snapshot.packWeapon(w.kind) | busyHands(p, w);
     if (w.suppressed) flags |= snapshot.PLAYER_FLAG_SUPPRESSED;
     // Pass 8.7.5 — surface this tick's fire pulse so remote
     // clients can drive an edge-triggered muzzle flash on the

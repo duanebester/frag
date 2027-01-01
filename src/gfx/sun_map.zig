@@ -333,7 +333,7 @@ test "every part of a figure, whole or in pieces, lies in marked cells" {
         const f: f32 = @floatFromInt(i);
         const centre = math.Vec3.init(@sin(f * 1.7) * 36, @cos(f * 2.3) * 25, 6 + 7 * @sin(f));
         const dead: f32 = if (i % 3 == 0) 0.4 else 0;
-        markFigures(&sun, &.{.{ .centre = math.Vec4.fromVec3(centre, dead), .facing = math.Vec4.init(1, 0, 0, 0), .color = math.Vec4.init(0, 0, 0, 0), .push = math.Vec4.init(4, 0, 2, 0) }});
+        markFigures(&sun, &.{.{ .centre = math.Vec4.fromVec3(centre, dead), .facing = math.Vec4.init(1, 0, 0, 0), .color = math.Vec4.init(0, 0, 0, 0), .push = math.Vec4.init(4, 0, 2, 0), .body = math.Vec4.zero, .arms = math.Vec4.zero, .more = math.Vec4.zero }});
         for (0..64) |k| {
             const turn: f32 = @floatFromInt(k);
             const away = math.Vec3.init(@sin(turn * 2.1), @cos(turn * 1.3), @sin(turn * 0.7)).normalize();

@@ -21,7 +21,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-pub const SPEAKS: u16 = 6;
+pub const SPEAKS: u16 = 7;
 pub const OLDEST: u16 = 6;
 
 comptime {

@@ -768,6 +768,8 @@ const masons = @import("mason.zig");
 const match = @import("../../game/match.zig");
 const peers = @import("../../sim/peer_players.zig");
 const skyline = @import("../maps/skyline.zig");
+const grenade = @import("../../sim/systems/grenade.zig");
+const weapons = @import("../../sim/weapons.zig");
 
 /// The shifting Skyline with four bots that cannot shoot, stepped in the
 /// order the game uses.
@@ -780,6 +782,8 @@ const Rehearsal = struct {
     peer_players: peers.PeerPlayers,
     health: vitals.HealthState,
     player: pawn.Player,
+    player_weapon: weapons.Weapon,
+    grenades: grenade.Grenades,
     decals: decal.DecalRing,
     match: match.MatchState,
     squad: squads.Squad,
@@ -799,10 +803,12 @@ const Rehearsal = struct {
         peers.peerPlayersInitInPlace(&self.peer_players);
         vitals.healthInitInPlace(&self.health);
         pawn.initInPlace(&self.player, map.spawns[0], 0);
+        weapons.initInPlace(&self.player_weapon);
+        self.grenades.initInPlace();
         decal.initInPlace(&self.decals);
         self.match.initInPlace(30, 0);
         for (0..4) |slot| peers.peerActivate(&self.peer_players, @intCast(slot), map.spawns[slot % 2 * 2 + 1], 0);
-        self.squad.initInPlace(&.{ .ground = &self.ground, .peer_players = &self.peer_players, .host = &self.player, .health = &self.health, .first_slot = 0, .count = 4, .teams = null, .enemy_count = 4, .seed = 5 });
+        self.squad.initInPlace(&.{ .ground = &self.ground, .peer_players = &self.peer_players, .host = &self.player, .host_weapon = &self.player_weapon, .health = &self.health, .grenades = &self.grenades, .first_slot = 0, .count = 4, .teams = null, .enemy_count = 4, .seed = 5 });
         self.dispatch.initInPlace(&.{
             .squad = &self.squad,
             .match = &self.match,

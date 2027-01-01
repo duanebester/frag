@@ -26,6 +26,8 @@
 //!     space; the player code keeps this at `PLAYER_HEIGHT/2`
 //!     above the floor when grounded).
 //!   * `facing` = cos and sin of yaw, then the running stride.
+//!   * `body`, `arms` and `more` = what the rest of the figure does, eased
+//!     here from frame to frame (`Motion`) and posed in `peers.metal`.
 //!   * `push` and the `.w` lanes = how it reacts to hits and death,
 //!     worked out from changes in `health` between frames.
 //!   * `color` from a small palette indexed by `player_ids[i]`, so
@@ -86,7 +88,7 @@ pub const PEER_INFLIGHT_SLOTS: u32 = limits.MAX_DRAWABLES;
 
 /// Staged instance list for the current frame. Sized at
 /// `MAX_CASTERS * sizeof(PeerInstance)` =
-/// 32 * 64 B = 2 KiB -- inline-OK (CLAUDE rule 14, < 50 KiB cap).
+/// 32 * 112 B = 3.5 KiB -- inline-OK (CLAUDE rule 14, < 50 KiB cap).
 pub const PeerFrame = struct {
     instances: [MAX_CASTERS]shaders.PeerInstance,
     /// The beasts of a game that has some come first, as they are drawn with
@@ -122,10 +124,38 @@ const Reaction = struct {
     rise_ns: u64,
     stride_angle: f32,
     stride_size: f32,
+    motion: Motion,
     /// Always 1 for people.
     size: f32,
     /// How far a species' head is down. Null for people.
     dip: ?f32,
+};
+
+/// What a figure does besides running, eased so that nothing snaps. All of it
+/// comes from snapshots, so bots and people over the network move alike.
+const Motion = struct {
+    /// Which way the feet point, in the world.
+    feet_yaw: f32,
+    /// Stepping round after the chest turned too far for them.
+    feet_follow: bool,
+    /// Ahead and to the left, in radians.
+    lean: [2]f32,
+    air: f32,
+    /// How deep the knees give after a landing.
+    crouch: f32,
+    fall_speed: f32,
+    kick: f32,
+    shots_fired: u32,
+    grenades: u8,
+    /// When each began. 0 while it is not going on.
+    reload_ns: u64,
+    swing_ns: u64,
+    toss_ns: u64,
+    sniper: bool,
+    /// Where in a breath this life began, so that nobody breathes in step.
+    breath: f32,
+
+    const still: Motion = .{ .breath = 0, .feet_yaw = 0, .feet_follow = false, .lean = .{ 0, 0 }, .air = 0, .crouch = 0, .fall_speed = 0, .kick = 0, .shots_fired = 0, .grenades = 0, .reload_ns = 0, .swing_ns = 0, .toss_ns = 0, .sniper = false };
 };
 
 /// Initialise an empty peer frame. Out-pointer per CLAUDE rule 13.
@@ -137,13 +167,14 @@ pub fn peerFrameInitInPlace(self: *PeerFrame) void {
     self.own = .{
         .health = 0,
         .shielded = false,
-        .pose = .{ .position = math.Vec3.zero, .yaw = 0 },
+        .pose = .{ .position = math.Vec3.zero, .yaw = 0, .pitch = 0 },
         .push = math.Vec3.zero,
         .hit_ns = 0,
         .death_ns = 0,
         .rise_ns = 0,
         .stride_angle = 0,
         .stride_size = 0,
+        .motion = .still,
         .size = 1,
         .dip = null,
     };
@@ -178,7 +209,7 @@ pub const PeerBuffers = struct {
     beast: Figure,
     /// Triple-buffered ring of instance buffers, one per inflight
     /// drawable. Each is sized at
-    /// `MAX_CASTERS * sizeof(PeerInstance)` = 2 KiB.
+    /// `MAX_CASTERS * sizeof(PeerInstance)` = 3.5 KiB.
     instance_buffers: [PEER_INFLIGHT_SLOTS]objc.Id,
     /// Bytes per instance buffer; pinned at init, asserted by the
     /// per-frame upload.
@@ -388,6 +419,7 @@ pub fn produce(frame: *PeerFrame, inputs: ProduceInputs) void {
     if (inputs.own.latest.health == 0) return;
     frame.own.pose = between(inputs.own.before, inputs.own.latest, inputs.own.alpha);
     run(&frame.own, inputs.own.latest.velocity.linear, step_s, STRIDE_LENGTH_M);
+    move(&frame.own, inputs.own.latest, step_s, inputs.now_ns);
     frame.instances[frame.caster_count] = instanceOf(&frame.own, .{ 0, 0, 0 }, inputs.now_ns);
     frame.caster_count += 1;
 }
@@ -411,10 +443,12 @@ fn appendPeers(frame: *PeerFrame, inputs: *const ProduceInputs, species: ?*const
         if ((id < beast_slots) != (species != null)) continue;
         const fighter = if (id == snapshot.PLAYER_ID_HOST) limits.MAX_NET_PLAYERS else id;
         const reaction = &frame.reactions[fighter];
+        const born = reaction.health == 0 and player.health > 0;
         if (species != null and inputs.undead and reaction.death_ns != 0 and player.health > 0) reaction.rise_ns = inputs.now_ns;
         observe(reaction, player, inputs);
         if (player.health > 0) {
             reaction.pose = blendedPose(inputs.prev, player, id, inputs.alpha);
+            if (born) reaction.motion = motionAtBirth(reaction.pose.yaw, player);
             if (species) |own| {
                 reaction.size = inputs.sizeOf.?(id);
                 reaction.dip = own.dipOf(player.look_pitch);
@@ -422,6 +456,7 @@ fn appendPeers(frame: *PeerFrame, inputs: *const ProduceInputs, species: ?*const
             // Longer legs take longer steps, or their feet would slide.
             const stride_m = if (species) |own| reaction.size * std.math.lerp(own.step_m, own.bound_m, @min(reaction.stride_size, 1)) else STRIDE_LENGTH_M;
             run(reaction, player.velocity.linear, step_s, stride_m);
+            if (species == null) move(reaction, player, step_s, inputs.now_ns);
         } else {
             if (reaction.death_ns == 0) continue;
             if (secondsSince(reaction.death_ns, inputs.now_ns) >= WRECK_SECONDS) continue;
@@ -481,24 +516,145 @@ fn blastPush(snap: *const snapshot.WorldSnapshot, body: math.Vec3) ?math.Vec3 {
     return null;
 }
 
+/// Longest lean at a full run. The head stays where it is and the feet go
+/// out, and they may not leave the body's hit volume.
+const LEAN_AHEAD_RAD: f32 = 0.15;
+const LEAN_ASIDE_RAD: f32 = 0.09;
+/// How far the hips turn from the chest, and how far the chest turns before
+/// the feet of someone who stands still step after it.
+const HIPS_MAX_RAD: f32 = 1.05;
+const FEET_LAG_RAD: f32 = 0.6;
+/// A fall at this speed buckles the knees all the way.
+const HARD_LANDING_MPS: f32 = 9;
+/// As long as the hands really are busy (`sim/weapons.zig`, `game/player.zig`).
+const RELOAD_SECONDS: f32 = 1.5;
+const SWING_SECONDS: f32 = 0.7;
+const TOSS_SECONDS: f32 = 0.55;
+
+fn motionAtBirth(yaw: f32, player: *const snapshot.PlayerSnapshot) Motion {
+    assert(std.math.isFinite(yaw));
+    assert(player.health > 0);
+    var motion: Motion = .still;
+    motion.feet_yaw = yaw;
+    motion.breath = yaw * 7;
+    motion.shots_fired = player.shots_fired;
+    motion.grenades = snapshot.unpackGrenades(player.flags);
+    return motion;
+}
+
+/// Ease the figure toward what its player does now.
+fn move(reaction: *Reaction, player: *const snapshot.PlayerSnapshot, step_s: f32, now_ns: u64) void {
+    assert(step_s >= 0);
+    const motion = &reaction.motion;
+    const velocity = player.velocity.linear;
+    assert(velocity.isFinite());
+    turnFeet(motion, reaction.pose.yaw, velocity, step_s);
+
+    const cos_yaw = @cos(reaction.pose.yaw);
+    const sin_yaw = @sin(reaction.pose.yaw);
+    const ahead = std.math.clamp((velocity.x() * cos_yaw + velocity.y() * sin_yaw) / FULL_STRIDE_MPS, -1, 1);
+    const left = std.math.clamp((velocity.y() * cos_yaw - velocity.x() * sin_yaw) / FULL_STRIDE_MPS, -1, 1);
+    motion.lean[0] += (ahead * LEAN_AHEAD_RAD - motion.lean[0]) * eased(9, step_s);
+    motion.lean[1] += (left * LEAN_ASIDE_RAD - motion.lean[1]) * eased(9, step_s);
+
+    const grounded = player.flags & snapshot.PLAYER_FLAG_ON_GROUND != 0;
+    if (grounded) {
+        motion.crouch = @max(motion.crouch, @min(motion.fall_speed / HARD_LANDING_MPS, 1));
+        motion.fall_speed = 0;
+    } else motion.fall_speed = @max(-velocity.z(), 0);
+    motion.crouch -= motion.crouch * eased(7, step_s);
+    motion.air += (@as(f32, if (grounded) 0 else 1) - motion.air) * eased(if (grounded) 22 else 11, step_s);
+
+    motion.kick -= motion.kick * eased(16, step_s);
+    if (player.shots_fired != motion.shots_fired) motion.kick = 1;
+    motion.shots_fired = player.shots_fired;
+    const grenades = snapshot.unpackGrenades(player.flags);
+    if (grenades < motion.grenades) motion.toss_ns = now_ns;
+    motion.grenades = grenades;
+    motion.sniper = snapshot.unpackWeapon(player.flags) == .sniper;
+    noteStart(&motion.reload_ns, player.flags & snapshot.PLAYER_FLAG_RELOADING != 0, now_ns);
+    noteStart(&motion.swing_ns, player.flags & snapshot.PLAYER_FLAG_SWINGING != 0, now_ns);
+}
+
+/// Point the feet the way the body goes, or straight back from it. On the
+/// spot they stay where they are until the chest has turned too far.
+fn turnFeet(motion: *Motion, yaw: f32, velocity: math.Vec3, step_s: f32) void {
+    assert(std.math.isFinite(yaw));
+    const speed = @sqrt(velocity.x() * velocity.x() + velocity.y() * velocity.y());
+    assert(std.math.isFinite(speed));
+    const behind = angleBetween(motion.feet_yaw, yaw);
+    if (speed > 1) {
+        const along: f32 = if (backsAway(velocity, yaw)) -1 else 1;
+        const way = std.math.atan2(velocity.y() * along, velocity.x() * along);
+        const turned = std.math.clamp(angleBetween(yaw, way), -HIPS_MAX_RAD, HIPS_MAX_RAD);
+        // Round the front. The short way may lead through the back.
+        motion.feet_yaw = yaw - std.math.clamp(behind, -HIPS_MAX_RAD, HIPS_MAX_RAD);
+        motion.feet_yaw += (turned - (motion.feet_yaw - yaw)) * eased(12, step_s);
+        motion.feet_follow = false;
+        return;
+    }
+    if (@abs(behind) > FEET_LAG_RAD) motion.feet_follow = true;
+    if (@abs(behind) < 0.05) motion.feet_follow = false;
+    if (motion.feet_follow) motion.feet_yaw += behind * eased(10, step_s);
+}
+
+/// Share of the way to go in `step_s`, the same at any frame rate.
+fn eased(per_second: f32, step_s: f32) f32 {
+    assert(per_second > 0);
+    assert(step_s >= 0);
+    return 1 - @exp(-per_second * step_s);
+}
+
+/// The shorter turn from one yaw to the other.
+fn angleBetween(from: f32, to: f32) f32 {
+    const turn = 2.0 * std.math.pi;
+    const way = to - from;
+    assert(std.math.isFinite(way));
+    const shorter = way - turn * @round(way / turn);
+    assert(@abs(shorter) <= std.math.pi + 1e-3);
+    return shorter;
+}
+
+fn noteStart(began_ns: *u64, busy: bool, now_ns: u64) void {
+    if (!busy) began_ns.* = 0 else if (began_ns.* == 0) began_ns.* = now_ns;
+    if (busy) assert(began_ns.* <= now_ns);
+    if (!busy) assert(began_ns.* == 0);
+}
+
+/// How much of something that takes `seconds` is over, 0 once it is.
+fn progress(began_ns: u64, seconds: f32, now_ns: u64) f32 {
+    assert(seconds > 0);
+    if (began_ns == 0) return 0;
+    const share = secondsSince(began_ns, now_ns) / seconds;
+    assert(share >= 0);
+    return if (share < 1) share else 0;
+}
+
+/// Whether legs that move like this run backwards.
+fn backsAway(velocity: math.Vec3, yaw: f32) bool {
+    assert(velocity.isFinite());
+    assert(std.math.isFinite(yaw));
+    const speed = @sqrt(velocity.x() * velocity.x() + velocity.y() * velocity.y());
+    return velocity.x() * @cos(yaw) + velocity.y() * @sin(yaw) < -0.1 * speed;
+}
+
 /// Advance the running stride by the ground covered this frame.
 fn run(reaction: *Reaction, velocity: math.Vec3, step_s: f32, stride_m: f32) void {
     assert(step_s >= 0);
     assert(stride_m > 0);
     assert(velocity.isFinite());
-    const forward = velocity.x() * @cos(reaction.pose.yaw) + velocity.y() * @sin(reaction.pose.yaw);
     const speed = @sqrt(velocity.x() * velocity.x() + velocity.y() * velocity.y());
     // Backing away runs the stride in reverse.
-    const signed = if (forward < -0.1 * speed) -speed else speed;
+    const signed = if (backsAway(velocity, reaction.pose.yaw)) -speed else speed;
     const turn = 2.0 * std.math.pi;
     reaction.stride_angle = @mod(reaction.stride_angle + signed * step_s / stride_m * turn, turn);
     const target = @min(speed / FULL_STRIDE_MPS, 1.0);
     // Ease in and out, so starting and stopping do not snap the legs.
-    reaction.stride_size += (target - reaction.stride_size) * (1.0 - @exp(-12.0 * step_s));
+    reaction.stride_size += (target - reaction.stride_size) * eased(12, step_s);
 }
 
 /// A peer's drawn position and facing for this frame.
-const Pose = struct { position: math.Vec3, yaw: f32 };
+const Pose = struct { position: math.Vec3, yaw: f32, pitch: f32 };
 
 /// Farther than any player moves in one tick (walking is ~7 m/s, so
 /// ~5 cm per tick; a fall is well under 1 m). A larger jump between
@@ -531,13 +687,14 @@ fn blendedPose(
 fn between(before: *const snapshot.PlayerSnapshot, after: *const snapshot.PlayerSnapshot, alpha: f32) Pose {
     assert(alpha >= 0);
     assert(alpha <= 1);
-    const latest: Pose = .{ .position = after.transform.position, .yaw = after.look_yaw };
+    const latest: Pose = .{ .position = after.transform.position, .yaw = after.look_yaw, .pitch = after.look_pitch };
     if (before.health == 0) return latest;
     const from = before.transform.position;
     if (from.sub(latest.position).length() > MAX_BLEND_DISTANCE_M) return latest;
     return .{
         .position = from.lerp(latest.position, alpha),
         .yaw = gfx_camera.lerpAngleShortest(before.look_yaw, latest.yaw, alpha),
+        .pitch = std.math.lerp(before.look_pitch, latest.pitch, alpha),
     };
 }
 
@@ -559,11 +716,18 @@ fn instanceOf(reaction: *const Reaction, tint: [3]f32, now_ns: u64) shaders.Peer
     // At least a hair above 0, which the shader reads as alive.
     const dead_s = if (reaction.death_ns != 0) @max(secondsSince(reaction.death_ns, now_ns), 1e-4) else gathering(reaction, now_ns);
 
+    const motion = &reaction.motion;
+    // Two seconds a breath.
+    const breath = @sin(@as(f32, @floatFromInt(now_ns / std.time.ns_per_ms % 2000)) * std.math.pi / 1000 + motion.breath);
+
     return .{
         .centre = math.Vec4.fromVec3(pose.position, dead_s),
         .facing = math.Vec4.init(reaction.size * @cos(pose.yaw), reaction.size * @sin(pose.yaw), reaction.stride_angle, reaction.stride_size),
         .color = math.Vec4.init(tint[0], tint[1], tint[2], flash),
         .push = math.Vec4.fromVec3(reaction.push, reaction.dip orelse if (reaction.shielded) 1.0 else 0.0),
+        .body = math.Vec4.init(angleBetween(pose.yaw, motion.feet_yaw), motion.lean[0], motion.lean[1], motion.air),
+        .arms = math.Vec4.init(pose.pitch, motion.kick, progress(motion.reload_ns, RELOAD_SECONDS, now_ns), progress(motion.swing_ns, SWING_SECONDS, now_ns)),
+        .more = math.Vec4.init(progress(motion.toss_ns, TOSS_SECONDS, now_ns), motion.crouch, breath, if (motion.sniper) 1 else 0),
     };
 }
 
@@ -852,6 +1016,36 @@ test "produce blends each peer by id, and snaps a respawn" {
     try testing.expectEqual(@as(u32, 2), frame.instance_count);
     try testing.expectApproxEqAbs(@as(f32, 4.02), frame.instances[0].centre.x(), 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 15.0), frame.instances[1].centre.x(), 1e-6);
+}
+
+test "a reload and a throw play once from what the snapshot says, and end" {
+    // A client learns of both only from flags: the reload from its bit, and
+    // the throw from one grenade less.
+    var frame: PeerFrame = undefined;
+    peerFrameInitInPlace(&frame);
+    var snap = emptySnapshot();
+    snap.player_count = 2;
+    snap.player_ids[0] = snapshot.PLAYER_ID_HOST;
+    snap.player_ids[1] = 4;
+    snap.players[1].health = 115;
+    snap.players[1].flags = snapshot.packGrenades(2);
+    var inputs = testInputs(&snap, &snap, 0);
+    produce(&frame, inputs);
+    try testing.expectEqual(@as(f32, 0), frame.instances[0].more.x()); // Two in hand is no throw.
+
+    snap.players[1].flags = snapshot.packGrenades(1) | snapshot.PLAYER_FLAG_RELOADING;
+    produce(&frame, inputs);
+    inputs.now_ns += 300 * std.time.ns_per_ms;
+    produce(&frame, inputs);
+    try testing.expectApproxEqAbs(0.3 / RELOAD_SECONDS, frame.instances[0].arms.z(), 1e-3);
+    try testing.expectApproxEqAbs(0.3 / TOSS_SECONDS, frame.instances[0].more.x(), 1e-3);
+    try testing.expectEqual(@as(f32, 0), frame.instances[0].arms.w());
+
+    snap.players[1].flags = snapshot.packGrenades(1);
+    inputs.now_ns += 300 * std.time.ns_per_ms;
+    produce(&frame, inputs);
+    try testing.expectEqual(@as(f32, 0), frame.instances[0].arms.z());
+    try testing.expectEqual(@as(f32, 0), frame.instances[0].more.x());
 }
 
 test "a hit flashes, a kill leaves a wreck where the peer stood, then clears" {

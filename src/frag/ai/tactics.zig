@@ -4,8 +4,12 @@
 //! share these minds, so a map is scored by the bots people meet on it.
 //!
 //! The bots see only what is in front of them and not behind cover, react
-//! late, and miss more at range. When hurt they run to the nearest place
-//! the other player cannot see, heal there, and come back.
+//! late, and miss more at range. When hurt or out of rounds they run to the
+//! nearest place the other player cannot see, recover there, and come back.
+//!
+//! Someone who slips out of sight is not forgotten. A bot keeps its aim on
+//! where they went, and only on that: it never knows where they really are.
+//! So moving on after breaking away beats coming back the same way.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -33,16 +37,53 @@ pub const LOOK_TICKS: u32 = 4;
 const VIEW_COSINE: f32 = 0.574;
 /// Between seeing someone and shooting at them.
 const REACTION_TICKS: u32 = HZ / 4;
-/// The aim trails the target by this much, so moving sideways helps.
-pub const AIM_LAG_TICKS: u32 = 16;
-/// Spread of the aim around the target. One degree keeps most shots on a
-/// body at 15 m and about a third at 40 m.
-const AIM_ERROR_RAD: f32 = 0.0175;
+/// The aim goes to where the target was this long ago, and the hand trails
+/// that a little more, so moving sideways helps.
+pub const AIM_LAG_TICKS: u32 = 8;
+/// Spread of the aim around the target, once it has settled.
+const AIM_ERROR_RAD: f32 = 0.034;
 const AIM_DRIFT_TICKS: u32 = HZ / 4;
+/// Share of the way to its next error that the aim drifts in a tick.
+const AIM_DRIFT_SHARE: f32 = 0.06;
+/// The first shots at someone go wider by this factor, which wears off. They
+/// warn people before they hurt them.
+const AIM_HASTE: f32 = 1.2;
+const AIM_HASTE_TICKS: u32 = HZ;
+/// The trigger is pulled with the crosshair this close to where the bot
+/// means to shoot, or on about half a body if that is less.
+const FIRE_WIDTH_M: f32 = 0.35;
+const FIRE_ANGLE_MIN_RAD: f32 = 0.012;
+/// How fast the hand moves (`ai_bot.Hand`): onto an enemy, onto a place that
+/// one may come from, and while looking around.
+const AIM_QUICKNESS: f32 = 18;
+const WATCH_QUICKNESS: f32 = 11;
+const LOOK_QUICKNESS: f32 = 6;
+/// The aim stays this long on where someone went out of sight.
+const WATCH_TICKS: u32 = 3 * HZ;
+/// Someone who goes out of sight is taken to run on for this long.
+const GUESS_S: f32 = 0.35;
+/// Nobody runs faster than this, so anything above it was a respawn.
+const GUESS_SPEED_MAX_M_S: f32 = 9;
+/// This close, and with a clear view of it, an empty place is empty.
+const EMPTY_M: f32 = 5;
+/// Being ready for someone where they left takes this off the reaction.
+const READY_TICKS: u32 = HZ * 3 / 10;
+/// Attention that a noise gets.
+const HEED_TICKS: u32 = HZ * 3 / 4;
+/// A runner looks this far along its route, which is round the next corner.
+const LOOK_AHEAD_M: f32 = 5;
 /// Being shot tells a player where the shooter is for this long.
 const ALERT_TICKS: u32 = HZ;
 const CHASE_REPLAN_TICKS: u32 = HZ / 2;
 const STRAFE_DISTANCE_M: f32 = 6;
+/// How long a bot dodges one way. Uneven, so nobody can lead it by rhythm.
+const DODGE_TICKS_MIN: u32 = HZ / 4;
+const DODGE_TICKS_MAX: u32 = HZ * 3 / 4;
+/// How far a holder leaves its post to dodge.
+const POST_LEASH_M: f32 = 1;
+/// Room a sideways step needs, and the deepest step down it may lead to.
+const STEP_ROOM_M: f32 = 1.2;
+const STEP_DOWN_M: f32 = 0.6;
 /// A rusher this close goes in for a melee instead of moving sideways.
 const CHARGE_DISTANCE_M: f32 = 4.5;
 /// Swinging pays off from here: most of the dash, then the reach.
@@ -250,8 +291,15 @@ pub const Scene = struct {
     foe_lagged: math.Vec3,
     /// Left in this bot's rifle.
     rounds: u8,
+    /// Its rifle cannot shoot until the new magazine is in.
+    reloading: bool,
+    /// A grenade about to go off beside it, and seen.
+    danger: ?math.Vec3,
     t: u32,
 };
+
+/// The way a bot moves while it shoots.
+const Dodge = enum { left, right, onward };
 
 /// What a bot sets out to do with a life.
 pub const Plan = struct {
@@ -282,8 +330,15 @@ pub const Mind = struct {
     /// Has somewhere to hide and is going there or waiting there.
     hiding: bool,
     cover_after: u32,
-    /// Where the other player's eye was when last seen or felt.
+    /// Where the other player's eye was when last seen, felt or heard. A
+    /// little further on if they ran out of sight.
     threat: math.Vec3,
+    /// How fast they moved when last seen.
+    threat_velocity: math.Vec3,
+    /// The aim stays on `threat` until then, though nobody is in view.
+    watch_until: u32,
+    /// When the other player went out of sight. Null once that is over.
+    lost_at: ?u32,
     chase_after: u32,
     born: u32,
     /// Tick the other player came into view, null while out of sight.
@@ -291,7 +346,14 @@ pub const Mind = struct {
     /// Only the other player's head shows, so that is what to shoot at.
     head_only: bool,
     alert_until: u32,
+    /// Where the aim is off, and where that drifts to.
     aim_error: [2]f32,
+    aim_error_next: [2]f32,
+    hand: ai_bot.Hand,
+    dodge: Dodge,
+    dodge_until: u32,
+    /// Where a holder stands, once it is there.
+    post: math.Vec3,
 
     /// Start a life at `position`. `random` carries over from the last one.
     pub fn enter(self: *Mind, position: math.Vec3, plan: Plan, t: u32) void {
@@ -309,12 +371,20 @@ pub const Mind = struct {
         self.hiding = false;
         self.cover_after = 0;
         self.threat = position;
+        self.threat_velocity = math.Vec3.zero;
+        self.watch_until = 0;
+        self.lost_at = null;
         self.chase_after = 0;
         self.born = t;
         self.seen_since = null;
         self.head_only = false;
         self.alert_until = 0;
         self.aim_error = .{ 0, 0 };
+        self.aim_error_next = .{ 0, 0 };
+        self.hand = .still;
+        self.dodge = .onward;
+        self.dodge_until = 0;
+        self.post = position;
     }
 
     /// Being hit tells a bot where the shot came from.
@@ -322,7 +392,26 @@ pub const Mind = struct {
         assert(eye.isFinite());
         assert(t >= self.born);
         self.alert_until = t + ALERT_TICKS;
+        self.watch_until = t + ALERT_TICKS;
         self.threat = eye;
+    }
+
+    /// A noise turns a bot's head. It still has to see who made it.
+    pub fn hear(self: *Mind, at: math.Vec3, t: u32) void {
+        assert(at.isFinite());
+        assert(self.seen_since == null);
+        self.threat = at;
+        self.lost_at = null;
+        self.watch_until = t + HEED_TICKS;
+    }
+
+    /// Whether the other player went out of sight between `from` and `to`
+    /// ticks ago.
+    pub fn lostBetween(self: *const Mind, t: u32, from: u32, to: u32) bool {
+        assert(from < to);
+        const lost = self.lost_at orelse return false;
+        assert(t >= lost);
+        return t - lost >= from and t - lost < to;
     }
 
     /// Look around, then choose this tick's keys and mouse movement.
@@ -333,18 +422,15 @@ pub const Mind = struct {
         const push = travel(self, scene);
         var command = input_state.zero_command;
         if (self.seen_since) |since| {
-            const aim = ai_bot.aimAt(scene.me, aimPoint(self, scene));
-            command.mouse_delta_x = aim.dx;
-            command.mouse_delta_y = aim.dy;
+            const point = aimPoint(self, scene, scene.t - since);
+            self.hand.turn(&command, scene.me, point, AIM_QUICKNESS);
             if (scene.t - since >= REACTION_TICKS) {
-                command.fire = aim.fire;
+                command.fire = @intFromBool(onTarget(scene.me, point));
                 command.melee = @intFromBool(inSwingReach(scene));
             }
         } else {
-            const aim = ai_bot.aimAt(scene.me, pawn.eyePosition(scene.me).add(watch(self, scene, push)));
-            // Turn at a third of the speed of a snap onto a target.
-            command.mouse_delta_x = aim.dx / 3;
-            command.mouse_delta_y = aim.dy / 3;
+            const quickness: f32 = if (self.watching(scene.t)) WATCH_QUICKNESS else LOOK_QUICKNESS;
+            self.hand.turn(&command, scene.me, pawn.eyePosition(scene.me).add(watch(self, scene, push)), quickness);
             // In a quiet moment, so the next fight starts with a full rifle.
             const quiet = scene.t >= self.alert_until;
             command.handling.reload = quiet and scene.rounds <= RELOAD_BELOW_ROUNDS;
@@ -352,12 +438,30 @@ pub const Mind = struct {
         pathing.steerCommand(&command, scene.me, push);
         return command;
     }
+
+    /// Whether its eyes are on where somebody may be.
+    fn watching(self: *const Mind, t: u32) bool {
+        assert(self.alert_until <= t + ALERT_TICKS);
+        assert(self.watch_until <= t + WATCH_TICKS);
+        return self.hiding or t < self.watch_until;
+    }
 };
+
+/// Whether a shot now would go about where the bot means it to.
+pub fn onTarget(me: *const pawn.Player, point: math.Vec3) bool {
+    const distance = @max(point.sub(pawn.eyePosition(me)).length(), 0.1);
+    comptime assert(FIRE_ANGLE_MIN_RAD < ai_bot.FIRE_ANGLE_THRESHOLD_RAD);
+    const width = std.math.clamp(FIRE_WIDTH_M / distance, FIRE_ANGLE_MIN_RAD, ai_bot.FIRE_ANGLE_THRESHOLD_RAD);
+    assert(std.math.isFinite(width));
+    return ai_bot.aimErrorRad(me, point) < width;
+}
 
 /// Update whether the other player is in view.
 fn look(self: *Mind, scene: *const Scene) void {
     assert(scene.t > 0);
     if (!scene.foe_alive) {
+        // Whoever it saw is dead, so there is nobody to wait for.
+        if (self.seen_since != null) self.lost_at = null;
         self.seen_since = null;
         return;
     }
@@ -372,19 +476,47 @@ fn look(self: *Mind, scene: *const Scene) void {
     const body = noticed and clearBetween(scene.ground.bvh, eye, chest);
     const visible = body or (noticed and clearBetween(scene.ground.bvh, eye, pawn.eyePosition(scene.foe)));
     if (!visible) {
-        self.seen_since = null;
+        if (self.seen_since != null) lose(self, scene);
+        // Nobody there after all. That takes a moment to be sure of.
+        const near = self.threat.sub(eye).length() < EMPTY_M and !self.lostBetween(scene.t, 0, HZ / 2);
+        if (near and scene.t >= self.alert_until and clearBetween(scene.ground.bvh, eye, self.threat)) self.watch_until = scene.t;
         return;
     }
     self.head_only = !body;
     self.threat = pawn.eyePosition(scene.foe);
-    if (self.seen_since == null) self.seen_since = scene.t;
+    const velocity = scene.foe.position.sub(scene.foe_lagged).scale(HZ / @as(f32, AIM_LAG_TICKS - 1));
+    self.threat_velocity = if (velocity.length() <= GUESS_SPEED_MAX_M_S) velocity else math.Vec3.zero;
+    if (self.seen_since == null) {
+        // It was waiting for them right here.
+        const ready = self.lost_at != null and self.watching(scene.t);
+        self.seen_since = if (ready) @max(scene.t -| READY_TICKS, self.born) else scene.t;
+    }
+    self.lost_at = null;
+}
+
+/// The other player went behind something. Guess that they ran on, as far
+/// as a look past the corner would show.
+fn lose(self: *Mind, scene: *const Scene) void {
+    assert(self.seen_since != null);
+    assert(self.threat.isFinite());
+    self.seen_since = null;
+    self.lost_at = scene.t;
+    self.watch_until = scene.t + WATCH_TICKS;
+    const flat = math.Vec3.init(self.threat_velocity.x(), self.threat_velocity.y(), 0);
+    const guess = self.threat.add(flat.scale(GUESS_S));
+    if (clearBetween(scene.ground.bvh, self.threat, guess)) self.threat = guess;
 }
 
 /// Where to look when nobody is in view, as an offset from the eye.
 fn watch(self: *const Mind, scene: *const Scene, push: pathing.Steer) math.Vec3 {
     assert(scene.ground.map.spawns.len > 1);
-    if (scene.t < self.alert_until) return scene.foe.position.sub(scene.me.position).add(math.Vec3.init(0, 0, 0.01));
-    if (self.hiding) return self.threat.sub(pawn.eyePosition(scene.me)).add(math.Vec3.init(0, 0, 0.01));
+    if (self.watching(scene.t)) return self.threat.sub(pawn.eyePosition(scene.me)).add(math.Vec3.init(0, 0, 0.01));
+    // Eyes on the next corner, not on the wall before it.
+    if (pathing.placeAhead(&self.walker, scene.ground.routes, scene.me.position, LOOK_AHEAD_M)) |place| {
+        const way = place.sub(scene.me.position);
+        // The end of the route is under its feet soon, which is no view.
+        if (way.x() * way.x() + way.y() * way.y() > 1) return way;
+    }
     if (push.x != 0 or push.y != 0) return math.Vec3.init(push.x * 10, push.y * 10, 0);
     // Standing still: sweep across the way the other side has to come.
     const spawns = scene.ground.map.spawns;
@@ -405,13 +537,17 @@ fn inSwingReach(scene: *const Scene) bool {
     return way.x() * @cos(scene.me.yaw) + way.y() * @sin(scene.me.yaw) > 0.9 * flat;
 }
 
-fn aimPoint(self: *Mind, scene: *const Scene) math.Vec3 {
+/// Where to aim at someone who has been in view for `seen_ticks`.
+fn aimPoint(self: *Mind, scene: *const Scene, seen_ticks: u32) math.Vec3 {
     if (scene.t % AIM_DRIFT_TICKS == 0) {
+        const left = 1 - @min(@as(f32, @floatFromInt(seen_ticks)) / AIM_HASTE_TICKS, 1);
+        const spread = AIM_ERROR_RAD * (1 + AIM_HASTE * left);
         // Two uniform draws make a triangular spread, close to a normal one.
-        for (&self.aim_error) |*value| {
-            value.* = AIM_ERROR_RAD * 1.22 * (rng.next_range_f32(&self.random, -1, 1) + rng.next_range_f32(&self.random, -1, 1));
+        for (&self.aim_error_next) |*value| {
+            value.* = spread * 1.22 * (rng.next_range_f32(&self.random, -1, 1) + rng.next_range_f32(&self.random, -1, 1));
         }
     }
+    for (&self.aim_error, self.aim_error_next) |*value, next| value.* += (next - value.*) * AIM_DRIFT_SHARE;
     const height: f32 = if (self.head_only) pawn.HEAD_CENTER_Z_OFFSET_M else pawn.BODY_CENTER_Z_OFFSET_M;
     const seen = scene.foe_lagged.add(math.Vec3.init(0, 0, height));
     const way = seen.sub(pawn.eyePosition(scene.me));
@@ -428,6 +564,11 @@ fn checkHealth(self: *Mind, scene: *const Scene) void {
     assert(scene.hp > 0);
     assert(scene.hp <= vitals.MAX_HP);
     if (!self.hurt) {
+        if (self.hiding and !scene.reloading) {
+            // The new magazine is in.
+            self.hiding = false;
+            self.walker.goal = null;
+        }
         // With any shield left it stays in the fight.
         if (scene.hp > vitals.BODY_HP) return;
         self.hurt = true;
@@ -444,7 +585,7 @@ fn checkHealth(self: *Mind, scene: *const Scene) void {
 
 /// The way to cover, or null to fight on because there is none in reach.
 fn retreat(self: *Mind, scene: *const Scene) ?pathing.Steer {
-    assert(self.hurt);
+    assert(self.hurt or scene.reloading);
     const engaged = self.seen_since != null;
     // Turning away from someone this close only helps them.
     if (engaged and self.threat.sub(scene.me.position).length() < STRAFE_DISTANCE_M) {
@@ -511,25 +652,76 @@ fn hiddenFrom(bvh: *const accel.Bvh, eye: math.Vec3, position: math.Vec3) bool {
     return !clearBetween(bvh, eye, position.add(shoulder)) and !clearBetween(bvh, eye, position.sub(shoulder));
 }
 
-/// Close up, everyone moves sideways to be harder to hit, except that a
-/// rusher charges the last stretch.
-fn sidestep(self: *const Mind, scene: *const Scene) ?pathing.Steer {
+/// Everyone moves sideways close up, to be harder to hit. Further off a
+/// rusher closes in, and the others dodge between two stretches of the way.
+/// A rusher charges the last stretch. Null to go on along the route.
+fn sidestep(self: *Mind, scene: *const Scene) ?pathing.Steer {
     assert(self.seen_since != null);
     const way = scene.foe.position.sub(scene.me.position);
     const flat = @sqrt(way.x() * way.x() + way.y() * way.y());
     assert(std.math.isFinite(flat));
-    if (flat >= STRAFE_DISTANCE_M or flat <= 0.5) return null;
-    // Turning in the middle of a jump over open air ends in it.
-    if (scene.ground.map.death_below != null and !scene.me.on_ground) return null;
+    const close = flat < STRAFE_DISTANCE_M;
+    if (flat <= 0.5 or (!close and self.style == .rusher)) return null;
+    // A route may be in the middle of a jump, over open air even.
+    if (!scene.me.on_ground) return null;
     const charging = self.style == .rusher and flat < CHARGE_DISTANCE_M and !self.head_only and @abs(way.z()) < 0.6;
     const ahead = math.Vec3.init(way.x() / flat, way.y() / flat, 0);
     if (charging and !leadsOver(scene, ahead)) return .{ .x = ahead.x(), .y = ahead.y(), .jump = false, .arrived = false };
-    const turn: f32 = if ((scene.t / (HZ / 2)) % 2 == 0) self.handed else -self.handed;
-    const aside = math.Vec3.init(-ahead.y() * turn, ahead.x() * turn, 0);
-    // Beside an edge it keeps to the other side, and on a ledge with one on
-    // both it goes on along its route.
-    for ([_]math.Vec3{ aside, aside.neg() }) |push| {
-        if (!leadsOver(scene, push)) return .{ .x = push.x(), .y = push.y(), .jump = false, .arrived = false };
+    if (scene.t >= self.dodge_until) pickDodge(self, scene.t, close);
+    if (self.dodge == .onward) return null;
+    const left = math.Vec3.init(-ahead.y(), ahead.x(), 0);
+    if (!close and self.style == .holder and self.in_lane and self.walker.goal == null) {
+        const strayed = scene.me.position.sub(self.post);
+        const aside = strayed.x() * left.x() + strayed.y() * left.y();
+        if (@abs(aside) > POST_LEASH_M) self.dodge = if (aside > 0) .right else .left;
+    }
+    const push = if (self.dodge == .left) left else left.neg();
+    if (hasRoom(scene, push)) return .{ .x = push.x(), .y = push.y(), .jump = false, .arrived = false };
+    // Beside a wall or an edge it keeps to the other side, and between two
+    // of them it goes on along its route.
+    self.dodge = if (self.dodge == .left) .right else .left;
+    if (hasRoom(scene, push.neg())) return .{ .x = -push.x(), .y = -push.y(), .jump = false, .arrived = false };
+    self.dodge = .onward;
+    return null;
+}
+
+/// Which way to move next in a fight, and for how long.
+fn pickDodge(self: *Mind, t: u32, close: bool) void {
+    assert(t >= self.dodge_until);
+    comptime assert(DODGE_TICKS_MIN < DODGE_TICKS_MAX);
+    self.dodge_until = t + DODGE_TICKS_MIN + rng.next_u32_below(&self.random, DODGE_TICKS_MAX - DODGE_TICKS_MIN);
+    if (!close and rng.next_u32_below(&self.random, 2) == 0) {
+        self.dodge = .onward;
+        return;
+    }
+    // Usually the other way than last time.
+    if (rng.next_u32_below(&self.random, 4) != 0) self.handed = -self.handed;
+    self.dodge = if (self.handed > 0) .left else .right;
+}
+
+/// Whether a step along `push` stays on this floor and meets no wall.
+fn hasRoom(scene: *const Scene, push: math.Vec3) bool {
+    assert(@abs(push.length() - 1) < 1e-3);
+    const from = scene.me.position;
+    const spot = from.add(push.scale(STEP_ROOM_M));
+    if (!clearBetween(scene.ground.bvh, from, spot)) return false;
+    const reach = pawn.PLAYER_HEIGHT * 0.5 + STEP_DOWN_M;
+    assert(std.math.isFinite(spot.z()));
+    return accel.traceRay(scene.ground.bvh, math.Ray.init(spot, math.Vec3.z_axis.neg()), reach).hit;
+}
+
+/// Run from a grenade by the straightest way that has room.
+fn flee(scene: *const Scene, danger: math.Vec3) ?pathing.Steer {
+    assert(danger.isFinite());
+    if (!scene.me.on_ground) return null;
+    const way = scene.me.position.sub(danger);
+    const flat = @sqrt(way.x() * way.x() + way.y() * way.y());
+    assert(std.math.isFinite(flat));
+    const x: f32 = if (flat > 0.1) way.x() / flat else 1;
+    const y: f32 = if (flat > 0.1) way.y() / flat else 0;
+    for ([_]f32{ 0, 0.8, -0.8, 1.5, -1.5 }) |angle| {
+        const push = math.Vec3.init(x * @cos(angle) - y * @sin(angle), x * @sin(angle) + y * @cos(angle), 0);
+        if (hasRoom(scene, push)) return .{ .x = push.x(), .y = push.y(), .jump = false, .arrived = false };
     }
     return null;
 }
@@ -554,7 +746,9 @@ fn travel(self: *Mind, scene: *const Scene) pathing.Steer {
     assert(scene.hp <= vitals.MAX_HP);
     const still: pathing.Steer = .{ .x = 0, .y = 0, .jump = false, .arrived = false };
     checkHealth(self, scene);
-    if (self.hurt) if (retreat(self, scene)) |push| return push;
+    if (scene.danger) |danger| if (flee(scene, danger)) |push| return push;
+    // Without rounds there is nothing to stay for.
+    if (self.hurt or (scene.reloading and (self.hiding or self.seen_since != null))) if (retreat(self, scene)) |push| return push;
     const engaged = self.seen_since != null;
     if (engaged) if (sidestep(self, scene)) |push| return push;
     switch (self.style) {
@@ -581,6 +775,7 @@ fn travel(self: *Mind, scene: *const Scene) pathing.Steer {
         // Attackers go back and forth between the lane and the enemy.
         self.in_lane = self.style == .holder or !self.in_lane;
         self.hold_until = scene.t + HOLD_TICKS;
+        self.post = scene.me.position;
     }
     return push;
 }

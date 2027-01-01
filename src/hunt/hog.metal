@@ -74,12 +74,13 @@ constant float HOG_HEAT[6] = { 0.72, 0.50, 0.95, 0.45, 1.00, 0.55 };
 
 // Another hunter: a dark suit, plates in a color of their own and a visor.
 static void wear_suit(thread VsPeerOut& out, float material, float3 color, float dead) {
-    bool visor = material == 2.0;
+    // Below the suit are the lights and the metal of `bot_proxy.Material`.
+    bool visor = material == 2.0, light = material == -1.0;
     // `ink` colors are what a screen shows, and the tint is light.
     float3 plates = pow(color, 1.0 / 2.2);
-    out.tint = material == 0.0 ? ink(0x26343d) : visor ? ink(0xfff6e2) : plates;
+    out.tint = material == 0.0 ? ink(0x26343d) : material == -2.0 ? ink(0x56636b) : visor ? ink(0xfff6e2) : plates;
     out.heat = visor ? 0.95 : 0.80;
-    out.glow = dead > 0.0 ? 0.9 * exp(-9.0 * dead) : visor ? 1.0 : 0.0;
+    out.glow = dead > 0.0 ? 0.9 * exp(-9.0 * dead) : visor || light ? 1.0 : 0.0;
 }
 
 static void wear(thread VsPeerOut& out, float material, PeerInstance peer) {

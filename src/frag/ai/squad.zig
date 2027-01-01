@@ -7,6 +7,9 @@
 //! shoot at the same person and the rest move. They also tell each other
 //! where someone was last seen, the way a team talks.
 //!
+//! They hear shots and running feet nearby, get away from grenades, and
+//! throw their own at whoever just went into cover.
+//!
 //! With teams, bots fight everyone on the other side, bots included, and
 //! only share what their own side has seen. Without, they all go after the
 //! people.
@@ -19,6 +22,7 @@ const assert = std.debug.assert;
 
 const input_state = @import("../../game/input_state.zig");
 const geom = @import("../../geom/comptime.zig");
+const grenade = @import("../../sim/systems/grenade.zig");
 const limits = @import("../../limits.zig");
 const math = @import("../../core/math.zig");
 const pathing = @import("routes.zig");
@@ -45,10 +49,33 @@ const WARNING_TICKS: u32 = HZ * 3 / 5;
 const BURST_PAUSE_TICKS: u32 = HZ * 9 / 10;
 /// A side throws one grenade in about this long, so blasts stay events.
 const GRENADE_PAUSE_TICKS: u32 = 5 * HZ;
+/// Someone in the open can be shot. A side keeps its grenades this much
+/// longer for the ones in cover.
+const GRENADE_KEEP_TICKS: u32 = 4 * HZ;
 /// Aiming straight at someone this far away sets it off near them, and
 /// nearer than this the thrower would be in the blast.
 const GRENADE_NEAR_M: f32 = 9;
 const GRENADE_FAR_M: f32 = 17;
+/// Someone who went into cover this long ago is still behind it, as far as
+/// anyone can tell.
+const FLUSH_TICKS_MIN: u32 = HZ * 3 / 10;
+const FLUSH_TICKS_MAX: u32 = 2 * HZ;
+/// A grenade that stops this far short of them still makes them move.
+const FLUSH_SHORT_M: f32 = 2.5;
+/// A bot runs from a grenade this close, once it has had time to notice that
+/// it landed.
+const DANGER_M: f32 = grenade.BLAST_RADIUS_M;
+const DANGER_REACTION_TICKS: u16 = HZ / 4;
+/// How far a bot hears a shot, and feet that run. People hear both up to
+/// 32 m away, but they do not turn to every one of them.
+const SHOT_HEARD_M: f32 = 24;
+const STEPS_HEARD_M: f32 = 10;
+const STEPS_SPEED_MIN_M_S: f32 = 2;
+/// Between two noises that a bot turns to.
+const SHOT_PAUSE_TICKS: u32 = 2 * HZ;
+const STEPS_PAUSE_TICKS: u32 = HZ;
+/// Ears tell a direction, and not to the centimetre.
+const HEARING_ERROR_M: f32 = 1;
 /// A callout older than this is no longer worth following.
 const CALLOUT_TICKS: u32 = 12 * HZ;
 /// Further than anyone moves in a tick, so the bot was put somewhere.
@@ -85,6 +112,8 @@ const Member = struct {
     order: ?Order,
     turn_until: u32,
     next_burst: u32,
+    /// When it next turns to a noise.
+    listen_after: u32,
 };
 
 /// Where a side last saw an enemy, and when.
@@ -96,7 +125,9 @@ pub const Squad = struct {
     peer_players: *const peers.PeerPlayers,
     /// The player at this machine.
     host: *const pawn.Player,
+    host_weapon: *const weapons.Weapon,
     health: *const vitals.HealthState,
+    grenades: *const grenade.Grenades,
     /// Bots take the player slots from here on; people have those below.
     first_slot: u32,
     count: u32,
@@ -113,6 +144,10 @@ pub const Squad = struct {
     /// Where each fighter was over the last few ticks.
     trails: [MAX_FIGHTERS][tactics.AIM_LAG_TICKS]math.Vec3,
     here: [MAX_FIGHTERS]bool,
+    /// Rounds each fighter had fired by the last tick, and when they last
+    /// fired one. 0 is never.
+    fired: [MAX_FIGHTERS]u32,
+    fired_at: [MAX_FIGHTERS]u32,
     tick: u32,
     /// By `teams.Side`.
     sightings: [2]Sighting,
@@ -125,7 +160,9 @@ pub const Squad = struct {
         ground: *const tactics.Ground,
         peer_players: *const peers.PeerPlayers,
         host: *const pawn.Player,
+        host_weapon: *const weapons.Weapon,
         health: *const vitals.HealthState,
+        grenades: *const grenade.Grenades,
         first_slot: u32,
         count: u32,
         teams: ?*const teams.Teams,
@@ -141,13 +178,17 @@ pub const Squad = struct {
         self.ground = options.ground;
         self.peer_players = options.peer_players;
         self.host = options.host;
+        self.host_weapon = options.host_weapon;
         self.health = options.health;
+        self.grenades = options.grenades;
         self.first_slot = options.first_slot;
         self.count = options.count;
         self.teams = options.teams;
         self.enemy_count = options.enemy_count;
         self.trails = @splat(@splat(math.Vec3.zero));
         self.here = @splat(false);
+        self.fired = @splat(0);
+        self.fired_at = @splat(0);
         self.tick = 0;
         self.planning = null;
         self.planner.initInPlace(limits.MAX_PLAN_PLACES_PER_TICK);
@@ -164,6 +205,7 @@ pub const Squad = struct {
             member.order = null;
             member.turn_until = 0;
             member.next_burst = 0;
+            member.listen_after = 0;
         }
     }
 
@@ -206,6 +248,13 @@ pub const Squad = struct {
     pub fn bot(self: *const Squad, index: u32) *const pawn.Player {
         assert(index < self.count);
         return &self.peer_players.players[self.first_slot + index];
+    }
+
+    fn weaponOf(self: *const Squad, who: u32) *const weapons.Weapon {
+        assert(who < MAX_FIGHTERS);
+        if (who == vitals.HOST_INDEX) return self.host_weapon;
+        assert(self.peer_players.state[who] == .active);
+        return &self.peer_players.weapons[who];
     }
 
     fn reloading(self: *const Squad, index: u32) bool {
@@ -386,6 +435,8 @@ pub fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.Fram
         .foe_alive = self.hunts(index, member.foe),
         .foe_lagged = self.trails[member.foe][(t + 1) % tactics.AIM_LAG_TICKS],
         .rounds = self.peer_players.weapons[slot].rounds,
+        .reloading = self.reloading(index),
+        .danger = dangerTo(self, index, me),
         .t = t,
     });
     if (member.mind.seen_since) |since| {
@@ -394,8 +445,8 @@ pub fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.Fram
             command.fire = 0;
             command.melee = 0;
         }
-    }
-    if (command.fire > 0.5 and t < member.turn_until) command.grenade = @intFromBool(throwNow(self, index, me, foe, t));
+    } else if (coverIsWorthOne(self, index, me, t)) command.grenade = @intFromBool(throwNow(self, index, me, member.mind.threat, t));
+    if (command.fire > 0.5 and t < member.turn_until) command.grenade = @intFromBool(throwNow(self, index, me, foe.position, t -| GRENADE_KEEP_TICKS));
     if (command.fire > 0.5) {
         if (t < member.turn_until and t >= member.next_burst) {
             member.next_burst = t + BURST_PAUSE_TICKS;
@@ -409,19 +460,35 @@ pub fn lookup(context: *anyopaque, slot: u32, tick_index: u64) ?input_state.Fram
     return command;
 }
 
-/// Whether a bot that is on target should throw instead of shoot.
-fn throwNow(self: *Squad, index: u32, me: *const pawn.Player, foe: *const pawn.Player, t: u32) bool {
+/// Whether a bot aims at the edge that somebody just went behind, where a
+/// grenade makes them come out again.
+fn coverIsWorthOne(self: *const Squad, index: u32, me: *const pawn.Player, t: u32) bool {
+    const mind = &self.members[index].mind;
+    assert(mind.seen_since == null);
+    if (mind.hurt or !mind.lostBetween(t, FLUSH_TICKS_MIN, FLUSH_TICKS_MAX)) return false;
+    if (!tactics.onTarget(me, mind.threat)) return false;
+    const eye = pawn.eyePosition(me);
+    const way = mind.threat.sub(eye);
+    const distance = way.length();
+    assert(std.math.isFinite(distance));
+    if (distance <= FLUSH_SHORT_M) return false;
+    return tactics.clearBetween(self.ground.bvh, eye, eye.add(way.scale(1 - FLUSH_SHORT_M / distance)));
+}
+
+/// Whether a bot that aims at `target` should throw a grenade there, if its
+/// side could throw one by `due`.
+fn throwNow(self: *Squad, index: u32, me: *const pawn.Player, target: math.Vec3, due: u32) bool {
     assert(index < self.count);
     const side = @backingInt(self.sideOf(index));
-    if (t < self.next_grenade[side]) return false;
+    if (due < self.next_grenade[side]) return false;
     if (self.peer_players.weapons[self.first_slot + index].grenades == 0) return false;
-    const way = foe.position.sub(me.position);
+    const way = target.sub(me.position);
     const flat = @sqrt(way.x() * way.x() + way.y() * way.y());
     assert(std.math.isFinite(flat));
     if (flat < GRENADE_NEAR_M or flat > GRENADE_FAR_M or @abs(way.z()) > 1.5) return false;
     // Uneven, so nobody can count the seconds.
     const random = &self.members[index].mind.random;
-    self.next_grenade[side] = t + GRENADE_PAUSE_TICKS / 2 + rng.next_u32_below(random, GRENADE_PAUSE_TICKS);
+    self.next_grenade[side] = self.tick + GRENADE_PAUSE_TICKS / 2 + rng.next_u32_below(random, GRENADE_PAUSE_TICKS);
     return true;
 }
 
@@ -447,23 +514,15 @@ fn notice(self: *Squad, index: u32, me: *const pawn.Player, hp: u16, t: u32) voi
     if (member.order == null) member.mind.spot = if (member.mind.style == .holder) null else lastSeen(self, self.sideOf(index), t);
 }
 
-/// Turn to whoever shot. Damage does not say who that was, so an unseen
-/// shooter is taken to be the nearest enemy.
+/// Turn to whoever shot, as the arrow on a person's screen tells them to.
 fn feelShot(self: *Squad, index: u32, me: *const pawn.Player, t: u32) void {
     const member = &self.members[index];
     assert(member.alive);
     assert(me.position.isFinite());
-    if (member.mind.seen_since == null) {
-        var nearest = std.math.inf(f32);
-        for (0..MAX_FIGHTERS) |other| {
-            const who: u32 = @intCast(other);
-            if (!self.hunts(index, who)) continue;
-            const distance = self.fighter(who).?.position.sub(me.position).length();
-            if (distance >= nearest) continue;
-            nearest = distance;
-            member.foe = who;
-        }
-    }
+    const attacker = self.health.last_attacker[self.first_slot + index];
+    // Nobody any more, if they left. Its own grenade hurts a bot too.
+    if (attacker >= MAX_FIGHTERS or !self.hunts(index, attacker)) return;
+    if (member.mind.seen_since == null) member.foe = attacker;
     if (!self.hunts(index, member.foe)) return;
     const foe = self.fighter(member.foe).?;
     member.mind.feel(pawn.eyePosition(foe), t);
@@ -477,10 +536,63 @@ fn lookForSomeone(self: *Squad, index: u32, t: u32) void {
     assert(member.foe < MAX_FIGHTERS);
     const alive = self.hunts(index, member.foe);
     if (alive and (member.mind.seen_since != null or t < member.mind.alert_until)) return;
+    listen(self, index, t);
     for (1..MAX_FIGHTERS + 1) |step| {
         const who: u32 = @intCast((member.foe + step) % MAX_FIGHTERS);
         if (self.hunts(index, who)) return face(member, who);
     }
+}
+
+/// Turn to the nearest noise that an enemy makes, now and then. Whoever hides
+/// or waits for someone it saw has something better to look at.
+fn listen(self: *Squad, index: u32, t: u32) void {
+    const member = &self.members[index];
+    if (t < member.listen_after or member.mind.seen_since != null) return;
+    if (member.mind.hiding or t < member.mind.watch_until) return;
+    const ear = pawn.eyePosition(self.bot(index));
+    var nearest = std.math.inf(f32);
+    var source: ?math.Vec3 = null;
+    for (0..MAX_FIGHTERS) |other| {
+        const who: u32 = @intCast(other);
+        if (!self.hunts(index, who)) continue;
+        const someone = self.fighter(who).?;
+        const shot = self.fired_at[who] != 0 and t - self.fired_at[who] <= tactics.LOOK_TICKS;
+        const speed = @sqrt(someone.velocity.x() * someone.velocity.x() + someone.velocity.y() * someone.velocity.y());
+        const runs = someone.on_ground and speed > STEPS_SPEED_MIN_M_S;
+        const reach: f32 = if (shot) SHOT_HEARD_M else if (runs) STEPS_HEARD_M else continue;
+        const at = pawn.eyePosition(someone);
+        const distance = at.sub(ear).length();
+        if (distance > reach or distance >= nearest) continue;
+        nearest = distance;
+        source = at;
+        member.listen_after = t + if (shot) SHOT_PAUSE_TICKS else STEPS_PAUSE_TICKS;
+    }
+    const at = source orelse return;
+    assert(nearest <= SHOT_HEARD_M);
+    const random = &member.mind.random;
+    const x = rng.next_range_f32(random, -HEARING_ERROR_M, HEARING_ERROR_M);
+    const y = rng.next_range_f32(random, -HEARING_ERROR_M, HEARING_ERROR_M);
+    member.mind.hear(at.add(math.Vec3.init(x, y, 0)), t);
+}
+
+/// The nearest grenade that is about to hurt this bot and that it can see.
+fn dangerTo(self: *const Squad, index: u32, me: *const pawn.Player) ?math.Vec3 {
+    assert(index < self.count);
+    assert(self.grenades.count <= self.grenades.live.len);
+    const slot = self.first_slot + index;
+    var nearest = DANGER_M;
+    var danger: ?math.Vec3 = null;
+    for (self.grenades.live[0..self.grenades.count]) |*live| {
+        if (live.burst or !live.lit or live.left > grenade.FUSE_TICKS - DANGER_REACTION_TICKS) continue;
+        const owner = vitals.healthIndexForId(live.owner);
+        if (owner != slot and self.teams != null and teams.allied(self.teams, owner, slot)) continue;
+        const distance = live.position.sub(me.position).length();
+        if (distance >= nearest) continue;
+        if (!tactics.clearBetween(self.ground.bvh, pawn.eyePosition(me), live.position)) continue;
+        nearest = distance;
+        danger = live.position;
+    }
+    return danger;
 }
 
 fn face(member: *Member, who: u32) void {
@@ -507,6 +619,7 @@ fn enter(self: *Squad, index: u32, me: *const pawn.Player, t: u32) void {
         member.mind.in_lane = o.direct;
     }
     member.turn_until = 0;
+    member.listen_after = 0;
     assert(member.mind.lane < self.ground.lane_count);
 }
 
@@ -532,6 +645,7 @@ fn beginTick(self: *Squad, t: u32) void {
         here.* = someone != null;
         if (someone) |player| trail[t % tactics.AIM_LAG_TICKS] = player.position;
     }
+    noteShots(self, t);
     var shooting: [MAX_FIGHTERS]u32 = @splat(0);
     for (self.members[0..self.count], 0..) |*member, index| {
         // Losing sight of someone, or running dry, gives the turn to
@@ -549,6 +663,19 @@ fn beginTick(self: *Squad, t: u32) void {
         assert(turns.* <= SHOOTERS_MAX);
     }
     self.planning = nextToPlan(self);
+}
+
+/// Notice who fired since the last tick.
+fn noteShots(self: *Squad, t: u32) void {
+    assert(t > 0);
+    assert(t == self.tick);
+    for (&self.fired, &self.fired_at, self.here, 0..) |*known, *at, here, who| {
+        if (!here) continue;
+        const total = self.weaponOf(@intCast(who)).shots_fired;
+        // It starts over with every life.
+        if (total > known.*) at.* = t;
+        known.* = total;
+    }
 }
 
 /// The bot whose search is unfinished, or else the next one after it that
@@ -586,6 +713,7 @@ fn longestWaiting(self: *const Squad, who: u32, t: u32) ?u32 {
 // =============================================================================
 
 const testing = std.testing;
+const snapshot = @import("../../core/snapshot.zig");
 
 /// A squad on a map with a player who stands still, moved by the real
 /// movement code but without weapons, so nobody dies.
@@ -596,6 +724,8 @@ const Drill = struct {
     peer_players: peers.PeerPlayers,
     health: vitals.HealthState,
     player: pawn.Player,
+    player_weapon: weapons.Weapon,
+    grenades: grenade.Grenades,
     squad: Squad,
     tick: u32,
     /// Tick each bot last pulled the trigger, and the shortest wait between
@@ -612,15 +742,23 @@ const Drill = struct {
         const map = try map_bake.bake(&self.pool, desc);
         geom.buildTree(&self.bvh, map);
         self.ground = try tactics.Ground.init(testing.allocator, map, &self.bvh);
+        self.begin(count);
+        return self;
+    }
+
+    /// Start over, on the same map because exploring one takes long.
+    fn begin(self: *Drill, count: u32) void {
+        const map = self.ground.map;
         peers.peerPlayersInitInPlace(&self.peer_players);
         vitals.healthInitInPlace(&self.health);
         pawn.initInPlace(&self.player, map.spawns[0], 0);
+        weapons.initInPlace(&self.player_weapon);
+        self.grenades.initInPlace();
         for (0..count) |slot| peers.peerActivate(&self.peer_players, @intCast(slot), map.spawns[slot % 2 * 2 + 1], 0);
-        self.squad.initInPlace(&.{ .ground = &self.ground, .peer_players = &self.peer_players, .host = &self.player, .health = &self.health, .first_slot = 0, .count = count, .teams = null, .enemy_count = count, .seed = 5 });
+        self.squad.initInPlace(&.{ .ground = &self.ground, .peer_players = &self.peer_players, .host = &self.player, .host_weapon = &self.player_weapon, .health = &self.health, .grenades = &self.grenades, .first_slot = 0, .count = count, .teams = null, .enemy_count = count, .seed = 5 });
         self.tick = 0;
         self.fired = @splat(null);
         self.shortest_pause = std.math.maxInt(u32);
-        return self;
     }
 
     fn deinit(self: *Drill) void {
@@ -677,6 +815,57 @@ test "squad: an ordered bot climbs to its post and an order runs out" {
     try testing.expectEqual(null, drill.squad.members[0].order);
 }
 
+test "squad: a bot goes by where someone hid, not by where they are now" {
+    // The same fight twice. The player drops out of sight, under one end of
+    // the map or the other, and has just hit the bot. If anything it does
+    // after that differs, it knows more than it saw.
+    const drill = try Drill.init(@import("../maps/catalog.zig").default_desc, 1);
+    defer drill.deinit();
+    const bot = &drill.peer_players.players[0];
+    const mind = &drill.squad.members[0].mind;
+    var seen: [8 * HZ]pawn.Player = undefined;
+    for ([_]f32{ -15, 15 }, 0..) |x, run| {
+        drill.begin(1);
+        // Up to the tick before a look, so that it never sees the jump.
+        while (mind.seen_since == null or (drill.tick + 1) % tactics.LOOK_TICKS != 0) {
+            try testing.expect(drill.tick < 10 * HZ);
+            _ = drill.step();
+            if (mind.seen_since == null) drill.player.position = bot.position.add(math.Vec3.init(@cos(bot.yaw), @sin(bot.yaw), 0).scale(3));
+        }
+        mind.feel(pawn.eyePosition(&drill.player), drill.tick);
+        drill.player.position = math.Vec3.init(x, x, -20);
+        for (&seen) |*before| {
+            _ = drill.step();
+            try testing.expectEqual(null, mind.seen_since);
+            if (run == 0) before.* = bot.*;
+            try testing.expectEqual(before.yaw, bot.yaw);
+            try testing.expectEqual(before.position, bot.position);
+        }
+    }
+}
+
+test "squad: a bot turns back from a grenade that lands on its way" {
+    // One lands in plain sight 4 m ahead of it, with the fuse lit. Going on
+    // would take it past that spot just when it goes off.
+    const drill = try Drill.init(@import("../maps/catalog.zig").default_desc, 1);
+    defer drill.deinit();
+    const bot = &drill.peer_players.players[0];
+    const live = &drill.grenades.live[0];
+    while (true) {
+        try testing.expect(drill.tick < 20 * HZ);
+        _ = drill.step();
+        const speed = bot.velocity.length();
+        if (speed < 5 or !bot.on_ground) continue;
+        const way = bot.velocity.scale(1 / speed);
+        const eye = pawn.eyePosition(bot);
+        live.* = .{ .position = bot.position.add(way.scale(4)), .velocity = math.Vec3.zero, .owner = snapshot.PLAYER_ID_HOST, .lit = true, .left = grenade.FUSE_TICKS, .burst = false };
+        if (tactics.clearBetween(drill.ground.bvh, eye, eye.add(way.scale(7))) and tactics.clearBetween(drill.ground.bvh, eye, live.position)) break;
+    }
+    drill.grenades.count = 1;
+    while (live.left > 0) : (live.left -= 1) _ = drill.step();
+    try testing.expect(live.position.sub(bot.position).length() > 5);
+}
+
 test "squad: on a server, bots share the shooting and let go of someone who leaves" {
     const drill = try Drill.init(@import("../maps/catalog.zig").default_desc, 0);
     defer drill.deinit();
@@ -686,7 +875,7 @@ test "squad: on a server, bots share the shooting and let go of someone who leav
     // The client stands where bots start. The host is at the far end.
     peers.peerActivate(&drill.peer_players, client, map.spawns[1], 0);
     for (0..4) |index| peers.peerActivate(&drill.peer_players, @intCast(first + index), map.spawns[index % map.spawns.len], 0);
-    drill.squad.initInPlace(&.{ .ground = &drill.ground, .peer_players = &drill.peer_players, .host = &drill.player, .health = &drill.health, .first_slot = first, .count = 4, .teams = null, .enemy_count = 4, .seed = 5 });
+    drill.squad.initInPlace(&.{ .ground = &drill.ground, .peer_players = &drill.peer_players, .host = &drill.player, .host_weapon = &drill.player_weapon, .health = &drill.health, .grenades = &drill.grenades, .first_slot = first, .count = 4, .teams = null, .enemy_count = 4, .seed = 5 });
     try testing.expectEqual(null, lookup(&drill.squad, client, 0));
     var shots: [MAX_FIGHTERS]u32 = @splat(0);
     for (0..80 * HZ) |tick| {
@@ -724,7 +913,7 @@ test "squad: teams fight each other from their own ends, and spare their own" {
         const spot = table.spotFor(@intCast(slot), 0);
         peers.peerActivate(&drill.peer_players, @intCast(slot), spot.position, spot.yaw);
     }
-    drill.squad.initInPlace(&.{ .ground = &drill.ground, .peer_players = &drill.peer_players, .host = &drill.player, .health = &drill.health, .first_slot = 0, .count = 6, .teams = &table, .enemy_count = 3, .seed = 5 });
+    drill.squad.initInPlace(&.{ .ground = &drill.ground, .peer_players = &drill.peer_players, .host = &drill.player, .host_weapon = &drill.player_weapon, .health = &drill.health, .grenades = &drill.grenades, .first_slot = 0, .count = 6, .teams = &table, .enemy_count = 3, .seed = 5 });
     var shots: [2]u32 = @splat(0);
     var at_bots: u32 = 0;
     for (0..40 * HZ) |_| {

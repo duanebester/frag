@@ -908,10 +908,20 @@ pub const PeerInstance = extern struct {
     /// Velocity a kill gives the pieces; `.w` is 1 while shielded, or how
     /// far a species' head is down.
     push: math.Vec4,
+    /// How the body moves: the angle from the chest to the way it runs, how
+    /// far it leans ahead and to the left, all in radians, and how much of it
+    /// is in the air, in `[0, 1]`.
+    body: math.Vec4,
+    /// Where the rifle points up or down in radians, and its kick in `[0, 1]`.
+    /// Then how far along a reload and a swing are, 0 without one.
+    arms: math.Vec4,
+    /// How far along a throw is, how low the knees are in `[0, 1]`, a breath
+    /// in `[-1, 1]`, and 1 with a sniper.
+    more: math.Vec4,
 };
 
 comptime {
-    assert(@sizeOf(PeerInstance) == 64);
+    assert(@sizeOf(PeerInstance) == 112);
     assert(@alignOf(PeerInstance) == 16);
 }
 
@@ -945,8 +955,8 @@ pub const peer_msl: [:0]const u8 = "#define OUTDOORS 0\n#define SPECIES 0\n" ++ 
 /// The figure's joints come from the mesh, so the two cannot disagree. A game
 /// with a species of its own puts its shaders around this.
 pub const peer_common = std.fmt.comptimePrint(
-    "constant float HIP_Z = {d}, KNEE_Z = {d};\nconstant unsigned int PIECE_VERTS = {d};\n",
-    .{ bot_proxy.HIP_Z, bot_proxy.KNEE_Z, bot_proxy.PIECE_VERTS },
+    "constant float HIP_Z = {d}, KNEE_Z = {d}, WAIST_Z = {d}, NECK_Z = {d}, SHOULDER_Z = {d}, SHOULDER_Y = {d};\nconstant unsigned int PIECE_VERTS = {d};\n",
+    .{ bot_proxy.HIP_Z, bot_proxy.KNEE_Z, bot_proxy.WAIST_Z, bot_proxy.NECK_Z, bot_proxy.SHOULDER_Z, bot_proxy.SHOULDER_Y, bot_proxy.PIECE_VERTS },
 ) ++ @embedFile("peers.metal");
 
 pub const peer_vertex_fn_name: [:0]const u8 = "peer_vertex";

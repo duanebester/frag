@@ -62,7 +62,8 @@ const CLINK_M_S: f32 = 1.5;
 /// Wall contacts followed within one tick. A corner takes two.
 const CONTACTS_MAX: u32 = 3;
 
-const FUSE_TICKS: u16 = HZ;
+/// From the first touch to the blast.
+pub const FUSE_TICKS: u16 = HZ;
 /// Goes off by itself after this long, if it never touches anything.
 const FLIGHT_TICKS_MAX: u16 = 3 * HZ;
 /// How long a blast stays in the snapshot for the renderer to draw. The

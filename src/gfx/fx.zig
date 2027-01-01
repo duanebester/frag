@@ -1284,6 +1284,9 @@ test "every hit, kill, lift and grenade bursting at once stays inside the cap" {
         .facing = math.Vec4.init(1, 0, 0, 0),
         .color = math.Vec4.init(1, 0, 0, 0),
         .push = math.Vec4.init(4, 0, 0, 0),
+        .body = math.Vec4.zero,
+        .arms = math.Vec4.zero,
+        .more = math.Vec4.zero,
     };
     const peers: [limits.MAX_PLAYERS - 1]shaders.PeerInstance = @splat(dead);
     snap.projectile_count = limits.MAX_PROJECTILES;

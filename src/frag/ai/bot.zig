@@ -3,8 +3,10 @@
 //!   * `BotDriver` makes repeatable random input. The soak test
 //!     (`bot_soak.zig`) drives its players with it to exercise the
 //!     simulation and the network; it does not try to play.
-//!   * `aimAt` turns toward a point like a wrist does and decides when to
-//!     shoot. The game's bots (`tactics.zig`) and VOPR both use it.
+//!   * `Hand` turns toward a point like a person's hand moves a mouse. The
+//!     game's bots (`tactics.zig`) aim with it.
+//!   * `aimAt` turns as fast as it may and decides when to shoot. VOPR uses
+//!     it, because its players only have to hit often.
 //!   * `botSpawnPose` finds each bot a place to start, away from the player.
 
 const std = @import("std");
@@ -368,23 +370,68 @@ pub const Aim = struct {
     horizontal_distance_m: f32,
 };
 
-/// Turn toward `aim_point` and decide whether to fire. Shared by the
-/// gameplay bot and the VOPR (`vopr.zig`), so the VOPR's fights use the
-/// same aim the game does.
-pub fn aimAt(me: *const pawn.Player, aim_point: math.Vec3) Aim {
-    const delta = aim_point.sub(pawn.eyePosition(me));
-    const dx = delta.x();
-    const dy = delta.y();
-    const dz = delta.z();
-    assert(std.math.isFinite(dx));
-    assert(std.math.isFinite(dz));
+/// Which way to look to see a point, and how far off it is on the floor.
+const Bearing = struct { yaw: f32, pitch: f32, horizontal_distance_m: f32 };
 
-    const desired_yaw = std.math.atan2(dy, dx);
-    const horizontal_distance = std.math.sqrt(dx * dx + dy * dy);
-    const desired_pitch: f32 = if (horizontal_distance > 1e-6)
-        std.math.atan2(dz, horizontal_distance)
-    else
-        0.0;
+fn bearingTo(me: *const pawn.Player, point: math.Vec3) Bearing {
+    const delta = point.sub(pawn.eyePosition(me));
+    assert(std.math.isFinite(delta.x()));
+    assert(std.math.isFinite(delta.z()));
+    const horizontal_distance = std.math.sqrt(delta.x() * delta.x() + delta.y() * delta.y());
+    return .{
+        .yaw = std.math.atan2(delta.y(), delta.x()),
+        .pitch = if (horizontal_distance > 1e-6) std.math.atan2(delta.z(), horizontal_distance) else 0.0,
+        .horizontal_distance_m = horizontal_distance,
+    };
+}
+
+/// The angle between where `me` looks and `point`.
+pub fn aimErrorRad(me: *const pawn.Player, point: math.Vec3) f32 {
+    const bearing = bearingTo(me, point);
+    const yaw = wrapToPi(bearing.yaw - me.yaw) * std.math.cos(me.pitch);
+    const pitch = bearing.pitch - me.pitch;
+    const off = std.math.sqrt(yaw * yaw + pitch * pitch);
+    assert(std.math.isFinite(off));
+    assert(off >= 0);
+    return off;
+}
+
+/// A hand on a mouse. It has to speed up and slow down, goes a little past
+/// a far target before it settles, and trails one that moves. Turning at a
+/// fixed rate and stopping dead is what makes a bot look like one.
+pub const Hand = struct {
+    /// Radians a second, by yaw and pitch.
+    speed: [2]f32,
+
+    pub const still: Hand = .{ .speed = .{ 0, 0 } };
+    /// Below 1 it swings past the target, by about 5% of the way here.
+    const DAMPING: f32 = 0.7;
+    /// A quick flick of the wrist. No person turns faster for long.
+    const SPEED_MAX_RAD_S: f32 = 14;
+    const DT: f32 = 1.0 / @as(f32, limits.SIM_HZ);
+
+    /// Move the mouse for one tick. It settles in about four times
+    /// 1 / `quickness` seconds.
+    pub fn turn(self: *Hand, command: *input_state.FrameCommand, me: *const pawn.Player, point: math.Vec3, quickness: f32) void {
+        assert(quickness > 0);
+        assert(quickness * DT < 0.5); // Faster, and the steps would not settle.
+        const bearing = bearingTo(me, point);
+        const off = [2]f32{ wrapToPi(bearing.yaw - me.yaw), bearing.pitch - me.pitch };
+        for (&self.speed, off) |*speed, left| {
+            const push = quickness * quickness * left - 2 * DAMPING * quickness * speed.*;
+            speed.* = std.math.clamp(speed.* + push * DT, -SPEED_MAX_RAD_S, SPEED_MAX_RAD_S);
+        }
+        command.mouse_delta_x = -self.speed[0] * DT / pawn.MOUSE_SENSITIVITY_RAD_PER_POINT;
+        command.mouse_delta_y = -self.speed[1] * DT / pawn.MOUSE_SENSITIVITY_RAD_PER_POINT;
+    }
+};
+
+/// Turn toward `aim_point` and decide whether to fire, for the VOPR
+/// (`vopr.zig`).
+pub fn aimAt(me: *const pawn.Player, aim_point: math.Vec3) Aim {
+    const bearing = bearingTo(me, aim_point);
+    const desired_yaw = bearing.yaw;
+    const desired_pitch = bearing.pitch;
 
     const turn = computeAimDeltas(
         me.yaw,
@@ -404,7 +451,7 @@ pub fn aimAt(me: *const pawn.Player, aim_point: math.Vec3) Aim {
         .dx = turn.dx,
         .dy = turn.dy,
         .fire = if (fireGate(yaw_err, pitch_err)) 1.0 else 0.0,
-        .horizontal_distance_m = horizontal_distance,
+        .horizontal_distance_m = bearing.horizontal_distance_m,
     };
 }
 

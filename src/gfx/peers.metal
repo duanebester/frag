@@ -1,7 +1,7 @@
 
 // Players and bots: one instanced draw of the plate figure in
-// `geom/bot_proxy.zig`. Legs run, hits flare, and a killed figure flies
-// apart here, so the CPU sends only 64 bytes per peer.
+// `geom/bot_proxy.zig`. It runs, aims, jumps, reloads, strikes, throws and
+// flies apart here, so the CPU sends only 112 bytes per peer.
 // `OUTDOORS` is 1 on maps with a sun map; `sunlight.metal` comes first there.
 // `SPECIES` is 1 in a game where some peers are beasts (`peers.zig`). Its own
 // shaders follow this file and define the functions declared under it here.
@@ -10,7 +10,7 @@
 using namespace metal;
 
 struct Vertex {
-    float4 position; // w = leg joint: 1 thigh, 2 shin, signed by side
+    float4 position; // w = joint, see `bot_proxy.Joint`
     float4 normal;   // w = material
 };
 
@@ -19,6 +19,9 @@ struct PeerInstance {
     float4 facing; // cos and sin of yaw times its size, stride angle, stride size
     float4 color;  // rgb = team tint, a = hit flash
     float4 push;   // xyz = velocity a kill gives the pieces, w = 1 if shielded, or a species' dip
+    float4 body;   // way the hips turn, lean ahead, lean left, share in the air
+    float4 arms;   // aim, kick, reload, swing
+    float4 more;   // throw, crouch, breath, 1 for a sniper
 };
 
 struct PeerUniforms {
@@ -75,12 +78,88 @@ static float3 swing(float3 p, float joint, float angle) {
     return float3(c * p.x - s * z, p.y, s * p.x + c * z + joint);
 }
 
-static float3 stride(float3 p, float joint, float4 facing) {
-    if (joint == 0.0) return p;
-    float phase = facing.z + (joint > 0.0 ? 0.0 : M_PI_F);
+// Turn a point to the left about an upright axis.
+static float3 twist(float3 p, float angle) {
+    float c = cos(angle), s = sin(angle);
+    return float3(c * p.x - s * p.y, s * p.x + c * p.y, p.z);
+}
+
+// Up fast and down slowly between `from` and `to`, 0 outside.
+static float bump(float t, float from, float peak, float to) {
+    return smoothstep(from, peak, t) * (1.0 - smoothstep(peak, to, t));
+}
+
+constant float TORSO = 3.0, HEAD = 4.0, RIFLE = 5.0, LEFT_ARM = 6.0, BARREL = 7.0;
+constant float THIGH_M = HIP_Z - KNEE_Z;
+// Knees are never quite straight, so nobody stands like a post.
+constant float READY_RAD = 0.16;
+
+static float3 leg(float3 p, float joint, PeerInstance peer) {
+    float side = sign(joint);
+    float phase = peer.facing.z + (side > 0.0 ? 0.0 : M_PI_F);
+    float run = peer.facing.w * (1.0 - peer.body.w);
+    // In the air one knee comes up and the other leg trails.
+    float bend = mix(READY_RAD + 0.75 * peer.more.y, side > 0.0 ? 0.75 : 0.25, peer.body.w);
+    float fold = mix(2.0 * bend, side > 0.0 ? 1.25 : 0.85, peer.body.w);
     // The knee folds while its leg travels forward.
-    if (abs(joint) > 1.5) p = swing(p, KNEE_Z, -0.9 * facing.w * saturate(cos(phase) + 0.2));
-    return swing(p, HIP_Z, 0.42 * facing.w * sin(phase));
+    if (abs(joint) > 1.5) p = swing(p, KNEE_Z, -fold - 1.15 * run * saturate(cos(phase) + 0.25));
+    p = swing(p, HIP_Z, bend + 0.62 * run * sin(phase));
+    return twist(p, peer.body.x);
+}
+
+// What the arms do besides aiming. The rifle stays in the right hand.
+static float3 hands(float3 p, float joint, PeerInstance peer) {
+    float reload = peer.arms.z, strike = peer.arms.w, toss = peer.more.x;
+    if (joint == LEFT_ARM) {
+        // Down to the belt for a magazine, up to the rifle, and home. A throw
+        // goes back over the shoulder and then forward.
+        float reach = bump(reload, 0.08, 0.35, 0.72) * 1.0;
+        float wind = 2.3 * bump(toss, 0.0, 0.32, 0.62) - 0.7 * bump(toss, 0.45, 0.65, 1.0);
+        p.y -= SHOULDER_Y;
+        p = twist(p, 0.9 * saturate(reach + 0.8 * saturate(wind)));
+        p = swing(p, SHOULDER_Z, wind - 0.9 * reach);
+        p.y += SHOULDER_Y;
+    } else {
+        if (joint == BARREL && peer.more.w > 0.5) p.x = p.x > 0.33 ? p.x + 0.16 : p.x;
+        // Tip the rifle to get at it.
+        float tip = bump(reload, 0.0, 0.2, 1.0);
+        p = swing(p, SHOULDER_Z, 0.30 * tip);
+        p.y += 0.25 * tip * (p.z - SHOULDER_Z);
+        p = swing(p, SHOULDER_Z, -0.45 * bump(toss, 0.0, 0.25, 1.0));
+    }
+    p.x -= 0.030 * peer.arms.y;
+    p = swing(p, SHOULDER_Z, 0.85 * peer.arms.x + 0.07 * peer.arms.y);
+    // The butt of the rifle comes round from the right.
+    float draw = bump(strike, 0.0, 0.05, 0.14), hit = bump(strike, 0.05, 0.17, 0.75);
+    return twist(p, 1.15 * hit - 0.5 * draw);
+}
+
+// The whole runner, moving. It leans about its head, so the feet go out and
+// the head stays in the narrow volume that bullets test.
+static float3 stride(float3 p, float joint, PeerInstance peer) {
+    float4 body = peer.body;
+    float run = peer.facing.w * (1.0 - body.w);
+    float phase = peer.facing.z;
+    if (joint != 0.0 && abs(joint) < 2.5) {
+        p = leg(p, joint, peer);
+    } else if (joint == 0.0) {
+        p = twist(p, 0.6 * body.x + 0.12 * run * sin(phase));
+    } else {
+        if (joint == HEAD) p = swing(p, NECK_Z, 0.55 * peer.arms.x);
+        if (joint >= RIFLE) p = hands(p, joint, peer);
+        // The shoulders work against the hips, but the aim holds still.
+        if (joint == TORSO) p = twist(p, 0.15 * body.x - 0.14 * run * sin(phase) + 0.45 * bump(peer.arms.w, 0.05, 0.17, 0.75));
+        p.z += 0.006 * peer.more.z * saturate(1.0 - run);
+        // A hit shakes everything over the belt.
+        p = swing(p, WAIST_Z, 0.10 * peer.color.a);
+    }
+    // Bent knees bring everything over them down.
+    float bend = READY_RAD + 0.75 * peer.more.y;
+    p.z -= (1.0 - body.w) * 2.0 * THIGH_M * (1.0 - cos(bend));
+    p.z += 0.028 * run * (abs(sin(phase)) - 0.5);
+    p = swing(p, NECK_Z, -body.y);
+    float c = cos(body.z), s = sin(body.z), z = p.z - NECK_Z;
+    return float3(p.x, c * p.y + s * z, c * z - s * p.y + NECK_Z);
 }
 
 // Where a point of the standing figure is while it moves.
@@ -88,7 +167,7 @@ static float3 limb(float3 p, Vertex v, PeerInstance peer) {
 #if SPECIES
     if (v.normal.w >= SPECIES_MATERIAL) return gait(p, v, peer);
 #endif
-    return stride(p, v.position.w, peer.facing);
+    return stride(p, v.position.w, peer);
 }
 
 static float3 spin(float3 p, float3 axis, float angle) {
@@ -177,10 +256,11 @@ vertex VsPeerOut peer_vertex(
 #if SPECIES
     wear(out, v.normal.w, peer);
 #else
-    // Charcoal suit, team-coloured armour, bright visor.
-    bool visor = v.normal.w == 2.0;
-    out.tint = v.normal.w == 0.0 ? float3(0.055, 0.06, 0.075) : peer.color.rgb;
-    out.glow = visor ? 1.0 : 0.0;
+    // Charcoal suit, gunmetal fittings, team-coloured armour, bright visor
+    // and lights. A broken shield puts the lights out, until it is back.
+    float material = v.normal.w;
+    out.tint = material == 0.0 ? float3(0.045, 0.05, 0.065) : material == -2.0 ? float3(0.12, 0.13, 0.15) : peer.color.rgb;
+    out.glow = material == 2.0 ? 1.0 : material == -1.0 ? 0.15 + 0.85 * peer.push.w : 0.0;
     if (dead > 0.0) {
         // Pieces leave white-hot and cool through the team colour.
         out.glow = 0.9 * exp(-9.0 * dead);
@@ -203,7 +283,11 @@ static float3 light_figure(VsPeerOut in, constant PeerUniforms& U, float direct)
     float3 lit = in.tint * (ambient + (1.0 - U.sun_dir.w) * direct);
     // A thin sky-coloured edge separates the dark suit from dark ground.
     lit += float3(0.10, 0.15, 0.22) * edge * edge * edge;
-    lit = mix(lit, mix(in.tint, float3(1.0), 0.55), in.glow);
+    // Painted and bare metal both catch the sun.
+    float across = saturate(dot(n, normalize(view - U.sun_dir.xyz)));
+    lit += direct * 0.30 * pow(across, 48.0) * float3(1.0, 0.95, 0.85);
+    // Lamps keep their team's color. Only what flies off a kill burns white.
+    lit = mix(lit, mix(in.tint, float3(1.0), 0.32), in.glow);
     // Shields light up along the outline; bare armour burns all over.
     float3 flare = in.shielded > 0.5 ? float3(0.25, 0.75, 1.0) * (0.35 + 1.2 * edge) : float3(1.0, 0.45, 0.15);
     return mix(lit, flare, in.flash * (in.shielded > 0.5 ? 0.35 + 0.6 * edge : 0.75));

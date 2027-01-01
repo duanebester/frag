@@ -42,6 +42,7 @@ const versions = @import("../core/version.zig");
 const Recording = struct { version: u16, rows: []const u8 };
 const recordings = [_]Recording{
     .{ .version = 6, .rows = @embedFile("recordings/v6.bin") },
+    .{ .version = 7, .rows = @embedFile("recordings/v7.bin") },
 };
 
 const STEPS: u32 = 8 * limits.SIM_HZ + QUIET;
